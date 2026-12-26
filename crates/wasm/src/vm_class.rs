@@ -83,12 +83,24 @@ impl StoredVirtualMachine {
             let defs = rustpython_stdlib::stdlib_module_defs(&builder.ctx);
             builder = builder
                 .add_native_modules(&defs)
-                .add_frozen_modules(rustpython_pylib::FROZEN_STDLIB);
+                .add_frozen_modules_with_resources(
+                    rustpython_pylib::FROZEN_STDLIB,
+                    rustpython_pylib::FROZEN_STDLIB_RESOURCES,
+                )
+                .expect("validated embedded standard-library resources");
         }
 
-        // Add wasm-specific modules
+        // Browser rustls `_ssl` overrides the rustls-free stdlib `_ssl`.
+        // `_socket` is rustpython-stdlib's wasm shim (`socket_wasm.rs`).
         let js_def = js_module::module_def(&builder.ctx);
         builder = builder.add_native_module(js_def);
+
+        #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+        {
+            install_browser_tls_provider();
+            let ssl_def = crate::ssl::module_def(&builder.ctx);
+            builder = builder.add_native_module(ssl_def);
+        }
 
         if inject_browser_module {
             let window_def = _window::module_def(&builder.ctx);
@@ -113,6 +125,26 @@ impl StoredVirtualMachine {
             future_features: RefCell::new(CodeFlags::empty()),
         }
     }
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+fn install_browser_tls_provider() {
+    use rustls::Error;
+    use rustpython_host_env::ssl::providers::CryptoExt;
+    use std::sync::Arc;
+
+    fn no_ticketer() -> Result<Arc<dyn rustls::server::ProducesTickets>, Error> {
+        Err(Error::General("TLS session tickets are unavailable".into()))
+    }
+
+    let ext = CryptoExt {
+        all_cipher_suites: None,
+        default_cipher_suites: None,
+        all_kx_groups: None,
+        any_supported_key: Some(rustls_rustcrypto::sign::any_supported_type),
+        ticketer: no_ticketer,
+    };
+    let _ = CryptoExt::set_provider(rustls_rustcrypto::provider(), ext);
 }
 
 // It's fine that it's thread local, since WASM doesn't even have threads yet. thread_local!
@@ -171,13 +203,8 @@ impl VMStore {
 
     pub fn destroy(id: String) {
         STORED_VMS.with_borrow_mut(|vms| {
-            if let Some(stored_vm) = vms.remove(&id) {
-                // for f in stored_vm.drop_handlers.iter() {
-                //     f();
-                // }
-                // deallocate the VM
-                drop(stored_vm);
-            }
+            // Deallocate the VM after removing it from the registry.
+            let _stored_vm = vms.remove(&id);
         });
     }
 
@@ -356,7 +383,7 @@ impl WASMVirtualMachine {
             )
             .into_js(vm)?;
 
-            let module = vm.new_module(&name, attrs, None);
+            let module = vm.try_new_module(&name, attrs, None).into_js(vm)?;
 
             let sys_modules = vm.sys_module.get_attr("modules", vm).into_js(vm)?;
             sys_modules.set_item(&name, module.into(), vm).into_js(vm)?;

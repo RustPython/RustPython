@@ -7,11 +7,14 @@ use crate::{
     bytecode::ComparisonOperator,
     common::hash::{PyHash, fix_sentinel, hash_bigint},
     convert::ToPyObject,
-    function::{Callee, Either, FromArgs, FuncArgs, PyComparisonValue, PyMethodDef, PySetterValue},
+    function::{
+        Callee, Either, FromArgs, FuncArgs, ItemDoc, PyComparisonValue, PyMethodDef, PySetterValue,
+    },
     protocol::{
         BufferFlags, PyBuffer, PyIterReturn, PyMapping, PyMappingMethods, PyMappingSlots, PyNumber,
         PyNumberMethods, PyNumberSlots, PySequence, PySequenceMethods, PySequenceSlots,
     },
+    types::c_slots::{CSlots, CSlotsPtr, StaticCSlots, is_c_trampoline},
     types::slot_defs::{SlotAccessor, find_slot_defs_by_name},
     vm::Context,
 };
@@ -19,12 +22,18 @@ use core::{any::Any, any::TypeId, borrow::Borrow, cmp::Ordering, ops::Deref};
 use crossbeam_utils::atomic::AtomicCell;
 use num_traits::{Signed, ToPrimitive};
 use rustpython_common::wtf8::Wtf8Buf;
+use rustpython_common::wtf8::wtf8_concat;
+
+/// Predicate used by [`PyTypeSlots::del_needed`].
+pub type DelNeededFunc = fn(&PyObject) -> bool;
 
 /// Type-erased storage for extension module data attached to heap types.
 pub struct TypeDataSlot {
     // PyObject_GetTypeData
     type_id: TypeId,
     data: Box<dyn Any + Send + Sync>,
+    traverse: Option<fn(&dyn Any, &mut crate::object::TraverseFn<'_>)>,
+    clear: Option<fn(&mut dyn Any, &mut Vec<PyObjectRef>)>,
 }
 
 impl TypeDataSlot {
@@ -33,7 +42,17 @@ impl TypeDataSlot {
         Self {
             type_id: TypeId::of::<T>(),
             data: Box::new(data),
+            traverse: None,
+            clear: None,
         }
+    }
+
+    /// Create extension storage whose Python references participate in GC.
+    pub fn new_traced<T: Any + Send + Sync + crate::object::Traverse>(data: T) -> Self {
+        let mut slot = Self::new(data);
+        slot.traverse = Some(|data, tracer| data.downcast_ref::<T>().unwrap().traverse(tracer));
+        slot.clear = Some(|data, out| data.downcast_mut::<T>().unwrap().clear(out));
+        slot
     }
 
     /// Get a reference to the data if the type matches.
@@ -52,6 +71,20 @@ impl TypeDataSlot {
             self.data.downcast_mut()
         } else {
             None
+        }
+    }
+}
+
+// SAFETY: callbacks are installed together with the matching concrete type.
+unsafe impl crate::object::Traverse for TypeDataSlot {
+    fn traverse(&self, tracer: &mut crate::object::TraverseFn<'_>) {
+        if let Some(traverse) = self.traverse {
+            traverse(&*self.data, tracer);
+        }
+    }
+    fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+        if let Some(clear) = self.clear {
+            clear(&mut *self.data, out);
         }
     }
 }
@@ -129,6 +162,8 @@ pub struct PyTypeSlots {
     /// For heap types, `__name__` must alive
     pub(crate) name: &'static str, // tp_name with <module>.<class> for print, not class name
 
+    /// Full `tp_basicsize`: object header plus payload. `0` before type
+    /// creation means "inherit the base size".
     pub basicsize: usize,
     pub itemsize: usize, // tp_itemsize
 
@@ -142,7 +177,12 @@ pub struct PyTypeSlots {
     // More standard operations (here for binary compatibility)
     pub hash: AtomicCell<Option<HashFunc>>,
     pub call: AtomicCell<Option<GenericMethod>>,
+    /// Retained instance-call implementation, independent of automatic eligibility.
     pub vectorcall: AtomicCell<Option<VectorCallFunc>>,
+    /// Nullable per-object lookup used by type's constructor dispatch.
+    pub(crate) vectorcall_resolver: AtomicCell<Option<VectorcallResolver>>,
+    /// Constructor implementation for this type object; never inherited.
+    pub constructor_vectorcall: AtomicCell<Option<VectorCallFunc>>,
     pub str: AtomicCell<Option<StringifyFunc>>,
     pub repr: AtomicCell<Option<StringifyFunc>>,
     pub getattro: AtomicCell<Option<GetattroFunc>>,
@@ -166,11 +206,12 @@ pub struct PyTypeSlots {
 
     pub methods: &'static [PyMethodDef],
 
-    // Flags to define presence of optional/expanded features
-    pub flags: PyTypeFlags,
+    // Flags to define presence of optional/expanded features.
+    // One atomic word: runtime code sets and clears bits in place.
+    pub flags: AtomicPyTypeFlags,
 
     // tp_doc
-    pub doc: Option<&'static str>,
+    pub doc: ItemDoc,
 
     // Strong reference on a heap type, borrowed reference on a static type
     // tp_base
@@ -182,6 +223,15 @@ pub struct PyTypeSlots {
     // tp_alloc
     pub alloc: AtomicCell<Option<AllocFunc>>,
     pub new: AtomicCell<Option<NewFunc>>,
+    /// The slots an extension supplied, shared with every type that inherited
+    /// them. Reached through the trampolines held in the matching Rust slots,
+    /// never read directly by the interpreter.
+    pub(crate) c_slots: AtomicCell<Option<CSlotsPtr>>,
+    /// C ABI entry points for the Rust slots this type defines.
+    ///
+    /// Written once, on the type that defines the slot. Subclasses do not copy
+    /// it; the MRO walk in [`PyType::c_tp_new`] finds the definition.
+    pub static_c_slots: AtomicCell<Option<&'static StaticCSlots>>,
     // tp_free
     // tp_is_gc
     // tp_bases
@@ -190,6 +240,16 @@ pub struct PyTypeSlots {
     // tp_subclasses
     // tp_weaklist
     pub del: AtomicCell<Option<DelFunc>>,
+
+    /// Optional fast, VM-free predicate checked before `del` is invoked via
+    /// `drop_slow_inner`/`try_call_finalizer`. Those call sites otherwise pay
+    /// for attaching to a VM (`with_vm`) unconditionally whenever a type has
+    /// a `del` slot at all, even when the type's own `del` is a documented
+    /// no-op for the object's current state (e.g. an already-exhausted
+    /// generator or coroutine). Returning `false` skips the `del` call
+    /// entirely, avoiding that VM lookup; `None` (the default) preserves the
+    /// prior behavior of always calling `del`.
+    pub del_needed: AtomicCell<Option<DelNeededFunc>>,
 
     // The count of tp_members.
     pub member_count: usize,
@@ -200,7 +260,7 @@ impl PyTypeSlots {
     pub fn new(name: &'static str, flags: PyTypeFlags) -> Self {
         Self {
             name,
-            flags,
+            flags: AtomicPyTypeFlags::from_plain(flags),
             ..Default::default()
         }
     }
@@ -215,6 +275,35 @@ impl PyTypeSlots {
         */
         Self::default()
     }
+
+    /// The C slots this type reaches, if any.
+    #[must_use]
+    pub fn c_slots(&self) -> Option<&CSlots> {
+        // SAFETY: the pointer is set only from a table owned by a live heap
+        // type, and a type that holds it keeps that owner alive through its
+        // mro, so the target outlives this borrow.
+        self.c_slots.load().map(|ptr| unsafe { &*ptr.as_ptr() })
+    }
+
+    /// What tp_new ultimately dispatches to, for the "is not safe" comparison.
+    ///
+    /// Every type whose tp_new came from C shares one trampoline, so comparing
+    /// `new` alone cannot tell two of them apart. Opening the trampoline down
+    /// to the C function it reads restores the distinction.
+    #[must_use]
+    pub fn new_identity(&self) -> Option<usize> {
+        let new = self.new.load()?;
+        if is_c_trampoline(new) {
+            // A type carrying the trampoline without a table is malformed;
+            // fall back to the trampoline itself rather than claiming no slot.
+            return Some(
+                self.c_slots()
+                    .and_then(|c| c.new.load())
+                    .map_or_else(|| fn_addr(new), fn_addr),
+            );
+        }
+        Some(fn_addr(new))
+    }
 }
 
 impl core::fmt::Debug for PyTypeSlots {
@@ -223,64 +312,126 @@ impl core::fmt::Debug for PyTypeSlots {
     }
 }
 
-bitflags! {
-    #[derive(Copy, Clone, Debug, PartialEq)]
-    #[non_exhaustive]
-    pub struct PyTypeFlags: u64 {
-        const MANAGED_WEAKREF = 1 << 3;
-        const MANAGED_DICT = 1 << 4;
-        const SEQUENCE = 1 << 5;
-        const MAPPING = 1 << 6;
-        const DISALLOW_INSTANTIATION = 1 << 7;
-        const IMMUTABLETYPE = 1 << 8;
-        const HEAPTYPE = 1 << 9;
-        const BASETYPE = 1 << 10;
-        const METHOD_DESCRIPTOR = 1 << 17;
-        // For built-in types that match the subject itself in pattern matching
-        // (bool, int, float, str, bytes, bytearray, list, tuple, dict, set, frozenset)
-        // This is not a stable API
-        const _MATCH_SELF = 1 << 22;
-        const HAS_DICT = 1 << 40;
-        const HAS_WEAKREF = 1 << 41;
-
+bitflagset::bitflagset! {
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub struct PyTypeFlags(u64) {
+        const INLINE_VALUES = 2;
+        const MANAGED_WEAKREF = 3;
+        const MANAGED_DICT = 4;
+        const SEQUENCE = 5;
+        const MAPPING = 6;
+        const DISALLOW_INSTANTIATION = 7;
+        const IMMUTABLETYPE = 8;
+        const HEAPTYPE = 9;
+        const BASETYPE = 10;
+        const HAVE_VECTORCALL = 11;
+        const HAVE_GC = 14;
+        const METHOD_DESCRIPTOR = 17;
+        const IS_ABSTRACT = 20;
+        // Built-in types that match the subject itself in pattern matching
+        // (bool, int, float, str, bytes, bytearray, list, tuple, dict, set, frozenset).
+        // This is not a stable API.
+        const _MATCH_SELF = 22;
+        const LONG_SUBCLASS = 24;
+        const LIST_SUBCLASS = 25;
+        const TUPLE_SUBCLASS = 26;
+        const BYTES_SUBCLASS = 27;
+        const UNICODE_SUBCLASS = 28;
+        const DICT_SUBCLASS = 29;
+        const BASE_EXC_SUBCLASS = 30;
+        const TYPE_SUBCLASS = 31;
+        const HAS_DICT = 40;
+        const HAS_WEAKREF = 41;
         #[cfg(debug_assertions)]
-        const _CREATED_WITH_FLAGS = 1 << 63;
+        const _CREATED_WITH_FLAGS = 63;
     }
 }
+
+bitflagset::atomic_bitflagset!(
+    pub struct AtomicPyTypeFlags(core::sync::atomic::AtomicU64) on PyTypeFlags
+);
 
 impl PyTypeFlags {
-    // Default used for both built-in and normal classes: empty, for now.
-    // CPython default: Py_TPFLAGS_HAVE_STACKLESS_EXTENSION | Py_TPFLAGS_HAVE_VERSION_TAG
-    pub const DEFAULT: Self = Self::empty();
+    pub const HEAP_TYPE: Self = Self::from_slice(&[Self::HEAPTYPE, Self::BASETYPE]);
 
-    // CPython: See initialization of flags in type_new.
-    /// Used for types created in Python. Subclassable and are a
-    /// heaptype.
+    pub const HEAP_TYPE_WITH_DICT: Self =
+        Self::from_bits_retain(Self::HEAP_TYPE.bits() | (1u64 << (Self::HAS_DICT as u32)));
+
+    pub const HEAP_TYPE_DICT_IMMUTABLE: Self = Self::from_bits_retain(
+        Self::HEAP_TYPE_WITH_DICT.bits() | (1u64 << (Self::IMMUTABLETYPE as u32)),
+    );
+
+    pub const COLLECTION: Self = Self::from_slice(&[Self::SEQUENCE, Self::MAPPING]);
+
+    pub const SUBCLASS_FLAGS: Self = Self::from_slice(&[
+        Self::LONG_SUBCLASS,
+        Self::LIST_SUBCLASS,
+        Self::TUPLE_SUBCLASS,
+        Self::BYTES_SUBCLASS,
+        Self::UNICODE_SUBCLASS,
+        Self::DICT_SUBCLASS,
+        Self::BASE_EXC_SUBCLASS,
+        Self::TYPE_SUBCLASS,
+    ]);
+}
+
+impl AtomicPyTypeFlags {
     #[must_use]
-    pub const fn heap_type_flags() -> Self {
-        match Self::from_bits(Self::DEFAULT.bits() | Self::HEAPTYPE.bits() | Self::BASETYPE.bits())
-        {
-            Some(flags) => flags,
-            None => unreachable!(),
-        }
+    pub fn load(&self) -> PyTypeFlags {
+        // Callers read `.bits()` (for example `PyType_GetFlags`), so bits
+        // outside the named set must survive.
+        PyTypeFlags::from_bits_retain(self.as_bits().load(core::sync::atomic::Ordering::Acquire))
     }
 
     #[must_use]
-    pub const fn has_feature(self, flag: Self) -> bool {
-        self.contains(flag)
+    pub fn has_feature(&self, flag: u8) -> bool {
+        self.contains(&flag)
     }
 
-    #[cfg(debug_assertions)]
-    #[must_use]
-    pub const fn is_created_with_flags(self) -> bool {
-        self.contains(Self::_CREATED_WITH_FLAGS)
+    /// Replace `mask` bits with `value & mask`.
+    pub fn replace_masked(&self, mask: PyTypeFlags, value: PyTypeFlags) {
+        let mask_bits = mask.bits();
+        let value_bits = (value & mask).bits();
+        let _ = self.as_bits().try_update(
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+            |old| Some((old & !mask_bits) | value_bits),
+        );
+    }
+
+    /// Clear every bit set in `mask`.
+    pub fn remove_masked(&self, mask: PyTypeFlags) {
+        let _ = self
+            .as_bits()
+            .fetch_and(!mask.bits(), core::sync::atomic::Ordering::AcqRel);
     }
 }
 
-impl Default for PyTypeFlags {
-    fn default() -> Self {
-        Self::DEFAULT
+impl core::ops::BitOrAssign<PyTypeFlags> for AtomicPyTypeFlags {
+    fn bitor_assign(&mut self, rhs: PyTypeFlags) {
+        self.as_bits()
+            .fetch_or(rhs.bits(), core::sync::atomic::Ordering::AcqRel);
     }
+}
+
+// `__flags__` is `PyMemberFlags::ATOMIC`, so the load reads this field as an `AtomicU64`.
+// That relies on `AtomicPyTypeFlags` being `repr(transparent)` over `AtomicU64`.
+const _: () = assert!(
+    core::mem::size_of::<AtomicPyTypeFlags>()
+        == core::mem::size_of::<core::sync::atomic::AtomicU64>()
+        && core::mem::align_of::<AtomicPyTypeFlags>()
+            == core::mem::align_of::<core::sync::atomic::AtomicU64>()
+);
+
+impl crate::builtins::descriptor::MemberLayout for AtomicPyTypeFlags {
+    const KIND: crate::builtins::descriptor::MemberKind = {
+        if core::mem::size_of::<core::ffi::c_ulong>() == 8 {
+            crate::builtins::descriptor::MemberKind::ULong
+        } else {
+            crate::builtins::descriptor::MemberKind::ULongLong
+        }
+    };
+    const ATOMIC: bool = true;
 }
 
 pub(crate) type GenericMethod = fn(&PyObject, FuncArgs, &VirtualMachine) -> PyResult;
@@ -295,6 +446,7 @@ pub(crate) type VectorCallFunc = fn(
     Option<&[PyObjectRef]>, // kwnames (keyword argument names)
     &VirtualMachine,
 ) -> PyResult;
+type VectorcallResolver = fn(&PyObject) -> Option<VectorCallFunc>;
 pub(crate) type HashFunc = fn(&PyObject, &VirtualMachine) -> PyResult<PyHash>;
 // CallFunc = GenericMethod
 pub(crate) type StringifyFunc = fn(&PyObject, &VirtualMachine) -> PyResult<PyRef<PyStr>>;
@@ -312,12 +464,20 @@ pub(crate) type RichCompareFunc = fn(
 pub(crate) type IterFunc = fn(PyObjectRef, &VirtualMachine) -> PyResult;
 pub(crate) type IterNextFunc = fn(&PyObject, &VirtualMachine) -> PyResult<PyIterReturn>;
 pub(crate) type DescrGetFunc =
-    fn(PyObjectRef, Option<PyObjectRef>, Option<PyObjectRef>, &VirtualMachine) -> PyResult;
+    fn(&PyObject, Option<&PyObject>, Option<&PyObject>, &VirtualMachine) -> PyResult;
 pub(crate) type DescrSetFunc =
     fn(&PyObject, PyObjectRef, PySetterValue, &VirtualMachine) -> PyResult<()>;
 pub(crate) type AllocFunc = fn(PyTypeRef, usize, &VirtualMachine) -> PyResult;
 pub(crate) type NewFunc = fn(PyTypeRef, FuncArgs, &VirtualMachine) -> PyResult;
-pub(crate) type InitFunc = fn(PyObjectRef, FuncArgs, &VirtualMachine) -> PyResult<()>;
+/// tp_new supplied by an extension module. It is never called through this
+/// slot directly: `new` holds the trampoline that marshals the arguments and
+/// reads this, so the two are stored and inherited together.
+pub type CNewFunc = unsafe extern "C" fn(
+    subtype: *mut Py<PyType>,
+    args: *mut PyObject,
+    kwds: *mut PyObject,
+) -> *mut PyObject;
+pub(crate) type InitFunc = fn(&PyObject, FuncArgs, &VirtualMachine) -> PyResult<()>;
 pub(crate) type DelFunc = fn(&PyObject, &VirtualMachine) -> PyResult<()>;
 
 // Sequence sub-slot function types
@@ -347,12 +507,8 @@ pub(crate) fn python_as_buffer(
 // slot_sq_length
 pub(crate) fn len_wrapper(obj: &PyObject, vm: &VirtualMachine) -> PyResult<usize> {
     let ret = vm.call_special_method(obj, identifier!(vm, __len__), ())?;
-    let len = ret.downcast_ref::<PyInt>().ok_or_else(|| {
-        vm.new_type_error(format!(
-            "'{}' object cannot be interpreted as an integer",
-            ret.class()
-        ))
-    })?;
+    // `__len__` may return any object with `__index__`, not only `int`.
+    let len = ret.try_index(vm)?;
     let len = len.as_bigint();
     if len.is_negative() {
         return Err(vm.new_value_error("__len__() should return >= 0"));
@@ -382,6 +538,23 @@ macro_rules! number_binary_op_wrapper {
         |a, b, vm| vm.call_special_method(a, identifier!(vm, $name), (b.to_owned(),))
     };
 }
+// binary_op1 needs one function address across slot updates and deletions.
+fn number_add_wrapper(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult {
+    vm.call_special_method(a, identifier!(vm, __add__), (b.to_owned(),))
+}
+fn number_multiply_wrapper(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult {
+    vm.call_special_method(a, identifier!(vm, __mul__), (b.to_owned(),))
+}
+fn number_right_multiply_wrapper(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult {
+    vm.call_special_method(b, identifier!(vm, __rmul__), (a.to_owned(),))
+}
+fn number_inplace_add_wrapper(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult {
+    vm.call_special_method(a, identifier!(vm, __iadd__), (b.to_owned(),))
+}
+fn number_inplace_multiply_wrapper(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> PyResult {
+    vm.call_special_method(a, identifier!(vm, __imul__), (b.to_owned(),))
+}
+
 macro_rules! number_binary_right_op_wrapper {
     ($name:ident) => {
         |a, b, vm| vm.call_special_method(b, identifier!(vm, $name), (a.to_owned(),))
@@ -393,7 +566,10 @@ macro_rules! number_ternary_op_wrapper {
             if vm.is_none(c) {
                 vm.call_special_method(a, identifier!(vm, $name), (b.to_owned(),))
             } else {
-                vm.call_special_method(a, identifier!(vm, $name), (b.to_owned(), c.to_owned()))
+                // The modulus's slot is called with the original operands,
+                // so the first one may not define the method at all.
+                vm.call_special_method_opt(a, identifier!(vm, $name), (b.to_owned(), c.to_owned()))
+                    .map(|ret| ret.unwrap_or_else(|| vm.ctx.not_implemented()))
             }
         }
     };
@@ -479,24 +655,16 @@ fn sequence_contains_wrapper(
     contains_wrapper(seq.obj, needle, vm)
 }
 
-#[inline(never)]
-fn sequence_repeat_wrapper(seq: PySequence<'_>, n: isize, vm: &VirtualMachine) -> PyResult {
-    vm.call_special_method(seq.obj, identifier!(vm, __mul__), (n,))
-}
-
-#[inline(never)]
-fn sequence_inplace_repeat_wrapper(seq: PySequence<'_>, n: isize, vm: &VirtualMachine) -> PyResult {
-    vm.call_special_method(seq.obj, identifier!(vm, __imul__), (n,))
-}
-
 fn repr_wrapper(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
     let ret = vm.call_special_method(zelf, identifier!(vm, __repr__), ())?;
-    ret.downcast::<PyStr>().map_err(|obj| {
-        vm.new_type_error(format!(
-            "__repr__ returned non-string (type {})",
-            obj.class()
-        ))
-    })
+    match ret.downcast::<PyStr>() {
+        Ok(value) => Ok(value),
+        Err(obj) => Err(vm.new_type_error(wtf8_concat!(
+            zelf.class().fully_qualified_name(vm)?,
+            ".__repr__() must return a str, not ",
+            obj.class().fully_qualified_name(vm)?
+        ))),
+    }
 }
 
 fn str_wrapper(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
@@ -516,7 +684,7 @@ fn hash_wrapper(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
         .ok_or_else(|| vm.new_type_error("__hash__ method should return an integer"))?;
     let big_int = py_int.as_bigint();
     let hash = big_int
-        .to_i64()
+        .to_isize()
         .map_or_else(|| hash_bigint(big_int), fix_sentinel);
     Ok(hash)
 }
@@ -529,23 +697,112 @@ pub fn hash_not_implemented(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<Py
 fn call_wrapper(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
     // `__call__` can name the object being called, and dispatching it pushes no
     // Python frame, so nothing else counts the nesting.
-    vm.with_recursion("while calling a Python object", || {
+    vm.with_recursion(" while calling a Python object", || {
         vm.call_special_method(zelf, identifier!(vm, __call__), args)
     })
 }
 
+// slot_tp_getattr_hook in CPython
 fn getattro_wrapper(zelf: &PyObject, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
     let __getattribute__ = identifier!(vm, __getattribute__);
     let __getattr__ = identifier!(vm, __getattr__);
-    match vm.call_special_method(zelf, __getattribute__, (name.to_owned(),)) {
-        Ok(r) => Ok(r),
-        Err(e)
-            if e.fast_isinstance(vm.ctx.exceptions.attribute_error)
-                && zelf.class().has_attr(__getattr__) =>
-        {
-            vm.call_special_method(zelf, __getattr__, (name.to_owned(),))
+    let class = zelf.class();
+    // Keep the original hook if attribute lookup replaces or removes it.
+    let Some(getattr) = class.get_attr(__getattr__) else {
+        return vm.call_special_method(zelf, __getattribute__, (name.to_owned(),));
+    };
+    let generic = class
+        .get_attr(__getattribute__)
+        .is_some_and(|getattribute| {
+            vm.ctx
+                .types
+                .object_type
+                .get_attr(__getattribute__)
+                .is_some_and(|generic| getattribute.is(&generic))
+        });
+    // A generic miss does not need an AttributeError before calling the hook.
+    let result = if generic {
+        zelf.generic_getattr_opt(name, None, vm)
+    } else {
+        vm.call_special_method(zelf, __getattribute__, (name.to_owned(),))
+            .map(Some)
+    };
+    match result {
+        Ok(Some(value)) => return Ok(value),
+        Ok(None) => {}
+        Err(e) if e.fast_isinstance(vm.ctx.exceptions.attribute_error) => {}
+        Err(e) => return Err(e),
+    }
+    // Bind only after lookup, using the instance's current class.
+    if getattr
+        .class()
+        .slots
+        .flags
+        .has_feature(PyTypeFlags::METHOD_DESCRIPTOR)
+    {
+        getattr.call((zelf.to_owned(), name.to_owned()), vm)
+    } else {
+        let bound = vm.call_get_descriptor(&getattr, zelf).transpose()?;
+        bound
+            .as_ref()
+            .unwrap_or(&getattr)
+            .call((name.to_owned(),), vm)
+    }
+}
+
+/// hackcheck: reject object.__setattr__/__delattr__ applied to a type
+/// whose C-level tp_setattro is not the wrapped function.
+pub(crate) fn hackcheck_setattro(
+    obj: &PyObject,
+    func: SetattroFunc,
+    what: &str,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    let Some(_typ) = obj.downcast_ref::<PyType>() else {
+        return Ok(());
+    };
+    let obj_cls = obj.class();
+    let obj_setattro = obj_cls.slots.setattro.load();
+
+    let mut defining = obj_cls.to_owned();
+    {
+        let mro = obj_cls.mro.read();
+        for base in mro.iter().rev() {
+            let base_setattro = base.slots.setattro.load();
+            if is_slot_tp_setattro(base_setattro) {
+                continue;
+            } else if setattro_eq(base_setattro, obj_setattro) {
+                defining = base.clone();
+                break;
+            }
         }
-        Err(e) => Err(e),
+    }
+
+    let mut base = Some(defining);
+    while let Some(b) = base {
+        let b_setattro = b.slots.setattro.load();
+        if setattro_eq(b_setattro, Some(func)) {
+            return Ok(());
+        } else if !is_slot_tp_setattro(b_setattro) {
+            return Err(vm.new_type_error(format!(
+                "can't apply this {what} to {} object",
+                obj_cls.slot_name()
+            )));
+        }
+        base = b.base.load_owned();
+    }
+    Ok(())
+}
+
+fn is_slot_tp_setattro(f: Option<SetattroFunc>) -> bool {
+    f.is_some_and(|f| fn_addr(f) == fn_addr(setattro_wrapper as SetattroFunc))
+}
+
+fn setattro_eq(a: Option<SetattroFunc>, b: Option<SetattroFunc>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => fn_addr(a) == fn_addr(b),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -573,8 +830,13 @@ pub(crate) fn richcompare_wrapper(
     op: PyComparisonOp,
     vm: &VirtualMachine,
 ) -> PyResult<Either<PyObjectRef, PyComparisonValue>> {
-    vm.call_special_method(zelf, op.method_name(&vm.ctx), (other.to_owned(),))
-        .map(Either::A)
+    // slot_tp_richcompare / _PyObject_MaybeCallSpecialOneArg: a missing
+    // method, or a data descriptor whose __get__ raises AttributeError,
+    // is NotImplemented rather than an error.
+    match vm.get_special_method(zelf, op.method_name(&vm.ctx))? {
+        Some(meth) => meth.invoke((other.to_owned(),), vm).map(Either::A),
+        None => Ok(Either::B(PyComparisonValue::NotImplemented)),
+    }
 }
 
 fn iter_wrapper(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
@@ -615,15 +877,27 @@ fn iternext_wrapper(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterRetu
 }
 
 fn descr_get_wrapper(
-    zelf: PyObjectRef,
-    obj: Option<PyObjectRef>,
-    cls: Option<PyObjectRef>,
+    zelf: &PyObject,
+    obj: Option<&PyObject>,
+    cls: Option<&PyObject>,
     vm: &VirtualMachine,
 ) -> PyResult {
-    // A descriptor whose `__get__` is the descriptor itself resolves it by
-    // fetching `__get__` again, and none of that pushes a Python frame.
-    vm.with_recursion("while calling a Python object", || {
-        vm.call_special_method(&zelf, identifier!(vm, __get__), (obj, cls))
+    // slot_tp_descr_get calls the raw type attribute with all three arguments.
+    // Binding it first would omit self for builtin functions and incorrectly
+    // invoke the descriptor protocol of static/class/custom __get__ objects.
+    // Keep both the callable and self owned across user code that deletes them.
+    vm.with_recursion(" while calling a Python object", || {
+        let Some(get) = zelf.class().get_attr(identifier!(vm, __get__)) else {
+            return Ok(zelf.to_owned());
+        };
+        get.call(
+            (
+                zelf.to_owned(),
+                obj.map(PyObject::to_owned),
+                cls.map(PyObject::to_owned),
+            ),
+            vm,
+        )
     })
 }
 
@@ -642,8 +916,8 @@ fn descr_set_wrapper(
     .map(drop)
 }
 
-fn init_wrapper(obj: PyObjectRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-    let res = vm.call_special_method(&obj, identifier!(vm, __init__), args)?;
+fn init_wrapper(obj: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+    let res = vm.call_special_method(obj, identifier!(vm, __init__), args)?;
     if !vm.is_none(&res) {
         return Err(vm.new_type_error(format!(
             "__init__() should return None, not '{:.200}'",
@@ -654,7 +928,7 @@ fn init_wrapper(obj: PyObjectRef, args: FuncArgs, vm: &VirtualMachine) -> PyResu
 }
 
 pub(crate) fn new_wrapper(cls: PyTypeRef, mut args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-    let new = cls.get_attr(identifier!(vm, __new__)).unwrap();
+    let new = cls.as_object().get_attr(identifier!(vm, __new__), vm)?;
     args.prepend_arg(cls.into());
     new.call(args, vm)
 }
@@ -681,7 +955,11 @@ impl PyType {
     ///
     /// Iterates SLOT_DEFS to find all slots matching the given name and updates them.
     /// Also recursively updates subclasses that don't have their own definition.
-    pub(crate) fn update_slot<const ADD: bool>(&self, name: &'static PyStrInterned, ctx: &Context) {
+    pub(crate) fn update_slot<const ADD: bool>(
+        &self,
+        name: &'static PyStrInterned,
+        vm: &VirtualMachine,
+    ) {
         debug_assert!(name.as_str().starts_with("__"));
         debug_assert!(name.as_str().ends_with("__"));
 
@@ -689,37 +967,34 @@ impl PyType {
         // NOTE: Collect into Vec first to avoid issues during iteration
         let defs: Vec<_> = find_slot_defs_by_name(name.as_str()).collect();
         for def in defs {
-            self.update_one_slot::<ADD>(def.accessor, name, ctx);
+            self.update_one_slot::<ADD>(def.accessor, name, vm);
         }
 
         // Recursively update subclasses that don't have their own definition
-        self.update_subclasses::<ADD>(name, ctx);
+        self.update_subclasses::<ADD>(name, vm);
     }
 
     /// Recursively update subclasses' slots
     /// recurse_down_subclasses
-    fn update_subclasses<const ADD: bool>(&self, name: &'static PyStrInterned, ctx: &Context) {
-        let subclasses = self.subclasses.read();
-        for weak_ref in subclasses.iter() {
-            let Some(subclass) = weak_ref.upgrade() else {
-                continue;
-            };
-            let Some(subclass) = subclass.downcast_ref::<Self>() else {
-                continue;
-            };
-
+    fn update_subclasses<const ADD: bool>(
+        &self,
+        name: &'static PyStrInterned,
+        vm: &VirtualMachine,
+    ) {
+        let children = self.with_subclass_list(Self::collect_subclass_types);
+        for subclass in children {
             // Skip if subclass has its own definition for this attribute
-            if subclass.attributes.contains(name) {
+            if subclass.namespace(vm).contains(name) {
                 continue;
             }
 
             // Update subclass's slots
             for def in find_slot_defs_by_name(name.as_str()) {
-                subclass.update_one_slot::<ADD>(def.accessor, name, ctx);
+                subclass.update_one_slot::<ADD>(def.accessor, name, vm);
             }
 
             // Recurse into subclass's subclasses
-            subclass.update_subclasses::<ADD>(name, ctx);
+            subclass.update_subclasses::<ADD>(name, vm);
         }
     }
 
@@ -728,15 +1003,16 @@ impl PyType {
         &self,
         accessor: SlotAccessor,
         name: &'static PyStrInterned,
-        ctx: &Context,
+        vm: &VirtualMachine,
     ) {
-        use crate::builtins::descriptor::SlotFunc;
+        let ctx = &vm.ctx;
+        use crate::builtins::descriptor::{PyWrapper, SlotFunc};
 
         // Helper macro for main slots
         macro_rules! update_main_slot {
             ($slot:ident, $wrapper:expr, $variant:ident) => {{
                 if ADD {
-                    match self.lookup_slot_in_mro(name, ctx, |sf| {
+                    match self.lookup_slot_in_mro(name, vm, |sf| {
                         if let SlotFunc::$variant(f) = sf {
                             Some(*f)
                         } else {
@@ -781,7 +1057,7 @@ impl PyType {
                     // is defined, we must use the wrapper to ensure Python method calls.
                     let has_own = {
                         // Check the current method name
-                        let mut result = self.attributes.contains(name);
+                        let mut result = self.namespace(vm).contains(name);
                         // For ass_item/ass_subscript slots, also check the paired method
                         // (__setitem__ and __delitem__ share the same slot)
                         if !result
@@ -790,8 +1066,8 @@ impl PyType {
                         {
                             let setitem = ctx.intern_str("__setitem__");
                             let delitem = ctx.intern_str("__delitem__");
-                            result = self.attributes.contains(setitem)
-                                || self.attributes.contains(delitem);
+                            result = self.namespace(vm).contains(setitem)
+                                || self.namespace(vm).contains(delitem);
                         }
                         result
                     };
@@ -805,7 +1081,7 @@ impl PyType {
                     if has_own {
                         store_wrapper();
                     } else {
-                        match self.lookup_slot_in_mro(name, ctx, |sf| {
+                        match self.lookup_slot_in_mro(name, vm, |sf| {
                             if let SlotFunc::$variant(f) = sf {
                                 Some(*f)
                             } else {
@@ -829,6 +1105,19 @@ impl PyType {
             }};
         }
 
+        macro_rules! native_sequence_wrapper {
+            ($name:ident, $slot:pat) => {
+                self.get_attr(identifier!(ctx, $name)).is_some_and(|attr| {
+                    attr.class().is(ctx.types.wrapper_descriptor_type)
+                        && attr.downcast_ref::<PyWrapper>().is_some_and(|descr| {
+                            descr.name.as_str() == stringify!($name)
+                                && self.mro.read().iter().any(|cls| cls.is(descr.typ))
+                                && matches!(descr.wrapped, $slot)
+                        })
+                })
+            };
+        }
+
         match accessor {
             // === Main slots ===
             SlotAccessor::TpRepr => update_main_slot!(repr, repr_wrapper, Repr),
@@ -836,17 +1125,17 @@ impl PyType {
             SlotAccessor::TpHash => {
                 // Special handling for __hash__ = None
                 if ADD {
-                    let method = self.attributes.get(name).or_else(|| {
+                    let method = self.namespace(vm).get(name).or_else(|| {
                         self.mro
                             .read()
                             .iter()
-                            .find_map(|cls| cls.attributes.get(name))
+                            .find_map(|cls| cls.namespace(vm).get(name))
                     });
 
                     if method.as_ref().is_some_and(|m| m.is(&ctx.none)) {
                         self.slots.hash.store(Some(hash_not_implemented));
                     } else {
-                        match self.lookup_slot_in_mro(name, ctx, |sf| {
+                        match self.lookup_slot_in_mro(name, vm, |sf| {
                             if let SlotFunc::Hash(f) = sf {
                                 Some(*f)
                             } else {
@@ -870,21 +1159,29 @@ impl PyType {
             }
             SlotAccessor::TpCall => {
                 update_main_slot!(call, call_wrapper, Call);
-                // When __call__ is overridden in Python, clear vectorcall
-                // so the slow path through call_wrapper is used.
-                if ADD {
-                    self.slots.vectorcall.store(None);
+                // Generic __call__ disables automatic dispatch, not retained raw support.
+                // A missing call slot alone does not revoke the CPython eligibility flag.
+                if self.slots.call.load().map(fn_addr)
+                    == Some(fn_addr(call_wrapper as GenericMethod))
+                {
+                    self.slots.flags.remove(PyTypeFlags::HAVE_VECTORCALL);
                 }
             }
             SlotAccessor::TpIter => update_main_slot!(iter, iter_wrapper, Iter),
             SlotAccessor::TpIternext => update_main_slot!(iternext, iternext_wrapper, IterNext),
-            SlotAccessor::TpInit => {
-                update_main_slot!(init, init_wrapper, Init);
-                if ADD {
-                    self.slots.vectorcall.store(None);
-                }
-            }
+            SlotAccessor::TpInit => update_main_slot!(init, init_wrapper, Init),
             SlotAccessor::TpNew => {
+                // A type that owns a C tp_new keeps its trampoline: its
+                // `__new__` entry is the wrapper over that slot, not a
+                // definition replacing it. A type that merely inherited the
+                // slot is not exempt, since `__new__` can be defined over it.
+                let own = self.slots.c_slots.load();
+                let owns_table = own.is_some()
+                    && own != self.base.deref().and_then(|base| base.slots.c_slots.load());
+                if owns_table {
+                    return;
+                }
+
                 // __new__ is a staticmethod, not a PyWrapper descriptor, so
                 // lookup_slot_in_mro cannot classify it. Resolve __new__
                 // through the MRO dicts instead: a Python-level definition
@@ -892,66 +1189,70 @@ impl PyType {
                 // builtin __new__ entry (or no entry at all) means the slot
                 // is inherited from the solid base, matching update_one_slot's
                 // tp_new special case over the tp_base-inherited value.
-                let needs_wrapper = if ADD && self.attributes.contains(name) {
+                let needs_wrapper = if ADD && self.namespace(vm).contains(name) {
                     true
                 } else {
                     // mro[0] is self, so skip it
                     self.mro.read()[1..]
                         .iter()
-                        .find(|cls| cls.attributes.contains(name))
+                        .find(|cls| cls.namespace(vm).contains(name))
                         .is_some_and(|cls| {
                             cls.slots.new.load().map(|f| fn_addr(f))
                                 == Some(fn_addr(new_wrapper as NewFunc))
                         })
                 };
                 if needs_wrapper {
+                    // A Python-level __new__ replaces the C slot outright, so
+                    // the table goes with the trampoline it was reached by.
                     self.slots.new.store(Some(new_wrapper));
+                    self.slots.c_slots.store(None);
                     self.slots.vectorcall.store(None);
                 } else {
-                    let inherited = self.base.deref().and_then(|base| base.slots.new.load());
-                    self.slots.new.store(inherited);
+                    let base = self.base.deref();
+                    self.slots
+                        .new
+                        .store(base.and_then(|base| base.slots.new.load()));
+                    self.slots
+                        .c_slots
+                        .store(base.and_then(|base| base.slots.c_slots.load()));
                 }
             }
             SlotAccessor::TpDel => update_main_slot!(del, del_wrapper, Del),
             SlotAccessor::TpGetattro => {
-                // __getattribute__ and __getattr__ both map to TpGetattro.
-                // If __getattr__ is defined anywhere in MRO, we must use the wrapper
-                // because the native slot won't call __getattr__.
-                let __getattr__ = identifier!(ctx, __getattr__);
-                let has_getattr = {
-                    // mro[0] is self, so skip it
-                    self.attributes.contains(__getattr__)
-                        || self
-                            .mro
-                            .read()
-                            .iter()
-                            .skip(1)
-                            .any(|cls| cls.attributes.contains(__getattr__))
+                // __getattribute__ and __getattr__ share the same slot, so both
+                // names must be resolved together: a Python-level definition of
+                // either one forces the dispatching wrapper, and the native
+                // slot is only usable when every resolved name agrees on it.
+                // __getattr__ has no native wrapper, so finding it anywhere in
+                // the MRO always selects the wrapper.
+                // This resolution reads the current attribute dicts, so it
+                // applies the same whether a name was just added or removed.
+                let extract = |sf: &SlotFunc| match sf {
+                    SlotFunc::GetAttro(f) => Some(*f),
+                    _ => None,
                 };
-
-                if has_getattr {
-                    // Must use wrapper to handle __getattr__
-                    self.slots.getattro.store(Some(getattro_wrapper));
-                } else if ADD {
-                    match self.lookup_slot_in_mro(name, ctx, |sf| {
-                        if let SlotFunc::GetAttro(f) = sf {
-                            Some(*f)
-                        } else {
-                            None
-                        }
-                    }) {
-                        SlotLookupResult::NativeSlot(func) => {
-                            self.slots.getattro.store(Some(func));
-                        }
-                        SlotLookupResult::PythonMethod => {
-                            self.slots.getattro.store(Some(getattro_wrapper));
-                        }
-                        SlotLookupResult::NotFound => {
-                            accessor.inherit_from_mro(self);
-                        }
+                let getattribute =
+                    self.lookup_slot_in_mro(identifier!(ctx, __getattribute__), vm, extract);
+                let getattr = self.lookup_slot_in_mro(identifier!(ctx, __getattr__), vm, extract);
+                use SlotLookupResult::{NativeSlot, NotFound, PythonMethod};
+                match (getattribute, getattr) {
+                    (PythonMethod, _) | (_, PythonMethod) => {
+                        self.slots.getattro.store(Some(getattro_wrapper));
                     }
-                } else {
-                    accessor.inherit_from_mro(self);
+                    (NativeSlot(getattribute), NativeSlot(getattr)) => {
+                        let func = if fn_addr(getattribute) == fn_addr(getattr) {
+                            getattribute
+                        } else {
+                            getattro_wrapper
+                        };
+                        self.slots.getattro.store(Some(func));
+                    }
+                    (NativeSlot(func), NotFound) | (NotFound, NativeSlot(func)) => {
+                        self.slots.getattro.store(Some(func));
+                    }
+                    (NotFound, NotFound) => {
+                        accessor.inherit_from_mro(self);
+                    }
                 }
             }
             SlotAccessor::TpSetattro => {
@@ -965,8 +1266,8 @@ impl PyType {
                     SlotFunc::SetAttro(f) | SlotFunc::DelAttro(f) => Some(*f),
                     _ => None,
                 };
-                let setattr = self.lookup_slot_in_mro(identifier!(ctx, __setattr__), ctx, extract);
-                let delattr = self.lookup_slot_in_mro(identifier!(ctx, __delattr__), ctx, extract);
+                let setattr = self.lookup_slot_in_mro(identifier!(ctx, __setattr__), vm, extract);
+                let delattr = self.lookup_slot_in_mro(identifier!(ctx, __delattr__), vm, extract);
                 use SlotLookupResult::{NativeSlot, NotFound, PythonMethod};
                 match (setattr, delattr) {
                     (PythonMethod, _) | (_, PythonMethod) => {
@@ -1000,8 +1301,8 @@ impl PyType {
                     SlotFunc::DescrSet(f) | SlotFunc::DescrDel(f) => Some(*f),
                     _ => None,
                 };
-                let set = self.lookup_slot_in_mro(identifier!(ctx, __set__), ctx, extract);
-                let delete = self.lookup_slot_in_mro(identifier!(ctx, __delete__), ctx, extract);
+                let set = self.lookup_slot_in_mro(identifier!(ctx, __set__), vm, extract);
+                let delete = self.lookup_slot_in_mro(identifier!(ctx, __delete__), vm, extract);
                 use SlotLookupResult::{NativeSlot, NotFound, PythonMethod};
                 match (set, delete) {
                     (PythonMethod, _) | (_, PythonMethod) => {
@@ -1041,13 +1342,16 @@ impl PyType {
 
                     let has_python_cmp = {
                         // Check self first, then the rest of the MRO
-                        cmp_names.iter().any(|n| self.attributes.contains(n))
+                        cmp_names.iter().any(|n| self.namespace(vm).contains(n))
                             || self.mro.read()[1..].iter().any(|cls| {
                                 cmp_names.iter().any(|n| {
-                                    cls.attributes.get(n).is_some_and(|attr| {
+                                    cls.namespace(vm).get(n).is_some_and(|attr| {
                                         // Check if it's a Python function (not a native descriptor)
                                         !attr.class().is(ctx.types.wrapper_descriptor_type)
                                             && !attr.class().is(ctx.types.method_descriptor_type)
+                                            && !attr
+                                                .class()
+                                                .is(ctx.types.classmethod_descriptor_type)
                                     })
                                 })
                             })
@@ -1057,7 +1361,7 @@ impl PyType {
                         // Use wrapper to call the Python method
                         self.slots.richcompare.store(Some(richcompare_wrapper));
                     } else {
-                        match self.lookup_slot_in_mro(name, ctx, |sf| {
+                        match self.lookup_slot_in_mro(name, vm, |sf| {
                             if let SlotFunc::RichCompare(f, _) = sf {
                                 Some(*f)
                             } else {
@@ -1089,22 +1393,50 @@ impl PyType {
                         number_binary_right_op_wrapper!(__radd__),
                         NumBinary
                     )
-                } else {
-                    update_sub_slot!(
-                        as_number,
-                        add,
-                        number_binary_op_wrapper!(__add__),
-                        NumBinary
-                    )
+                }
+                let native_concat = self
+                    .get_attr(identifier!(ctx, __add__))
+                    .is_some_and(|attr| {
+                        attr.class().is(ctx.types.wrapper_descriptor_type)
+                            && attr.downcast_ref::<PyWrapper>().is_some_and(|descr| {
+                                descr.name.as_str() == "__add__"
+                                    && self.mro.read().iter().any(|cls| cls.is(descr.typ))
+                                    && matches!(descr.wrapped, SlotFunc::SeqConcat(_))
+                            })
+                    });
+                if native_concat {
+                    // Native sequence addition stays in sq_concat unless nb_add
+                    // already participates or __radd__ needs its shared dispatcher.
+                    // Like CPython's resolve_slotdups, preserve an existing numeric
+                    // wrapper when an override is replaced or deleted.
+                    let needs_numeric = self.slots.as_number.add.load().is_some()
+                        || self.slots.as_sequence.concat.load().is_none()
+                        || self.get_attr(identifier!(ctx, __radd__)).is_some();
+                    self.slots
+                        .as_number
+                        .add
+                        .store(needs_numeric.then_some(number_add_wrapper));
+                } else if name.as_str() == "__add__" {
+                    update_sub_slot!(as_number, add, number_add_wrapper, NumBinary)
                 }
             }
             SlotAccessor::NbInplaceAdd => {
-                update_sub_slot!(
-                    as_number,
-                    inplace_add,
-                    number_binary_op_wrapper!(__iadd__),
-                    NumBinary
-                )
+                if native_sequence_wrapper!(__iadd__, SlotFunc::SeqConcat(_)) {
+                    // Unlike repeat wrappers, both inplace-add slots accept an
+                    // object argument. Keep the numeric dispatcher ahead of
+                    // reflected addition, including after deleting an override.
+                    self.slots
+                        .as_number
+                        .inplace_add
+                        .store(Some(number_inplace_add_wrapper));
+                } else {
+                    update_sub_slot!(
+                        as_number,
+                        inplace_add,
+                        number_inplace_add_wrapper,
+                        NumBinary
+                    )
+                }
             }
             SlotAccessor::NbSubtract => {
                 if name.as_str() == "__rsub__" {
@@ -1132,29 +1464,54 @@ impl PyType {
                 )
             }
             SlotAccessor::NbMultiply => {
-                if name.as_str() == "__rmul__" {
+                let native_left = native_sequence_wrapper!(__mul__, SlotFunc::SeqRepeat(_));
+                let native_right = native_sequence_wrapper!(__rmul__, SlotFunc::SeqRepeat(_));
+                // CPython has a single numeric multiply slot for both names.
+                // Keep native repeat in sq_repeat unless either name needs the
+                // numeric dispatcher, or that dispatcher was already installed.
+                let needs_numeric = self.slots.as_number.multiply.load().is_some()
+                    || self.slots.as_number.right_multiply.load().is_some()
+                    || self.slots.as_sequence.repeat.load().is_none()
+                    || (!native_left && self.get_attr(identifier!(ctx, __mul__)).is_some())
+                    || (!native_right && self.get_attr(identifier!(ctx, __rmul__)).is_some());
+                if native_right {
+                    self.slots
+                        .as_number
+                        .right_multiply
+                        .store(needs_numeric.then_some(number_right_multiply_wrapper));
+                } else if name.as_str() == "__rmul__" {
                     update_sub_slot!(
                         as_number,
                         right_multiply,
-                        number_binary_right_op_wrapper!(__rmul__),
-                        NumBinary
-                    )
-                } else {
-                    update_sub_slot!(
-                        as_number,
-                        multiply,
-                        number_binary_op_wrapper!(__mul__),
+                        number_right_multiply_wrapper,
                         NumBinary
                     )
                 }
+                if native_left {
+                    self.slots
+                        .as_number
+                        .multiply
+                        .store(needs_numeric.then_some(number_multiply_wrapper));
+                } else if name.as_str() == "__mul__" {
+                    update_sub_slot!(as_number, multiply, number_multiply_wrapper, NumBinary)
+                }
             }
             SlotAccessor::NbInplaceMultiply => {
-                update_sub_slot!(
-                    as_number,
-                    inplace_multiply,
-                    number_binary_op_wrapper!(__imul__),
-                    NumBinary
-                )
+                if native_sequence_wrapper!(__imul__, SlotFunc::SeqRepeat(_)) {
+                    let needs_numeric = self.slots.as_number.inplace_multiply.load().is_some()
+                        || self.slots.as_sequence.inplace_repeat.load().is_none();
+                    self.slots
+                        .as_number
+                        .inplace_multiply
+                        .store(needs_numeric.then_some(number_inplace_multiply_wrapper));
+                } else {
+                    update_sub_slot!(
+                        as_number,
+                        inplace_multiply,
+                        number_inplace_multiply_wrapper,
+                        NumBinary
+                    )
+                }
             }
             SlotAccessor::NbRemainder => {
                 if name.as_str() == "__rmod__" {
@@ -1481,21 +1838,67 @@ impl PyType {
             SlotAccessor::SqLength => {
                 update_sub_slot!(as_sequence, length, sequence_len_wrapper, SeqLength)
             }
-            SlotAccessor::SqConcat | SlotAccessor::SqInplaceConcat if !ADD => {
-                // Sequence concat uses sq_concat slot - no generic wrapper needed
-                // (handled by number protocol fallback)
-                accessor.inherit_from_mro(self);
+            SlotAccessor::SqConcat => {
+                // Python __add__ overrides use nb_add, not the inherited sq_concat.
+                let concat = match self.lookup_slot_in_mro(name, vm, |sf| {
+                    if let SlotFunc::SeqConcat(f) = sf {
+                        Some(*f)
+                    } else {
+                        None
+                    }
+                }) {
+                    SlotLookupResult::NativeSlot(func) => Some(func),
+                    SlotLookupResult::PythonMethod | SlotLookupResult::NotFound => None,
+                };
+                self.slots.as_sequence.concat.store(concat);
             }
-            SlotAccessor::SqRepeat => {
-                update_sub_slot!(as_sequence, repeat, sequence_repeat_wrapper, SeqRepeat)
+            SlotAccessor::SqInplaceConcat => {
+                // Python __iadd__ overrides use nb_inplace_add, not the
+                // inherited sq_inplace_concat.
+                let inplace_concat = match self.lookup_slot_in_mro(name, vm, |sf| {
+                    if let SlotFunc::SeqConcat(f) = sf {
+                        Some(*f)
+                    } else {
+                        None
+                    }
+                }) {
+                    SlotLookupResult::NativeSlot(func) => Some(func),
+                    SlotLookupResult::PythonMethod | SlotLookupResult::NotFound => None,
+                };
+                self.slots.as_sequence.inplace_concat.store(inplace_concat);
             }
-            SlotAccessor::SqInplaceRepeat => {
-                update_sub_slot!(
-                    as_sequence,
-                    inplace_repeat,
-                    sequence_inplace_repeat_wrapper,
-                    SeqRepeat
-                )
+            SlotAccessor::SqRepeat | SlotAccessor::SqInplaceRepeat => {
+                // Python `__mul__`/`__rmul__`/`__imul__` overrides use the number slots and
+                // leave no sequence repeat, as with `sq_concat`.
+                let (names, field) = if matches!(accessor, SlotAccessor::SqRepeat) {
+                    (
+                        &[identifier!(ctx, __mul__), identifier!(ctx, __rmul__)][..],
+                        &self.slots.as_sequence.repeat,
+                    )
+                } else {
+                    (
+                        &[identifier!(ctx, __imul__)][..],
+                        &self.slots.as_sequence.inplace_repeat,
+                    )
+                };
+                let mut repeat = None;
+                for &name in names {
+                    match self.lookup_slot_in_mro(name, vm, |sf| {
+                        if let SlotFunc::SeqRepeat(f) = sf {
+                            Some(*f)
+                        } else {
+                            None
+                        }
+                    }) {
+                        SlotLookupResult::NativeSlot(func) => repeat = repeat.or(Some(func)),
+                        SlotLookupResult::PythonMethod => {
+                            repeat = None;
+                            break;
+                        }
+                        SlotLookupResult::NotFound => {}
+                    }
+                }
+                field.store(repeat);
             }
             SlotAccessor::SqItem => {
                 update_sub_slot!(as_sequence, item, sequence_getitem_wrapper, SeqItem)
@@ -1506,7 +1909,7 @@ impl PyType {
                     let has_own = {
                         let setitem = ctx.intern_str("__setitem__");
                         let delitem = ctx.intern_str("__delitem__");
-                        self.attributes.contains(setitem) || self.attributes.contains(delitem)
+                        self.namespace(vm).contains(setitem) || self.namespace(vm).contains(delitem)
                     };
                     if has_own {
                         self.slots
@@ -1514,7 +1917,7 @@ impl PyType {
                             .ass_item
                             .store(Some(sequence_setitem_wrapper));
                     } else {
-                        match self.lookup_slot_in_mro(name, ctx, |sf| match sf {
+                        match self.lookup_slot_in_mro(name, vm, |sf| match sf {
                             SlotFunc::SeqSetItem(f) | SlotFunc::SeqDelItem(f) => Some(*f),
                             _ => None,
                         }) {
@@ -1558,7 +1961,7 @@ impl PyType {
                     let has_own = {
                         let setitem = ctx.intern_str("__setitem__");
                         let delitem = ctx.intern_str("__delitem__");
-                        self.attributes.contains(setitem) || self.attributes.contains(delitem)
+                        self.namespace(vm).contains(setitem) || self.namespace(vm).contains(delitem)
                     };
                     if has_own {
                         self.slots
@@ -1566,7 +1969,7 @@ impl PyType {
                             .ass_subscript
                             .store(Some(mapping_setitem_wrapper));
                     } else {
-                        match self.lookup_slot_in_mro(name, ctx, |sf| match sf {
+                        match self.lookup_slot_in_mro(name, vm, |sf| match sf {
                             SlotFunc::MapSetSubscript(f) | SlotFunc::MapDelSubscript(f) => Some(*f),
                             _ => None,
                         }) {
@@ -1592,7 +1995,7 @@ impl PyType {
             // === Buffer protocol ===
             SlotAccessor::BfGetBuffer => {
                 if ADD {
-                    match self.lookup_slot_in_mro(name, ctx, |sf| {
+                    match self.lookup_slot_in_mro(name, vm, |sf| {
                         if let SlotFunc::GetBuffer(f) = sf {
                             Some(*f)
                         } else {
@@ -1617,7 +2020,7 @@ impl PyType {
                 // Which of the two implementations `__release_buffer__` resolves to
                 // decides whether buffer release has to call back into Python.
                 if ADD {
-                    match self.lookup_slot_in_mro(name, ctx, |sf| {
+                    match self.lookup_slot_in_mro(name, vm, |sf| {
                         if matches!(sf, SlotFunc::ReleaseBuffer) {
                             Some(())
                         } else {
@@ -1650,9 +2053,10 @@ impl PyType {
     fn lookup_slot_in_mro<T: Copy>(
         &self,
         name: &'static PyStrInterned,
-        ctx: &Context,
+        vm: &VirtualMachine,
         extract: impl Fn(&crate::builtins::descriptor::SlotFunc) -> Option<T>,
     ) -> SlotLookupResult<T> {
+        let ctx = &vm.ctx;
         use crate::builtins::descriptor::PyWrapper;
 
         // Helper to check if a class is a subclass of another by checking MRO
@@ -1663,7 +2067,7 @@ impl PyType {
         // Helper to extract slot from an attribute if it's a wrapper descriptor
         // and the wrapper's type is compatible with the given class.
         // bpo-37619: wrapper descriptor from wrong class should not be used directly.
-        let try_extract = |attr: &PyObjectRef, for_class_mro: &[PyRef<Self>]| -> Option<T> {
+        let try_extract = |attr: &PyObject, for_class_mro: &[PyRef<Self>]| -> Option<T> {
             if attr.class().is(ctx.types.wrapper_descriptor_type) {
                 attr.downcast_ref::<PyWrapper>().and_then(|wrapper| {
                     // Only extract slot if for_class is a subclass of wrapper.typ
@@ -1681,7 +2085,7 @@ impl PyType {
         let mro = self.mro.read();
 
         // Look up in self's dict first
-        let attr_name = self.attributes.get(name);
+        let attr_name = self.namespace(vm).get(name);
         if let Some(attr) = attr_name {
             if let Some(func) = try_extract(&attr, &mro) {
                 return SlotLookupResult::NativeSlot(func);
@@ -1691,7 +2095,7 @@ impl PyType {
 
         // Look up in MRO (mro[0] is self, so skip it)
         for (i, cls) in mro[1..].iter().enumerate() {
-            let attr_name = cls.attributes.get(name);
+            let attr_name = cls.namespace(vm).get(name);
             if let Some(attr) = attr_name {
                 // Use the slice starting from this class in MRO
                 if let Some(func) = try_extract(&attr, &mro[i + 1..]) {
@@ -1731,6 +2135,9 @@ impl PyType {
 pub trait Constructor: PyPayload + core::fmt::Debug {
     type Args: FromArgs;
 
+    /// When true, extra keywords are dropped if a subclass replaced `tp_init`.
+    const DROP_KWARGS_WHEN_INIT_OVERRIDDEN: bool = false;
+
     /// The type slot for `__new__`. Override this only when you need special
     /// behavior beyond simple payload creation.
     #[inline]
@@ -1738,14 +2145,42 @@ pub trait Constructor: PyPayload + core::fmt::Debug {
     fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
         // The name is the type the slot was written for, not the subclass being
         // constructed, so a subclass reports what its base declares.
+        let args = if Self::DROP_KWARGS_WHEN_INIT_OVERRIDDEN {
+            drop_kwargs_if_init_overridden(&cls, Self::class(&vm.ctx), args)
+        } else {
+            args
+        };
         let args: Self::Args = args.bind_for(vm, Callee::of::<Self>(vm))?;
         let payload = Self::py_new(&cls, args, vm)?;
-        payload.into_ref_with_type(vm, cls).map(Into::into)
+        // Exception reduction distinguishes an absent dictionary from an
+        // allocated empty one, including exceptions with specialized payloads.
+        let instance = if cls.slots.flags.has_feature(PyTypeFlags::BASE_EXC_SUBCLASS) {
+            payload.into_ref_with_type_lazy_dict(vm, cls)
+        } else {
+            payload.into_ref_with_type(vm, cls)
+        };
+        instance.map(Into::into)
     }
 
     /// Creates the payload for this type. In most cases, just implement this method
     /// and let the default `slot_new` handle wrapping with the correct type.
     fn py_new(cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self>;
+}
+
+/// Extra keywords are ignored when a subclass has replaced `tp_init`.
+pub(crate) fn drop_kwargs_if_init_overridden(
+    cls: &Py<PyType>,
+    base: &Py<PyType>,
+    mut args: FuncArgs,
+) -> FuncArgs {
+    if args.kwargs.is_empty() {
+        return args;
+    }
+    let uses_base_init = cls.slots.init.load().map(fn_addr) == base.slots.init.load().map(fn_addr);
+    if !(cls.is(base) || uses_base_init) {
+        args.kwargs = Default::default();
+    }
+    args
 }
 
 pub trait DefaultConstructor: PyPayload + Default + core::fmt::Debug {
@@ -1754,7 +2189,7 @@ pub trait DefaultConstructor: PyPayload + Default + core::fmt::Debug {
         Self: Initializer,
     {
         let this = Self::default().into_ref(&vm.ctx);
-        Self::init(this.clone(), args, vm)?;
+        Self::init(&this, args, vm)?;
         Ok(this)
     }
 }
@@ -1780,27 +2215,15 @@ pub trait Initializer: PyPayload {
 
     #[inline]
     #[pyslot]
-    fn slot_init(zelf: PyObjectRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-        #[cfg(debug_assertions)]
-        let class_name_for_debug = zelf.class().name().to_string();
-
-        let zelf = match zelf.try_into_value(vm) {
+    fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let zelf = match zelf.try_to_ref::<Self>(vm) {
             Ok(zelf) => zelf,
             Err(err) => {
-                #[cfg(debug_assertions)]
-                {
-                    if let Ok(msg) = err.as_object().repr(vm) {
-                        let double_appearance = msg
-                            .to_string_lossy()
-                            .matches(&class_name_for_debug as &str)
-                            .count()
-                            == 2;
-                        assert!(
-                            !double_appearance,
-                            "This type `{class_name_for_debug}` doesn't seem to support `init`. Override `slot_init` instead: {msg}"
-                        )
-                    }
-                }
+                debug_assert!(
+                    !zelf.fast_isinstance(Self::class(&vm.ctx)),
+                    "This type `{}` doesn't seem to support `init`. Override `slot_init` instead",
+                    zelf.class().name()
+                );
                 return Err(err);
             }
         };
@@ -1808,7 +2231,7 @@ pub trait Initializer: PyPayload {
         Self::init(zelf, args, vm)
     }
 
-    fn init(zelf: PyRef<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()>;
+    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()>;
 }
 
 #[pyclass]
@@ -1854,9 +2277,9 @@ pub trait Callable: PyPayload {
 pub trait GetDescriptor: PyPayload {
     #[pyslot]
     fn descr_get(
-        zelf: PyObjectRef,
-        obj: Option<PyObjectRef>,
-        cls: Option<PyObjectRef>,
+        zelf: &PyObject,
+        obj: Option<&PyObject>,
+        cls: Option<&PyObject>,
         vm: &VirtualMachine,
     ) -> PyResult;
 
@@ -1866,22 +2289,22 @@ pub trait GetDescriptor: PyPayload {
     }
 
     #[inline]
-    fn _unwrap<'a>(
+    fn _unwrap<'a, 'b>(
         zelf: &'a PyObject,
-        obj: Option<PyObjectRef>,
-        vm: &VirtualMachine,
-    ) -> PyResult<(&'a Py<Self>, PyObjectRef)> {
+        obj: Option<&'b PyObject>,
+        vm: &'b VirtualMachine,
+    ) -> PyResult<(&'a Py<Self>, &'b PyObject)> {
         let zelf = Self::_as_pyref(zelf, vm)?;
-        let obj = vm.unwrap_or_none(obj);
+        let obj = obj.unwrap_or_else(|| vm.ctx.none.as_object());
         Ok((zelf, obj))
     }
 
     #[inline]
-    fn _check<'a>(
+    fn _check<'a, 'b>(
         zelf: &'a PyObject,
-        obj: Option<PyObjectRef>,
+        obj: Option<&'b PyObject>,
         vm: &VirtualMachine,
-    ) -> Option<(&'a Py<Self>, PyObjectRef)> {
+    ) -> Option<(&'a Py<Self>, &'b PyObject)> {
         // CPython descr_check
         let obj = obj?;
         // if (!PyObject_TypeCheck(obj, descr->d_type)) {
@@ -1898,12 +2321,19 @@ pub trait GetDescriptor: PyPayload {
     }
 
     #[inline]
-    fn _cls_is(cls: &Option<PyObjectRef>, other: &impl Borrow<PyObject>) -> bool {
-        cls.as_ref().is_some_and(|cls| other.borrow().is(cls))
+    fn _cls_is(cls: &Option<&PyObject>, other: &impl Borrow<PyObject>) -> bool {
+        cls.is_some_and(|cls| other.borrow().is(cls))
     }
 }
 
+/// Legacy adapter for a native `__hash__` slot.
+///
+/// Define a fixed-signature `#[pymethod]` named `__hash__` instead.
+/// For Python-level dispatch from Rust, call `obj.hash(vm)`.
 #[pyclass]
+#[deprecated(
+    note = "Define a fixed-signature #[pymethod] fn __hash__ returning PyResult<PyHash> instead"
+)]
 pub trait Hashable: PyPayload {
     #[inline]
     #[pyslot]
@@ -1917,7 +2347,36 @@ pub trait Hashable: PyPayload {
     fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash>;
 }
 
+/// Legacy adapter for the Python `__repr__` slot.
+///
+/// Remove `Representable` from `#[pyclass(with(...))]` and define
+/// `#[pymethod] fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef>`
+/// in the class's `#[pyclass]` implementation instead. Downcast `zelf` to the
+/// concrete payload there and return a Python string directly. If the existing
+/// implementation returns a `String` or `Wtf8Buf`, construct the result with
+/// `vm.ctx.new_str`; propagate any exception with `?`.
+///
+/// For example, given a payload `MyType` with an existing `format_repr`
+/// helper that returns `PyResult<String>`:
+///
+/// ```ignore
+/// #[pyclass]
+/// impl MyType {
+///     #[pymethod]
+///     fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+///         let zelf = zelf
+///             .downcast_ref::<Self>()
+///             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+///         Ok(vm.ctx.new_str(zelf.format_repr(vm)?))
+///     }
+/// }
+/// ```
+///
+/// For Rust callers that want Python-level dispatch, call `obj.repr(vm)`.
 #[pyclass]
+#[deprecated(
+    note = "Define a fixed-signature #[pymethod] fn __repr__ returning PyResult<PyStrRef> instead"
+)]
 pub trait Representable: PyPayload {
     #[inline]
     #[pyslot]
@@ -2293,4 +2752,18 @@ pub(crate) fn fn_addr<T: Copy>(f: T) -> usize {
         "fn_addr: T must be pointer-sized"
     );
     unsafe { core::mem::transmute_copy::<T, usize>(&f) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(debug_assertions)]
+    #[test]
+    fn created_with_flags_bit_roundtrips() {
+        use super::{AtomicPyTypeFlags, PyTypeFlags};
+
+        let flags = PyTypeFlags::from_element(PyTypeFlags::_CREATED_WITH_FLAGS);
+        assert!(flags.contains(&PyTypeFlags::_CREATED_WITH_FLAGS));
+        let atomic = AtomicPyTypeFlags::from_plain(flags);
+        assert!(atomic.contains(&PyTypeFlags::_CREATED_WITH_FLAGS));
+    }
 }

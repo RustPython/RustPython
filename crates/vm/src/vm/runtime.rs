@@ -48,6 +48,8 @@ pub struct InterpreterInfo {
 }
 
 struct RegistryEntry {
+    #[cfg(feature = "threading")]
+    thread_factory: alloc::sync::Weak<super::thread::InterpreterThreadFactory>,
     whence: InterpreterWhence,
     /// Weak handle so the registry does not keep interpreters alive.
     /// Type matches `PyRc` (Arc when threading, Rc otherwise).
@@ -84,9 +86,9 @@ impl InterpreterRegistry {
 /// The interpreter registry.
 ///
 /// With `threading` this is one process-global table. Without it, `PyRc` is
-/// `Rc` and each OS thread owns an independent `Context::genesis()` and
-/// `GcState`, so the registry is thread-local for the same reason `gc_state()`
-/// is: an `Rc` handle must never be reachable from another thread.
+/// `Rc` and each OS thread owns an independent `Context::genesis()` and GC
+/// lists table, so the registry is thread-local for the same reason those are:
+/// an `Rc` handle must never be reachable from another thread.
 /// `static_cell!` provides exactly that split.
 fn registry() -> &'static InterpreterRegistry {
     rustpython_common::static_cell! {
@@ -296,21 +298,25 @@ pub(crate) fn alloc_interpreter_id() -> i64 {
     registry().next_id.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Gate between registering an interpreter and a collection's stop-the-world.
+pub(crate) fn next_interpreter_id() -> i64 {
+    registry().next_id.load(Ordering::Relaxed)
+}
+
+/// Gate between registering an interpreter and a stop of every interpreter.
 ///
-/// A collection snapshots the registry, stops every interpreter in the
-/// snapshot, and then reads tracked objects with those threads parked. An
-/// interpreter that registered after the snapshot was taken would not be in it,
-/// so nothing would stop it, and its bootstrap — which runs Python and mutates
-/// the shared generation lists — would run underneath that scan. Registration
-/// therefore waits for an in-flight stop to end; the next collection's snapshot
-/// then contains the new interpreter.
+/// `fork()` and finalization snapshot the registry and stop every interpreter in
+/// the snapshot. An interpreter that registered after the snapshot was taken
+/// would not be in it, so nothing would stop it, and its bootstrap — which runs
+/// Python and takes process-wide locks — would run underneath the fork.
+/// Registration therefore waits for an in-flight stop to end; the next snapshot
+/// then contains the new interpreter. A stop of one interpreter does not take
+/// the gate: which others exist makes no difference to it.
 fn admission() -> &'static Mutex<()> {
     static ADMISSION: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
     ADMISSION.get_or_init(|| Mutex::new(()))
 }
 
-/// Take the admission gate for the duration of a stop-the-world.
+/// Take the admission gate for the duration of a stop of every interpreter.
 #[cfg(feature = "threading")]
 pub(crate) fn lock_admission_for_stop() -> parking_lot::MutexGuard<'static, ()> {
     admission().lock()
@@ -321,8 +327,7 @@ pub(crate) fn lock_admission_for_stop() -> parking_lot::MutexGuard<'static, ()> 
 /// Only ever called with this thread detached, because the gate is held across
 /// a stop-the-world: an attached thread waiting here, or re-attaching while
 /// holding the gate, would leave that stop no safepoint to complete at. Nothing
-/// under the gate blocks or allocates a tracked object, so this cannot re-enter
-/// the collection it waits for.
+/// under the gate blocks or allocates a tracked object.
 fn insert_registry_entry(state: &PyRc<PyGlobalState>) {
     let _admission = admission().lock();
     let mut entries = registry().entries.lock();
@@ -334,6 +339,8 @@ fn insert_registry_entry(state: &PyRc<PyGlobalState>) {
     entries.insert(
         state.interpreter_id,
         RegistryEntry {
+            #[cfg(feature = "threading")]
+            thread_factory: alloc::sync::Weak::new(),
             whence: state.whence,
             state: PyRc::downgrade(state),
         },
@@ -354,8 +361,8 @@ pub(crate) fn register_interpreter(state: &PyRc<PyGlobalState>) {
             Ordering::Relaxed,
         );
     }
-    // A subinterpreter is registered by a thread that is running its parent, so
-    // detach for the whole insert rather than only for the wait.
+    // The registering thread is running the new interpreter, so detach for the
+    // whole insert rather than only for the wait.
     let detached = crate::vm::thread::try_with_current_vm(|vm| {
         vm.allow_threads(|| insert_registry_entry(state))
     });
@@ -369,6 +376,35 @@ pub(crate) fn register_interpreter(state: &PyRc<PyGlobalState>) {
 pub fn lookup_interpreter(id: i64) -> Option<PyRc<PyGlobalState>> {
     let entries = registry().entries.lock();
     entries.get(&id).and_then(|e| e.state.upgrade())
+}
+
+#[cfg(feature = "threading")]
+pub(crate) fn publish_thread_factory(
+    id: i64,
+    factory: &alloc::sync::Arc<super::thread::InterpreterThreadFactory>,
+) {
+    if let Some(entry) = registry().entries.lock().get_mut(&id) {
+        entry.thread_factory = alloc::sync::Arc::downgrade(factory);
+    }
+}
+
+/// Create a fresh thread state for any live, initialized interpreter, including
+/// an externally owned main interpreter. Never execute or drop Python roots
+/// while holding the registry lock.
+#[cfg(feature = "threading")]
+pub(crate) fn new_interpreter_thread(id: i64) -> Option<super::thread::ThreadedVirtualMachine> {
+    let (state, factory) = {
+        let entries = registry().entries.lock();
+        let entry = entries.get(&id)?;
+        (entry.state.clone(), entry.thread_factory.clone())
+    };
+    let state = state.upgrade()?;
+    if !state.ready.load(Ordering::Acquire) || state.finalizing.load(Ordering::Acquire) {
+        return None;
+    }
+    // Thread attachment checks finalization again, closing the race with a
+    // finalizer that starts after this lookup.
+    Some(factory.upgrade()?.new_thread(state))
 }
 
 /// List all currently registered (still-alive) interpreters.
@@ -402,7 +438,7 @@ pub fn interpreter_count() -> usize {
 ///
 /// The tables are reachable from every thread, so a thread that died in the
 /// fork may have left one locked; the child would then deadlock the first time
-/// it enumerates interpreters (which the collector now does on every stop).
+/// it enumerates interpreters.
 ///
 /// # Safety
 /// Must only be called after `fork()` in the child process, when no other
@@ -418,10 +454,8 @@ pub unsafe fn reinit_after_fork() {
 
 /// All live interpreter states, ordered by id.
 ///
-/// Used by the cyclic collector, which must stop every interpreter's threads
-/// (not just the collecting one) because GC-tracked objects from all
-/// interpreters share one object graph. Ordering is deterministic so that
-/// multiple stop-the-world requesters always take exclusions in the same order.
+/// Used by `fork()` and finalization, which stop every interpreter's threads, in
+/// this order.
 #[must_use]
 pub fn live_interpreter_states() -> Vec<PyRc<PyGlobalState>> {
     let entries = registry().entries.lock();

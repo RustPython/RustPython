@@ -7,11 +7,11 @@ mod _queue {
     use std::time::Instant;
 
     use crate::vm::{
-        AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyException, PyGenericAlias, PyStr, PyType, PyTypeRef},
-        function::{PyComparisonValue, TimeoutSeconds},
-        protocol::PyNumberMethods,
-        types::{AsNumber, Comparable, Constructor, PyComparisonOp, Representable},
+        AsObject, Py, PyObjectRef, PyPayload, PyResult, VirtualMachine,
+        builtins::{PyBaseExceptionRef, PyException, PyGenericAlias, PyType, PyTypeRef},
+        function::{FuncArgs, OptionalArg},
+        stdlib::time::pytime,
+        types::Constructor,
     };
 
     type BufInner = VecDeque<PyObjectRef>;
@@ -21,7 +21,7 @@ mod _queue {
             use parking_lot::{Condvar, Mutex, MutexGuard};
 
             type Buf = Mutex<BufInner>;
-        },
+        }
         _ => {
             use crate::common::lock::PyMutex;
 
@@ -85,15 +85,6 @@ mod _queue {
             vm.allow_threads(|| self.mutex.lock())
         }
 
-        fn release(&self, vm: &VirtualMachine) {
-            {
-                let mut count = self.lock_count(vm);
-                *count += 1;
-            } // lock dropped. now we can notify a waiting thread
-
-            self.cond.notify_one();
-        }
-
         /// `Ok(true)` if acquired, `Ok(false)` on timeout, `Err` if a signal
         /// handler raised (e.g. `KeyboardInterrupt`) while we were waiting.
         fn acquire(
@@ -143,7 +134,7 @@ mod _queue {
     }
 
     #[pyattr]
-    #[pyclass(module = "_queue", name = "SimpleQueue", unhashable = true)]
+    #[pyclass(module = "_queue", name = "SimpleQueue")]
     #[derive(Debug, PyPayload)]
     struct PySimpleQueue {
         buf: Buf,
@@ -167,10 +158,21 @@ mod _queue {
             expect(unused_variables, reason = "only the semaphore needs the vm")
         )]
         fn push(&self, item: PyObjectRef, vm: &VirtualMachine) {
-            self.buf.lock().push_back(item);
-
             #[cfg(feature = "threading")]
-            self.sem.release(vm);
+            {
+                // Publish the permit before unlocking the buffer, so another
+                // thread cannot observe an item that no getter can claim.
+                let mut count = self.sem.lock_count(vm);
+                {
+                    let mut buf = self.buf.lock();
+                    buf.push_back(item);
+                    *count += 1;
+                }
+                drop(count);
+                self.sem.cond.notify_one();
+            }
+            #[cfg(not(feature = "threading"))]
+            self.buf.lock().push_back(item);
         }
 
         /// Returns a strong reference from the head of the buffer.
@@ -184,10 +186,10 @@ mod _queue {
         ) -> Option<PyObjectRef> {
             let cap = buf.capacity();
 
-            if buf.len() < (cap / 4) {
+            if cap > INITIAL_RING_BUF_CAPACITY && buf.len() < (cap / 4) {
                 // Items is less than 25% occupied, shrink it by 50%. This allows for
                 // growth without immediately needing to resize the underlying items array
-                buf.shrink_to(cap / 2)
+                buf.shrink_to((cap / 2).max(INITIAL_RING_BUF_CAPACITY));
             }
 
             buf.pop_front()
@@ -195,64 +197,79 @@ mod _queue {
     }
 
     #[derive(FromArgs)]
-    struct PutArgs {
-        #[pyarg(positional)]
+    struct ItemArg {
+        #[pyarg(any)]
         item: PyObjectRef,
-        #[expect(
-            dead_code,
-            reason = "Intentional. Provide compatibility with the Queue class"
-        )]
-        #[pyarg(any, optional, default = true)]
-        block: bool,
-        #[expect(
-            dead_code,
-            reason = "Intentional. Provide compatibility with the Queue class"
-        )]
+    }
+
+    #[derive(FromArgs)]
+    struct PutArgs {
+        #[pyarg(any)]
+        item: PyObjectRef,
+        #[pyarg(any, optional, py_default = "True")]
+        block: OptionalArg<PyObjectRef>,
         #[pyarg(any, optional)]
         timeout: Option<PyObjectRef>,
     }
 
     #[derive(FromArgs)]
     struct GetArgs {
-        #[pyarg(any, optional, default = true)]
-        block: bool,
+        #[pyarg(any, optional, py_default = "True")]
+        block: OptionalArg<PyObjectRef>,
         #[pyarg(any, optional)]
-        timeout: Option<TimeoutSeconds>,
+        timeout: Option<PyObjectRef>,
     }
 
-    #[pyclass(
-        with(Constructor, Comparable, Representable),
-        flags(BASETYPE, HAS_WEAKREF, IMMUTABLETYPE)
-    )]
+    fn is_blocking(block: &OptionalArg<PyObjectRef>, vm: &VirtualMachine) -> PyResult<bool> {
+        match block {
+            OptionalArg::Present(value) => value.try_to_bool(vm),
+            OptionalArg::Missing => Ok(true),
+        }
+    }
+
+    #[pyclass(with(Constructor), flags(BASETYPE, HAS_WEAKREF, IMMUTABLETYPE))]
     impl PySimpleQueue {
         #[pymethod]
-        fn empty(&self) -> bool {
-            self.buf.lock().is_empty()
+        fn __sizeof__(zelf: &Py<Self>) -> usize {
+            core::mem::size_of::<Self>()
+                + zelf.buf.lock().capacity() * core::mem::size_of::<PyObjectRef>()
         }
 
         #[pymethod]
-        fn qsize(&self) -> usize {
-            self.buf.lock().len()
+        fn empty(zelf: &Py<Self>) -> bool {
+            zelf.buf.lock().is_empty()
         }
 
         #[pymethod]
-        fn put(&self, args: PutArgs, vm: &VirtualMachine) {
-            let PutArgs { item, .. } = args;
-            self.push(item, vm);
+        fn qsize(zelf: &Py<Self>) -> usize {
+            zelf.buf.lock().len()
         }
 
         #[pymethod]
-        fn put_nowait(&self, item: PyObjectRef, vm: &VirtualMachine) {
-            self.push(item, vm);
+        fn put(zelf: &Py<Self>, args: PutArgs, vm: &VirtualMachine) -> PyResult<()> {
+            let PutArgs {
+                item,
+                block,
+                timeout: _timeout,
+            } = args;
+            is_blocking(&block, vm)?;
+            zelf.push(item, vm);
+            Ok(())
         }
 
         #[pymethod]
-        fn get(&self, args: GetArgs, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+        fn put_nowait(zelf: &Py<Self>, ItemArg { item }: ItemArg, vm: &VirtualMachine) {
+            zelf.push(item, vm);
+        }
+
+        #[pymethod]
+        fn get(zelf: &Py<Self>, args: GetArgs, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
             let GetArgs { block, timeout } = args;
+            let blocking = is_blocking(&block, vm)?;
 
             // Non-blocking: just try once
-            if !block {
-                return Self::get_inner(&mut self.buf.lock()).ok_or_else(|| empty_error(vm));
+            if !blocking {
+                return Self::get_nowait(zelf, vm);
             }
 
             #[cfg_attr(
@@ -262,93 +279,94 @@ mod _queue {
                     reason = "We are still validating the 'timeout' arg even if we don't have threading"
                 )
             )]
-            let deadline = match timeout.map(|v| v.to_secs_f64()) {
-                Some(v) if v < 0.0 => {
-                    return Err(vm.new_value_error("'timeout' must be a non-negative number"));
+            let deadline = match timeout.as_ref() {
+                Some(value) => {
+                    let overflow =
+                        || vm.new_overflow_error("timestamp out of range for C PyTime_t");
+                    // SimpleQueue uses ceiling, unlike the away-from-zero
+                    // rounding used by thread locks and select timeouts.
+                    let nanos = pytime::from_seconds_object(value, pytime::Round::Ceiling, vm)?;
+                    if nanos < 0 {
+                        return Err(vm.new_value_error("'timeout' must be a non-negative number"));
+                    }
+                    Some(
+                        Instant::now()
+                            .checked_add(Duration::from_nanos(nanos as u64))
+                            .ok_or_else(overflow)?,
+                    )
                 }
-                Some(v) => Some(Instant::now() + Duration::from_secs_f64(v)),
                 None => None,
             };
 
             #[cfg(feature = "threading")]
             {
-                if !self.sem.acquire(block, deadline, vm)? {
+                if !zelf.sem.acquire(blocking, deadline, vm)? {
                     return Err(empty_error(vm));
                 }
             }
 
-            Self::get_inner(&mut self.buf.lock()).ok_or_else(|| empty_error(vm))
+            let item = {
+                let mut buf = zelf.buf.lock();
+                Self::get_inner(&mut buf)
+            };
+            item.ok_or_else(|| empty_error(vm))
         }
 
         #[pymethod]
-        fn get_nowait(&self, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+        fn get_nowait(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
             #[cfg(feature = "threading")]
             {
-                if !self.sem.acquire(false, None, vm)? {
+                if !zelf.sem.acquire(false, None, vm)? {
                     return Err(empty_error(vm));
                 }
             }
 
-            Self::get_inner(&mut self.buf.lock()).ok_or_else(|| empty_error(vm))
+            let item = {
+                let mut buf = zelf.buf.lock();
+                Self::get_inner(&mut buf)
+            };
+            item.ok_or_else(|| empty_error(vm))
         }
 
         #[pyclassmethod]
         fn __class_getitem__(
             cls: PyTypeRef,
-            args: PyObjectRef,
+            object: PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult<PyGenericAlias> {
-            PyGenericAlias::from_args(cls, args, vm)
+            PyGenericAlias::from_args(cls, object, vm)
         }
     }
 
     impl Constructor for PySimpleQueue {
         type Args = ();
 
+        fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+            let base = Self::class(&vm.ctx);
+            if !args.args.is_empty() || !args.kwargs.is_empty() {
+                let uses_base_init = match (cls.slots().init.load(), base.slots().init.load()) {
+                    (Some(init), Some(base_init)) => core::ptr::fn_addr_eq(init, base_init),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if cls.is(base) || uses_base_init {
+                    let kind = if args.args.is_empty() {
+                        "keyword"
+                    } else {
+                        "positional"
+                    };
+                    return Err(
+                        vm.new_type_error(format!("SimpleQueue() takes no {kind} arguments"))
+                    );
+                }
+            }
+            Self::py_new(&cls, (), vm)?
+                .into_ref_with_type(vm, cls)
+                .map(Into::into)
+        }
+
         fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
             Ok(Self::default())
-        }
-    }
-
-    impl AsNumber for PySimpleQueue {
-        fn as_number() -> &'static PyNumberMethods {
-            static AS_NUMBER: PyNumberMethods = PyNumberMethods {
-                boolean: Some(|number, _vm| {
-                    let zelf = number.obj.downcast_ref::<PySimpleQueue>().unwrap();
-                    Ok(!zelf.buf.lock().is_empty())
-                }),
-                ..PyNumberMethods::NOT_IMPLEMENTED
-            };
-            &AS_NUMBER
-        }
-    }
-
-    impl Comparable for PySimpleQueue {
-        fn cmp(
-            zelf: &Py<Self>,
-            other: &PyObject,
-            op: PyComparisonOp,
-            _vm: &VirtualMachine,
-        ) -> PyResult<PyComparisonValue> {
-            Ok(if let Some(res) = op.identical_optimization(zelf, other) {
-                res.into()
-            } else {
-                PyComparisonValue::NotImplemented
-            })
-        }
-    }
-
-    impl Representable for PySimpleQueue {
-        fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
-            Ok(vm.ctx.new_str(format!(
-                "<{} at {:#x}>",
-                Self::class(&vm.ctx).slot_name(),
-                zelf.get_id()
-            )))
-        }
-
-        fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-            unreachable!("repr() is overridden directly")
         }
     }
 }

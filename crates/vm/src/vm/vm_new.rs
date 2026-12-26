@@ -1,22 +1,25 @@
 #[cfg(feature = "parser")]
-use ruff_python_ast::token::TokenKind;
-
-use ruff_python_parser::{InterpolatedStringErrorType, LexicalErrorType, ParseErrorType};
+use ruff_python_parser::{LexicalErrorType, ParseErrorType};
 
 use rustpython_common::wtf8::Wtf8Buf;
+#[cfg(any(feature = "parser", feature = "compiler"))]
 use rustpython_compiler_core::SourceLocation;
 
 use core::ops::RangeInclusive;
 
 #[cfg(feature = "parser")]
-use rustpython_compiler::{CompileError, ParseError};
+use rustpython_compiler::is_blank_python_source;
 
+#[cfg(any(feature = "parser", feature = "compiler"))]
+use crate::builtins::PySyntaxError;
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
     builtins::{
-        PyBaseException, PyBaseExceptionRef, PyBytesRef, PyDictRef, PyModule, PyOSError,
-        PyStopIteration, PyStrRef, PySystemExit, PyType, PyTypeRef,
+        PyAttributeError, PyBaseException, PyBaseExceptionRef, PyBytesRef, PyDictRef,
+        PyImportError, PyMemoryError, PyModule, PyNameError, PyOSError, PyStopIteration, PyStrRef,
+        PySystemExit, PyType, PyTypeRef,
         builtin_func::PyNativeFunction,
+        code::{IntoCodeObject, PyCode},
         descriptor::PyMethodDescriptor,
         tuple::{IntoPyTuple, PyTupleRef},
     },
@@ -42,269 +45,9 @@ macro_rules! define_exception_fn {
                 )]
         pub fn $fn_name(&self, msg: impl Into<Wtf8Buf>) -> $crate::builtins::PyBaseExceptionRef {
             let err = self.ctx.exceptions.$attr.to_owned();
-            self.new_exception_msg(err, msg.into())
+            self.new_simple_exception(err, vec![self.ctx.new_str(msg.into()).into()])
         }
     };
-}
-
-#[derive(Clone, Debug)]
-struct SyntaxErrorInfo {
-    msg: String,
-    narrow_caret: bool,
-}
-
-impl SyntaxErrorInfo {
-    #[must_use]
-    const fn new(msg: String, narrow_caret: bool) -> Self {
-        Self { msg, narrow_caret }
-    }
-
-    #[cfg(feature = "parser")]
-    #[must_use]
-    const fn handle_expected_token(expected: TokenKind, found: TokenKind) -> &'static str {
-        match (expected, found) {
-            (TokenKind::Colon, TokenKind::Newline) => "expected ':'",
-
-            (TokenKind::Lpar, _) => "expected '('",
-
-            (TokenKind::Else, y) if !matches!(y, TokenKind::Colon) => {
-                "expected 'else' after 'if' expression"
-            }
-
-            _ => "invalid syntax",
-        }
-    }
-
-    #[cfg(feature = "parser")]
-    fn analyze_compile_error(&mut self, compile_error: &CompileError) {
-        let CompileError::Parse(ParseError {
-            error, location, ..
-        }) = compile_error
-        else {
-            return;
-        };
-
-        let msg = match error {
-            ParseErrorType::FStringError(InterpolatedStringErrorType::UnterminatedString)
-            | ParseErrorType::Lexical(LexicalErrorType::FStringError(
-                InterpolatedStringErrorType::UnterminatedString,
-            )) => "unterminated f-string literal".into(),
-
-            ParseErrorType::TStringError(InterpolatedStringErrorType::UnterminatedString)
-            | ParseErrorType::Lexical(LexicalErrorType::TStringError(
-                InterpolatedStringErrorType::UnterminatedString,
-            )) => "unterminated t-string literal".into(),
-
-            ParseErrorType::FStringError(
-                InterpolatedStringErrorType::UnterminatedTripleQuotedString,
-            )
-            | ParseErrorType::Lexical(LexicalErrorType::FStringError(
-                InterpolatedStringErrorType::UnterminatedTripleQuotedString,
-            )) => "unterminated triple-quoted f-string literal".into(),
-
-            ParseErrorType::TStringError(
-                InterpolatedStringErrorType::UnterminatedTripleQuotedString,
-            )
-            | ParseErrorType::Lexical(LexicalErrorType::TStringError(
-                InterpolatedStringErrorType::UnterminatedTripleQuotedString,
-            )) => "unterminated triple-quoted t-string literal".into(),
-
-            // ruff already prefixes these with `f-string: ` / `t-string: `, matching CPython.
-            // It quotes braces with backticks where CPython uses single quotes.
-            ParseErrorType::FStringError(_)
-            | ParseErrorType::TStringError(_)
-            | ParseErrorType::Lexical(
-                LexicalErrorType::FStringError(_) | LexicalErrorType::TStringError(_),
-            ) => self.msg.replace('`', "'"),
-
-            ParseErrorType::UnexpectedExpressionToken => "invalid syntax".into(),
-
-            ParseErrorType::ExpectedToken { expected, found } => {
-                Self::handle_expected_token(*expected, *found).into()
-            }
-
-            ParseErrorType::InvalidStarredExpressionUsage => {
-                self.narrow_caret = true;
-                "invalid syntax".into()
-            }
-
-            ParseErrorType::InvalidDeleteTarget => "invalid syntax".into(),
-
-            ParseErrorType::Lexical(LexicalErrorType::LineContinuationError) => {
-                "unexpected character after line continuation character".into()
-            }
-
-            ParseErrorType::Lexical(LexicalErrorType::UnclosedStringError) => {
-                format!(
-                    "unterminated string literal (detected at line {})",
-                    location.line
-                )
-            }
-
-            ParseErrorType::EmptyTypeParams => "Type parameter list cannot be empty".into(),
-
-            ParseErrorType::InvalidStarPatternUsage => {
-                self.narrow_caret = true;
-                "cannot use starred expression here".into()
-            }
-
-            ParseErrorType::ExpectedKeywordParam => "named arguments must follow bare *".into(),
-
-            ParseErrorType::EmptyImportNames => "Expected one or more names after 'import'".into(),
-
-            ParseErrorType::DuplicateKeywordArgumentError(arg_name) => {
-                format!("keyword argument repeated: {arg_name}")
-            }
-
-            ParseErrorType::UnparenthesizedGeneratorExpression => {
-                "Generator expression must be parenthesized".into()
-            }
-
-            ParseErrorType::NonDefaultParamAfterDefaultParam => {
-                "parameter without a default follows parameter with a default".into()
-            }
-
-            ParseErrorType::VarParameterWithDefault => {
-                "var-positional argument cannot have default value".into()
-            }
-
-            ParseErrorType::PositionalAfterKeywordArgument => {
-                "positional argument follows keyword argument".into()
-            }
-
-            ParseErrorType::PositionalAfterKeywordUnpacking => {
-                "positional argument follows keyword argument unpacking".into()
-            }
-
-            ParseErrorType::InvalidArgumentUnpackingOrder => {
-                "iterable argument unpacking follows keyword argument unpacking".into()
-            }
-
-            ParseErrorType::ParamAfterVarKeywordParam => {
-                "arguments cannot follow var-keyword argument".into()
-            }
-
-            ParseErrorType::InvalidAnnotatedAssignmentTarget => {
-                "illegal target for annotation".into()
-            }
-
-            ParseErrorType::Lexical(LexicalErrorType::UnrecognizedToken { .. })
-            | ParseErrorType::SimpleStatementsOnSameLine
-            | ParseErrorType::SimpleAndCompoundStatementOnSameLine
-            | ParseErrorType::ExpectedExpression => "invalid syntax".into(),
-
-            ParseErrorType::OtherError(s) if s.starts_with("Expected an identifier") => {
-                "invalid syntax".into()
-            }
-
-            // What the parser says when it cannot continue the list it is
-            // recovering; each of these situations is a plain "invalid syntax".
-            ParseErrorType::OtherError(s)
-                if matches!(
-                    s.as_str(),
-                    "Expected a statement"
-                        | "Expected an `elif` or `else` clause, or the end of the `if` statement."
-                        | "Expected an `except` or `finally` clause or the end of the `try` statement."
-                        | "The keyword is not allowed as a variable declaration name"
-                        | "Expected an assignment target"
-                        | "Expected a type parameter or the end of the type parameter list"
-                        | "Expected an import name or a ')'"
-                        | "Expected an import name"
-                        | "Expected an expression or the end of the slice list"
-                        | "Expected an expression or a ']'"
-                        | "Expected an expression or a '}'"
-                        | "Expected an expression or a ')'"
-                        | "Expected an expression"
-                        | "Expected a pattern or the end of the sequence pattern"
-                        | "Expected a mapping pattern or the end of the mapping pattern"
-                        | "Expected a pattern or a ')'"
-                        | "Expected a delete target"
-                        | "Expected a parameter or the end of the parameter list"
-                        | "Expected an expression or the end of the with item list"
-                ) =>
-            {
-                "invalid syntax".into()
-            }
-
-            ParseErrorType::OtherError(s)
-                if s.eq_ignore_ascii_case(
-                    "bytes literal cannot be mixed with non-bytes literals",
-                ) =>
-            {
-                "cannot mix bytes and nonbytes literals".into()
-            }
-
-            ParseErrorType::OtherError(s)
-                if s.eq_ignore_ascii_case("positional patterns cannot follow keyword patterns") =>
-            {
-                "positional patterns follow keyword patterns".into()
-            }
-
-            ParseErrorType::OtherError(s)
-                if s.eq_ignore_ascii_case("boolean 'not' expression cannot be used here") =>
-            {
-                "'not' after an operator must be parenthesized".into()
-            }
-
-            ParseErrorType::OtherError(s)
-                if s.eq_ignore_ascii_case("trailing comma not allowed") =>
-            {
-                "trailing comma not allowed without surrounding parentheses".into()
-            }
-
-            ParseErrorType::OtherError(s)
-                if s.eq_ignore_ascii_case(
-                    "multiple exception types must be parenthesized when using `as`",
-                ) =>
-            {
-                "multiple exception types must be parenthesized when using 'as'".into()
-            }
-
-            ParseErrorType::OtherError(s)
-                if s.eq_ignore_ascii_case(
-                    "position-only parameter separator not allowed as first parameter",
-                ) =>
-            {
-                "at least one argument must precede /".into()
-            }
-
-            ParseErrorType::OtherError(s)
-                if s.eq_ignore_ascii_case("only one '/' separator allowed") =>
-            {
-                "/ may appear only once".into()
-            }
-
-            ParseErrorType::OtherError(s)
-                if s.eq_ignore_ascii_case("'/' parameter must appear before '*' parameter") =>
-            {
-                "/ must be ahead of *".into()
-            }
-
-            ParseErrorType::OtherError(s)
-                if s.eq_ignore_ascii_case("expected `except` or `finally` after `try` block") =>
-            {
-                "expected 'except' or 'finally' block".into()
-            }
-
-            ParseErrorType::OtherError(s)
-                if s.eq_ignore_ascii_case("only one '*' parameter allowed") =>
-            {
-                "* argument may appear only once".into()
-            }
-
-            ParseErrorType::OtherError(s)
-                if s.eq_ignore_ascii_case(
-                    r#"cannot have both 'except' and 'except*' on the same 'try'"#,
-                ) =>
-            {
-                r#"cannot have both 'except' and 'except*' on the same 'try'"#.into()
-            }
-
-            _ => return,
-        };
-
-        self.msg = msg;
-    }
 }
 
 /// Collection of object creation helpers
@@ -314,23 +57,48 @@ impl VirtualMachine {
         value.to_pyobject(self)
     }
 
+    pub fn new_code(&self, code: impl IntoCodeObject) -> PyRef<PyCode> {
+        let code = code.into_pycode(self);
+        code.into_ref(&self.ctx)
+    }
+
     pub fn new_tuple(&self, value: impl IntoPyTuple) -> PyTupleRef {
         value.into_pytuple(self)
     }
 
+    /// Create a native module from a dictionary that cannot invoke failing callbacks.
+    /// Use `try_new_module` for dictionaries exposed to Python code.
     pub fn new_module(
         &self,
         name: &str,
         dict: PyDictRef,
         doc: Option<PyStrRef>,
     ) -> PyRef<PyModule> {
-        let module = PyRef::new_ref(
-            PyModule::new(),
-            self.ctx.types.module_type.to_owned(),
-            Some(dict),
-        );
-        module.init_dict(self.ctx.intern_str(name), doc, self);
-        module
+        self.try_new_module(name, dict, doc)
+            .expect("Failed to initialize a native module dictionary")
+    }
+
+    /// Create a module, propagating errors from its initial dictionary writes.
+    pub fn try_new_module(
+        &self,
+        name: &str,
+        dict: PyDictRef,
+        doc: Option<PyStrRef>,
+    ) -> PyResult<PyRef<PyModule>> {
+        // SAFETY: the class is PyModule::class.
+        let module = unsafe {
+            PyRef::new_ref(
+                PyModule::new(),
+                self.ctx.types.module_type.to_owned(),
+                Some(dict),
+            )
+        };
+        module.init_dict(
+            self.ctx.intern_str(name),
+            doc.as_ref().map(|doc| doc.as_object()),
+            self,
+        )?;
+        Ok(module)
     }
 
     pub fn new_scope_with_builtins(&self) -> Scope {
@@ -338,30 +106,64 @@ impl VirtualMachine {
     }
 
     pub fn new_scope_with_main(&self) -> PyResult<Scope> {
-        let scope = self.new_scope_with_builtins();
-        let main_module = self.new_module("__main__", scope.globals.clone(), None);
+        let globals = self.ctx.new_dict();
+        let scope = Scope::with_builtins(None, globals.clone(), self);
+        let main_module = self.new_module("__main__", globals.clone(), None);
 
-        self.sys_module.get_attr("modules", self)?.set_item(
-            "__main__",
-            main_module.into(),
-            self,
-        )?;
+        self.sys_modules()
+            .set_item("__main__", main_module.into(), self)?;
+        self.set_main_builtin_importer(&globals)?;
 
         Ok(scope)
     }
 
     /// Create `__main__` if it is missing and return it.
     pub fn ensure_main_module(&self) -> PyResult<PyRef<PyModule>> {
-        let sys_modules = self.sys_module.get_attr("modules", self)?;
-        if let Ok(existing) = sys_modules.get_item("__main__", self)
+        let sys_modules = self.sys_modules();
+        let module = if let Ok(existing) = sys_modules.get_item("__main__", self)
             && let Ok(module) = existing.downcast::<PyModule>()
+        {
+            module
+        } else {
+            let dict = self.ctx.new_dict();
+            let main_module = self.new_module("__main__", dict, None);
+            sys_modules.set_item("__main__", main_module.clone().into(), self)?;
+            main_module
+        };
+        self.set_main_builtin_importer(&module.dict())?;
+        Ok(module)
+    }
+
+    /// PyImport_AddModuleRef("__main__")
+    pub fn add_main_module(&self) -> PyResult<PyRef<PyModule>> {
+        let modules = self.sys_modules();
+        if let Ok(module) = modules.get_item(identifier!(self, __main__), self)
+            && let Ok(module) = module.downcast::<PyModule>()
         {
             return Ok(module);
         }
-        let dict = self.ctx.new_dict();
-        let main_module = self.new_module("__main__", dict, None);
-        sys_modules.set_item("__main__", main_module.clone().into(), self)?;
-        Ok(main_module)
+        let module = self.new_module("__main__", self.ctx.new_dict(), None);
+        modules.set_item(identifier!(self, __main__), module.clone().into(), self)?;
+        Ok(module)
+    }
+
+    /// Set `__main__.__loader__` to BuiltinImporter when it is missing or None.
+    pub fn set_main_builtin_importer(
+        &self,
+        module_dict: &Py<crate::builtins::PyDict>,
+    ) -> PyResult<()> {
+        if let Ok(loader) = module_dict.get_item("__loader__", self)
+            && !self.is_none(&loader)
+        {
+            return Ok(());
+        }
+        let sys_modules = self.sys_modules();
+        let Ok(importlib) = sys_modules.get_item("_frozen_importlib", self) else {
+            return Ok(());
+        };
+        let loader = importlib.get_attr("BuiltinImporter", self)?;
+        module_dict.set_item("__loader__", loader, self)?;
+        Ok(())
     }
 
     /// `__dict__` of this interpreter's `__main__` module.
@@ -374,9 +176,12 @@ impl VirtualMachine {
     where
         F: IntoPyNativeFn<FKind>,
     {
-        let def = self
-            .ctx
-            .new_method_def(name, f, PyMethodFlags::empty(), None);
+        let def = self.ctx.new_method_def(
+            name,
+            f,
+            PyMethodFlags::empty(),
+            crate::function::ItemDoc::NONE,
+        );
         def.build_function(self, None)
     }
 
@@ -387,30 +192,55 @@ impl VirtualMachine {
         f: F,
     ) -> PyRef<PyMethodDescriptor>
     where
-        F: IntoPyNativeFn<FKind>,
+        crate::function::ReceiverFunction<F>: IntoPyNativeFn<FKind>,
     {
-        let def = self
-            .ctx
-            .new_method_def(name, f, PyMethodFlags::METHOD, None);
+        let def = self.ctx.new_method_def(
+            name,
+            crate::function::ReceiverFunction(f),
+            PyMethodFlags::METHOD,
+            crate::function::ItemDoc::NONE,
+        );
         def.build_method(class, self)
     }
 
-    /// Instantiate an exception with arguments.
-    /// This function should only be used with builtin exception types; if a user-defined exception
-    /// type is passed in, it may not be fully initialized; try using
-    /// [`vm.invoke_exception()`][Self::invoke_exception] or
-    /// [`exceptions::ExceptionCtor`][crate::exceptions::ExceptionCtor] instead.
-    pub fn new_exception(&self, exc_type: PyTypeRef, args: Vec<PyObjectRef>) -> PyBaseExceptionRef {
+    /// Allocate a `BaseException`-layout instance without running `__new__`/`__init__`.
+    ///
+    /// Only valid when `exc_type` uses the `BaseException` payload. Extra-payload
+    /// types (OSError, UnicodeError, ExceptionGroup, SystemExit, ...) must use
+    /// [`new_exception`][Self::new_exception] or
+    /// [`invoke_exception`][Self::invoke_exception].
+    pub fn new_simple_exception(
+        &self,
+        exc_type: PyTypeRef,
+        args: Vec<PyObjectRef>,
+    ) -> PyBaseExceptionRef {
         debug_assert_eq!(
             exc_type.slots.basicsize,
-            core::mem::size_of::<PyBaseException>(),
-            "vm.new_exception() is only for exception types without additional payload. The given type '{}' is not allowed. Use vm.new_os_subtype_error() for OSError subtypes.",
+            crate::object::SIZEOF_PYOBJECT_HEAD + core::mem::size_of::<PyBaseException>(),
+            "vm.new_simple_exception() requires a BaseException-sized type, got {}",
             exc_type.name()
         );
-
         PyBaseException::new(args, self)
             .into_ref_with_type_lazy_dict(self, exc_type)
-            .expect("vm.new_exception() called with an invalid exception type")
+            .expect("vm.new_simple_exception() called with an invalid exception type")
+    }
+
+    /// Instantiate an exception with arguments.
+    ///
+    /// `BaseException`-sized types use
+    /// [`new_simple_exception`][Self::new_simple_exception]. Extra-payload types
+    /// run the type constructor so their fields are initialized. User-defined
+    /// types that override `__new__`/`__init__` should still use
+    /// [`invoke_exception`][Self::invoke_exception] or
+    /// [`exceptions::ExceptionCtor`][crate::exceptions::ExceptionCtor].
+    pub fn new_exception(&self, exc_type: PyTypeRef, args: Vec<PyObjectRef>) -> PyBaseExceptionRef {
+        if exc_type.slots.basicsize
+            == crate::object::SIZEOF_PYOBJECT_HEAD + core::mem::size_of::<PyBaseException>()
+        {
+            self.new_simple_exception(exc_type, args)
+        } else {
+            self.invoke_exception(&exc_type, args).unwrap_or_else(|e| e)
+        }
     }
 
     /// Construct a built-in exception type that carries a payload, directly
@@ -422,15 +252,19 @@ impl VirtualMachine {
     {
         debug_assert_eq!(
             cls.slots.basicsize,
-            size_of::<T>(),
+            crate::object::SIZEOF_PYOBJECT_HEAD + size_of::<T>(),
             "vm.new_payload_exception::<{}>() called with mismatched type '{}'",
             core::any::type_name::<T>(),
             cls.name()
         );
-        let payload = T::py_new(&cls, args.clone(), self)?;
-        let exc = payload.into_ref_with_type_lazy_dict(self, cls)?;
-        T::slot_init(exc.as_object().to_owned(), args, self)?;
-        Ok(exc)
+        let obj = T::slot_new(cls, args.clone(), self)?;
+        T::slot_init(&obj, args, self)?;
+        obj.downcast().map_err(|obj| {
+            self.new_type_error(format!(
+                "payload constructor returned '{}'",
+                obj.class().name()
+            ))
+        })
     }
 
     pub fn new_os_error(&self, msg: impl ToPyObject) -> PyRef<PyBaseException> {
@@ -444,25 +278,20 @@ impl VirtualMachine {
         errno: Option<i32>,
         msg: impl ToPyObject,
     ) -> PyRef<PyOSError> {
-        debug_assert_eq!(exc_type.slots.basicsize, core::mem::size_of::<PyOSError>());
+        debug_assert_eq!(
+            exc_type.slots.basicsize,
+            crate::object::SIZEOF_PYOBJECT_HEAD + core::mem::size_of::<PyOSError>()
+        );
 
         OSErrorBuilder::with_subtype(exc_type, errno, msg, self).build(self)
     }
 
     /// Instantiate an exception with no arguments.
-    /// This function should only be used with builtin exception types; if a user-defined exception
-    /// type is passed in, it may not be fully initialized; try using
-    /// [`vm.invoke_exception()`][Self::invoke_exception] or
-    /// [`exceptions::ExceptionCtor`][crate::exceptions::ExceptionCtor] instead.
     pub fn new_exception_empty(&self, exc_type: PyTypeRef) -> PyBaseExceptionRef {
         self.new_exception(exc_type, vec![])
     }
 
     /// Instantiate an exception with `msg` as the only argument.
-    /// This function should only be used with builtin exception types; if a user-defined exception
-    /// type is passed in, it may not be fully initialized; try using
-    /// [`vm.invoke_exception()`][Self::invoke_exception] or
-    /// [`exceptions::ExceptionCtor`][crate::exceptions::ExceptionCtor] instead.
     pub fn new_exception_msg(&self, exc_type: PyTypeRef, msg: Wtf8Buf) -> PyBaseExceptionRef {
         self.new_exception(exc_type, vec![self.ctx.new_str(msg).into()])
     }
@@ -478,22 +307,29 @@ impl VirtualMachine {
         msg: Wtf8Buf,
         dict: PyDictRef,
     ) -> PyBaseExceptionRef {
-        PyRef::new_ref(
-            // TODO: this constructor might be invalid, because multiple
-            // exception (even builtin ones) are using custom constructors,
-            // see `OSError` as an example:
-            PyBaseException::new(vec![self.ctx.new_str(msg).into()], self),
-            exc_type,
-            Some(dict),
-        )
+        // Exception types with fields of their own, such as OSError, need their
+        // own constructor.
+        assert!(
+            exc_type.fast_issubclass(self.ctx.exceptions.base_exception_type)
+                && exc_type.slots.basicsize
+                    == self.ctx.exceptions.base_exception_type.slots.basicsize,
+            "vm.new_exception_msg_dict() requires a BaseException-sized type, got {}",
+            exc_type.name()
+        );
+        let payload = PyBaseException::new(vec![self.ctx.new_str(msg).into()], self);
+        // SAFETY: just checked that exc_type adds no native payload to
+        // BaseException.
+        unsafe { PyRef::new_ref(payload, exc_type, Some(dict)) }
     }
 
     pub fn new_no_attribute_error(&self, obj: PyObjectRef, name: PyStrRef) -> PyBaseExceptionRef {
-        let msg = format!(
-            "'{}' object has no attribute '{}'",
-            obj.class().slot_name(),
-            name
-        );
+        let class = obj.class().slot_name();
+        let msg = match name.to_str() {
+            // One allocation, and none of the machinery of `format!`.
+            Some(name) => ["'", &class, "' object has no attribute '", name, "'"].concat(),
+            None => format!("'{class}' object has no attribute '{name}'"),
+        };
+        drop(class);
         let attribute_error = self.new_attribute_error(msg);
 
         // Use existing set_attribute_error_context function
@@ -503,14 +339,18 @@ impl VirtualMachine {
     }
 
     pub fn new_name_error(&self, msg: impl Into<Wtf8Buf>, name: PyStrRef) -> PyBaseExceptionRef {
-        let name_error_type = self.ctx.exceptions.name_error.to_owned();
-        let name_error = self.new_exception_msg(name_error_type, msg.into());
+        let name_error = self
+            .new_payload_exception::<PyNameError>(
+                self.ctx.exceptions.name_error.to_owned(),
+                vec![self.ctx.new_str(msg.into()).into()].into(),
+            )
+            .expect("NameError construction from internal args is infallible");
         set_attrs!(
             name_error.as_object(), self, unwrap,
             "name" => name,
         );
 
-        name_error
+        name_error.upcast()
     }
 
     /// The error a call that passed the wrong number of arguments gets. The
@@ -610,30 +450,20 @@ impl VirtualMachine {
     ) -> PyBaseExceptionRef {
         let start = self.ctx.new_int(start);
         let end = self.ctx.new_int(end);
-        let exc = self.new_exception(
-            self.ctx.exceptions.unicode_decode_error.to_owned(),
+        self.invoke_exception(
+            self.ctx.exceptions.unicode_decode_error,
             vec![
-                encoding.clone().into(),
-                object.clone().into(),
-                start.clone().into(),
-                end.clone().into(),
-                reason.clone().into(),
+                encoding.into(),
+                object.into(),
+                start.into(),
+                end.into(),
+                reason.into(),
             ],
-        );
-
-        set_attrs!(
-            exc.as_object(), self, unwrap,
-            "encoding" => encoding,
-            "object" => object,
-            "start" => start,
-            "end" => end,
-            "reason" => reason,
-        );
-
-        exc
+        )
+        .expect("UnicodeDecodeError constructor")
     }
 
-    pub fn new_unicode_encode_error_real(
+    pub fn new_unicode_encode_error(
         &self,
         encoding: PyStrRef,
         object: PyStrRef,
@@ -643,33 +473,23 @@ impl VirtualMachine {
     ) -> PyBaseExceptionRef {
         let start = self.ctx.new_int(start);
         let end = self.ctx.new_int(end);
-        let exc = self.new_exception(
-            self.ctx.exceptions.unicode_encode_error.to_owned(),
+        self.invoke_exception(
+            self.ctx.exceptions.unicode_encode_error,
             vec![
-                encoding.clone().into(),
-                object.clone().into(),
-                start.clone().into(),
-                end.clone().into(),
-                reason.clone().into(),
+                encoding.into(),
+                object.into(),
+                start.into(),
+                end.into(),
+                reason.into(),
             ],
-        );
-
-        set_attrs!(
-            exc.as_object(), self, unwrap,
-            "encoding" => encoding,
-            "object" => object,
-            "start" => start,
-            "end" => end,
-            "reason" => reason,
-        );
-
-        exc
+        )
+        .expect("UnicodeEncodeError constructor")
     }
 
     // TODO: don't take ownership should make the success path faster
     pub fn new_key_error(&self, obj: PyObjectRef) -> PyBaseExceptionRef {
         let key_error = self.ctx.exceptions.key_error.to_owned();
-        self.new_exception(key_error, vec![obj])
+        self.new_simple_exception(key_error, vec![obj])
     }
 
     #[cfg(any(feature = "parser", feature = "compiler"))]
@@ -679,6 +499,27 @@ impl VirtualMachine {
         source: Option<&str>,
         allow_incomplete: bool,
     ) -> PyBaseExceptionRef {
+        self.new_syntax_error_with_filename(error, source, allow_incomplete, None)
+    }
+
+    #[cfg(any(feature = "parser", feature = "compiler"))]
+    pub(super) fn new_syntax_error_with_filename(
+        &self,
+        error: &crate::compiler::CompileError,
+        source: Option<&str>,
+        allow_incomplete: bool,
+        filename: Option<&Py<crate::builtins::PyStr>>,
+    ) -> PyBaseExceptionRef {
+        if matches!(
+            error,
+            crate::compiler::CompileError::Codegen(crate::compiler::codegen::error::CodegenError {
+                error: crate::compiler::codegen::error::CodegenErrorType::MemoryError,
+                ..
+            })
+        ) {
+            return self.no_memory_error();
+        }
+
         if matches!(
             error,
             crate::compiler::CompileError::Codegen(crate::compiler::codegen::error::CodegenError {
@@ -688,6 +529,32 @@ impl VirtualMachine {
         ) {
             return self.new_recursion_error(error.to_string());
         }
+
+        if let crate::compiler::CompileError::Codegen(
+            crate::compiler::codegen::error::CodegenError {
+                error:
+                    crate::compiler::codegen::error::CodegenErrorType::DocstringContainsSurrogate(text),
+                ..
+            },
+        ) = error
+        {
+            let expanded = rustpython_common::str::expandtabs(text, 8);
+            let mut points = expanded.code_points();
+            let start = points
+                .position(|point| point.to_char().is_none())
+                .expect("the compiler reported a surrogate");
+            let end = start + 1 + points.take_while(|point| point.to_char().is_none()).count();
+            return self.new_unicode_encode_error(
+                identifier!(self, utf_8).to_owned(),
+                self.ctx.new_str(expanded),
+                start,
+                end,
+                self.ctx.new_str("surrogates not allowed"),
+            );
+        }
+
+        let source = source.map(crate::compiler::core::normalize_newlines);
+        let source = source.as_deref();
 
         let incomplete_or_syntax = |allow| -> &'static Py<crate::builtins::PyType> {
             if allow {
@@ -700,57 +567,31 @@ impl VirtualMachine {
         let syntax_error_type = match &error {
             #[cfg(feature = "parser")]
             crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
-                error:
-                    ruff_python_parser::ParseErrorType::Lexical(
-                        ruff_python_parser::LexicalErrorType::IndentationError,
-                    ),
+                error: ParseErrorType::Lexical(LexicalErrorType::TabError),
                 ..
-            }) => {
-                // Detect tab/space mixing to raise TabError instead of IndentationError.
-                // This checks both within a single line and across different lines.
-                let is_tab_error = source.is_some_and(|source| {
-                    let mut has_space_indent = false;
-                    let mut has_tab_indent = false;
-                    for line in source.lines() {
-                        let indent: Vec<u8> = line
-                            .bytes()
-                            .take_while(|&b| b == b' ' || b == b'\t')
-                            .collect();
-                        if indent.is_empty() {
-                            continue;
-                        }
-                        if indent.contains(&b' ') && indent.contains(&b'\t') {
-                            return true;
-                        }
-                        if indent.contains(&b' ') {
-                            has_space_indent = true;
-                        }
-                        if indent.contains(&b'\t') {
-                            has_tab_indent = true;
-                        }
-                    }
-                    has_space_indent && has_tab_indent
-                });
-                if is_tab_error {
-                    self.ctx.exceptions.tab_error
-                } else {
-                    self.ctx.exceptions.indentation_error
-                }
-            }
+            }) => self.ctx.exceptions.tab_error,
             #[cfg(feature = "parser")]
             crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
-                error: ruff_python_parser::ParseErrorType::UnexpectedIndentation,
+                error:
+                    ParseErrorType::Lexical(
+                        LexicalErrorType::IndentationError | LexicalErrorType::TooDeepIndentation,
+                    )
+                    | ParseErrorType::UnexpectedIndentation,
                 ..
             }) => self.ctx.exceptions.indentation_error,
             #[cfg(feature = "parser")]
             crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
                 error:
                     ruff_python_parser::ParseErrorType::Lexical(
-                        ruff_python_parser::LexicalErrorType::Eof,
+                        ruff_python_parser::LexicalErrorType::Eof
+                        | ruff_python_parser::LexicalErrorType::UnclosedBracket {
+                            incomplete: true,
+                            ..
+                        },
                     ),
                 ..
             }) => incomplete_or_syntax(allow_incomplete),
-            // Unclosed bracket errors (converted from Eof by from_ruff_parse_error)
+            // The parser distinguishes incomplete brackets from invalid earlier tokens.
             #[cfg(feature = "parser")]
             crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
                 is_unclosed_bracket: true,
@@ -758,44 +599,53 @@ impl VirtualMachine {
             }) => incomplete_or_syntax(allow_incomplete),
             #[cfg(feature = "parser")]
             crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
-                error:
-                    ruff_python_parser::ParseErrorType::Lexical(
-                        ruff_python_parser::LexicalErrorType::FStringError(
-                            ruff_python_parser::InterpolatedStringErrorType::UnterminatedTripleQuotedString,
-                        )
-                        | ruff_python_parser::LexicalErrorType::TStringError(
-                            ruff_python_parser::InterpolatedStringErrorType::UnterminatedTripleQuotedString,
-                        ),
-                    ),
+                is_unclosed_string: true,
                 ..
             }) => incomplete_or_syntax(allow_incomplete),
             #[cfg(feature = "parser")]
             crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
                 error:
                     ruff_python_parser::ParseErrorType::Lexical(
-                        ruff_python_parser::LexicalErrorType::UnclosedStringError,
+                        ruff_python_parser::LexicalErrorType::FStringError(
+                            ruff_python_parser::InterpolatedStringErrorType::UnterminatedTripleQuotedString { .. },
+                        )
+                        | ruff_python_parser::LexicalErrorType::TStringError(
+                            ruff_python_parser::InterpolatedStringErrorType::UnterminatedTripleQuotedString { .. },
+                        ),
                     ),
+                ..
+            }) => incomplete_or_syntax(allow_incomplete),
+            #[cfg(feature = "parser")]
+            crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
+                error: ruff_python_parser::ParseErrorType::ExpectedIndentedBlock { .. },
                 raw_location,
                 ..
             }) => {
-                if allow_incomplete {
-                    let mut is_incomplete = false;
-
-                    if let Some(source) = source {
-                        let loc = raw_location.start().to_usize();
-                        let mut iter = source.chars();
-                        if let Some(quote) = iter.nth(loc)
-                            && iter.next() == Some(quote)
-                            && iter.next() == Some(quote)
-                        {
-                            is_incomplete = true;
-                        }
-                    }
-
-                    incomplete_or_syntax(is_incomplete)
+                // The block can still follow when the error is found at whitespace, that is, at
+                // the end of the input.
+                let at_end = source.is_some_and(|source| {
+                    source
+                        .get(raw_location.start().to_usize()..raw_location.end().to_usize())
+                        .is_some_and(|text| text.chars().all(|c| c.is_ascii_whitespace()))
+                });
+                if allow_incomplete && at_end {
+                    self.ctx.exceptions.incomplete_input_error
                 } else {
-                    self.ctx.exceptions.syntax_error
+                    self.ctx.exceptions.indentation_error
                 }
+            }
+            // _is_end_of_source: the parser failed at the end of the input,
+            // where more input can still follow.
+            #[cfg(feature = "parser")]
+            crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
+                error,
+                raw_location,
+                ..
+            }) if !matches!(error, ParseErrorType::Lexical(_))
+                && source
+                    .is_some_and(|source| raw_location.start().to_usize() >= source.len()) =>
+            {
+                incomplete_or_syntax(allow_incomplete)
             }
             #[cfg(feature = "parser")]
             crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
@@ -803,42 +653,13 @@ impl VirtualMachine {
                 raw_location,
                 ..
             }) => {
-                if s.starts_with("Expected an indented block after")
-                    || s.starts_with("expected an indented block after")
-                {
-                    if allow_incomplete {
-                        // Check that all chars in the error are whitespace, if so, the source is
-                        // incomplete. Otherwise, we've found code that might violates
-                        // indentation rules.
-                        let mut is_incomplete = true;
-                        if let Some(source) = source {
-                            let start = raw_location.start().to_usize();
-                            let end = raw_location.end().to_usize();
-                            let mut iter = source.chars();
-                            iter.nth(start);
-                            for _ in start..end {
-                                if let Some(c) = iter.next() {
-                                    if !c.is_ascii_whitespace() {
-                                        is_incomplete = false;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-
-                        if is_incomplete {
-                            self.ctx.exceptions.incomplete_input_error
-                        } else {
-                            self.ctx.exceptions.indentation_error // not syntax_error
-                        }
-                    } else {
-                        self.ctx.exceptions.indentation_error
-                    }
-                } else if allow_incomplete
-                    && source.is_some_and(|source| {
-                        raw_location.end().to_usize() >= source.len() && !source.ends_with('\n')
-                    })
+                if allow_incomplete
+                    && (s == "incomplete input"
+                        || (s == "unexpected EOF while parsing"
+                            && source.is_some_and(|source| {
+                                raw_location.end().to_usize() >= source.len()
+                                    && !source.ends_with('\n')
+                            })))
                 {
                     self.ctx.exceptions.incomplete_input_error
                 } else {
@@ -846,6 +667,11 @@ impl VirtualMachine {
                 }
             }
             _ => self.ctx.exceptions.syntax_error,
+        };
+        let syntax_error_type = if allow_incomplete && source.is_some_and(is_blank_python_source) {
+            self.ctx.exceptions.incomplete_input_error
+        } else {
+            syntax_error_type
         }
         .to_owned();
 
@@ -859,55 +685,46 @@ impl VirtualMachine {
             Some(line + "\n")
         }
 
-        let mut statement = source.and_then(|src| get_statement(src, error.location()));
-
-        let mut msg = error.to_string();
-        if !msg.starts_with("Exceeds the limit ")
-            && !msg.starts_with("Did you mean ")
-            && !msg.starts_with("Invalid star expression")
-            && !msg.starts_with("Function parameters cannot be parenthesized")
-            && !msg.starts_with("Lambda expression parameters cannot be parenthesized")
-            && !msg.starts_with("Cannot have two type comments on def")
-            && !msg.starts_with("Variable annotation syntax is")
-            && !msg.starts_with("The '@' operator is")
-            && !msg.starts_with("Async functions are")
-            && !msg.starts_with("Async comprehensions are")
-            && !msg.starts_with("Async for loops are")
-            && !msg.starts_with("Async with statements are")
-            && !msg.starts_with("Exception groups are")
-            && !msg.starts_with("Positional-only parameters are")
-            && !msg.starts_with("Pattern matching is")
-            && !msg.starts_with("Type statement is")
-            && !msg.starts_with("Type parameter lists are")
-            && !msg.starts_with("Type parameter defaults are")
-            && !msg.starts_with("Assignment expressions are")
-            && !msg.starts_with("Await expressions are")
-            && !msg.starts_with("Underscores in numeric literals are")
-            && let Some(msg) = msg.get_mut(..1)
-        {
-            msg.make_ascii_lowercase();
-        }
-
-        cfg_select! {
-            feature = "parser" => {
-                let mut syntax_error_info = SyntaxErrorInfo::new(msg, false);
-                syntax_error_info.analyze_compile_error(error);
+        // Tokenizer/parser errors attach the current source line. Compiler
+        // errors load that line with ProgramText, which is None when the
+        // filename cannot be opened (compile of a string).
+        let eof_token = match error {
+            crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
+                eof_token: Some(eof_token),
+                ..
+            }) => Some(eof_token),
+            _ => None,
+        };
+        let ast_syntax_location = match error {
+            crate::compiler::CompileError::Codegen(error) => error.ast_syntax_location(),
+            _ => None,
+        };
+        let statement_lineno = ast_syntax_location.map_or_else(
+            || error.python_location().0,
+            |location| usize::try_from(location.line).unwrap_or_default(),
+        );
+        let mut statement = if let Some(eof_token) = eof_token {
+            Some(eof_token.line.clone())
+        } else if matches!(error, crate::compiler::CompileError::Codegen(_)) {
+            match filename {
+                Some(filename) => self
+                    .fsencode(filename)
+                    .ok()
+                    .and_then(|path| self.program_text(path, statement_lineno)),
+                None => self.program_text(error.source_path(), statement_lineno),
             }
-            _ => {
-                let syntax_error_info = SyntaxErrorInfo::new(msg, false);
-            }
+        } else {
+            source.and_then(|src| get_statement(src, error.location()))
         };
 
-        if syntax_error_type.is(self.ctx.exceptions.tab_error) {
-            syntax_error_info.msg =
-                String::from("inconsistent use of tabs and spaces in indentation");
-        } else if syntax_error_type.is(self.ctx.exceptions.incomplete_input_error) {
-            syntax_error_info.msg = String::from("incomplete input");
-        }
+        let incomplete = syntax_error_type.is(self.ctx.exceptions.incomplete_input_error);
+        let msg = if incomplete {
+            String::from("incomplete input")
+        } else {
+            error.to_string()
+        };
 
-        let SyntaxErrorInfo { msg, narrow_caret } = syntax_error_info;
-        let unterminated_triple_quoted_string =
-            msg.starts_with("unterminated triple-quoted string literal");
+        let unterminated_triple_quoted_string = msg.starts_with("unterminated triple-quoted");
         let unexpected_eof_error = msg == "unexpected EOF while parsing";
         if unterminated_triple_quoted_string
             && let Some(statement) = statement.as_mut()
@@ -923,6 +740,52 @@ impl VirtualMachine {
             || msg.starts_with("except expressions without parentheses are")
             || msg.starts_with("Pattern matching is");
         let line_end_binary_operator_error = msg.starts_with("The '@' operator is");
+        // Tokenizer errors other than unexpected EOF end where the tokenizer stopped, which is
+        // reported as end offset 0 or -1, or where they start.
+        let tokenizer_end_offset = cfg_select! {
+            feature = "parser" => {
+                match error {
+                    crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
+                        error:
+                            ParseErrorType::Lexical(
+                                LexicalErrorType::TabError
+                                | LexicalErrorType::TooDeepIndentation
+                                | LexicalErrorType::LineContinuationError
+                                | LexicalErrorType::UnclosedBracket { .. },
+                            ),
+                        ..
+                    }) => Some(0),
+                    crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
+                        error:
+                            ParseErrorType::Lexical(LexicalErrorType::IndentationError)
+                            | ParseErrorType::UnexpectedIndentation,
+                        ..
+                    }) => Some(-1),
+                    // The span runs from the last character of the key to the end of the line.
+                    crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
+                        error: ParseErrorType::ExpectedColonAfterDictionaryKey,
+                        ..
+                    }) => Some(0),
+                    // Other tokenizer errors end where they start, except those reported
+                    // over a range.
+                    crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
+                        error: ParseErrorType::Lexical(lexical),
+                        ..
+                    }) if lexical.is_tokenizer_error()
+                        && !matches!(
+                            lexical,
+                            LexicalErrorType::Eof
+                                | LexicalErrorType::LeadingZerosInDecimalInteger
+                                | LexicalErrorType::IncompatibleStringPrefixes { .. }
+                        ) =>
+                    {
+                        Some(error.python_location().1 as isize)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let unclosed_bracket_error = cfg_select! {
             feature = "parser" => {
                 matches!(
@@ -936,54 +799,143 @@ impl VirtualMachine {
             _ => false,
         };
 
-        let syntax_error = self.new_exception_msg(syntax_error_type, msg.into());
-
-        let (lineno_raw, offset_raw) = error.python_location();
-        let lineno = self.ctx.new_int(lineno_raw);
-        let offset = self.ctx.new_int(offset_raw);
-        set_attrs!(
-            syntax_error.as_object(), self, unwrap,
-            "lineno" => lineno,
-            "offset" => offset,
+        // _PyCompile_Error passes NO_LOCATION as (-1, 0, -1, 0)
+        // when f-block unwinding has cleared the except* statement location.
+        let except_star_no_location = matches!(
+            error,
+            crate::compiler::CompileError::Codegen(crate::compiler::codegen::error::CodegenError {
+                error: crate::compiler::codegen::error::CodegenErrorType::BreakContinueReturnInExceptStar,
+                location: None,
+                end_location: None,
+                ..
+            })
         );
+        let incomplete_eof = eof_token.filter(|_| incomplete);
+        let (lineno_raw, offset_raw) = incomplete_eof.map_or_else(
+            || error.python_location(),
+            |eof| (eof.lineno, eof.line.chars().count()),
+        );
+        let (lineno, offset) = if let Some(location) = ast_syntax_location {
+            (
+                self.ctx.new_int(location.line),
+                self.ctx.new_int(i64::from(location.col) + 1),
+            )
+        } else {
+            let line = if except_star_no_location {
+                self.ctx.new_int(-1)
+            } else {
+                self.ctx.new_int(lineno_raw)
+            };
+            (line, self.ctx.new_int(offset_raw))
+        };
 
         // Set end_lineno and end_offset if available
-        if let Some((end_lineno, end_offset)) = error.python_end_location() {
+        let end = error.python_end_location().map(|(end_lineno, end_offset)| {
             // EOF errors have no source span in CPython.
+            let standalone_case_suite = cfg_select! {
+                feature = "parser" => {
+                    matches!(
+                        error,
+                        crate::compiler::CompileError::Parse(rustpython_compiler::ParseError {
+                            error: ruff_python_parser::ParseErrorType::ExpectedIndentedBlock {
+                                clause: ruff_python_parser::BlockClause::StandaloneCase,
+                                ..
+                            },
+                            ..
+                        })
+                    )
+                }
+                _ => false,
+            };
             let no_end_offset = unexpected_eof_error
+                || standalone_case_suite
                 || (check_version_suite_error
                     && statement
                         .as_deref()
                         .and_then(|line| line.chars().next())
                         .is_some_and(|ch| ch.is_ascii_whitespace()));
-            let (end_lineno, end_offset) = if no_end_offset {
+            let (end_lineno, end_offset) = if let Some(eof) = incomplete_eof {
+                (eof.lineno, -1)
+            } else if let Some(eof_token) = eof_token {
+                (eof_token.lineno, eof_token.end_offset())
+            } else if no_end_offset {
                 (end_lineno, -1)
+            } else if let Some(end_offset) = tokenizer_end_offset {
+                (end_lineno, end_offset)
             } else if unclosed_bracket_error {
                 // The bracket that was never closed is marked where it opened,
                 // and the span stops there.
                 (end_lineno, 0)
             } else if line_end_binary_operator_error && end_offset == offset_raw {
                 (end_lineno, (end_offset + 1) as isize)
-            } else if narrow_caret {
-                let (l, o) = error.python_location();
-                (l, (o + 1) as isize)
             } else {
                 (end_lineno, end_offset as isize)
             };
-            let end_lineno = self.ctx.new_int(end_lineno);
-            let end_offset = self.ctx.new_int(end_offset);
-            set_attrs!(
-                syntax_error.as_object(), self, unwrap,
-                "end_lineno" => end_lineno,
-                "end_offset" => end_offset,
+            (self.ctx.new_int(end_lineno), self.ctx.new_int(end_offset))
+        });
+        let end = if let Some(location) = ast_syntax_location {
+            Some((
+                self.ctx.new_int(location.end_line),
+                self.ctx.new_int(i64::from(location.end_col) + 1),
+            ))
+        } else if except_star_no_location {
+            Some((self.ctx.new_int(-1), self.ctx.new_int(0)))
+        } else {
+            end
+        };
+        let text = statement.to_pyobject(self);
+        let filename =
+            filename.map_or_else(|| self.ctx.new_str(error.source_path()), ToOwned::to_owned);
+
+        // Parser/pegen_errors.c and _PyCompile_Error pass a six-item location
+        // tuple. The symbol table and future-feature scanner only set attrs.
+        let location_argument = match error {
+            crate::compiler::CompileError::Parse(_) => true,
+            crate::compiler::CompileError::Codegen(error) => {
+                except_star_no_location || error.uses_location_argument()
+            }
+        };
+        let mut args: Vec<PyObjectRef> = vec![self.ctx.new_str(msg).into()];
+        if location_argument {
+            let (end_lineno, end_offset) = end.clone().map_or_else(
+                || (self.ctx.none(), self.ctx.none()),
+                |(line, col)| (line.into(), col.into()),
+            );
+            args.push(
+                self.ctx
+                    .new_tuple(vec![
+                        filename.clone().into(),
+                        lineno.clone().into(),
+                        offset.clone().into(),
+                        text.clone(),
+                        end_lineno,
+                        end_offset,
+                    ])
+                    .into(),
             );
         }
 
-        set_attrs!(
-            syntax_error.as_object(), self, unwrap,
-            "text" => statement.to_pyobject(self),
-            "filename" => self.ctx.new_str(error.source_path())
-        );
+        let syntax_error: PyBaseExceptionRef = self
+            .new_payload_exception::<PySyntaxError>(syntax_error_type, args.into())
+            .expect("SyntaxError construction from internal args is infallible")
+            .upcast();
+
+        if !location_argument {
+            set_attrs!(
+                syntax_error.as_object(), self, unwrap,
+                "lineno" => lineno,
+                "offset" => offset,
+                "text" => text,
+                "filename" => filename,
+            );
+            if let Some((end_lineno, end_offset)) = end {
+                set_attrs!(
+                    syntax_error.as_object(), self, unwrap,
+                    "end_lineno" => end_lineno,
+                    "end_offset" => end_offset,
+                );
+            }
+        }
 
         // Set _metadata for keyword typo suggestions in traceback module.
         // Format: (start_line, col_offset, source_code)
@@ -1018,14 +970,18 @@ impl VirtualMachine {
         msg: impl Into<Wtf8Buf>,
         name: impl Into<PyStrRef>,
     ) -> PyBaseExceptionRef {
-        let import_error = self.ctx.exceptions.import_error.to_owned();
-        let exc = self.new_exception_msg(import_error, msg.into());
+        let exc = self
+            .new_payload_exception::<PyImportError>(
+                self.ctx.exceptions.import_error.to_owned(),
+                vec![self.ctx.new_str(msg.into()).into()].into(),
+            )
+            .expect("ImportError construction from internal args is infallible");
         set_attrs!(
             exc.as_object(), self, unwrap,
             "name" => name.into(),
         );
 
-        exc
+        exc.upcast()
     }
 
     pub fn new_system_exit(&self, args: FuncArgs) -> PyBaseExceptionRef {
@@ -1035,7 +991,12 @@ impl VirtualMachine {
     }
 
     pub fn new_stop_iteration(&self, value: Option<PyObjectRef>) -> PyBaseExceptionRef {
-        let args: FuncArgs = value.map(|v| vec![v]).unwrap_or_default().into();
+        // None (or omitted) is PyErr_SetNone: args stay empty so
+        // format_exception_only prints "StopIteration" not "StopIteration: None".
+        let args: FuncArgs = match value {
+            Some(v) if !self.is_none(&v) => vec![v].into(),
+            _ => Vec::<PyObjectRef>::new().into(),
+        };
         self.new_payload_exception::<PyStopIteration>(
             self.ctx.exceptions.stop_iteration.to_owned(),
             args,
@@ -1092,9 +1053,31 @@ impl VirtualMachine {
         )
     }
 
+    /// Create a `MemoryError` with no arguments, for reporting a failed allocation.
+    ///
+    /// Served from the MemoryError freelist when a husk is available, so the
+    /// raise itself does not allocate; falls back to a fresh allocation when
+    /// the freelist is empty (#8536).
+    pub fn no_memory_error(&self) -> PyBaseExceptionRef {
+        let exc: PyObjectRef = PyMemoryError::empty(self)
+            .into_ref_with_type_lazy_dict(self, self.ctx.exceptions.memory_error.to_owned())
+            .expect("MemoryError is a static type whose payload size matches PyMemoryError")
+            .into();
+        exc.downcast()
+            .expect("PyMemoryError payload downcasts to PyBaseException")
+    }
+
     define_exception_fn!(fn new_lookup_error, lookup_error, LookupError);
     define_exception_fn!(fn new_eof_error, eof_error, EOFError);
-    define_exception_fn!(fn new_attribute_error, attribute_error, AttributeError);
+    pub fn new_attribute_error(&self, msg: impl Into<Wtf8Buf>) -> PyBaseExceptionRef {
+        self.new_payload_exception::<PyAttributeError>(
+            self.ctx.exceptions.attribute_error.to_owned(),
+            vec![self.ctx.new_str(msg.into()).into()].into(),
+        )
+        .expect("AttributeError construction from internal args is infallible")
+        .upcast()
+    }
+
     define_exception_fn!(fn new_type_error, type_error, TypeError);
     define_exception_fn!(fn new_system_error, system_error, SystemError);
 
@@ -1114,5 +1097,12 @@ impl VirtualMachine {
     define_exception_fn!(fn new_python_finalization_error, python_finalization_error, PythonFinalizationError);
     define_exception_fn!(fn new_memory_error, memory_error, MemoryError);
     define_exception_fn!(fn new_assertion_error, assertion_error, AssertionError);
-    define_exception_fn!(fn new_unbound_local_error, unbound_local_error, UnboundLocalError);
+    pub fn new_unbound_local_error(&self, msg: impl Into<Wtf8Buf>) -> PyBaseExceptionRef {
+        self.new_payload_exception::<PyNameError>(
+            self.ctx.exceptions.unbound_local_error.to_owned(),
+            vec![self.ctx.new_str(msg.into()).into()].into(),
+        )
+        .expect("UnboundLocalError construction from internal args is infallible")
+        .upcast()
+    }
 }

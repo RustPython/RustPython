@@ -27,6 +27,42 @@ pub(crate) fn cold_downcast_type_error(
     vm.new_downcast_type_error(class, obj)
 }
 
+/// Native subclasses declared with `#[pyclass(base = Base)]` share the base's
+/// payload type ID. Their base field must start at offset zero, and their
+/// payload must start at the same offset inside `Py<T>` as the base payload.
+/// The derived object must also meet the base object's alignment requirement.
+/// The macro checks these conditions at compile time. `repr(C)` on the payload
+/// alone does not guarantee the second condition:
+///
+/// ```compile_fail,E0080
+/// use rustpython_vm::{builtins::PyDict, pyclass};
+///
+/// #[pyclass(module = false, name = "MisalignedDict", base = PyDict)]
+/// #[derive(Debug)]
+/// #[repr(C, align(64))]
+/// struct MisalignedDict {
+///     base: PyDict,
+/// }
+///
+/// #[pyclass]
+/// impl MisalignedDict {}
+/// ```
+///
+/// An enum cannot provide the required base field layout:
+///
+/// ```compile_fail
+/// use rustpython_vm::{builtins::PyDict, pyclass};
+///
+/// #[pyclass(module = false, name = "EnumDict", base = PyDict)]
+/// #[derive(Debug)]
+/// enum EnumDict {
+///     Dict(PyDict),
+///     Empty,
+/// }
+///
+/// #[pyclass]
+/// impl EnumDict {}
+/// ```
 pub trait PyPayload: MaybeTraverse + PyThreadingConstraint + Sized + 'static {
     const PAYLOAD_TYPE_ID: core::any::TypeId = core::any::TypeId::of::<Self>();
 
@@ -36,6 +72,10 @@ pub trait PyPayload: MaybeTraverse + PyThreadingConstraint + Sized + 'static {
     unsafe fn validate_downcastable_from(_obj: &PyObject) -> bool {
         true
     }
+
+    /// Whether `Self::class` is shared with a payload that `Self` narrows, so
+    /// that an exact class does not prove that the payload is a valid `Self`.
+    const NARROWS_CLASS: bool = false;
 
     fn try_downcast_from(obj: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
         if obj.downcastable::<Self>() {
@@ -55,6 +95,25 @@ pub trait PyPayload: MaybeTraverse + PyThreadingConstraint + Sized + 'static {
     /// which is created untracked and tracked lazily only on escape.
     const NEW_REF_UNTRACKED: bool = false;
 
+    /// Whether this payload needs cyclic GC when first wrapped in an object.
+    /// Returning false promises that this instance cannot participate in a
+    /// reference cycle for its entire lifetime, not just at allocation time.
+    /// The check must not run Python. Instance dictionaries and heap types are
+    /// still tracked, unless NEW_REF_UNTRACKED opts out explicitly.
+    #[inline]
+    fn needs_gc(&self, _class: &Py<PyType>) -> bool {
+        true
+    }
+
+    /// Run tp_clear before ordinary reference-counted destruction. Payloads
+    /// whose Rust destructor releases their children directly may opt out.
+    /// Cyclic GC still calls tp_clear; freelists also require a cleared payload.
+    const CLEAR_ON_DEALLOC: bool = true;
+
+    /// Release the references extracted by tp_clear in reverse order during
+    /// reference-counted destruction, as required by tuple deallocation.
+    const REVERSE_DEALLOC: bool = false;
+
     /// Whether this type has a freelist. Types with freelists require
     /// immediate (non-deferred) GC untracking during dealloc to prevent
     /// race conditions when the object is reused.
@@ -69,7 +128,7 @@ pub trait PyPayload: MaybeTraverse + PyThreadingConstraint + Sized + 'static {
     /// must not rely on its pre-clear contents.
     ///
     /// # Safety
-    /// `obj` must be a valid pointer to a `PyInner<Self>` with refcount 0
+    /// `obj` must be a valid pointer to a `Py<Self>` with refcount 0
     /// whose tp_clear has already run, with no outstanding borrows into the
     /// payload (`PyRef::new_ref` may pop and reuse the husk immediately).
     #[inline]
@@ -82,7 +141,7 @@ pub trait PyPayload: MaybeTraverse + PyThreadingConstraint + Sized + 'static {
     /// reinitialize `ref_count`, `gc_bits`, and `payload`.
     ///
     /// # Safety
-    /// The returned pointer (if Some) must point to a valid `PyInner<Self>`
+    /// The returned pointer (if Some) must point to a valid `Py<Self>`
     /// whose payload is still initialized from a previous allocation. The caller
     /// will drop and overwrite `payload` before reuse.
     #[inline]
@@ -96,19 +155,6 @@ pub trait PyPayload: MaybeTraverse + PyThreadingConstraint + Sized + 'static {
         Self: core::fmt::Debug,
     {
         self.into_ref(&vm.ctx).into()
-    }
-
-    #[inline]
-    fn _into_ref(self, cls: PyTypeRef, ctx: &Context) -> PyRef<Self>
-    where
-        Self: core::fmt::Debug,
-    {
-        let dict = if cls.slots.flags.has_feature(PyTypeFlags::HAS_DICT) {
-            Some(ctx.new_dict())
-        } else {
-            None
-        };
-        PyRef::new_ref(self, cls, dict)
     }
 
     #[inline]
@@ -128,7 +174,13 @@ pub trait PyPayload: MaybeTraverse + PyThreadingConstraint + Sized + 'static {
         Self: core::fmt::Debug,
     {
         let cls = Self::class(ctx);
-        self._into_ref(cls.to_owned(), ctx)
+        let dict = if cls.slots.flags.has_feature(PyTypeFlags::HAS_DICT) {
+            Some(ctx.new_dict())
+        } else {
+            None
+        };
+        // SAFETY: the class of Self promises a payload of type Self.
+        unsafe { PyRef::new_ref(self, cls.to_owned(), dict) }
     }
 
     #[inline]
@@ -187,7 +239,9 @@ pub trait PyPayload: MaybeTraverse + PyThreadingConstraint + Sized + 'static {
             } else {
                 None
             };
-            Ok(PyRef::new_ref(self, cls, dict))
+            // SAFETY: cls is a subclass of Self::class with the same basicsize,
+            // so it adds no native payload.
+            Ok(unsafe { PyRef::new_ref(self, cls, dict) })
         } else {
             #[cold]
             #[inline(never)]

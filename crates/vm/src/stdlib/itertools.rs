@@ -3,27 +3,23 @@ pub(crate) use decl::module_def;
 #[pymodule(name = "itertools")]
 mod decl {
     use crate::{
-        AsObject, Py, PyObjectRef, PyPayload, PyRef, PyResult, PyWeakRef, VirtualMachine,
-        builtins::{
-            PyGenericAlias, PyInt, PyIntRef, PyList, PyTuple, PyTupleRef, PyType, PyTypeRef, int,
-        },
+        AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, PyWeakRef,
+        TryFromBorrowedObject, TryFromObject, VirtualMachine,
+        builtins::{PyGenericAlias, PyInt, PyList, PyTuple, PyTupleRef, PyType, PyTypeRef},
         class::PyClassDef,
-        common::lock::{PyMutex, PyRwLock, PyRwLockWriteGuard},
+        common::lock::{PyMutex, PyRwLock},
         convert::ToPyObject,
-        function::{FuncArgs, OptionalArg, OptionalOption, PosArgs},
+        function::{FuncArgs, NameIterables, OptionalArg, PosArgs},
         protocol::{PyIter, PyIterReturn, PyNumber},
         raise_if_stop,
-        stdlib::sys,
-        types::{Constructor, IterNext, Iterable, Representable, SelfIter},
+        types::{Constructor, IterNext, Iterable, SelfIter},
     };
     use core::sync::atomic::{AtomicBool, Ordering};
     use crossbeam_utils::atomic::AtomicCell;
-    use malachite_bigint::BigInt;
-    use num_traits::One;
     use rustpython_common::wtf8::Wtf8Buf;
 
     use alloc::fmt;
-    use num_traits::{Signed, ToPrimitive};
+    use num_traits::{One, ToPrimitive};
 
     #[pyattr]
     #[pyclass(name = "chain", traverse)]
@@ -33,13 +29,23 @@ mod decl {
         active: PyRwLock<Option<PyIter>>,
     }
 
-    #[pyclass(with(IterNext, Iterable), flags(BASETYPE, HAS_DICT))]
+    #[pyclass(with(IterNext, Iterable, Constructor), flags(BASETYPE, HAS_DICT))]
     impl PyItertoolsChain {
         #[pyslot]
         fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+            let args =
+                crate::types::drop_kwargs_if_init_overridden(&cls, Self::class(&vm.ctx), args);
+            if !args.kwargs.is_empty() {
+                return Err(
+                    vm.new_type_error(format!("{}() takes no keyword arguments", Self::NAME))
+                );
+            }
             let args_list = PyList::from(args.args);
             Self {
-                source: PyRwLock::new(Some(args_list.to_pyobject(vm).get_iter(vm)?)),
+                source: PyRwLock::new(Some(PyIter::try_from_object(
+                    vm,
+                    args_list.to_pyobject(vm),
+                )?)),
                 active: PyRwLock::new(None),
             }
             .into_ref_with_type(vm, cls)
@@ -49,11 +55,11 @@ mod decl {
         #[pyclassmethod]
         fn from_iterable(
             cls: PyTypeRef,
-            source: PyObjectRef,
+            iterable: PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult<PyRef<Self>> {
             Self {
-                source: PyRwLock::new(Some(source.get_iter(vm)?)),
+                source: PyRwLock::new(Some(PyIter::try_from_object(vm, iterable)?)),
                 active: PyRwLock::new(None),
             }
             .into_ref_with_type(vm, cls)
@@ -62,10 +68,18 @@ mod decl {
         #[pyclassmethod]
         fn __class_getitem__(
             cls: PyTypeRef,
-            args: PyObjectRef,
+            object: PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult<PyGenericAlias> {
-            PyGenericAlias::from_args(cls, args, vm)
+            PyGenericAlias::from_args(cls, object, vm)
+        }
+    }
+
+    impl Constructor for PyItertoolsChain {
+        type Args = PosArgs<PyObjectRef, NameIterables>;
+
+        fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
+            unimplemented!("use slot_new")
         }
     }
 
@@ -84,17 +98,17 @@ mod decl {
                             break Ok(PyIterReturn::Return(ok));
                         }
                         Ok(PyIterReturn::StopIteration(_)) => {
-                            *zelf.active.write() = None;
+                            let _previous = zelf.active.write().take();
                         }
                         Err(err) => {
-                            break Err(err);
+                            return Err(err);
                         }
                     }
                 } else {
                     match source.next(vm) {
-                        Ok(PyIterReturn::Return(ok)) => match ok.get_iter(vm) {
+                        Ok(PyIterReturn::Return(ok)) => match PyIter::try_from_object(vm, ok) {
                             Ok(iter) => {
-                                *zelf.active.write() = Some(iter);
+                                let _previous = zelf.active.write().replace(iter);
                             }
                             Err(err) => {
                                 break Err(err);
@@ -127,11 +141,17 @@ mod decl {
     }
 
     #[derive(FromArgs)]
+    struct IterablePosArg {
+        #[pyarg(positional)]
+        iterable: PyIter,
+    }
+
+    #[derive(FromArgs)]
     struct CompressNewArgs {
         #[pyarg(any)]
-        data: PyIter,
+        data: PyObjectRef,
         #[pyarg(any)]
-        selectors: PyIter,
+        selectors: PyObjectRef,
     }
 
     impl Constructor for PyItertoolsCompress {
@@ -140,9 +160,14 @@ mod decl {
         fn py_new(
             _cls: &Py<PyType>,
             Self::Args { data, selectors }: Self::Args,
-            _vm: &VirtualMachine,
+            vm: &VirtualMachine,
         ) -> PyResult<Self> {
-            Ok(Self { data, selectors })
+            let data_iter = data.get_iter(vm)?;
+            let selectors_iter = selectors.get_iter(vm)?;
+            Ok(Self {
+                data: data_iter,
+                selectors: selectors_iter,
+            })
         }
     }
 
@@ -154,12 +179,13 @@ mod decl {
     impl IterNext for PyItertoolsCompress {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
             loop {
+                // Match zip(data, selectors): consume data before the selector,
+                // and stop as soon as either input is exhausted.
+                let data_obj = raise_if_stop!(zelf.data.next(vm)?);
                 let sel_obj = raise_if_stop!(zelf.selectors.next(vm)?);
-                let verdict = sel_obj.clone().try_to_bool(vm)?;
-                let data_obj = zelf.data.next(vm)?;
-
-                if verdict {
-                    return Ok(data_obj);
+                let selected = sel_obj.try_to_bool(vm)?;
+                if selected {
+                    return Ok(PyIterReturn::Return(data_obj));
                 }
             }
         }
@@ -175,11 +201,11 @@ mod decl {
 
     #[derive(FromArgs)]
     struct CountNewArgs {
-        #[pyarg(any, optional)]
-        start: OptionalArg<PyObjectRef>,
+        #[pyarg(any, default = 0)]
+        start: PyObjectRef,
 
-        #[pyarg(any, optional)]
-        step: OptionalArg<PyObjectRef>,
+        #[pyarg(any, default = 1)]
+        step: PyObjectRef,
     }
 
     impl Constructor for PyItertoolsCount {
@@ -190,11 +216,22 @@ mod decl {
             Self::Args { start, step }: Self::Args,
             vm: &VirtualMachine,
         ) -> PyResult<Self> {
-            let start = start.into_option().unwrap_or_else(|| vm.new_pyobj(0));
-            let step = step.into_option().unwrap_or_else(|| vm.new_pyobj(1));
             if !PyNumber::check(&start) || !PyNumber::check(&step) {
                 return Err(vm.new_type_error("a number is required"));
             }
+
+            let step_is_one = step
+                .downcast_ref::<PyInt>()
+                .is_some_and(|step| step.as_bigint().is_one());
+            let (start, step) = match start
+                .downcast_ref::<PyInt>()
+                .and_then(|start| start.as_bigint().to_isize())
+            {
+                Some(value) if step_is_one => {
+                    (vm.ctx.new_int(value).into(), vm.ctx.new_int(1).into())
+                }
+                _ => (start, step),
+            };
 
             Ok(Self {
                 cur: PyRwLock::new(start),
@@ -203,8 +240,20 @@ mod decl {
         }
     }
 
-    #[pyclass(with(IterNext, Iterable, Constructor, Representable))]
-    impl PyItertoolsCount {}
+    #[pyclass(with(IterNext, Iterable, Constructor), flags(BASETYPE))]
+    impl PyItertoolsCount {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
+        }
+    }
 
     impl SelfIter for PyItertoolsCount {}
 
@@ -218,7 +267,7 @@ mod decl {
         }
     }
 
-    impl Representable for PyItertoolsCount {
+    impl PyItertoolsCount {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let cur_repr = zelf.cur.read().clone().repr(vm)?;
@@ -240,19 +289,28 @@ mod decl {
     #[pyclass(name = "cycle", traverse)]
     #[derive(Debug, PyPayload)]
     struct PyItertoolsCycle {
-        iter: PyIter,
-        saved: PyRwLock<Vec<PyObjectRef>>,
+        state: PyRwLock<CycleState>,
         #[pytraverse(skip)]
         index: AtomicCell<usize>,
     }
 
-    impl Constructor for PyItertoolsCycle {
-        type Args = PyIter;
+    #[derive(Debug, Traverse)]
+    struct CycleState {
+        iter: Option<PyIter>,
+        saved: Vec<PyObjectRef>,
+    }
 
-        fn py_new(_cls: &Py<PyType>, iter: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
+    impl Constructor for PyItertoolsCycle {
+        type Args = IterablePosArg;
+        const DROP_KWARGS_WHEN_INIT_OVERRIDDEN: bool = true;
+
+        fn py_new(_cls: &Py<PyType>, args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
+            let iter = args.iterable;
             Ok(Self {
-                iter,
-                saved: PyRwLock::new(Vec::new()),
+                state: PyRwLock::new(CycleState {
+                    iter: Some(iter),
+                    saved: Vec::new(),
+                }),
                 index: AtomicCell::new(0),
             })
         }
@@ -265,27 +323,55 @@ mod decl {
 
     impl IterNext for PyItertoolsCycle {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-            let item = if let PyIterReturn::Return(item) = zelf.iter.next(vm)? {
-                zelf.saved.write().push(item.clone());
-                item
-            } else {
-                let saved = zelf.saved.read();
-                if saved.is_empty() {
-                    return Ok(PyIterReturn::StopIteration(None));
+            let iterator = zelf.state.read().iter.clone();
+            let restarting = if let Some(iterator) = iterator {
+                let next = iterator.next(vm);
+                drop(iterator);
+                match next? {
+                    PyIterReturn::Return(item) => {
+                        zelf.state.write().saved.push(item.clone());
+                        return Ok(PyIterReturn::Return(item));
+                    }
+                    PyIterReturn::StopIteration(value) => {
+                        drop(value);
+                        let _previous = {
+                            let mut state = zelf.state.write();
+                            zelf.index.store(0);
+                            state.iter.take()
+                        };
+                        // Publish replay mode before releasing the source. Its
+                        // finalizer may advance this cycle, but this call still
+                        // starts replay at its own index zero.
+                        true
+                    }
                 }
-
-                // Advance and wrap in a single atomic step. A separate
-                // fetch_add followed by a reset lets a second thread observe
-                // an index past the end of `saved`.
-                let last_index = match zelf.index.fetch_update(|index| {
-                    let next = index + 1;
-                    Some(if next < saved.len() { next } else { 0 })
-                }) {
-                    Ok(index) | Err(index) => index,
-                };
-
-                saved[last_index].clone()
+            } else {
+                false
             };
+
+            let state = zelf.state.read();
+            let saved = &state.saved;
+            if saved.is_empty() {
+                return Ok(PyIterReturn::StopIteration(None));
+            }
+
+            // Advance and wrap in a single atomic step. A separate
+            // fetch_add followed by a reset lets a second thread observe
+            // an index past the end of `saved`.
+            let last_index = match zelf.index.fetch_update(|index| {
+                let index = if restarting { 0 } else { index };
+                let next = index + 1;
+                Some(if next < saved.len() { next } else { 0 })
+            }) {
+                Ok(index) | Err(index) => {
+                    if restarting {
+                        0
+                    } else {
+                        index
+                    }
+                }
+            };
+            let item = saved[last_index].clone();
 
             Ok(PyIterReturn::Return(item))
         }
@@ -315,21 +401,32 @@ mod decl {
             Self::Args { object, times }: Self::Args,
             vm: &VirtualMachine,
         ) -> PyResult<Self> {
-            let times = match times.into_option() {
-                Some(obj) => {
-                    let int = obj.try_index(vm)?;
-                    let val: isize = int.try_to_primitive(vm)?;
+            let times = match times {
+                OptionalArg::Present(obj) => {
+                    let val = index_to_ssize(&obj, vm)?;
                     // times always >= 0.
                     Some(PyRwLock::new(val.to_usize().unwrap_or(0)))
                 }
-                None => None,
+                OptionalArg::Missing => None,
             };
             Ok(Self { object, times })
         }
     }
 
-    #[pyclass(with(IterNext, Iterable, Constructor, Representable), flags(BASETYPE))]
-    impl PyItertoolsRepeat {
+    #[pyclass(with(IterNext, Iterable, Constructor), flags(BASETYPE))]
+    impl Py<PyItertoolsRepeat> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PyItertoolsRepeat>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PyItertoolsRepeat::repr_wtf8(zelf, vm)?))
+        }
+
         #[pymethod]
         fn __length_hint__(&self, vm: &VirtualMachine) -> PyResult<usize> {
             // Return TypeError, length_hint picks this up and returns the default.
@@ -356,7 +453,7 @@ mod decl {
         }
     }
 
-    impl Representable for PyItertoolsRepeat {
+    impl PyItertoolsRepeat {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let mut result = Wtf8Buf::from("repeat(");
@@ -388,6 +485,7 @@ mod decl {
 
     impl Constructor for PyItertoolsStarmap {
         type Args = StarmapNewArgs;
+        const DROP_KWARGS_WHEN_INIT_OVERRIDDEN: bool = true;
 
         fn py_new(
             _cls: &Py<PyType>,
@@ -410,7 +508,17 @@ mod decl {
             match obj {
                 PyIterReturn::Return(obj) => {
                     let args: Vec<_> = obj.try_to_value(vm)?;
-                    PyIterReturn::from_pyresult(function.call(args, vm), vm)
+                    let original = if obj.class().is(vm.ctx.types.tuple_type) {
+                        Some(obj)
+                    } else {
+                        // Conversion consumes a non-exact tuple before the
+                        // function runs, including any reentrant finalizer.
+                        drop(obj);
+                        None
+                    };
+                    let result = function.call(args, vm);
+                    drop(original);
+                    PyIterReturn::from_pyresult(result, vm)
                 }
                 PyIterReturn::StopIteration(v) => Ok(PyIterReturn::StopIteration(v)),
             }
@@ -437,6 +545,7 @@ mod decl {
 
     impl Constructor for PyItertoolsTakewhile {
         type Args = TakewhileNewArgs;
+        const DROP_KWARGS_WHEN_INIT_OVERRIDDEN: bool = true;
 
         fn py_new(
             _cls: &Py<PyType>,
@@ -469,11 +578,13 @@ mod decl {
             let obj = raise_if_stop!(zelf.iterable.next(vm)?);
             let predicate = &zelf.predicate;
 
-            let verdict = predicate.call((obj.clone(),), vm)?;
-            let verdict = verdict.try_to_bool(vm)?;
+            let pred_value = predicate.call((obj.clone(),), vm)?;
+            let verdict = pred_value.try_to_bool(vm)?;
+            drop(pred_value);
             if verdict {
                 Ok(PyIterReturn::Return(obj))
             } else {
+                drop(obj);
                 zelf.stop_flag.store(true);
                 Ok(PyIterReturn::StopIteration(None))
             }
@@ -500,6 +611,7 @@ mod decl {
 
     impl Constructor for PyItertoolsDropwhile {
         type Args = DropwhileNewArgs;
+        const DROP_KWARGS_WHEN_INIT_OVERRIDDEN: bool = true;
 
         fn py_new(
             _cls: &Py<PyType>,
@@ -527,17 +639,19 @@ mod decl {
             let predicate = &zelf.predicate;
             let iterable = &zelf.iterable;
 
-            if !zelf.start_flag.load() {
-                loop {
-                    let obj = raise_if_stop!(iterable.next(vm)?);
-                    let pred_value = predicate.call((obj.clone(),), vm)?;
-                    if !pred_value.try_to_bool(vm)? {
-                        zelf.start_flag.store(true);
-                        return Ok(PyIterReturn::Return(obj));
-                    }
+            loop {
+                let obj = raise_if_stop!(iterable.next(vm)?);
+                if zelf.start_flag.load() {
+                    return Ok(PyIterReturn::Return(obj));
+                }
+                let pred_value = predicate.call((obj.clone(),), vm)?;
+                let verdict = pred_value.try_to_bool(vm)?;
+                drop(pred_value);
+                if !verdict {
+                    zelf.start_flag.store(true);
+                    return Ok(PyIterReturn::Return(obj));
                 }
             }
-            iterable.next(vm)
         }
     }
 
@@ -545,8 +659,7 @@ mod decl {
     struct GroupByState {
         current_value: Option<PyObjectRef>,
         current_key: Option<PyObjectRef>,
-        #[pytraverse(skip)]
-        next_group: bool,
+        tgtkey: Option<PyObjectRef>,
         #[pytraverse(skip)]
         grouper: Option<PyWeakRef<PyItertoolsGrouper>>,
     }
@@ -556,17 +669,14 @@ mod decl {
             f.debug_struct("GroupByState")
                 .field("current_value", &self.current_value)
                 .field("current_key", &self.current_key)
-                .field("next_group", &self.next_group)
+                .field("tgtkey", &self.tgtkey)
                 .finish()
         }
     }
 
     impl GroupByState {
-        fn is_current(&self, grouper: &Py<PyItertoolsGrouper>) -> bool {
-            self.grouper
-                .as_ref()
-                .and_then(|g| g.upgrade())
-                .is_some_and(|current_grouper| grouper.is(&current_grouper))
+        fn current_grouper(&self) -> Option<PyRef<PyItertoolsGrouper>> {
+            self.grouper.as_ref().and_then(|g| g.upgrade())
         }
     }
 
@@ -591,9 +701,10 @@ mod decl {
 
     #[derive(FromArgs)]
     struct GroupByArgs {
-        iterable: PyIter,
+        #[pyarg(any)]
+        iterable: PyObjectRef,
         #[pyarg(any, optional)]
-        key: OptionalOption<PyObjectRef>,
+        key: Option<PyObjectRef>,
     }
 
     impl Constructor for PyItertoolsGroupBy {
@@ -602,17 +713,18 @@ mod decl {
         fn py_new(
             _cls: &Py<PyType>,
             Self::Args { iterable, key }: Self::Args,
-            _vm: &VirtualMachine,
+            vm: &VirtualMachine,
         ) -> PyResult<Self> {
+            let iterator = iterable.get_iter(vm)?;
             Ok(Self {
-                iterable,
-                key_func: key.flatten(),
+                iterable: iterator,
+                key_func: key,
                 state: PyMutex::new(GroupByState::default()),
             })
         }
     }
 
-    #[pyclass(with(IterNext, Iterable, Constructor))]
+    #[pyclass(with(IterNext, Iterable, Constructor), flags(BASETYPE))]
     impl PyItertoolsGroupBy {
         pub(super) fn advance(
             &self,
@@ -632,41 +744,60 @@ mod decl {
 
     impl IterNext for PyItertoolsGroupBy {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-            let mut state = zelf.state.lock();
-            state.grouper = None;
-
-            if !state.next_group {
-                // FIXME: unnecessary clone. current_key always exist until assigning new
-                let current_key = state.current_key.clone();
-                drop(state);
-
-                let (value, key) = if let Some(old_key) = current_key {
-                    loop {
-                        let (value, new_key) = raise_if_stop!(zelf.advance(vm)?);
-                        if !vm.bool_eq(&new_key, &old_key)? {
-                            break (value, new_key);
-                        }
-                    }
-                } else {
-                    raise_if_stop!(zelf.advance(vm)?)
-                };
-
-                state = zelf.state.lock();
-                state.current_value = Some(value);
-                state.current_key = Some(key);
+            {
+                let mut state = zelf.state.lock();
+                state.grouper = None;
             }
 
-            state.next_group = false;
+            loop {
+                let (tgtkey, currkey) = {
+                    let state = zelf.state.lock();
+                    (state.tgtkey.clone(), state.current_key.clone())
+                };
+                match (tgtkey, currkey) {
+                    (_, None) => {}
+                    (None, Some(_)) => break,
+                    (Some(tgtkey), Some(currkey)) => {
+                        if !vm.bool_eq(&tgtkey, &currkey)? {
+                            break;
+                        }
+                    }
+                }
+                let (value, key) = raise_if_stop!(zelf.advance(vm)?);
+                let (_old_value, _old_key) = {
+                    let mut state = zelf.state.lock();
+                    (
+                        state.current_value.replace(value),
+                        state.current_key.replace(key),
+                    )
+                };
+            }
 
+            let old_tgtkey = {
+                let mut state = zelf.state.lock();
+                let Some(currkey) = state.current_key.clone() else {
+                    return Ok(PyIterReturn::StopIteration(None));
+                };
+                state.tgtkey.replace(currkey)
+            };
+            drop(old_tgtkey);
+
+            let mut state = zelf.state.lock();
+            // A target-key finalizer may have reentered and consumed the current item.
+            let Some(currkey) = state.current_key.clone() else {
+                return Ok(PyIterReturn::StopIteration(None));
+            };
+            let Some(tgtkey) = state.tgtkey.clone() else {
+                return Ok(PyIterReturn::StopIteration(None));
+            };
             let grouper = PyItertoolsGrouper {
                 groupby: zelf.to_owned(),
+                tgtkey,
             }
             .into_ref(&vm.ctx);
 
             state.grouper = Some(grouper.downgrade(None, vm).unwrap());
-            Ok(PyIterReturn::Return(
-                (state.current_key.as_ref().unwrap().clone(), grouper).to_pyobject(vm),
-            ))
+            Ok(PyIterReturn::Return((currkey, grouper).to_pyobject(vm)))
         }
     }
 
@@ -675,39 +806,95 @@ mod decl {
     #[derive(Debug, PyPayload)]
     struct PyItertoolsGrouper {
         groupby: PyRef<PyItertoolsGroupBy>,
+        tgtkey: PyObjectRef,
     }
 
-    #[pyclass(with(IterNext, Iterable), flags(HAS_WEAKREF))]
+    #[derive(FromArgs)]
+    struct GrouperArgs {
+        #[pyarg(positional)]
+        parent: PyRef<PyItertoolsGroupBy>,
+        #[pyarg(positional)]
+        tgtkey: PyObjectRef,
+    }
+
+    impl Constructor for PyItertoolsGrouper {
+        type Args = GrouperArgs;
+
+        // The new grouper becomes the parent's current grouper.
+        fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+            let args: Self::Args = args.bind_for(vm, crate::function::Callee::of::<Self>(vm))?;
+            let grouper = Self::py_new(&cls, args, vm)?.into_ref_with_type(vm, cls)?;
+            grouper.groupby.state.lock().grouper = Some(grouper.downgrade(None, vm)?);
+            Ok(grouper.into())
+        }
+
+        fn py_new(
+            _cls: &Py<PyType>,
+            Self::Args { parent, tgtkey }: Self::Args,
+            _vm: &VirtualMachine,
+        ) -> PyResult<Self> {
+            Ok(Self {
+                groupby: parent,
+                tgtkey,
+            })
+        }
+    }
+
+    #[pyclass(with(Constructor, IterNext, Iterable), flags(HAS_WEAKREF))]
     impl PyItertoolsGrouper {}
 
     impl SelfIter for PyItertoolsGrouper {}
 
     impl IterNext for PyItertoolsGrouper {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-            let old_key = {
-                let mut state = zelf.groupby.state.lock();
+            let current = zelf.groupby.state.lock().current_grouper();
+            if !current.as_ref().is_some_and(|g| zelf.is(g)) {
+                return Ok(PyIterReturn::StopIteration(None));
+            }
+            drop(current);
 
-                if !state.is_current(zelf) {
+            if zelf.groupby.state.lock().current_value.is_none() {
+                let (value, key) = raise_if_stop!(zelf.groupby.advance(vm)?);
+                let (_old_value, _old_key) = {
+                    let mut state = zelf.groupby.state.lock();
+                    (
+                        state.current_value.replace(value),
+                        state.current_key.replace(key),
+                    )
+                };
+            }
+
+            let current;
+            let currkey = {
+                let state = zelf.groupby.state.lock();
+                current = state.current_grouper();
+                if !current.as_ref().is_some_and(|g| zelf.is(g)) {
                     return Ok(PyIterReturn::StopIteration(None));
                 }
-
-                // check to see if the value has already been retrieved from the iterator
-                if let Some(val) = state.current_value.take() {
-                    return Ok(PyIterReturn::Return(val));
-                }
-
-                state.current_key.as_ref().unwrap().clone()
+                let Some(currkey) = state.current_key.clone() else {
+                    return Ok(PyIterReturn::StopIteration(None));
+                };
+                currkey
             };
-            let (value, key) = raise_if_stop!(zelf.groupby.advance(vm)?);
-            if vm.bool_eq(&key, &old_key)? {
-                Ok(PyIterReturn::Return(value))
-            } else {
+            drop(current);
+            let tgtkey = zelf.tgtkey.clone();
+            if !vm.bool_eq(&tgtkey, &currkey)? {
+                return Ok(PyIterReturn::StopIteration(None));
+            }
+
+            let current;
+            let (value, _old_key) = {
                 let mut state = zelf.groupby.state.lock();
-                state.current_value = Some(value);
-                state.current_key = Some(key);
-                state.next_group = true;
-                state.grouper = None;
-                Ok(PyIterReturn::StopIteration(None))
+                current = state.current_grouper();
+                if !current.as_ref().is_some_and(|g| zelf.is(g)) {
+                    return Ok(PyIterReturn::StopIteration(None));
+                }
+                (state.current_value.take(), state.current_key.take())
+            };
+            drop(current);
+            match value {
+                Some(v) => Ok(PyIterReturn::Return(v)),
+                None => Ok(PyIterReturn::StopIteration(None)),
             }
         }
     }
@@ -716,7 +903,7 @@ mod decl {
     #[pyclass(name = "islice", traverse)]
     #[derive(Debug, PyPayload)]
     struct PyItertoolsIslice {
-        iterable: PyIter,
+        iterable: PyMutex<Option<PyIter>>,
         #[pytraverse(skip)]
         cur: AtomicCell<usize>,
         #[pytraverse(skip)]
@@ -727,81 +914,70 @@ mod decl {
         step: usize,
     }
 
-    // Restrict obj to ints with value 0 <= val <= sys.maxsize
-    // On failure (out of range, non-int object) a ValueError is raised.
-    fn pyobject_to_opt_usize(
-        obj: PyObjectRef,
-        name: &'static str,
-        vm: &VirtualMachine,
-    ) -> PyResult<usize> {
-        let is_int = obj.fast_isinstance(vm.ctx.types.int_type);
-        if is_int {
-            let value = int::get_value(&obj).to_usize();
-            if let Some(value) = value {
-                // Only succeeds for values for which 0 <= value <= sys.maxsize
-                if value <= sys::MAXSIZE as usize {
-                    return Ok(value);
-                }
-            }
-        }
-        // We don't have an int or value was < 0 or > sys.maxsize
-        Err(vm.new_value_error(format!(
-            "{name} argument for islice() must be None or an integer: 0 <= x <= sys.maxsize."
-        )))
-    }
-
     #[pyclass(with(IterNext, Iterable), flags(BASETYPE))]
     impl PyItertoolsIslice {
         #[pyslot]
         fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-            let (iter, start, stop, step) = match args.args.len() {
-                0 | 1 => {
-                    return Err(vm.new_arity_type_error(Self::NAME, 2..=4, args.args.len()));
-                }
-                2 => {
-                    let (iter, stop): (PyObjectRef, PyObjectRef) = args.bind_for(vm, Self::NAME)?;
-                    (iter, 0usize, stop, 1usize)
-                }
-                _ => {
-                    let (iter, start, stop, step) = if args.args.len() == 3 {
-                        let (iter, start, stop): (PyObjectRef, PyObjectRef, PyObjectRef) =
-                            args.bind_for(vm, Self::NAME)?;
-                        (iter, start, stop, 1usize)
-                    } else {
-                        let (iter, start, stop, step): (
-                            PyObjectRef,
-                            PyObjectRef,
-                            PyObjectRef,
-                            PyObjectRef,
-                        ) = args.bind_for(vm, Self::NAME)?;
+            let args =
+                crate::types::drop_kwargs_if_init_overridden(&cls, Self::class(&vm.ctx), args);
+            let (iter, a1, a2, a3): (
+                PyObjectRef,
+                PyObjectRef,
+                OptionalArg<PyObjectRef>,
+                OptionalArg<PyObjectRef>,
+            ) = args.bind_for(vm, Self::NAME)?;
 
-                        let step = if !vm.is_none(&step) {
-                            pyobject_to_opt_usize(step, "Step", vm)?
-                        } else {
-                            1usize
-                        };
-                        (iter, start, stop, step)
-                    };
-                    let start = if !vm.is_none(&start) {
-                        pyobject_to_opt_usize(start, "Start", vm)?
-                    } else {
-                        0usize
-                    };
-
-                    (iter, start, stop, step)
+            // CPython clears index conversion errors and reports the appropriate
+            // islice ValueError after converting arguments in this order.
+            let to_ssize = |obj: &PyObject| isize::try_from_borrowed_object(vm, obj).unwrap_or(-1);
+            let mut start = 0;
+            let mut stop = -1;
+            if let OptionalArg::Present(a2) = &a2 {
+                if !vm.is_none(&a1) {
+                    start = to_ssize(&a1);
                 }
-            };
+                if !vm.is_none(a2) {
+                    stop = to_ssize(a2);
+                    if stop == -1 {
+                        return Err(vm.new_value_error(
+                            "Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.",
+                        ));
+                    }
+                }
+            } else if !vm.is_none(&a1) {
+                stop = to_ssize(&a1);
+                if stop == -1 {
+                    return Err(vm.new_value_error(
+                        "Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.",
+                    ));
+                }
+            }
+            if start < 0 || stop < -1 {
+                return Err(vm.new_value_error(
+                    "Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.",
+                ));
+            }
 
-            let stop = if !vm.is_none(&stop) {
-                Some(pyobject_to_opt_usize(stop, "Stop", vm)?)
+            let step = if let OptionalArg::Present(a3) = &a3
+                && !vm.is_none(a3)
+            {
+                to_ssize(a3)
             } else {
-                None
+                1
             };
+            if step < 1 {
+                return Err(
+                    vm.new_value_error("Step for islice() must be a positive integer or None.")
+                );
+            }
+            let start = start as usize;
+            let stop = (stop >= 0).then_some(stop as usize);
+            let step = step as usize;
 
-            let iter = iter.get_iter(vm)?;
+            let iter = PyIter::try_from_object(vm, iter)?;
 
             Self {
-                iterable: iter,
+                iterable: PyMutex::new(Some(iter)),
                 cur: AtomicCell::new(0),
                 next: AtomicCell::new(start),
                 stop,
@@ -812,28 +988,44 @@ mod decl {
         }
     }
 
+    impl PyItertoolsIslice {
+        fn clear_iterable(&self) {
+            let _previous = self.iterable.lock().take();
+        }
+
+        fn next_source(&self, iterable: &PyIter, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            let result = iterable.next(vm);
+            if !matches!(&result, Ok(PyIterReturn::Return(_))) {
+                self.clear_iterable();
+            }
+            result
+        }
+    }
+
     impl SelfIter for PyItertoolsIslice {}
 
     impl IterNext for PyItertoolsIslice {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            let Some(iterable) = zelf.iterable.lock().clone() else {
+                return Ok(PyIterReturn::StopIteration(None));
+            };
+            let stop = zelf.stop.unwrap_or(usize::MAX);
+
             while zelf.cur.load() < zelf.next.load() {
-                zelf.iterable.next(vm)?;
+                raise_if_stop!(zelf.next_source(&iterable, vm)?);
                 zelf.cur.fetch_add(1);
             }
-
-            if let Some(stop) = zelf.stop
-                && zelf.cur.load() >= stop
-            {
+            if zelf.cur.load() >= stop {
+                zelf.clear_iterable();
                 return Ok(PyIterReturn::StopIteration(None));
             }
 
-            let obj = raise_if_stop!(zelf.iterable.next(vm)?);
+            let obj = raise_if_stop!(zelf.next_source(&iterable, vm)?);
             zelf.cur.fetch_add(1);
-
-            // TODO is this overflow check required? attempts to copy CPython.
-            let (next, ovf) = zelf.next.load().overflowing_add(zelf.step);
-            zelf.next.store(if ovf { zelf.stop.unwrap() } else { next });
-
+            let oldnext = zelf.next.load();
+            let (newnext, ovf) = oldnext.overflowing_add(zelf.step);
+            zelf.next
+                .store(if ovf || newnext > stop { stop } else { newnext });
             Ok(PyIterReturn::Return(obj))
         }
     }
@@ -849,24 +1041,22 @@ mod decl {
     #[derive(FromArgs)]
     struct FilterFalseNewArgs {
         #[pyarg(positional)]
-        predicate: PyObjectRef,
+        function: PyObjectRef,
         #[pyarg(positional)]
         iterable: PyIter,
     }
 
     impl Constructor for PyItertoolsFilterFalse {
         type Args = FilterFalseNewArgs;
+        const DROP_KWARGS_WHEN_INIT_OVERRIDDEN: bool = true;
 
         fn py_new(
             _cls: &Py<PyType>,
-            Self::Args {
-                predicate,
-                iterable,
-            }: Self::Args,
+            Self::Args { function, iterable }: Self::Args,
             _vm: &VirtualMachine,
         ) -> PyResult<Self> {
             Ok(Self {
-                predicate,
+                predicate: function,
                 iterable,
             })
         }
@@ -890,7 +1080,8 @@ mod decl {
                     predicate.call((obj.clone(),), vm)?
                 };
 
-                if !pred_value.try_to_bool(vm)? {
+                let verdict = pred_value.try_to_bool(vm)?;
+                if !verdict {
                     return Ok(PyIterReturn::Return(obj));
                 }
             }
@@ -903,33 +1094,38 @@ mod decl {
     struct PyItertoolsAccumulate {
         iterable: PyIter,
         bin_op: Option<PyObjectRef>,
-        initial: Option<PyObjectRef>,
+        initial: PyRwLock<Option<PyObjectRef>>,
+        #[pytraverse(skip)]
+        has_initial: bool,
         acc_value: PyRwLock<Option<PyObjectRef>>,
     }
 
     #[derive(FromArgs)]
     struct AccumulateArgs {
-        iterable: PyIter,
+        #[pyarg(any)]
+        iterable: PyObjectRef,
         #[pyarg(any, optional)]
-        func: OptionalOption<PyObjectRef>,
+        func: Option<PyObjectRef>,
         #[pyarg(named, optional)]
-        initial: OptionalOption<PyObjectRef>,
+        initial: Option<PyObjectRef>,
     }
 
     impl Constructor for PyItertoolsAccumulate {
         type Args = AccumulateArgs;
 
-        fn py_new(_cls: &Py<PyType>, args: AccumulateArgs, _vm: &VirtualMachine) -> PyResult<Self> {
+        fn py_new(_cls: &Py<PyType>, args: AccumulateArgs, vm: &VirtualMachine) -> PyResult<Self> {
+            let iterator = args.iterable.get_iter(vm)?;
             Ok(Self {
-                iterable: args.iterable,
-                bin_op: args.func.flatten(),
-                initial: args.initial.flatten(),
+                iterable: iterator,
+                bin_op: args.func,
+                has_initial: args.initial.is_some(),
+                initial: PyRwLock::new(args.initial),
                 acc_value: PyRwLock::new(None),
             })
         }
     }
 
-    #[pyclass(with(IterNext, Iterable, Constructor))]
+    #[pyclass(with(IterNext, Iterable, Constructor), flags(BASETYPE))]
     impl PyItertoolsAccumulate {}
 
     impl SelfIter for PyItertoolsAccumulate {}
@@ -938,22 +1134,33 @@ mod decl {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
             let iterable = &zelf.iterable;
 
-            let acc_value = zelf.acc_value.read().clone();
-
-            let next_acc_value = match acc_value {
-                None => match &zelf.initial {
-                    None => raise_if_stop!(iterable.next(vm)?),
-                    Some(obj) => obj.clone(),
-                },
-                Some(value) => {
-                    let obj = raise_if_stop!(iterable.next(vm)?);
-                    match &zelf.bin_op {
-                        None => vm._add(&value, &obj)?,
-                        Some(op) => op.call((value, obj), vm)?,
+            if zelf.has_initial {
+                let mut acc = zelf.acc_value.write();
+                if acc.is_none() {
+                    let initial = zelf.initial.write().take();
+                    if let Some(initial) = initial {
+                        *acc = Some(initial.clone());
+                        return Ok(PyIterReturn::Return(initial));
                     }
                 }
+            }
+
+            let obj = raise_if_stop!(iterable.next(vm)?);
+            // The source callback can reenter and replace the running total.
+            let acc_value = zelf.acc_value.read().clone();
+            let next_acc_value = match acc_value {
+                None => obj,
+                Some(value) => match &zelf.bin_op {
+                    None => {
+                        let result = vm._add(&value, &obj);
+                        drop(value);
+                        drop(obj);
+                        result?
+                    }
+                    Some(op) => op.call((value, obj), vm)?,
+                },
             };
-            *zelf.acc_value.write() = Some(next_acc_value.clone());
+            let _previous = zelf.acc_value.write().replace(next_acc_value.clone());
 
             Ok(PyIterReturn::Return(next_acc_value))
         }
@@ -965,47 +1172,30 @@ mod decl {
     struct PyItertoolsTeeData {
         iterable: PyIter,
         values: PyMutex<Vec<PyObjectRef>>,
+        next: PyMutex<Option<PyRef<Self>>>,
         #[pytraverse(skip)]
         running: AtomicBool,
     }
 
     #[pyclass(flags(DISALLOW_INSTANTIATION))]
     impl PyItertoolsTeeData {
+        const BLOCK_SIZE: usize = 64;
+
         fn new(iterable: PyIter, vm: &VirtualMachine) -> PyRef<Self> {
             Self {
                 iterable,
-                values: PyMutex::new(vec![]),
+                values: PyMutex::new(Vec::with_capacity(Self::BLOCK_SIZE)),
+                next: PyMutex::new(None),
                 running: AtomicBool::new(false),
             }
             .into_ref(&vm.ctx)
         }
 
-        fn get_item(&self, vm: &VirtualMachine, index: usize) -> PyResult<PyIterReturn> {
-            // Return cached value if available
-            {
-                let Some(values) = self.values.try_lock() else {
-                    return Err(vm.new_runtime_error("cannot re-enter the tee iterator"));
-                };
-                if index < values.len() {
-                    return Ok(PyIterReturn::Return(values[index].clone()));
-                }
-            }
-            // Prevent concurrent/reentrant calls to iterable.next(). The claim
-            // covers caching the value as well: released any earlier, a second
-            // tee at the same index fetches a value of its own and one of the
-            // two is dropped without ever reaching a caller.
-            if self.running.swap(true, Ordering::Acquire) {
-                return Err(vm.new_runtime_error("cannot re-enter the tee iterator"));
-            }
-            scopeguard::defer! { self.running.store(false, Ordering::Release) }
-            let obj = raise_if_stop!(self.iterable.next(vm)?);
-            let Some(mut values) = self.values.try_lock() else {
-                return Err(vm.new_runtime_error("cannot re-enter the tee iterator"));
-            };
-            if values.len() == index {
-                values.push(obj);
-            }
-            Ok(PyIterReturn::Return(values[index].clone()))
+        fn next_block(&self, vm: &VirtualMachine) -> PyRef<Self> {
+            self.next
+                .lock()
+                .get_or_insert_with(|| Self::new(self.iterable.clone(), vm))
+                .clone()
         }
     }
 
@@ -1013,75 +1203,101 @@ mod decl {
     #[pyclass(name = "_tee", traverse)]
     #[derive(Debug, PyPayload)]
     struct PyItertoolsTee {
-        tee_data: PyRef<PyItertoolsTeeData>,
+        tee_data: PyMutex<PyRef<PyItertoolsTeeData>>,
         #[pytraverse(skip)]
         index: AtomicCell<usize>,
         #[pytraverse(skip)]
         advancing: AtomicBool,
     }
 
-    impl Constructor for PyItertoolsTee {
-        type Args = PyIter;
+    #[derive(FromArgs)]
+    struct TeeNewArgs {
+        #[pyarg(positional)]
+        iterable: PyObjectRef,
+    }
 
-        fn py_new(_cls: &Py<PyType>, iterator: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
+    impl Constructor for PyItertoolsTee {
+        type Args = TeeNewArgs;
+
+        fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
+            // Keep the source alive until an existing tee's position is copied:
+            // its finalizer can advance the iterator returned by __iter__.
+            let iterator = args.iterable.get_iter(vm)?;
             // An iterator that is already a tee shares its buffer rather than
             // getting one of its own.
             if let Some(tee) = iterator.as_object().downcast_ref::<Self>() {
                 return Ok(tee.__copy__());
             }
             Ok(Self {
-                tee_data: PyItertoolsTeeData::new(iterator, vm),
+                tee_data: PyMutex::new(PyItertoolsTeeData::new(iterator, vm)),
                 index: AtomicCell::new(0),
                 advancing: AtomicBool::new(false),
             })
         }
     }
 
-    #[pyclass(with(IterNext, Iterable, Constructor), flags(HAS_WEAKREF))]
     impl PyItertoolsTee {
         fn from_iter(iterator: PyIter, vm: &VirtualMachine) -> PyResult {
+            // An iterator is asked for its iterator again, which validates its __iter__.
+            let iterator = iterator.get_iter(vm)?;
             let class = Self::class(&vm.ctx);
             if iterator.class().is(class) {
                 return vm.call_special_method(&iterator, identifier!(vm, __copy__), ());
             }
             Ok(Self {
-                tee_data: PyItertoolsTeeData::new(iterator, vm),
+                tee_data: PyMutex::new(PyItertoolsTeeData::new(iterator, vm)),
                 index: AtomicCell::new(0),
                 advancing: AtomicBool::new(false),
             }
             .into_ref_with_type(vm, class.to_owned())?
             .into())
         }
+    }
 
+    #[pyclass(with(IterNext, Iterable, Constructor), flags(HAS_WEAKREF))]
+    impl Py<PyItertoolsTee> {
         #[pymethod]
-        fn __copy__(&self) -> Self {
-            Self {
-                tee_data: self.tee_data.clone(),
+        fn __copy__(&self) -> PyItertoolsTee {
+            // A block transition resets the index under this lock, so the pair
+            // is a consistent snapshot even while another thread advances us.
+            let data = self.tee_data.lock();
+            PyItertoolsTee {
+                tee_data: PyMutex::new(data.clone()),
                 index: AtomicCell::new(self.index.load()),
                 advancing: AtomicBool::new(false),
             }
         }
     }
 
-    #[pyfunction]
-    fn tee(iterable: PyIter, n: OptionalArg<isize>, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
-        let n = n.unwrap_or(2);
-        if n < 0 {
-            return Err(vm.new_value_error("n must be >= 0"));
-        }
-        let n = n as usize;
+    #[derive(FromArgs)]
+    struct TeeArgs {
+        #[pyarg(positional)]
+        iterable: PyObjectRef,
+        #[pyarg(positional, optional, py_default = "2")]
+        n: OptionalArg<PyObjectRef>,
+    }
 
-        // Only an iterator that cannot copy itself needs a tee to buffer it.
-        let copyable = if iterable.class().has_attr(identifier!(vm, __copy__)) {
-            iterable.into()
-        } else {
-            PyItertoolsTee::from_iter(iterable, vm)?
+    #[pyfunction]
+    fn tee(args: TeeArgs, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
+        let TeeArgs { iterable, n } = args;
+        let n_value = match &n {
+            OptionalArg::Present(value) => index_to_ssize(value, vm)?,
+            OptionalArg::Missing => 2,
         };
+        if n_value < 0 {
+            return Err(vm.new_value_error("n cannot be negative"));
+        }
+        let n = n_value as usize;
 
         let mut tee_vec: Vec<PyObjectRef> = Vec::new();
         tee_vec
             .try_reserve_exact(n)
-            .map_err(|_| vm.new_memory_error(""))?;
+            .map_err(|_| vm.no_memory_error())?;
+        if n == 0 {
+            return Ok(vm.ctx.empty_tuple.clone());
+        }
+
+        let copyable = PyItertoolsTee::from_iter(iterable.get_iter(vm)?, vm)?;
         for _ in 0..n {
             tee_vec.push(vm.call_special_method(&copyable, identifier!(vm, __copy__), ())?);
         }
@@ -1091,15 +1307,65 @@ mod decl {
     impl SelfIter for PyItertoolsTee {}
     impl IterNext for PyItertoolsTee {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            let mut current = zelf.tee_data.lock();
             // Reading the index and moving it on is one step: two callers that
             // read the same index hand out the same value twice and leave the
             // buffer to be filled out of order.
-            if zelf.advancing.swap(true, Ordering::Acquire) {
+            // The block lock serializes claims; an atomic exchange is not needed.
+            if zelf.advancing.load(Ordering::Acquire) {
+                drop(current);
                 return Err(vm.new_runtime_error("cannot re-enter the tee iterator"));
             }
+            zelf.advancing.store(true, Ordering::Relaxed);
             scopeguard::defer! { zelf.advancing.store(false, Ordering::Release) }
+            if zelf.index.load() == PyItertoolsTeeData::BLOCK_SIZE {
+                let data = current.clone();
+                drop(current);
+                let next = data.next_block(vm);
+                current = zelf.tee_data.lock();
+                let previous = core::mem::replace(&mut *current, next);
+                zelf.index.store(0);
+                drop(current);
+                // Releasing a consumed block may run item finalizers. No cursor
+                // or buffer lock may be held when the last owner lets it go.
+                drop(data);
+                drop(previous);
+                current = zelf.tee_data.lock();
+            }
+
+            // Cached reads neither call Python nor release the block, so they
+            // can update the cursor without cloning its data reference.
             let index = zelf.index.load();
-            let value = raise_if_stop!(zelf.tee_data.get_item(vm, index)?);
+            let cached = {
+                let values = current.values.lock();
+                if let Some(value) = values.get(index) {
+                    Some(value.clone())
+                } else {
+                    // Claim the source while the cache is locked: another tee
+                    // cannot fill this slot between the check and the claim.
+                    if current.running.load(Ordering::Acquire) {
+                        drop(values);
+                        drop(current);
+                        return Err(vm.new_runtime_error("cannot re-enter the tee iterator"));
+                    }
+                    current.running.store(true, Ordering::Relaxed);
+                    None
+                }
+            };
+            if let Some(value) = cached {
+                zelf.index.store(index + 1);
+                return Ok(PyIterReturn::Return(value));
+            }
+
+            let data = current.clone();
+            drop(current);
+            // Prevent concurrent/reentrant calls to iterable.next(). The claim
+            // covers caching the value as well: released any earlier, a second
+            // tee at the same index fetches a value of its own and one of the
+            // two is dropped without ever reaching a caller.
+            scopeguard::defer! { data.running.store(false, Ordering::Release) }
+            let value = raise_if_stop!(data.iterable.next(vm)?);
+            data.values.lock().push(value.clone());
             zelf.index.store(index + 1);
             Ok(PyIterReturn::Return(value))
         }
@@ -1109,30 +1375,28 @@ mod decl {
     #[pyclass(name = "product", traverse)]
     #[derive(Debug, PyPayload)]
     struct PyItertoolsProduct {
-        pools: Vec<Vec<PyObjectRef>>,
+        pools: Vec<PyTupleRef>,
         #[pytraverse(skip)]
         idxs: PyRwLock<Vec<usize>>,
-        #[pytraverse(skip)]
-        cur: AtomicCell<usize>,
         #[pytraverse(skip)]
         stop: AtomicCell<bool>,
     }
 
     #[derive(FromArgs)]
     struct ProductArgs {
-        #[pyarg(named, optional)]
-        repeat: OptionalArg<isize>,
+        #[pyarg(named, default = 1)]
+        repeat: isize,
     }
 
     impl Constructor for PyItertoolsProduct {
-        type Args = (PosArgs<PyObjectRef>, ProductArgs);
+        type Args = (PosArgs<PyObjectRef, NameIterables>, ProductArgs);
 
         fn py_new(
             _cls: &Py<PyType>,
             (iterables, args): Self::Args,
             vm: &VirtualMachine,
         ) -> PyResult<Self> {
-            let repeat = args.repeat.unwrap_or(1);
+            let repeat = args.repeat;
             if repeat < 0 {
                 return Err(vm.new_value_error("repeat argument cannot be negative"));
             }
@@ -1149,15 +1413,22 @@ mod decl {
                 .filter(|n| *n <= isize::MAX as usize / size_of::<usize>())
                 .ok_or_else(|| vm.new_overflow_error("repeat argument too large"))?;
 
-            let mut single: Vec<Vec<PyObjectRef>> = Vec::new();
-            for arg in iterables.iter() {
-                single.push(arg.try_to_value(vm)?);
+            let mut single = Vec::new();
+            if repeat != 0 {
+                for arg in iterables.iter() {
+                    let pool = if let Some(tuple) = arg.downcast_ref_if_exact::<PyTuple>(vm) {
+                        tuple.to_owned()
+                    } else {
+                        PyTuple::new_ref(arg.try_to_value(vm)?, &vm.ctx)
+                    };
+                    single.push(pool);
+                }
             }
 
-            let mut pools: Vec<Vec<PyObjectRef>> = Vec::new();
+            let mut pools: Vec<PyTupleRef> = Vec::new();
             pools
                 .try_reserve_exact(npools)
-                .map_err(|_| vm.new_memory_error(""))?;
+                .map_err(|_| vm.no_memory_error())?;
             // Filled by index, the way `product_new()` fills a tuple of
             // `npools`. Repeating the arguments `repeat` times instead walks
             // that many steps even when there are no arguments to repeat, so
@@ -1166,49 +1437,37 @@ mod decl {
 
             let mut idxs = Vec::new();
             idxs.try_reserve_exact(npools)
-                .map_err(|_| vm.new_memory_error(""))?;
+                .map_err(|_| vm.no_memory_error())?;
             idxs.resize(npools, 0);
 
-            let l = pools.len();
+            let empty = pools.iter().any(|pool| pool.is_empty());
 
             Ok(Self {
                 pools,
                 idxs: PyRwLock::new(idxs),
-                cur: AtomicCell::new(l.wrapping_sub(1)),
-                stop: AtomicCell::new(false),
+                stop: AtomicCell::new(empty),
             })
         }
     }
 
-    #[pyclass(with(IterNext, Iterable, Constructor))]
+    #[pyclass(with(IterNext, Iterable, Constructor), flags(BASETYPE))]
     impl PyItertoolsProduct {
-        fn update_idxs(&self, mut idxs: PyRwLockWriteGuard<'_, Vec<usize>>) {
-            if idxs.is_empty() {
-                self.stop.store(true);
-                return;
-            }
-
-            let cur = self.cur.load();
-            let lst_idx = &self.pools[cur].len() - 1;
-
-            if idxs[cur] == lst_idx {
-                if cur == 0 {
-                    self.stop.store(true);
+        fn update_idxs(&self, idxs: &mut [usize]) {
+            for (index, pool) in idxs.iter_mut().zip(&self.pools).rev() {
+                *index += 1;
+                if *index < pool.len() {
                     return;
                 }
-                idxs[cur] = 0;
-                self.cur.fetch_sub(1);
-                self.update_idxs(idxs);
-            } else {
-                idxs[cur] += 1;
-                self.cur.store(idxs.len() - 1);
+                *index = 0;
             }
+            self.stop.store(true);
         }
     }
 
     impl SelfIter for PyItertoolsProduct {}
     impl IterNext for PyItertoolsProduct {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            let mut idxs = zelf.idxs.write();
             // stop signal
             if zelf.stop.load() {
                 return Ok(PyIterReturn::StopIteration(None));
@@ -1216,13 +1475,6 @@ mod decl {
 
             let pools = &zelf.pools;
 
-            for p in pools {
-                if p.is_empty() {
-                    return Ok(PyIterReturn::StopIteration(None));
-                }
-            }
-
-            let idxs = zelf.idxs.write();
             let res = vm.ctx.new_tuple(
                 pools
                     .iter()
@@ -1231,7 +1483,7 @@ mod decl {
                     .collect(),
             );
 
-            zelf.update_idxs(idxs);
+            zelf.update_idxs(&mut idxs);
 
             Ok(PyIterReturn::Return(res.into()))
         }
@@ -1256,7 +1508,28 @@ mod decl {
         #[pyarg(any)]
         iterable: PyObjectRef,
         #[pyarg(any)]
-        r: PyIntRef,
+        r: PyObjectRef,
+    }
+
+    fn index_to_ssize(obj: &PyObject, vm: &VirtualMachine) -> PyResult<isize> {
+        let index;
+        let int = if let Some(int) = obj.downcast_ref::<PyInt>() {
+            int
+        } else {
+            index = obj.try_index(vm)?;
+            &index
+        };
+        int.as_bigint()
+            .to_isize()
+            .ok_or_else(|| vm.new_overflow_error("Python int too large to convert to C ssize_t"))
+    }
+
+    fn combinations_r(r: &PyObject, vm: &VirtualMachine) -> PyResult<usize> {
+        let value = index_to_ssize(r, vm)?;
+        if value < 0 {
+            return Err(vm.new_value_error("r cannot be negative"));
+        }
+        Ok(value as usize)
     }
 
     impl Constructor for PyItertoolsCombinations {
@@ -1267,22 +1540,15 @@ mod decl {
             Self::Args { iterable, r }: Self::Args,
             vm: &VirtualMachine,
         ) -> PyResult<Self> {
+            let r_value = combinations_r(&r, vm)?;
             let pool: Vec<_> = iterable.try_to_value(vm)?;
-
-            let r = r.as_bigint();
-            if r.is_negative() {
-                return Err(vm.new_value_error("r must be non-negative"));
-            }
-            let r = r.to_isize().ok_or_else(|| {
-                vm.new_overflow_error("Python int too large to convert to C ssize_t")
-            })? as usize;
-
+            let r = r_value;
             let n = pool.len();
 
             let mut indices = Vec::new();
             indices
                 .try_reserve_exact(r)
-                .map_err(|_| vm.new_memory_error(""))?;
+                .map_err(|_| vm.no_memory_error())?;
             indices.extend(0..r);
 
             Ok(Self {
@@ -1295,7 +1561,7 @@ mod decl {
         }
     }
 
-    #[pyclass(with(IterNext, Iterable, Constructor))]
+    #[pyclass(with(IterNext, Iterable, Constructor), flags(BASETYPE))]
     impl PyItertoolsCombinations {}
 
     impl SelfIter for PyItertoolsCombinations {}
@@ -1380,21 +1646,15 @@ mod decl {
             Self::Args { iterable, r }: Self::Args,
             vm: &VirtualMachine,
         ) -> PyResult<Self> {
+            let r_value = combinations_r(&r, vm)?;
             let pool: Vec<_> = iterable.try_to_value(vm)?;
-            let r = r.as_bigint();
-            if r.is_negative() {
-                return Err(vm.new_value_error("r must be non-negative"));
-            }
-            let r = r.to_isize().ok_or_else(|| {
-                vm.new_overflow_error("Python int too large to convert to C ssize_t")
-            })? as usize;
-
+            let r = r_value;
             let n = pool.len();
 
             let mut indices = Vec::new();
             indices
                 .try_reserve_exact(r)
-                .map_err(|_| vm.new_memory_error(""))?;
+                .map_err(|_| vm.no_memory_error())?;
             indices.resize(r, 0);
 
             Ok(Self {
@@ -1406,7 +1666,7 @@ mod decl {
         }
     }
 
-    #[pyclass(with(IterNext, Iterable, Constructor))]
+    #[pyclass(with(IterNext, Iterable, Constructor), flags(BASETYPE))]
     impl PyItertoolsCombinationsWithReplacement {}
 
     impl SelfIter for PyItertoolsCombinationsWithReplacement {}
@@ -1475,10 +1735,10 @@ mod decl {
 
     #[derive(FromArgs)]
     struct PermutationsNewArgs {
-        #[pyarg(positional)]
+        #[pyarg(any)]
         iterable: PyObjectRef,
-        #[pyarg(positional, optional)]
-        r: OptionalOption<PyObjectRef>,
+        #[pyarg(any, optional)]
+        r: Option<PyObjectRef>,
     }
 
     impl Constructor for PyItertoolsPermutations {
@@ -1494,19 +1754,20 @@ mod decl {
             let n = pool.len();
             // If r is not provided, r == n. If provided, r must be a positive integer, or None.
             // If None, it behaves the same as if it was not provided.
-            let r = match r.flatten() {
+            let r = match &r {
                 Some(r) => {
-                    let val = r
+                    let value = r
                         .downcast_ref::<PyInt>()
                         .ok_or_else(|| vm.new_type_error("Expected int as r"))?
-                        .as_bigint();
-
-                    if val.is_negative() {
+                        .as_bigint()
+                        .to_isize()
+                        .ok_or_else(|| {
+                            vm.new_overflow_error("Python int too large to convert to C ssize_t")
+                        })?;
+                    if value < 0 {
                         return Err(vm.new_value_error("r must be non-negative"));
                     }
-                    val.to_isize().ok_or_else(|| {
-                        vm.new_overflow_error("Python int too large to convert to C ssize_t")
-                    })? as usize
+                    value as usize
                 }
                 None => n,
             };
@@ -1522,7 +1783,7 @@ mod decl {
         }
     }
 
-    #[pyclass(with(IterNext, Iterable, Constructor))]
+    #[pyclass(with(IterNext, Iterable, Constructor), flags(BASETYPE))]
     impl PyItertoolsPermutations {}
 
     impl SelfIter for PyItertoolsPermutations {}
@@ -1601,57 +1862,104 @@ mod decl {
     #[derive(FromArgs)]
     struct ZipLongestArgs {
         #[pyarg(named, optional)]
-        fillvalue: OptionalArg<PyObjectRef>,
+        fillvalue: Option<PyObjectRef>,
     }
 
     impl Constructor for PyItertoolsZipLongest {
-        type Args = (PosArgs<PyIter>, ZipLongestArgs);
+        type Args = (PosArgs<PyIter, NameIterables>, ZipLongestArgs);
 
         fn py_new(
             _cls: &Py<PyType>,
             (iterators, args): Self::Args,
             vm: &VirtualMachine,
         ) -> PyResult<Self> {
-            let fillvalue = args.fillvalue.unwrap_or_none(vm);
+            let fillvalue = args.fillvalue.unwrap_or_else(|| vm.ctx.none());
             let iterators = iterators.into_vec();
+            let num_active = iterators.len();
+            let mut slots = Vec::new();
+            slots
+                .try_reserve_exact(iterators.len())
+                .map_err(|_| vm.no_memory_error())?;
+            slots.extend(iterators.into_iter().map(Some));
             Ok(Self {
-                iterators,
+                state: PyMutex::new(ZipLongestState {
+                    iterators: slots,
+                    num_active,
+                }),
                 fillvalue: PyRwLock::new(fillvalue),
             })
         }
+    }
+
+    #[derive(Debug, Traverse)]
+    struct ZipLongestState {
+        iterators: Vec<Option<PyIter>>,
+        #[pytraverse(skip)]
+        num_active: usize,
     }
 
     #[pyattr]
     #[pyclass(name = "zip_longest", traverse)]
     #[derive(Debug, PyPayload)]
     struct PyItertoolsZipLongest {
-        iterators: Vec<PyIter>,
+        state: PyMutex<ZipLongestState>,
         fillvalue: PyRwLock<PyObjectRef>,
     }
 
-    #[pyclass(with(IterNext, Iterable, Constructor))]
+    #[pyclass(with(IterNext, Iterable, Constructor), flags(BASETYPE))]
     impl PyItertoolsZipLongest {}
 
     impl SelfIter for PyItertoolsZipLongest {}
 
     impl IterNext for PyItertoolsZipLongest {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-            if zelf.iterators.is_empty() {
-                return Ok(PyIterReturn::StopIteration(None));
-            }
+            let len = {
+                let state = zelf.state.lock();
+                if state.num_active == 0 {
+                    return Ok(PyIterReturn::StopIteration(None));
+                }
+                state.iterators.len()
+            };
             let mut result: Vec<PyObjectRef> = Vec::new();
-            let mut num_active = zelf.iterators.len();
-
-            for idx in 0..zelf.iterators.len() {
-                let next_obj = match zelf.iterators[idx].next(vm)? {
-                    PyIterReturn::Return(obj) => obj,
-                    PyIterReturn::StopIteration(v) => {
-                        num_active -= 1;
-                        if num_active == 0 {
-                            return Ok(PyIterReturn::StopIteration(v));
+            for idx in 0..len {
+                let iterator = zelf.state.lock().iterators[idx].clone();
+                let next_obj = if let Some(iterator) = iterator {
+                    let next = iterator.next(vm);
+                    drop(iterator);
+                    match next {
+                        Ok(PyIterReturn::Return(obj)) => obj,
+                        Ok(PyIterReturn::StopIteration(value)) => {
+                            drop(value);
+                            let (terminal, previous) = {
+                                let mut state = zelf.state.lock();
+                                // A reentrant or competing call may already
+                                // have exhausted this slot or the whole zip.
+                                if state.num_active > 0 && state.iterators[idx].is_some() {
+                                    state.num_active -= 1;
+                                }
+                                let terminal = state.num_active == 0;
+                                let previous = if terminal {
+                                    None
+                                } else {
+                                    state.iterators[idx].take()
+                                };
+                                (terminal, previous)
+                            };
+                            if terminal {
+                                // The final exhausted source remains owned,
+                                // unlike exhausted sources in earlier slots.
+                                return Ok(PyIterReturn::StopIteration(None));
+                            }
+                            drop(previous);
+                            zelf.fillvalue.read().clone()
                         }
-                        zelf.fillvalue.read().clone()
+                        Err(err) => {
+                            zelf.state.lock().num_active = 0;
+                            return Err(err);
+                        }
                     }
+                } else {
+                    zelf.fillvalue.read().clone()
                 };
                 result.push(next_obj);
             }
@@ -1663,46 +1971,108 @@ mod decl {
     #[pyclass(name = "pairwise", traverse)]
     #[derive(Debug, PyPayload)]
     struct PyItertoolsPairwise {
-        iterator: PyIter,
-        old: PyRwLock<Option<PyObjectRef>>,
+        state: PyRwLock<PairwiseState>,
+        #[pytraverse(skip)]
+        terminal: AtomicBool,
+    }
+
+    #[derive(Debug, Traverse)]
+    struct PairwiseState {
+        iterator: Option<PyIter>,
+        old: Option<PyObjectRef>,
     }
 
     impl Constructor for PyItertoolsPairwise {
-        type Args = PyIter;
+        type Args = IterablePosArg;
 
-        fn py_new(_cls: &Py<PyType>, iterator: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
+        const DROP_KWARGS_WHEN_INIT_OVERRIDDEN: bool = true;
+
+        fn py_new(_cls: &Py<PyType>, args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
+            let iterator = args.iterable;
             Ok(Self {
-                iterator,
-                old: PyRwLock::new(None),
+                state: PyRwLock::new(PairwiseState {
+                    iterator: Some(iterator),
+                    old: None,
+                }),
+                terminal: AtomicBool::new(false),
             })
         }
     }
 
-    #[pyclass(with(IterNext, Iterable, Constructor))]
+    #[pyclass(with(IterNext, Iterable, Constructor), flags(BASETYPE))]
     impl PyItertoolsPairwise {}
 
     impl SelfIter for PyItertoolsPairwise {}
 
+    impl PyItertoolsPairwise {
+        fn next_item(&self, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            let Some(iterator) = self.state.read().iterator.clone() else {
+                return Ok(PyIterReturn::StopIteration(None));
+            };
+            iterator.next(vm)
+        }
+
+        fn clear_iterator(&self) {
+            self.terminal.store(true, Ordering::Release);
+            let _previous = self.state.write().iterator.take();
+        }
+
+        fn clear_old(&self) {
+            let _previous = self.state.write().old.take();
+        }
+    }
+
     impl IterNext for PyItertoolsPairwise {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            if zelf.terminal.load(Ordering::Acquire) {
+                return Ok(PyIterReturn::StopIteration(None));
+            }
             let old_clone = {
-                let guard = zelf.old.read();
-                guard.clone()
+                let state = zelf.state.read();
+                state.old.clone()
             };
             let old = match old_clone {
-                None => match zelf.iterator.next(vm)? {
-                    PyIterReturn::Return(obj) => {
-                        // Needed for when we reenter
-                        *zelf.old.write() = Some(obj.clone());
-                        obj
+                None => {
+                    let next = zelf.next_item(vm);
+                    let previous = {
+                        let mut state = zelf.state.write();
+                        match &next {
+                            Ok(PyIterReturn::Return(obj)) => state.old.replace(obj.clone()),
+                            _ => state.old.take(),
+                        }
+                    };
+                    // The first source callback can publish an old item by
+                    // reentering. Replace it before clearing a failed source.
+                    drop(previous);
+                    match next {
+                        Ok(PyIterReturn::Return(obj)) => {
+                            if zelf.terminal.load(Ordering::Acquire) {
+                                zelf.clear_old();
+                                return Ok(PyIterReturn::StopIteration(None));
+                            }
+                            obj
+                        }
+                        result => {
+                            zelf.clear_iterator();
+                            return result;
+                        }
                     }
-                    PyIterReturn::StopIteration(v) => return Ok(PyIterReturn::StopIteration(v)),
-                },
+                }
                 Some(obj) => obj,
             };
 
-            let new = raise_if_stop!(zelf.iterator.next(vm)?);
-            *zelf.old.write() = Some(new.clone());
+            let new = match zelf.next_item(vm) {
+                Ok(PyIterReturn::Return(obj)) => obj,
+                result => {
+                    // For the second input, release the source before both
+                    // the stored previous item and this call's owned copy.
+                    zelf.clear_iterator();
+                    zelf.clear_old();
+                    return result;
+                }
+            };
+            let previous = zelf.state.write().old.replace(new.clone());
+            drop(previous);
 
             Ok(PyIterReturn::Return(vm.new_tuple((old, new)).into()))
         }
@@ -1723,12 +2093,12 @@ mod decl {
 
     #[derive(FromArgs)]
     struct BatchedNewArgs {
-        #[pyarg(positional)]
-        iterable_ref: PyObjectRef,
-        #[pyarg(positional)]
-        n: PyIntRef,
-        #[pyarg(named, default = false)]
-        strict: bool,
+        #[pyarg(any)]
+        iterable: PyObjectRef,
+        #[pyarg(any)]
+        n: PyObjectRef,
+        #[pyarg(named, optional, py_default = "False")]
+        strict: Option<PyObjectRef>,
     }
 
     impl Constructor for PyItertoolsBatched {
@@ -1737,26 +2107,27 @@ mod decl {
         fn py_new(
             _cls: &Py<PyType>,
             Self::Args {
-                iterable_ref,
+                iterable,
                 n,
                 strict,
             }: Self::Args,
             vm: &VirtualMachine,
         ) -> PyResult<Self> {
-            let n = n.as_bigint();
-            if n.lt(&BigInt::one()) {
+            let n_value = index_to_ssize(&n, vm)?;
+            let strict_value = match &strict {
+                Some(value) => value.try_to_bool(vm)?,
+                None => false,
+            };
+            if n_value < 1 {
                 return Err(vm.new_value_error("n must be at least one"));
             }
-            let n = n
-                .to_usize()
-                .ok_or_else(|| vm.new_overflow_error("Python int too large to convert to usize"))?;
-            let iterable = iterable_ref.get_iter(vm)?;
+            let iterable = PyIter::try_from_object(vm, iterable)?;
 
             Ok(Self {
                 iterable,
-                n: AtomicCell::new(n),
+                n: AtomicCell::new(n_value as usize),
                 exhausted: AtomicCell::new(false),
-                strict: AtomicCell::new(strict),
+                strict: AtomicCell::new(strict_value),
             })
         }
     }
@@ -1774,13 +2145,20 @@ mod decl {
             let mut result: Vec<PyObjectRef> = Vec::new();
             let n = zelf.n.load();
             for _ in 0..n {
-                match zelf.iterable.next(vm)? {
-                    PyIterReturn::Return(obj) => {
+                match zelf.iterable.next(vm) {
+                    Ok(PyIterReturn::Return(obj)) => {
                         result.push(obj);
                     }
-                    PyIterReturn::StopIteration(_) => {
-                        zelf.exhausted.store(true);
+                    Ok(PyIterReturn::StopIteration(value)) => {
+                        drop(value);
+                        if result.is_empty() || zelf.strict.load() {
+                            zelf.exhausted.store(true);
+                        }
                         break;
+                    }
+                    Err(err) => {
+                        zelf.exhausted.store(true);
+                        return Err(err);
                     }
                 }
             }
@@ -1789,6 +2167,7 @@ mod decl {
                 0 => Ok(PyIterReturn::StopIteration(None)),
                 _ => {
                     if zelf.strict.load() && res_len != n {
+                        drop(result);
                         Err(vm.new_value_error("batched(): incomplete batch"))
                     } else {
                         Ok(PyIterReturn::Return(vm.ctx.new_tuple(result).into()))

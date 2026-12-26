@@ -20,7 +20,7 @@ class Evil:
         return 1 << 63
 
 
-assert hash(Evil()) == 4
+assert hash(Evil()) == hash(1 << 63)
 
 with assert_raises(TypeError):
     hash({})
@@ -35,10 +35,10 @@ with assert_raises(TypeError):
 # slot dispatch is what recurses, so that is where the depth is checked.
 
 if sys.implementation.name == "rustpython":
-    # Deep enough to reach the native stack guard; CPython, which also runs
-    # this snippet, dies on the same value.
+    # Deep enough to reach the native stack guard in release; CPython, which
+    # also runs this snippet, dies on the same value.
     deep_tuple = ()
-    for _ in range(100_000):
+    for _ in range(500_000):
         deep_tuple = (deep_tuple,)
     with assert_raises(RecursionError):
         hash(deep_tuple)
@@ -74,3 +74,17 @@ class Unhashable:
 
 
 test_unhashable_names_the_type_as_written()
+
+
+# The minimum signed hash must probe a dict/set without signed abs overflow.
+class MinimumHash:
+    def __hash__(self):
+        return -sys.maxsize - 1
+
+
+keys = [MinimumHash() for _ in range(20)]
+values = {key: index for index, key in enumerate(keys)}
+members = set(keys)
+for index, key in enumerate(keys):
+    assert values[key] == index
+    assert key in members

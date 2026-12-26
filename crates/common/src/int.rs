@@ -1,35 +1,8 @@
-use malachite_base::{num::conversion::traits::RoundingInto, rounding_modes::RoundingMode};
-use malachite_bigint::{BigInt, BigUint, Sign};
-use malachite_q::Rational;
-use num_traits::{One, ToPrimitive, Zero};
+use num_traits::Zero;
+use rustpython_bigint::{BigInt, BigUint, Sign};
 
-#[must_use]
-pub fn true_div(numerator: &BigInt, denominator: &BigInt) -> f64 {
-    let rational = Rational::from_integers_ref(numerator.into(), denominator.into());
-    match rational.rounding_into(RoundingMode::Nearest) {
-        // returned value is $t::MAX but still less than the original
-        (val, core::cmp::Ordering::Less) if val == f64::MAX => f64::INFINITY,
-        // returned value is $t::MIN but still greater than the original
-        (val, core::cmp::Ordering::Greater) if val == f64::MIN => f64::NEG_INFINITY,
-        (val, _) => val,
-    }
-}
-
-#[must_use]
-pub fn float_to_ratio(value: f64) -> Option<(BigInt, BigInt)> {
-    let sign = match core::cmp::PartialOrd::partial_cmp(&value, &0.0)? {
-        core::cmp::Ordering::Less => Sign::Minus,
-        core::cmp::Ordering::Equal => return Some((BigInt::zero(), BigInt::one())),
-        core::cmp::Ordering::Greater => Sign::Plus,
-    };
-    Rational::try_from(value).ok().map(|x| {
-        let (numer, denom) = x.into_numerator_and_denominator();
-        (
-            BigInt::from_biguint(sign, numer.into()),
-            BigUint::from(denom).into(),
-        )
-    })
-}
+pub use rustpython_bigint::{float_to_ratio, true_div};
+pub use rustpython_literal::float::bigint_to_finite_float;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BytesToIntError {
@@ -115,6 +88,19 @@ pub fn bytes_to_int(
         }
     }
 
+    // A pure digit string longer than the limit can be rejected from its
+    // length. The check is a wide digit test so it stays cheaper than parsing.
+    if digit_limit > 0
+        && !base.is_power_of_two()
+        && buf.len() > digit_limit
+        && let Some(digits) = plain_ascii_digit_len(buf)
+    {
+        return Err(BytesToIntError::DigitLimit {
+            got: digits,
+            limit: digit_limit,
+        });
+    }
+
     // Reject empty strings
     let mut prev = *buf.first().ok_or(BytesToIntError::InvalidLiteral {
         base: requested_base,
@@ -168,16 +154,49 @@ pub fn bytes_to_int(
     Ok(BigInt::from_biguint(sign.unwrap_or(Sign::Plus), uint))
 }
 
-// num-bigint now returns Some(inf) for to_f64() in some cases, so just keep that the same for now
-#[inline(always)]
-#[must_use]
-pub fn bigint_to_finite_float(int: &BigInt) -> Option<f64> {
-    int.to_f64().filter(|f| f.is_finite())
+/// `Some(buf.len())` when every byte is an ASCII digit.
+fn plain_ascii_digit_len(buf: &[u8]) -> Option<usize> {
+    let mut rest = buf;
+    while rest.len() >= 8 {
+        let (head, tail) = rest.split_at(8);
+        let word = u64::from_le_bytes(head.try_into().unwrap());
+        if !word_all_ascii_digits(word) {
+            return None;
+        }
+        rest = tail;
+    }
+    rest.iter().all(u8::is_ascii_digit).then_some(buf.len())
+}
+
+/// True when each byte of `word` is in `b'0'..=b'9'`.
+fn word_all_ascii_digits(word: u64) -> bool {
+    let below = word.wrapping_sub(0x3030_3030_3030_3030);
+    let above = 0x3939_3939_3939_3939u64.wrapping_sub(word);
+    (below | above) & 0x8080_8080_8080_8080 == 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use num_traits::One;
+
+    #[test]
+    fn true_div_signed_zero() {
+        let denominator = BigInt::one() << 100usize;
+        assert_eq!(
+            true_div(&BigInt::zero(), &denominator).to_bits(),
+            0.0f64.to_bits()
+        );
+        assert_eq!(
+            true_div(&BigInt::zero(), &-denominator).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        let denominator = BigInt::one() << 2000usize;
+        assert_eq!(
+            true_div(&BigInt::from(-1), &denominator).to_bits(),
+            (-0.0f64).to_bits()
+        );
+    }
 
     const DIGIT_LIMIT: usize = 4300; // Default of Cpython
 
@@ -230,6 +249,27 @@ mod tests {
         assert_eq!(
             bytes_to_int("012345".as_bytes(), 10, 5),
             Err(BytesToIntError::DigitLimit { got: 6, limit: 5 })
+        );
+        let long = "8".repeat(20_000);
+        assert_eq!(
+            bytes_to_int(long.as_bytes(), 10, 100),
+            Err(BytesToIntError::DigitLimit {
+                got: 20_000,
+                limit: 100
+            })
+        );
+        // Underscores are not digits, so the plain-digit fast path must not count them.
+        assert_eq!(
+            bytes_to_int(b"1_1_1", 10, 2),
+            Err(BytesToIntError::DigitLimit { got: 3, limit: 2 })
+        );
+        let over = format!("{}{}", "1_".repeat(80), "2".repeat(40));
+        assert_eq!(
+            bytes_to_int(over.as_bytes(), 10, 100),
+            Err(BytesToIntError::DigitLimit {
+                got: 120,
+                limit: 100
+            })
         );
     }
 }

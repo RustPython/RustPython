@@ -11,13 +11,13 @@ use bitflags::bitflags;
 use core::{
     cell::UnsafeCell,
     hash, mem,
-    ops::{Deref, DerefMut, Index, IndexMut},
+    ops::{Deref, Index, IndexMut},
     sync::atomic::{AtomicU8, AtomicU16, AtomicUsize, Ordering},
 };
 use itertools::Itertools;
-use malachite_bigint::BigInt;
 use num_complex::Complex64;
 use num_traits::Zero;
+use rustpython_bigint::BigInt;
 use rustpython_wtf8::{Wtf8, Wtf8Buf};
 
 pub use crate::bytecode::{
@@ -27,14 +27,16 @@ pub use crate::bytecode::{
     },
     oparg::{
         BinaryOperator, BuildSliceArgCount, CommonConstant, ComparisonOperator, ConvertValueOparg,
-        IntrinsicFunction1, IntrinsicFunction2, Invert, Label, LoadAttr, LoadSuperAttr,
-        MakeFunctionFlag, MakeFunctionFlags, NameIdx, OpArg, OpArgByte, OpArgState, OpArgType,
-        RaiseKind, SpecialMethod, UnpackExArgs,
+        ImportName, IntrinsicFunction1, IntrinsicFunction2, Invert, Label, LoadAttr, LoadGlobal,
+        LoadSuperAttr, MakeFunctionFlag, MakeFunctionFlags, NameIdx, OpArg, OpArgByte, OpArgState,
+        OpArgType, RaiseKind, SpecialMethod, UnpackExArgs,
     },
+    validate::BytecodeValidationError,
 };
 
 mod instruction;
 mod opcode_metadata;
+mod validate;
 
 pub mod oparg;
 
@@ -286,12 +288,23 @@ impl PyCodeLocationInfoKind {
 pub trait Constant: Sized + Clone {
     type Name: AsRef<str>;
 
+    /// Storage of a code object's constants (`co_consts`).
+    type Tuple: Clone + Deref<Target = [Self]> + FromIterator<Self>;
+
+    /// What tells two names apart.
+    fn name_key(name: &Self::Name) -> impl Ord + '_;
+
     /// Transforms the given Constant to a BorrowedConstant
     fn borrow_constant(&self) -> BorrowedConstant<'_, Self>;
 }
 
 impl Constant for ConstantData {
     type Name = String;
+    type Tuple = Box<[Self]>;
+
+    fn name_key(name: &Self::Name) -> impl Ord + '_ {
+        name.as_str()
+    }
 
     fn borrow_constant(&self) -> BorrowedConstant<'_, Self> {
         match self {
@@ -373,19 +386,23 @@ impl ConstantBag for BasicBag {
 }
 
 #[derive(Clone)]
-pub struct Constants<C: Constant>(Box<[C]>);
+pub struct Constants<C: Constant>(C::Tuple);
+
+impl<C: Constant> Constants<C> {
+    pub const fn new(tuple: C::Tuple) -> Self {
+        Self(tuple)
+    }
+
+    pub const fn as_tuple(&self) -> &C::Tuple {
+        &self.0
+    }
+}
 
 impl<C: Constant> Deref for Constants<C> {
     type Target = [C];
 
     fn deref(&self) -> &Self::Target {
         &self.0
-    }
-}
-
-impl<C: Constant> DerefMut for Constants<C> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
     }
 }
 
@@ -397,15 +414,63 @@ impl<C: Constant> Index<oparg::ConstIdx> for Constants<C> {
     }
 }
 
-impl<C: Constant> IndexMut<oparg::ConstIdx> for Constants<C> {
-    fn index_mut(&mut self, consti: oparg::ConstIdx) -> &mut Self::Output {
-        &mut self.0[consti.as_usize()]
-    }
-}
-
 impl<C: Constant> FromIterator<C> for Constants<C> {
     fn from_iter<T: IntoIterator<Item = C>>(iter: T) -> Self {
         Self(iter.into_iter().collect())
+    }
+}
+
+/// Names referenced by a code object (`co_names`), indexed by [`oparg::NameIdx`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Names<N>(Box<[N]>);
+
+impl<N> Names<N> {
+    #[must_use]
+    pub const fn as_slice(&self) -> &[N] {
+        &self.0
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, N> {
+        self.0.iter()
+    }
+}
+
+impl<N> Index<oparg::NameIdx> for Names<N> {
+    type Output = N;
+
+    fn index(&self, namei: oparg::NameIdx) -> &Self::Output {
+        &self.0[namei.as_usize()]
+    }
+}
+
+impl<N> From<Box<[N]>> for Names<N> {
+    fn from(names: Box<[N]>) -> Self {
+        Self(names)
+    }
+}
+
+impl<N> FromIterator<N> for Names<N> {
+    fn from_iter<T: IntoIterator<Item = N>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl<'a, N> IntoIterator for &'a Names<N> {
+    type Item = &'a N;
+    type IntoIter = core::slice::Iter<'a, N>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 
@@ -425,20 +490,109 @@ impl<T> IndexMut<oparg::VarNum> for [T] {
     }
 }
 
-/// Per-slot kind flags for localsplus (co_localspluskinds).
-pub const CO_FAST_ARG_POS: u8 = 0x02;
-pub const CO_FAST_ARG_KW: u8 = 0x04;
-pub const CO_FAST_ARG_VAR: u8 = 0x08;
-pub const CO_FAST_ARG: u8 = CO_FAST_ARG_POS | CO_FAST_ARG_KW | CO_FAST_ARG_VAR;
-pub const CO_FAST_HIDDEN: u8 = 0x10;
-pub const CO_FAST_LOCAL: u8 = 0x20;
-pub const CO_FAST_CELL: u8 = 0x40;
-pub const CO_FAST_FREE: u8 = 0x80;
+bitflagset::bitflag! {
+    /// Per-slot kind flags for localsplus (`co_localspluskinds`).
+    /// Values are bit *positions* (`Local` is bit 5 → mask `0x20`).
+    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[repr(u8)]
+    pub enum CoFastFlag {
+        ArgPos = 1,
+        ArgKw = 2,
+        ArgVar = 3,
+        Hidden = 4,
+        Local = 5,
+        Cell = 6,
+        Free = 7,
+    }
+}
+
+bitflagset::bitflagset! {
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub struct CoFastFlags(u8): CoFastFlag
+}
+
+impl CoFastFlags {
+    pub const ARG: Self =
+        Self::from_slice(&[CoFastFlag::ArgPos, CoFastFlag::ArgKw, CoFastFlag::ArgVar]);
+}
+
+pub const CO_FAST_ARG_POS: u8 = CoFastFlags::from_element(CoFastFlag::ArgPos).bits();
+pub const CO_FAST_ARG_KW: u8 = CoFastFlags::from_element(CoFastFlag::ArgKw).bits();
+pub const CO_FAST_ARG_VAR: u8 = CoFastFlags::from_element(CoFastFlag::ArgVar).bits();
+pub const CO_FAST_ARG: u8 = CoFastFlags::ARG.bits();
+pub const CO_FAST_HIDDEN: u8 = CoFastFlags::from_element(CoFastFlag::Hidden).bits();
+pub const CO_FAST_LOCAL: u8 = CoFastFlags::from_element(CoFastFlag::Local).bits();
+pub const CO_FAST_CELL: u8 = CoFastFlags::from_element(CoFastFlag::Cell).bits();
+pub const CO_FAST_FREE: u8 = CoFastFlags::from_element(CoFastFlag::Free).bits();
 
 /// Primary container of a single code object. Each python function has
 /// a code object. Also a module has a code object.
+///
+/// The contents satisfy what [`UnverifiedCodeObject::verify`] checks. Fields
+/// are read through [`Deref`]; only the methods of this type change them, and
+/// none of those can break what was verified.
+///
+/// ```
+/// use rustpython_compiler_core::bytecode::{
+///     BytecodeValidationError, CodeObject, UnverifiedCodeObject,
+/// };
+///
+/// fn grow_stack(code: CodeObject) -> Result<CodeObject, BytecodeValidationError> {
+///     let mut code: UnverifiedCodeObject = code.into_unverified();
+///     code.max_stackdepth += 1;
+///     code.verify()
+/// }
+/// ```
+///
+/// A field cannot be assigned:
+///
+/// ```compile_fail,E0594
+/// use rustpython_compiler_core::bytecode::CodeObject;
+///
+/// fn grow_stack(code: &mut CodeObject) {
+///     code.max_stackdepth += 1;
+/// }
+/// ```
+///
+/// Verification cannot be skipped by wrapping the fields directly:
+///
+/// ```compile_fail,E0423
+/// use rustpython_compiler_core::bytecode::{CodeObject, UnverifiedCodeObject};
+///
+/// fn wrap(code: UnverifiedCodeObject) -> CodeObject {
+///     CodeObject(code)
+/// }
+/// ```
+///
+/// The layout is that of [`UnverifiedCodeObject`], so the offset of a field in
+/// one is its offset in the other.
+#[repr(transparent)]
+pub struct CodeObject<C: Constant = ConstantData>(UnverifiedCodeObject<C>);
+
+impl<C: Constant> Clone for CodeObject<C>
+where
+    C::Name: Clone,
+{
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<C: Constant> Deref for CodeObject<C> {
+    type Target = UnverifiedCodeObject<C>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// A [`CodeObject`] that has not yet been verified. All fields may hold any
+/// value.
+///
+/// A [`CodeObject`] is obtained only through [`Self::verify`] or the unsafe
+/// [`Self::unchecked_verified`].
 #[derive(Clone)]
-pub struct CodeObject<C: Constant = ConstantData> {
+pub struct UnverifiedCodeObject<C: Constant = ConstantData> {
     pub instructions: CodeUnits,
     pub locations: Box<[(SourceLocation, SourceLocation)]>,
     pub flags: CodeFlags,
@@ -454,7 +608,7 @@ pub struct CodeObject<C: Constant = ConstantData> {
     /// Qualified name of the object (like CPython's co_qualname)
     pub qualname: C::Name,
     pub constants: Constants<C>,
-    pub names: Box<[C::Name]>,
+    pub names: Names<C::Name>,
     pub varnames: Box<[C::Name]>,
     pub cellvars: Box<[C::Name]>,
     pub freevars: Box<[C::Name]>,
@@ -495,6 +649,11 @@ bitflags! {
     }
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<CodeFlags>() == core::mem::size_of::<i32>());
+    assert!(core::mem::align_of::<CodeFlags>() == core::mem::align_of::<i32>());
+};
+
 impl CodeFlags {
     /// The `__future__` flags that `compile()` accepts and that a compiled code
     /// object inherits from its caller. Mirrors `PyCF_MASK`.
@@ -508,7 +667,10 @@ impl CodeFlags {
         .union(Self::FUTURE_ANNOTATIONS);
 }
 
-#[repr(C)]
+/// `align(2)` so that the whole unit can be read with one aligned
+/// `AtomicU16` access (see `CodeUnits::read_unit`) without relying on the
+/// allocator to happen to align the instruction array.
+#[repr(C, align(2))]
 #[derive(Copy, Clone, Debug)]
 pub struct CodeUnit {
     pub op: Instruction,
@@ -516,6 +678,7 @@ pub struct CodeUnit {
 }
 
 const _: () = assert!(mem::size_of::<CodeUnit>() == 2);
+const _: () = assert!(mem::align_of::<CodeUnit>() == 2);
 
 /// Adaptive specialization: number of executions before attempting specialization.
 ///
@@ -662,6 +825,32 @@ impl<const N: usize> From<[CodeUnit; N]> for CodeUnits {
     }
 }
 
+impl CodeUnits {
+    /// Construct code units and their per-instruction caches fallibly.
+    pub fn try_from_boxed_slice(
+        units: Box<[CodeUnit]>,
+    ) -> Result<Self, alloc::collections::TryReserveError> {
+        fn allocate_cache<T>(
+            len: usize,
+            zero: impl FnMut() -> T,
+        ) -> Result<Box<[T]>, alloc::collections::TryReserveError> {
+            let mut cache = Vec::new();
+            cache.try_reserve_exact(len)?;
+            cache.resize_with(len, zero);
+            Ok(cache.into_boxed_slice())
+        }
+
+        let len = units.len();
+        let adaptive_counters = allocate_cache(len, || AtomicU16::new(0))?;
+        let pointer_cache = allocate_cache(len, || AtomicUsize::new(0))?;
+        Ok(Self {
+            units: UnsafeCell::new(units),
+            adaptive_counters,
+            pointer_cache,
+        })
+    }
+}
+
 impl From<Vec<CodeUnit>> for CodeUnits {
     fn from(value: Vec<CodeUnit>) -> Self {
         let units = value.into_boxed_slice();
@@ -700,6 +889,27 @@ impl Deref for CodeUnits {
 }
 
 impl CodeUnits {
+    /// `fixup_getiter` applied to every `GET_ITER` by `_PyCode_Quicken`.
+    ///
+    /// The compiler can't know if `types.coroutine()` will be called, so a
+    /// yield-from `GET_ITER` is resolved when the code object is created.
+    pub fn fixup_get_iter(&mut self, flags: CodeFlags) {
+        let mode = if flags.intersects(CodeFlags::COROUTINE | CodeFlags::ITERABLE_COROUTINE) {
+            oparg::GET_ITER_YIELD_FROM_NO_CHECK
+        } else {
+            oparg::GET_ITER_YIELD_FROM_CORO_CHECK
+        };
+        let mut i = 0;
+        let units = self.units.get_mut();
+        while i < units.len() {
+            let unit = &mut units[i];
+            if matches!(unit.op, Instruction::GetIter { .. }) && u8::from(unit.arg) != 0 {
+                unit.arg = (mode as u8).into();
+            }
+            i += 1 + unit.op.cache_entries();
+        }
+    }
+
     /// Disable adaptive specialization by setting all counters to unreachable.
     /// Used for CPython-compiled bytecode where specialization may not be safe.
     pub fn disable_specialization(&self) {
@@ -726,6 +936,7 @@ impl CodeUnits {
     ///
     /// # Safety
     /// - `index` must be in bounds.
+    /// - `new_op` must have the same arg semantics as `expected`.
     pub unsafe fn compare_exchange_op(
         &self,
         index: usize,
@@ -752,6 +963,55 @@ impl CodeUnits {
         let byte = unsafe { &*ptr }.load(Ordering::Acquire);
         // SAFETY: Only valid Instruction values are stored via replace_op/compare_exchange_op.
         unsafe { mem::transmute::<u8, Instruction>(byte) }
+    }
+
+    /// Base pointer of the instruction array.
+    ///
+    /// The array is allocated once when the code object is built and is never
+    /// reallocated -- specialization only rewrites units in place -- so the
+    /// pointer stays valid for as long as this `CodeUnits` does and the eval
+    /// loop may hoist it out of the dispatch loop.
+    #[inline(always)]
+    #[must_use]
+    pub fn units_ptr(&self) -> *const CodeUnit {
+        unsafe { &*self.units.get() }.as_ptr()
+    }
+
+    /// `read_unit` from a base pointer previously obtained with `units_ptr`.
+    ///
+    /// # Safety
+    /// `base` must come from `units_ptr` on a live `CodeUnits`, and `index`
+    /// must be within that array (the dispatch loop only ever reads indices
+    /// the code object itself produced).
+    #[inline(always)]
+    #[must_use]
+    pub unsafe fn read_unit_from(base: *const CodeUnit, index: usize) -> CodeUnit {
+        let ptr = base.wrapping_add(index) as *const AtomicU16;
+        let [op, arg] = unsafe { &*ptr }.load(Ordering::Acquire).to_ne_bytes();
+        // SAFETY: only valid Instruction values are ever stored into the
+        // instruction array (see `read_op`).
+        CodeUnit {
+            op: unsafe { mem::transmute::<u8, Instruction>(op) },
+            arg: OpArgByte::from(arg),
+        }
+    }
+
+    /// Atomically read the opcode and its arg byte at `index` as a single
+    /// Acquire-ordered 16-bit load.
+    ///
+    /// Equivalent to `read_op` followed by `read_arg`, but the one access
+    /// keeps the eval loop from re-loading the instruction array pointer
+    /// across the acquire barrier, and it is what the dispatch loop uses.
+    /// Acquire pairs with `replace_op` (Release) exactly as `read_op` does.
+    ///
+    /// `to_ne_bytes` yields the bytes in memory order, so `[0]` is the `op`
+    /// field and `[1]` the `arg` field of the `repr(C)` unit on either
+    /// endianness.
+    #[inline(always)]
+    #[must_use]
+    pub fn read_unit(&self, index: usize) -> CodeUnit {
+        // SAFETY: `index` is in bounds for every caller of this method.
+        unsafe { Self::read_unit_from(self.units_ptr(), index) }
     }
 
     /// Atomically read the arg byte at `index` with Relaxed ordering.
@@ -854,24 +1114,44 @@ impl CodeUnits {
     /// (marshal) and `co_code`. Specialized opcodes are mapped back to their
     /// base variants via `deoptimize()` and all CACHE entries are zeroed.
     pub fn original_bytes(&self) -> Vec<u8> {
-        let len = self.len();
-        let mut out = Vec::with_capacity(len * 2);
-        let mut i = 0;
-        while i < len {
-            let op = self.read_op(i).deoptimize();
-            let arg = self.read_arg(i);
-            let caches = op.cache_entries();
-            out.push(u8::from(op));
-            out.push(u8::from(arg));
+        self.original_bytes_with(|_, op| op)
+    }
+
+    /// [`Self::original_bytes`], with `resolve` first replacing the opcode at
+    /// an index, e.g. an instrumentation placeholder by its original opcode.
+    pub fn original_bytes_with(
+        &self,
+        resolve: impl Fn(usize, Instruction) -> Instruction,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len() * 2);
+        for unit in self.original_instructions_with(resolve) {
+            out.push(u8::from(unit.op));
+            out.push(u8::from(unit.arg));
             // Zero-fill all CACHE entries (counter + cached data)
-            for _ in 0..caches {
-                i += 1;
+            for _ in 0..unit.op.cache_entries() {
                 out.push(0); // op = Cache = 0
                 out.push(0); // arg = 0
             }
-            i += 1;
         }
         out
+    }
+
+    /// Iterate over deoptimized instructions, skipping inline cache data.
+    /// `resolve` restores instrumentation placeholders before resolving base opcodes.
+    pub fn original_instructions_with(
+        &self,
+        resolve: impl Fn(usize, Instruction) -> Instruction,
+    ) -> impl Iterator<Item = CodeUnit> {
+        let mut i = 0;
+        core::iter::from_fn(move || {
+            if i >= self.len() {
+                return None;
+            }
+            let op = resolve(i, self.read_op(i)).deoptimize();
+            let unit = CodeUnit::new(op, self.read_arg(i));
+            i += 1 + op.cache_entries();
+            Some(unit)
+        })
     }
 
     /// Initialize adaptive warmup counters for all cacheable instructions.
@@ -1226,70 +1506,145 @@ impl<C: Constant> CodeObject<C> {
 
     /// Map this CodeObject to one that holds a Bag::Constant
     pub fn map_bag<Bag: ConstantBag>(self, bag: Bag) -> CodeObject<Bag::Constant> {
+        let code = self.0;
         let map_names = |names: Box<[C::Name]>| {
             names
                 .iter()
                 .map(|x| bag.make_name(x.as_ref()))
                 .collect::<Box<[_]>>()
         };
-        CodeObject {
-            constants: self
+        // The result is verified because `self` is: constants and names are
+        // converted one by one, a name keeps its text, and everything else is
+        // kept as it is, so every length and index stays valid.
+        CodeObject(UnverifiedCodeObject {
+            instructions: code.instructions,
+            locations: code.locations,
+            flags: code.flags,
+            posonlyarg_count: code.posonlyarg_count,
+            arg_count: code.arg_count,
+            kwonlyarg_count: code.kwonlyarg_count,
+            source_path: bag.make_name(code.source_path.as_ref()),
+            first_line_number: code.first_line_number,
+            max_stackdepth: code.max_stackdepth,
+            obj_name: bag.make_name(code.obj_name.as_ref()),
+            qualname: bag.make_name(code.qualname.as_ref()),
+            constants: code
                 .constants
                 .iter()
                 .map(|x| bag.make_constant(x.borrow_constant()))
                 .collect(),
-            names: map_names(self.names),
-            varnames: map_names(self.varnames),
-            cellvars: map_names(self.cellvars),
-            freevars: map_names(self.freevars),
-            source_path: bag.make_name(self.source_path.as_ref()),
-            obj_name: bag.make_name(self.obj_name.as_ref()),
-            qualname: bag.make_name(self.qualname.as_ref()),
-
-            instructions: self.instructions,
-            locations: self.locations,
-            flags: self.flags,
-            posonlyarg_count: self.posonlyarg_count,
-            arg_count: self.arg_count,
-            kwonlyarg_count: self.kwonlyarg_count,
-            first_line_number: self.first_line_number,
-            max_stackdepth: self.max_stackdepth,
-            localspluskinds: self.localspluskinds,
-            linetable: self.linetable,
-            exceptiontable: self.exceptiontable,
-        }
+            names: code
+                .names
+                .iter()
+                .map(|x| bag.make_name(x.as_ref()))
+                .collect(),
+            varnames: map_names(code.varnames),
+            cellvars: map_names(code.cellvars),
+            freevars: map_names(code.freevars),
+            localspluskinds: code.localspluskinds,
+            linetable: code.linetable,
+            exceptiontable: code.exceptiontable,
+        })
     }
 
     /// Same as `map_bag` but clones `self`
     pub fn map_clone_bag<Bag: ConstantBag>(&self, bag: &Bag) -> CodeObject<Bag::Constant> {
         let map_names =
             |names: &[C::Name]| names.iter().map(|x| bag.make_name(x.as_ref())).collect();
-        CodeObject {
-            constants: self
-                .constants
-                .iter()
-                .map(|x| bag.make_constant(x.borrow_constant()))
-                .collect(),
-            names: map_names(&self.names),
-            varnames: map_names(&self.varnames),
-            cellvars: map_names(&self.cellvars),
-            freevars: map_names(&self.freevars),
-            source_path: bag.make_name(self.source_path.as_ref()),
-            obj_name: bag.make_name(self.obj_name.as_ref()),
-            qualname: bag.make_name(self.qualname.as_ref()),
-
+        // Verified for the same reason as in `map_bag`.
+        CodeObject(UnverifiedCodeObject {
             instructions: self.instructions.clone(),
             locations: self.locations.clone(),
             flags: self.flags,
             posonlyarg_count: self.posonlyarg_count,
             arg_count: self.arg_count,
             kwonlyarg_count: self.kwonlyarg_count,
+            source_path: bag.make_name(self.source_path.as_ref()),
             first_line_number: self.first_line_number,
             max_stackdepth: self.max_stackdepth,
+            obj_name: bag.make_name(self.obj_name.as_ref()),
+            qualname: bag.make_name(self.qualname.as_ref()),
+            constants: self
+                .constants
+                .iter()
+                .map(|x| bag.make_constant(x.borrow_constant()))
+                .collect(),
+            names: self
+                .names
+                .iter()
+                .map(|x| bag.make_name(x.as_ref()))
+                .collect(),
+            varnames: map_names(&self.varnames),
+            cellvars: map_names(&self.cellvars),
+            freevars: map_names(&self.freevars),
             localspluskinds: self.localspluskinds.clone(),
             linetable: self.linetable.clone(),
             exceptiontable: self.exceptiontable.clone(),
+        })
+    }
+
+    /// Drop the guarantee of verification to make every field changeable.
+    #[must_use]
+    pub fn into_unverified(self) -> UnverifiedCodeObject<C> {
+        self.0
+    }
+
+    /// [`CodeUnits::fixup_get_iter`] with the flags of this code object.
+    ///
+    /// Only the mode of a `GET_ITER` that already had one changes, which
+    /// affects neither its stack effect nor any jump.
+    pub fn fixup_get_iter(&mut self) {
+        let flags = self.0.flags;
+        self.0.instructions.fixup_get_iter(flags);
+    }
+
+    /// Replace the constants by as many others, so that every constant index
+    /// stays valid.
+    ///
+    /// # Panics
+    /// Panics if the number of constants differs.
+    pub fn replace_constants(&mut self, constants: Constants<C>) {
+        assert_eq!(
+            constants.len(),
+            self.0.constants.len(),
+            "replace_constants: number of constants differs"
+        );
+        self.0.constants = constants;
+    }
+
+    /// Drop the column information, with `linetable` as the line number table
+    /// that has none. The number of locations does not change.
+    pub fn remove_columns(&mut self, linetable: Box<[u8]>) {
+        self.0.linetable = linetable;
+        for (start, end) in &mut self.0.locations {
+            start.character_offset = OneIndexed::MIN;
+            *end = *start;
         }
+    }
+}
+
+impl<C: Constant> UnverifiedCodeObject<C> {
+    /// Prove what the interpreter assumes about the bytecode without checking
+    /// it, then return a [`CodeObject`].
+    ///
+    /// This covers stack depths, NULL and typed operands, borrowed references,
+    /// indices, jump targets, exception handlers and the frame layout. There
+    /// must be one location for each instruction.
+    pub fn verify(self) -> Result<CodeObject<C>, BytecodeValidationError> {
+        validate::verify(&self)?;
+        Ok(CodeObject(self))
+    }
+
+    /// Skip verification.
+    ///
+    /// # Safety
+    ///
+    /// The caller guarantees the code satisfies what [`Self::verify`] checks
+    /// (for example compiler output, or frozen bytecode produced by our compiler
+    /// at build time).
+    #[must_use]
+    pub unsafe fn unchecked_verified(self) -> CodeObject<C> {
+        CodeObject(self)
     }
 }
 
@@ -1298,7 +1653,7 @@ pub trait InstrDisplayContext {
 
     fn get_constant(&self, consti: oparg::ConstIdx) -> &Self::Constant;
 
-    fn get_name(&self, i: usize) -> &str;
+    fn get_name(&self, namei: oparg::NameIdx) -> &str;
 
     fn get_varname(&self, var_num: oparg::VarNum) -> &str;
 
@@ -1313,8 +1668,8 @@ impl<C: Constant> InstrDisplayContext for CodeObject<C> {
         &self.constants[consti]
     }
 
-    fn get_name(&self, i: usize) -> &str {
-        self.names[i].as_ref()
+    fn get_name(&self, namei: oparg::NameIdx) -> &str {
+        self.names[namei].as_ref()
     }
 
     fn get_varname(&self, var_num: oparg::VarNum) -> &str {
@@ -1423,5 +1778,63 @@ mod tests {
 
         // At end boundary (exclusive)
         assert!(find_exception_handler(&encoded, 15).is_none());
+    }
+
+    fn return_none() -> CodeObject {
+        let loc = SourceLocation {
+            line: OneIndexed::MIN,
+            character_offset: OneIndexed::from_zero_indexed(4),
+        };
+        UnverifiedCodeObject {
+            instructions: CodeUnits::from([
+                CodeUnit::new(Opcode::LoadConst.as_instruction(), OpArgByte::new(0)),
+                CodeUnit::new(Opcode::ReturnValue.as_instruction(), OpArgByte::new(0)),
+            ]),
+            locations: vec![(loc, loc); 2].into_boxed_slice(),
+            flags: CodeFlags::empty(),
+            posonlyarg_count: 0,
+            arg_count: 0,
+            kwonlyarg_count: 0,
+            source_path: String::from("<test>"),
+            first_line_number: Some(OneIndexed::MIN),
+            max_stackdepth: 1,
+            obj_name: String::from("<test>"),
+            qualname: String::from("<test>"),
+            constants: Constants::from_iter([ConstantData::None]),
+            names: Names::from_iter([]),
+            varnames: Box::new([]),
+            cellvars: Box::new([]),
+            freevars: Box::new([]),
+            localspluskinds: Box::new([]),
+            linetable: Box::new([]),
+            exceptiontable: Box::new([]),
+        }
+        .verify()
+        .expect("valid bytecode")
+    }
+
+    #[test]
+    fn replace_constants_keeps_length() {
+        let mut code = return_none();
+        code.replace_constants(Constants::from_iter([ConstantData::Ellipsis]));
+        assert_eq!(&*code.constants, &[ConstantData::Ellipsis]);
+    }
+
+    #[test]
+    #[should_panic(expected = "number of constants differs")]
+    fn replace_constants_rejects_other_length() {
+        return_none().replace_constants(Constants::from_iter([]));
+    }
+
+    #[test]
+    fn remove_columns_keeps_number_of_locations() {
+        let mut code = return_none();
+        code.remove_columns(Box::new([0xe9, 0]));
+        assert_eq!(&*code.linetable, &[0xe9, 0]);
+        assert_eq!(code.locations.len(), code.instructions.len());
+        for (start, end) in &code.locations {
+            assert_eq!(start, end);
+            assert_eq!(start.character_offset, OneIndexed::MIN);
+        }
     }
 }

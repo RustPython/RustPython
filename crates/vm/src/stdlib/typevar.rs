@@ -2,17 +2,79 @@
 
 pub use typevar::*;
 
-#[pymodule(sub)]
+#[pymodule(sub, name = "_typing")]
 pub(crate) mod typevar {
     use crate::{
         AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
-        builtins::{PyTuple, PyTupleRef, PyType, PyTypeRef, make_union},
-        common::lock::PyMutex,
-        function::{FuncArgs, PyComparisonValue},
+        builtins::{PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, make_union},
+        common::{lock::PyMutex, wtf8::Wtf8Buf},
+        function::{FromArgs, FuncArgs, OptionalArg, PosArgs, PyComparisonValue},
+        object::{Traverse, TraverseFn},
         protocol::PyNumberMethods,
         stdlib::_typing::{call_typing_func_object, decl::const_evaluator_alloc},
-        types::{AsNumber, Comparable, Constructor, Iterable, PyComparisonOp, Representable},
+        types::{AsNumber, Comparable, Constructor, Iterable, PyComparisonOp},
     };
+
+    // Bind raw objects first: Clinic rejects the complete argument layout before
+    // checking the name or invoking any variance flag's __bool__ method.
+    // Keep unused raw fields alive in slot_new through __module__ setup too.
+    #[derive(FromArgs)]
+    struct TypeParameterArgs<Constraints: FromArgs = ()> {
+        #[pyarg(any)]
+        name: PyObjectRef,
+        #[pyarg(flatten)]
+        constraints: Constraints,
+        #[pyarg(named, optional)]
+        bound: OptionalArg,
+        #[pyarg(named, optional)]
+        default: OptionalArg,
+        #[pyarg(named, optional)]
+        covariant: OptionalArg,
+        #[pyarg(named, optional)]
+        contravariant: OptionalArg,
+        #[pyarg(named, optional)]
+        infer_variance: OptionalArg,
+    }
+
+    type TypeVarArgs = TypeParameterArgs<PosArgs>;
+
+    struct Variance {
+        covariant: bool,
+        contravariant: bool,
+        infer_variance: bool,
+    }
+
+    impl<Constraints: FromArgs> TypeParameterArgs<Constraints> {
+        fn variance(&self, constructor: &str, vm: &VirtualMachine) -> PyResult<Variance> {
+            if !self.name.downcastable::<PyStr>() {
+                return Err(vm.new_type_error(format!(
+                    "{constructor}() argument 'name' must be str, not {}",
+                    self.name.class().name()
+                )));
+            }
+
+            // Borrow the raw flags so their finalizers cannot run between the
+            // conversions or before the constructor has finished using them.
+            let truth = |value: &OptionalArg| match value {
+                OptionalArg::Present(value) => value.try_to_bool(vm),
+                OptionalArg::Missing => Ok(false),
+            };
+            let covariant = truth(&self.covariant)?;
+            let contravariant = truth(&self.contravariant)?;
+            let infer_variance = truth(&self.infer_variance)?;
+            if covariant && contravariant {
+                return Err(vm.new_value_error("Bivariant types are not supported."));
+            }
+            if infer_variance && (covariant || contravariant) {
+                return Err(vm.new_value_error("Variance cannot be specified with infer_variance."));
+            }
+            Ok(Variance {
+                covariant,
+                contravariant,
+                infer_variance,
+            })
+        }
+    }
 
     fn type_check(arg: PyObjectRef, msg: &str, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
         // Calling typing.py here leads to bootstrapping problems
@@ -76,9 +138,10 @@ pub(crate) mod typevar {
     }
 
     #[pyattr]
-    #[pyclass(name = "TypeVar", module = "typing")]
-    #[derive(Debug, PyPayload)]
+    #[pyclass(name = "TypeVar", module = "typing", traverse = "manual")]
+    #[derive(Debug)]
     pub struct TypeVar {
+        #[pymember(name = "__name__")]
         name: PyObjectRef, // TODO PyStrRef?
         bound: PyMutex<PyObjectRef>,
         evaluate_bound: PyObjectRef,
@@ -86,24 +149,65 @@ pub(crate) mod typevar {
         evaluate_constraints: PyObjectRef,
         default_value: PyMutex<PyObjectRef>,
         evaluate_default: PyMutex<PyObjectRef>,
+        #[pymember(name = "__covariant__")]
         covariant: bool,
+        #[pymember(name = "__contravariant__")]
         contravariant: bool,
+        #[pymember(name = "__infer_variance__")]
         infer_variance: bool,
     }
 
-    #[pyclass(
-        flags(HAS_DICT, HAS_WEAKREF),
-        with(AsNumber, Constructor, Representable)
-    )]
-    impl TypeVar {
-        #[pymethod]
-        fn __mro_entries__(&self, _bases: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            Err(vm.new_type_error("Cannot subclass an instance of TypeVar"))
+    impl PyPayload for TypeVar {
+        // Preserve field destruction order; only cyclic GC needs selective clearing.
+        const CLEAR_ON_DEALLOC: bool = false;
+
+        #[inline]
+        fn class(_ctx: &Context) -> &'static Py<PyType> {
+            <Self as crate::class::StaticType>::static_type()
+        }
+    }
+
+    // SAFETY: visit each owned reference once without cloning it.
+    unsafe impl Traverse for TypeVar {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.name.traverse(tracer_fn);
+            self.bound.traverse(tracer_fn);
+            self.evaluate_bound.traverse(tracer_fn);
+            self.constraints.traverse(tracer_fn);
+            self.evaluate_constraints.traverse(tracer_fn);
+            self.default_value.traverse(tracer_fn);
+            self.evaluate_default.traverse(tracer_fn);
         }
 
-        #[pygetset]
-        fn __name__(&self) -> PyObjectRef {
-            self.name.clone()
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            // Lazy evaluation can cache the parameter itself.
+            for value in [
+                &mut self.bound,
+                &mut self.constraints,
+                &mut self.default_value,
+            ] {
+                out.push(core::mem::replace(
+                    value.get_mut(),
+                    Context::genesis().none(),
+                ));
+            }
+        }
+    }
+
+    #[pyclass(flags(HAS_DICT, HAS_WEAKREF), with(AsNumber, Constructor))]
+    impl Py<TypeVar> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<TypeVar>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(TypeVar::repr_str(zelf, vm)?))
+        }
+
+        #[pymethod]
+        fn __mro_entries__(&self, _object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            Err(vm.new_type_error("Cannot subclass an instance of TypeVar"))
         }
 
         #[pygetset]
@@ -134,21 +238,6 @@ pub(crate) mod typevar {
                 vm.ctx.none()
             };
             Ok(r)
-        }
-
-        #[pygetset]
-        const fn __covariant__(&self) -> bool {
-            self.covariant
-        }
-
-        #[pygetset]
-        const fn __contravariant__(&self) -> bool {
-            self.contravariant
-        }
-
-        #[pygetset]
-        const fn __infer_variance__(&self) -> bool {
-            self.infer_variance
         }
 
         #[pygetset]
@@ -214,7 +303,7 @@ pub(crate) mod typevar {
 
         #[pymethod]
         fn __typing_subst__(
-            zelf: crate::PyRef<Self>,
+            zelf: crate::PyRef<TypeVar>,
             arg: PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult {
@@ -239,7 +328,7 @@ pub(crate) mod typevar {
 
         #[pymethod]
         fn __typing_prepare_subst__(
-            zelf: crate::PyRef<Self>,
+            zelf: crate::PyRef<TypeVar>,
             alias: PyObjectRef,
             args: PyObjectRef,
             vm: &VirtualMachine,
@@ -258,13 +347,13 @@ pub(crate) mod typevar {
 
             // Find our index in parameters
             let self_obj: PyObjectRef = zelf.to_owned().into();
-            let param_index = params_tuple.iter().position(|p| p.is(&self_obj));
+            let param_index = params_tuple.as_slice().iter().position(|p| p.is(&self_obj));
 
             if let Some(index) = param_index {
                 // Check if we have enough arguments
-                if args_tuple.len() <= index && zelf.has_default(vm) {
+                if args_tuple.as_slice().len() <= index && zelf.has_default(vm) {
                     // Need to add default value
-                    let mut new_args = args_tuple.iter().cloned().collect::<Vec<PyObjectRef>>();
+                    let mut new_args = args_tuple.as_slice().to_vec();
 
                     // Add default value at the correct position
                     while new_args.len() <= index {
@@ -287,7 +376,7 @@ pub(crate) mod typevar {
         }
     }
 
-    impl Representable for TypeVar {
+    impl TypeVar {
         #[inline(always)]
         fn repr_str(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let name = zelf.name.str_utf8(vm)?;
@@ -317,115 +406,55 @@ pub(crate) mod typevar {
         type Args = FuncArgs;
 
         fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-            let typevar = <Self as Constructor>::py_new(&cls, args, vm)?;
+            let parameter: TypeVarArgs = args.bind_for(vm, "typevar")?;
+            let Variance {
+                covariant,
+                contravariant,
+                infer_variance,
+            } = parameter.variance("typevar", vm)?;
+            let constraints = parameter.constraints;
+
+            // An explicit None is the same as an omitted bound. Check a real
+            // bound before reporting constraint count or bound conflicts.
+            let bound = match &parameter.bound {
+                OptionalArg::Present(bound) if !vm.is_none(bound) => {
+                    Some(type_check(bound.clone(), "Bound must be a type.", vm)?)
+                }
+                _ => None,
+            };
+            let constraints = match constraints.as_ref().len() {
+                0 => vm.ctx.none(),
+                1 => return Err(vm.new_type_error("A single constraint is not allowed")),
+                _ if bound.is_some() => {
+                    return Err(vm.new_type_error("Constraints cannot be combined with bound=..."));
+                }
+                _ => vm.ctx.new_tuple(constraints.into_vec()).into(),
+            };
+            let default_value = parameter
+                .default
+                .unwrap_or_else(|| vm.ctx.typing_no_default.clone().into());
+
+            let typevar = Self {
+                name: parameter.name,
+                bound: PyMutex::new(bound.unwrap_or_else(|| vm.ctx.none())),
+                evaluate_bound: vm.ctx.none(),
+                constraints: PyMutex::new(constraints),
+                evaluate_constraints: vm.ctx.none(),
+                default_value: PyMutex::new(default_value),
+                evaluate_default: PyMutex::new(vm.ctx.none()),
+                covariant,
+                contravariant,
+                infer_variance,
+            };
+
             let obj = typevar.into_ref_with_type(vm, cls)?;
             let obj_ref: PyObjectRef = obj.into();
             set_module_from_caller(&obj_ref, vm)?;
             Ok(obj_ref)
         }
 
-        fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
-            let mut kwargs = args.kwargs;
-            // Parse arguments manually
-            let (name, constraints) = if args.args.is_empty() {
-                // Check if name is provided as keyword argument
-                if let Some(name) = kwargs.swap_remove("name") {
-                    (name, vec![])
-                } else {
-                    return Err(
-                        vm.new_type_error("TypeVar() missing required argument: 'name' (pos 1)")
-                    );
-                }
-            } else if args.args.len() == 1 {
-                (args.args[0].clone(), vec![])
-            } else {
-                let name = args.args[0].clone();
-                let constraints = args.args[1..].to_vec();
-                (name, constraints)
-            };
-
-            let bound = kwargs.swap_remove("bound");
-            let covariant = kwargs
-                .swap_remove("covariant")
-                .map(|v| v.try_to_bool(vm))
-                .transpose()?
-                .unwrap_or(false);
-            let contravariant = kwargs
-                .swap_remove("contravariant")
-                .map(|v| v.try_to_bool(vm))
-                .transpose()?
-                .unwrap_or(false);
-            let infer_variance = kwargs
-                .swap_remove("infer_variance")
-                .map(|v| v.try_to_bool(vm))
-                .transpose()?
-                .unwrap_or(false);
-            let default = kwargs.swap_remove("default");
-
-            // Check for unexpected keyword arguments
-            if let Some(invalid_key) = kwargs.keys().next() {
-                return Err(
-                    vm.new_unexpected_keyword_type_error(Some("typevar"), &invalid_key.to_string())
-                );
-            }
-
-            // Check for invalid combinations
-            if covariant && contravariant {
-                return Err(vm.new_value_error("Bivariant type variables are not supported."));
-            }
-
-            if infer_variance && (covariant || contravariant) {
-                return Err(vm.new_value_error("Variance cannot be specified with infer_variance"));
-            }
-
-            // Handle constraints and bound
-            let (constraints_obj, evaluate_constraints) = if !constraints.is_empty() {
-                // Check for single constraint
-                if constraints.len() == 1 {
-                    return Err(vm.new_type_error("A single constraint is not allowed"));
-                }
-                if bound.is_some() {
-                    return Err(vm.new_type_error("Constraints cannot be used with bound"));
-                }
-                let constraints_tuple = vm.ctx.new_tuple(constraints);
-                (constraints_tuple.into(), vm.ctx.none())
-            } else {
-                (vm.ctx.none(), vm.ctx.none())
-            };
-
-            // Handle bound
-            let (bound_obj, evaluate_bound) = if let Some(bound) = bound {
-                if vm.is_none(&bound) {
-                    (vm.ctx.none(), vm.ctx.none())
-                } else {
-                    // Type check the bound
-                    let bound = type_check(bound, "Bound must be a type.", vm)?;
-                    (bound, vm.ctx.none())
-                }
-            } else {
-                (vm.ctx.none(), vm.ctx.none())
-            };
-
-            // Handle default value
-            let (default_value, evaluate_default) = if let Some(default) = default {
-                (default, vm.ctx.none())
-            } else {
-                // If no default provided, use NoDefault singleton
-                (vm.ctx.typing_no_default.clone().into(), vm.ctx.none())
-            };
-
-            Ok(Self {
-                name,
-                bound: PyMutex::new(bound_obj),
-                evaluate_bound,
-                constraints: PyMutex::new(constraints_obj),
-                evaluate_constraints,
-                default_value: PyMutex::new(default_value),
-                evaluate_default: PyMutex::new(evaluate_default),
-                covariant,
-                contravariant,
-                infer_variance,
-            })
+        fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
+            unimplemented!("use slot_new")
         }
     }
 
@@ -452,35 +481,68 @@ pub(crate) mod typevar {
     }
 
     #[pyattr]
-    #[pyclass(name = "ParamSpec", module = "typing")]
-    #[derive(Debug, PyPayload)]
+    #[pyclass(name = "ParamSpec", module = "typing", traverse = "manual")]
+    #[derive(Debug)]
     pub struct ParamSpec {
+        #[pymember(name = "__name__")]
         name: PyObjectRef,
+        #[pymember(name = "__bound__")]
         bound: Option<PyObjectRef>,
         default_value: PyMutex<PyObjectRef>,
         evaluate_default: PyMutex<PyObjectRef>,
+        #[pymember(name = "__covariant__")]
         covariant: bool,
+        #[pymember(name = "__contravariant__")]
         contravariant: bool,
+        #[pymember(name = "__infer_variance__")]
         infer_variance: bool,
     }
 
-    #[pyclass(
-        flags(HAS_DICT, HAS_WEAKREF),
-        with(AsNumber, Constructor, Representable)
-    )]
-    impl ParamSpec {
+    impl PyPayload for ParamSpec {
+        // Preserve field destruction order; only cyclic GC needs selective clearing.
+        const CLEAR_ON_DEALLOC: bool = false;
+
+        #[inline]
+        fn class(_ctx: &Context) -> &'static Py<PyType> {
+            <Self as crate::class::StaticType>::static_type()
+        }
+    }
+
+    // SAFETY: visit each owned reference once without cloning it.
+    unsafe impl Traverse for ParamSpec {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.name.traverse(tracer_fn);
+            self.bound.traverse(tracer_fn);
+            self.default_value.traverse(tracer_fn);
+            self.evaluate_default.traverse(tracer_fn);
+        }
+
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            out.push(core::mem::replace(
+                self.default_value.get_mut(),
+                Context::genesis().none(),
+            ));
+        }
+    }
+
+    #[pyclass(flags(HAS_DICT, HAS_WEAKREF), with(AsNumber, Constructor))]
+    impl Py<ParamSpec> {
         #[pymethod]
-        fn __mro_entries__(&self, _bases: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ParamSpec>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ParamSpec::repr_str(zelf, vm)?))
+        }
+
+        #[pymethod]
+        fn __mro_entries__(&self, _object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error("Cannot subclass an instance of ParamSpec"))
         }
 
         #[pygetset]
-        fn __name__(&self) -> PyObjectRef {
-            self.name.clone()
-        }
-
-        #[pygetset]
-        fn args(zelf: crate::PyRef<Self>, vm: &VirtualMachine) -> PyObjectRef {
+        fn args(zelf: crate::PyRef<ParamSpec>, vm: &VirtualMachine) -> PyObjectRef {
             let self_obj: PyObjectRef = zelf.into();
             let psa = ParamSpecArgs {
                 __origin__: self_obj,
@@ -489,35 +551,12 @@ pub(crate) mod typevar {
         }
 
         #[pygetset]
-        fn kwargs(zelf: crate::PyRef<Self>, vm: &VirtualMachine) -> PyObjectRef {
+        fn kwargs(zelf: crate::PyRef<ParamSpec>, vm: &VirtualMachine) -> PyObjectRef {
             let self_obj: PyObjectRef = zelf.into();
             let psk = ParamSpecKwargs {
                 __origin__: self_obj,
             };
             psk.into_ref(&vm.ctx).into()
-        }
-
-        #[pygetset]
-        fn __bound__(&self, vm: &VirtualMachine) -> PyObjectRef {
-            if let Some(bound) = self.bound.clone() {
-                return bound;
-            }
-            vm.ctx.none()
-        }
-
-        #[pygetset]
-        const fn __covariant__(&self) -> bool {
-            self.covariant
-        }
-
-        #[pygetset]
-        const fn __contravariant__(&self) -> bool {
-            self.contravariant
-        }
-
-        #[pygetset]
-        const fn __infer_variance__(&self) -> bool {
-            self.infer_variance
         }
 
         #[pygetset]
@@ -568,7 +607,7 @@ pub(crate) mod typevar {
 
         #[pymethod]
         fn __typing_subst__(
-            zelf: crate::PyRef<Self>,
+            zelf: crate::PyRef<ParamSpec>,
             arg: PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult {
@@ -578,7 +617,7 @@ pub(crate) mod typevar {
 
         #[pymethod]
         fn __typing_prepare_subst__(
-            zelf: crate::PyRef<Self>,
+            zelf: crate::PyRef<ParamSpec>,
             alias: PyObjectRef,
             args: PyObjectRef,
             vm: &VirtualMachine,
@@ -605,67 +644,19 @@ pub(crate) mod typevar {
         type Args = FuncArgs;
 
         fn slot_new(cls: PyTypeRef, args: Self::Args, vm: &VirtualMachine) -> PyResult {
-            let mut kwargs = args.kwargs;
-            // Parse arguments manually
-            let name = if args.args.is_empty() {
-                // Check if name is provided as keyword argument
-                if let Some(name) = kwargs.swap_remove("name") {
-                    name
-                } else {
-                    return Err(
-                        vm.new_type_error("ParamSpec() missing required argument: 'name' (pos 1)")
-                    );
-                }
-            } else if args.args.len() == 1 {
-                args.args[0].clone()
-            } else {
-                return Err(vm.new_type_error("ParamSpec() takes at most 1 positional argument"));
-            };
-
-            let bound = kwargs
-                .swap_remove("bound")
-                .map(|b| type_check(b, "Bound must be a type.", vm))
-                .transpose()?;
-            let covariant = kwargs
-                .swap_remove("covariant")
-                .map(|v| v.try_to_bool(vm))
-                .transpose()?
-                .unwrap_or(false);
-            let contravariant = kwargs
-                .swap_remove("contravariant")
-                .map(|v| v.try_to_bool(vm))
-                .transpose()?
-                .unwrap_or(false);
-            let infer_variance = kwargs
-                .swap_remove("infer_variance")
-                .map(|v| v.try_to_bool(vm))
-                .transpose()?
-                .unwrap_or(false);
-            let default = kwargs.swap_remove("default");
-
-            // Check for unexpected keyword arguments
-            if let Some(invalid_key) = kwargs.keys().next() {
-                return Err(vm.new_unexpected_keyword_type_error(
-                    Some("paramspec"),
-                    &invalid_key.to_string(),
-                ));
-            }
-
-            // Check for invalid combinations
-            if covariant && contravariant {
-                return Err(vm.new_value_error("Bivariant type variables are not supported."));
-            }
-
-            if infer_variance && (covariant || contravariant) {
-                return Err(vm.new_value_error("Variance cannot be specified with infer_variance"));
-            }
-
-            // Handle default value
-            let default_value = default.unwrap_or_else(|| vm.ctx.typing_no_default.clone().into());
+            let args: TypeParameterArgs = args.bind_for(vm, "paramspec")?;
+            let Variance {
+                covariant,
+                contravariant,
+                infer_variance,
+            } = args.variance("paramspec", vm)?;
+            let default_value = args
+                .default
+                .unwrap_or_else(|| vm.ctx.typing_no_default.clone().into());
 
             let paramspec = Self {
-                name,
-                bound,
+                name: args.name,
+                bound: args.bound.into_option(),
                 default_value: PyMutex::new(default_value),
                 evaluate_default: PyMutex::new(vm.ctx.none()),
                 covariant,
@@ -684,10 +675,10 @@ pub(crate) mod typevar {
         }
     }
 
-    impl Representable for ParamSpec {
+    impl ParamSpec {
         #[inline(always)]
         fn repr_str(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-            let name = zelf.__name__().str_utf8(vm)?;
+            let name = zelf.name.str_utf8(vm)?;
             Ok(variance_repr(
                 name.as_str(),
                 zelf.infer_variance,
@@ -712,22 +703,59 @@ pub(crate) mod typevar {
     }
 
     #[pyattr]
-    #[pyclass(name = "TypeVarTuple", module = "typing")]
-    #[derive(Debug, PyPayload)]
+    #[pyclass(name = "TypeVarTuple", module = "typing", traverse = "manual")]
+    #[derive(Debug)]
     pub struct TypeVarTuple {
+        #[pymember(name = "__name__")]
         name: PyObjectRef,
+        #[pymember(name = "__bound__")]
+        bound: Option<PyObjectRef>,
         default_value: PyMutex<PyObjectRef>,
         evaluate_default: PyMutex<PyObjectRef>,
+        #[pymember(name = "__covariant__")]
+        covariant: bool,
+        #[pymember(name = "__contravariant__")]
+        contravariant: bool,
+        #[pymember(name = "__infer_variance__")]
+        infer_variance: bool,
     }
 
-    #[pyclass(
-        flags(HAS_DICT, HAS_WEAKREF),
-        with(Constructor, Representable, Iterable)
-    )]
-    impl TypeVarTuple {
-        #[pygetset]
-        fn __name__(&self) -> PyObjectRef {
-            self.name.clone()
+    impl PyPayload for TypeVarTuple {
+        // Preserve field destruction order; only cyclic GC needs selective clearing.
+        const CLEAR_ON_DEALLOC: bool = false;
+
+        #[inline]
+        fn class(_ctx: &Context) -> &'static Py<PyType> {
+            <Self as crate::class::StaticType>::static_type()
+        }
+    }
+
+    // SAFETY: visit each owned reference once without cloning it.
+    unsafe impl Traverse for TypeVarTuple {
+        fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
+            self.name.traverse(tracer_fn);
+            self.bound.traverse(tracer_fn);
+            self.default_value.traverse(tracer_fn);
+            self.evaluate_default.traverse(tracer_fn);
+        }
+
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            out.push(core::mem::replace(
+                self.default_value.get_mut(),
+                Context::genesis().none(),
+            ));
+        }
+    }
+
+    #[pyclass(flags(HAS_DICT, HAS_WEAKREF), with(Constructor, Iterable))]
+    impl Py<TypeVarTuple> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<TypeVarTuple>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(TypeVarTuple::repr_wtf8(zelf, vm)))
         }
 
         #[pygetset]
@@ -778,7 +806,7 @@ pub(crate) mod typevar {
         }
 
         #[pymethod]
-        fn __mro_entries__(&self, _bases: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        fn __mro_entries__(&self, _object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error("Cannot subclass an instance of TypeVarTuple"))
         }
 
@@ -789,7 +817,7 @@ pub(crate) mod typevar {
 
         #[pymethod]
         fn __typing_prepare_subst__(
-            zelf: crate::PyRef<Self>,
+            zelf: crate::PyRef<TypeVarTuple>,
             alias: PyObjectRef,
             args: PyObjectRef,
             vm: &VirtualMachine,
@@ -817,45 +845,24 @@ pub(crate) mod typevar {
         type Args = FuncArgs;
 
         fn slot_new(cls: PyTypeRef, args: Self::Args, vm: &VirtualMachine) -> PyResult {
-            let mut kwargs = args.kwargs;
-            // Parse arguments manually
-            let name = if args.args.is_empty() {
-                // Check if name is provided as keyword argument
-                if let Some(name) = kwargs.swap_remove("name") {
-                    name
-                } else {
-                    return Err(vm.new_type_error(
-                        "TypeVarTuple() missing required argument: 'name' (pos 1)",
-                    ));
-                }
-            } else if args.args.len() == 1 {
-                args.args[0].clone()
-            } else {
-                return Err(vm.new_type_error("TypeVarTuple() takes at most 1 positional argument"));
-            };
-
-            let default = kwargs.swap_remove("default");
-
-            // Check for unexpected keyword arguments
-            if let Some(invalid_key) = kwargs.keys().next() {
-                return Err(vm.new_unexpected_keyword_type_error(
-                    Some("typevartuple"),
-                    &invalid_key.to_string(),
-                ));
-            }
-
-            // Handle default value
-            let (default_value, evaluate_default) = if let Some(default) = default {
-                (default, vm.ctx.none())
-            } else {
-                // If no default provided, use NoDefault singleton
-                (vm.ctx.typing_no_default.clone().into(), vm.ctx.none())
-            };
+            let args: TypeParameterArgs = args.bind_for(vm, "typevartuple")?;
+            let Variance {
+                covariant,
+                contravariant,
+                infer_variance,
+            } = args.variance("typevartuple", vm)?;
+            let default_value = args
+                .default
+                .unwrap_or_else(|| vm.ctx.typing_no_default.clone().into());
 
             let typevartuple = Self {
-                name,
+                name: args.name,
+                bound: args.bound.into_option(),
                 default_value: PyMutex::new(default_value),
-                evaluate_default: PyMutex::new(evaluate_default),
+                evaluate_default: PyMutex::new(vm.ctx.none()),
+                covariant,
+                contravariant,
+                infer_variance,
             };
 
             let obj = typevartuple.into_ref_with_type(vm, cls)?;
@@ -869,11 +876,25 @@ pub(crate) mod typevar {
         }
     }
 
-    impl Representable for TypeVarTuple {
+    impl TypeVarTuple {
         #[inline(always)]
-        fn repr_str(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-            let name = zelf.name.str(vm)?;
-            Ok(name.to_string())
+        fn repr_wtf8(zelf: &crate::Py<Self>, _vm: &VirtualMachine) -> Wtf8Buf {
+            let name = zelf
+                .name
+                .downcast_ref::<crate::builtins::PyStr>()
+                .expect("TypeVarTuple name must be a string");
+            let prefix = if zelf.infer_variance {
+                ""
+            } else if zelf.covariant {
+                "+"
+            } else if zelf.contravariant {
+                "-"
+            } else {
+                "~"
+            };
+            let mut result = Wtf8Buf::from(prefix);
+            result.push_wtf8(name.as_wtf8());
+            result
         }
     }
 
@@ -881,29 +902,38 @@ pub(crate) mod typevar {
         pub fn new(name: PyObjectRef, vm: &VirtualMachine) -> Self {
             Self {
                 name,
+                bound: None,
                 default_value: PyMutex::new(vm.ctx.typing_no_default.clone().into()),
                 evaluate_default: PyMutex::new(vm.ctx.none()),
+                covariant: false,
+                contravariant: false,
+                infer_variance: true,
             }
         }
     }
 
     #[pyattr]
-    #[pyclass(name = "ParamSpecArgs", module = "typing")]
+    #[pyclass(name = "ParamSpecArgs", module = "typing", unhashable = true, traverse)]
     #[derive(Debug, PyPayload)]
     pub struct ParamSpecArgs {
+        #[pymember]
         __origin__: PyObjectRef,
     }
 
-    #[pyclass(with(Constructor, Representable, Comparable), flags(HAS_WEAKREF))]
-    impl ParamSpecArgs {
+    #[pyclass(with(Constructor, Comparable), flags(HAS_WEAKREF))]
+    impl Py<ParamSpecArgs> {
         #[pymethod]
-        fn __mro_entries__(&self, _bases: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            Err(vm.new_type_error("Cannot subclass an instance of ParamSpecArgs"))
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ParamSpecArgs>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ParamSpecArgs::repr_str(zelf, vm)?))
         }
 
-        #[pygetset]
-        fn __origin__(&self) -> PyObjectRef {
-            self.__origin__.clone()
+        #[pymethod]
+        fn __mro_entries__(&self, _object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            Err(vm.new_type_error("Cannot subclass an instance of ParamSpecArgs"))
         }
     }
 
@@ -916,13 +946,13 @@ pub(crate) mod typevar {
         }
     }
 
-    impl Representable for ParamSpecArgs {
+    impl ParamSpecArgs {
         #[inline(always)]
         fn repr_str(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             // A ParamSpec origin is named; anything else is shown by its repr,
             // which carries the recursion guard a Rust `{:?}` walk does not.
             if let Some(param_spec) = zelf.__origin__.downcast_ref::<ParamSpec>() {
-                return Ok(format!("{}.args", param_spec.__name__().str_utf8(vm)?));
+                return Ok(format!("{}.args", param_spec.name.str_utf8(vm)?));
             }
             Ok(format!("{}.args", zelf.__origin__.repr(vm)?))
         }
@@ -952,22 +982,32 @@ pub(crate) mod typevar {
     }
 
     #[pyattr]
-    #[pyclass(name = "ParamSpecKwargs", module = "typing")]
+    #[pyclass(
+        name = "ParamSpecKwargs",
+        module = "typing",
+        unhashable = true,
+        traverse
+    )]
     #[derive(Debug, PyPayload)]
     pub struct ParamSpecKwargs {
+        #[pymember]
         __origin__: PyObjectRef,
     }
 
-    #[pyclass(with(Constructor, Representable, Comparable), flags(HAS_WEAKREF))]
-    impl ParamSpecKwargs {
+    #[pyclass(with(Constructor, Comparable), flags(HAS_WEAKREF))]
+    impl Py<ParamSpecKwargs> {
         #[pymethod]
-        fn __mro_entries__(&self, _bases: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            Err(vm.new_type_error("Cannot subclass an instance of ParamSpecKwargs"))
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ParamSpecKwargs>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ParamSpecKwargs::repr_str(zelf, vm)?))
         }
 
-        #[pygetset]
-        fn __origin__(&self) -> PyObjectRef {
-            self.__origin__.clone()
+        #[pymethod]
+        fn __mro_entries__(&self, _object: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            Err(vm.new_type_error("Cannot subclass an instance of ParamSpecKwargs"))
         }
     }
 
@@ -980,13 +1020,13 @@ pub(crate) mod typevar {
         }
     }
 
-    impl Representable for ParamSpecKwargs {
+    impl ParamSpecKwargs {
         #[inline(always)]
         fn repr_str(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             // A ParamSpec origin is named; anything else is shown by its repr,
             // which carries the recursion guard a Rust `{:?}` walk does not.
             if let Some(param_spec) = zelf.__origin__.downcast_ref::<ParamSpec>() {
-                return Ok(format!("{}.kwargs", param_spec.__name__().str_utf8(vm)?));
+                return Ok(format!("{}.kwargs", param_spec.name.str_utf8(vm)?));
             }
             Ok(format!("{}.kwargs", zelf.__origin__.repr(vm)?))
         }

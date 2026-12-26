@@ -2,154 +2,17 @@ use core::ffi::CStr;
 use std::io;
 
 use crate::crt_fd;
+use crate::errno::errors::{EAGAIN, EBADF, EINTR, EISDIR};
 
-const EBADF: i32 = 9;
-const EAGAIN: i32 = 11;
-const EINTR: i32 = 4;
-const EISDIR: i32 = 21;
-
-const O_RDONLY: i32 = 0;
-const O_WRONLY: i32 = 1;
-const O_RDWR: i32 = 2;
-const O_APPEND: i32 = 0x0008;
-const O_CREAT: i32 = 0x0200;
-const O_TRUNC: i32 = 0x0400;
-const O_EXCL: i32 = 0x0800;
-
-bitflags::bitflags! {
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub struct FileMode: u8 {
-        const CREATED   = 0b0001;
-        const READABLE  = 0b0010;
-        const WRITABLE  = 0b0100;
-        const APPENDING = 0b1000;
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FileModeError {
-    Invalid,
-    BadRwa,
-}
-
-impl FileModeError {
-    pub fn error_msg(self, mode_str: &str) -> String {
-        match self {
-            Self::Invalid => format!("invalid mode: {mode_str}"),
-            Self::BadRwa => {
-                "Must have exactly one of create/read/write/append mode and at most one plus"
-                    .to_owned()
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct ParsedFileMode {
-    pub mode: FileMode,
-    pub flags: i32,
-}
-
-impl FileMode {
-    pub const fn raw_mode(self) -> &'static str {
-        if self.contains(Self::CREATED) {
-            if self.contains(Self::READABLE) {
-                "xb+"
-            } else {
-                "xb"
-            }
-        } else if self.contains(Self::APPENDING) {
-            if self.contains(Self::READABLE) {
-                "ab+"
-            } else {
-                "ab"
-            }
-        } else if self.contains(Self::READABLE) {
-            if self.contains(Self::WRITABLE) {
-                "rb+"
-            } else {
-                "rb"
-            }
-        } else {
-            "wb"
-        }
-    }
-}
-
-pub fn parse_fileio_mode(mode_str: &str) -> Result<ParsedFileMode, FileModeError> {
-    let mut flags = 0;
-    let mut plus = false;
-    let mut binary = false;
-    let mut rwa = false;
-    let mut mode = FileMode::empty();
-    for c in mode_str.bytes() {
-        match c {
-            b'x' => {
-                if rwa {
-                    return Err(FileModeError::BadRwa);
-                }
-                rwa = true;
-                mode.insert(FileMode::WRITABLE | FileMode::CREATED);
-                flags |= O_EXCL | O_CREAT;
-            }
-            b'r' => {
-                if rwa {
-                    return Err(FileModeError::BadRwa);
-                }
-                rwa = true;
-                mode.insert(FileMode::READABLE);
-            }
-            b'w' => {
-                if rwa {
-                    return Err(FileModeError::BadRwa);
-                }
-                rwa = true;
-                mode.insert(FileMode::WRITABLE);
-                flags |= O_CREAT | O_TRUNC;
-            }
-            b'a' => {
-                if rwa {
-                    return Err(FileModeError::BadRwa);
-                }
-                rwa = true;
-                mode.insert(FileMode::WRITABLE | FileMode::APPENDING);
-                flags |= O_APPEND | O_CREAT;
-            }
-            b'+' => {
-                if plus {
-                    return Err(FileModeError::BadRwa);
-                }
-                plus = true;
-                mode.insert(FileMode::READABLE | FileMode::WRITABLE);
-            }
-            b'b' => {
-                if binary {
-                    return Err(FileModeError::Invalid);
-                }
-                binary = true;
-            }
-            _ => return Err(FileModeError::Invalid),
-        }
-    }
-
-    if !rwa {
-        return Err(FileModeError::BadRwa);
-    }
-
-    if mode.contains(FileMode::READABLE | FileMode::WRITABLE) {
-        flags |= O_RDWR;
-    } else if mode.contains(FileMode::READABLE) {
-        flags |= O_RDONLY;
-    } else {
-        flags |= O_WRONLY;
-    }
-
-    Ok(ParsedFileMode { mode, flags })
-}
+pub use crate::file_mode::{
+    FileMode, FileModeError, FileModeFlag, ParsedFileMode, parse_fileio_mode,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct FileTargetInfo {
     pub blksize: Option<i64>,
+    /// True only for a target known not to be a character device.
+    pub known_non_character_device: bool,
 }
 
 pub fn inspect_file_target(_fd: crt_fd::Borrowed<'_>) -> io::Result<FileTargetInfo> {

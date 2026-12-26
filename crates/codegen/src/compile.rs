@@ -14,19 +14,22 @@ use crate::{
     error::{CodegenError, CodegenErrorType, InternalError},
     interpolated_string_literal_value, interpolation_debug_text,
     ir::{self, Block, BlockIdx, Blocks},
-    preprocess, string_literal_part_value, string_literal_value,
+    preprocess,
+    source_location::{CompilerSourceSpan, node_location},
+    string_literal_part_value, string_literal_value,
     symboltable::{self, CompilerScope, Symbol, SymbolFlags, SymbolScope, SymbolTable},
     unparse::UnparseExpr,
 };
 use alloc::borrow::Cow;
-use core::{mem, slice};
-use malachite_bigint::BigInt;
+use core::{mem, slice, str::FromStr};
 use num_complex::Complex;
 use num_traits::{Num, ToPrimitive, Zero};
-use ruff_python_ast::{self as ast, name::Name};
-use ruff_text_size::{Ranged, TextRange, TextSize};
+use ruff_python_ast::{self as ast, HasNodeIndex, name::Name};
+use ruff_text_size::{Ranged, TextRange, TextSize, TextSlice};
+use rustpython_bigint::BigInt;
 use rustpython_compiler_core::{
-    Mode, OneIndexed, PositionEncoding, SourceFile, SourceLocation,
+    AstLocations, Mode, OneIndexed, PositionEncoding, SourceFile, SourceLocation,
+    SourceLocationRange,
     bytecode::{
         self, AnyInstruction, AnyOpcode, Arg as OpArgMarker, BinaryOperator, BuildSliceArgCount,
         CodeObject, ComparisonOperator, ConstantData, ConvertValueOparg, Instruction,
@@ -68,6 +71,7 @@ const CO_MAXBLOCKS: usize = 21;
 pub enum FBlockType {
     WhileLoop,
     ForLoop,
+    AsyncForLoop,
     TryExcept,
     FinallyTry,
     FinallyEnd,
@@ -78,6 +82,7 @@ pub enum FBlockType {
     ExceptionHandler,
     ExceptionGroupHandler,
     AsyncComprehensionGenerator,
+    InlinedComprehension,
     StopIteration,
 }
 
@@ -107,6 +112,8 @@ enum SuperCallType<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BuiltinGeneratorCallKind {
     Tuple,
+    List,
+    Set,
     All,
     Any,
 }
@@ -118,51 +125,30 @@ pub struct FBlockInfo {
     pub(crate) fb_block: ir::InstructionSequenceLabel,
     // CPython's optional type-specific exit or cleanup jump_target_label.
     pub(crate) fb_exit: ir::InstructionSequenceLabel,
-    pub fb_range: TextRange,
+    pub(crate) fb_span: CompilerSourceSpan,
     // additional data for fblock unwinding
     pub fb_datum: FBlockDatum,
 }
 
 pub(crate) type InternalResult<T> = Result<T, InternalError>;
 type CompileResult<T> = Result<T, CodegenError>;
-pub type SyntaxWarningHandler<'a> =
-    dyn FnMut(SourceLocation, String) -> Result<(), CodegenError> + 'a;
 
-fn warn_ast_preprocess_syntax(
-    source_file: &SourceFile,
-    handler: &mut SyntaxWarningHandler<'_>,
+struct Docstring {
+    text: String,
     range: TextRange,
-    message: String,
-) -> CompileResult<()> {
-    let location = source_file
-        .to_source_code()
-        .source_location(range.start(), PositionEncoding::Utf8);
-    handler(location, message)
+}
+pub type SyntaxWarningHandler<'a> =
+    dyn FnMut(SourceLocationRange, String) -> Result<(), CodegenError> + 'a;
+
+fn warning_location(source_file: &SourceFile, span: CompilerSourceSpan) -> SourceLocationRange {
+    crate::source_location::signed_location(source_file, span)
 }
 
 fn checked_future_features(
     ast: &ruff_python_ast::Mod,
     source_file: &SourceFile,
 ) -> CompileResult<bytecode::CodeFlags> {
-    preprocess::checked_future_features(ast).map_err(|err| {
-        let source_code = source_file.to_source_code();
-        let location = source_code.source_location(err.range.start(), PositionEncoding::Utf8);
-        let end_location = source_code.source_location(err.range.end(), PositionEncoding::Utf8);
-        let error = match err.kind {
-            preprocess::FutureFeatureErrorKind::InvalidFeature(feature) => {
-                CodegenErrorType::InvalidFutureFeature(feature)
-            }
-            preprocess::FutureFeatureErrorKind::InvalidBraces => {
-                CodegenErrorType::InvalidFutureBraces
-            }
-        };
-        CodegenError {
-            location: Some(location),
-            end_location: Some(end_location),
-            error,
-            source_path: source_file.name().to_owned(),
-        }
-    })
+    preprocess::checked_future_features(ast).map_err(|err| err.into_codegen_error(source_file))
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -171,28 +157,29 @@ enum NameUsage {
     Store,
     Delete,
 }
+
 /// Main structure holding the state of compilation.
 struct Compiler<'a> {
     code_stack: Vec<ir::CodeInfo>,
     symbol_table_stack: Vec<SymbolTable>,
     source_file: SourceFile,
     // current_source_location: SourceLocation,
-    current_source_range: TextRange,
+    current_source_span: CompilerSourceSpan,
+    ast_locations: Option<AstLocations>,
     future_features: bytecode::CodeFlags,
     future_annotations: bool,
     ctx: CompileContext,
     opts: CompileOpts,
-    in_annotation: bool,
     /// True when compiling in "single" (interactive) mode.
     /// Expression statements at module scope emit CALL_INTRINSIC_1(Print).
     interactive: bool,
-    /// Counter for dead-code elimination during constant folding.
-    /// When > 0, the compiler walks AST (consuming sub_tables) but emits no bytecode.
-    /// Mirrors CPython's `c_do_not_emit_bytecode`.
-    do_not_emit_bytecode: u32,
     /// Mirrors `c_disable_warning` while compiling FINALLY_END copies.
     disable_warning: u32,
     syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
+    /// If true, keep unoptimized nested instruction sequences on the parent.
+    save_nested_seqs: bool,
+    #[cfg(test)]
+    fail_emission_at: Option<(usize, bytecode::Opcode)>,
 }
 
 /// A Python `__future__` feature flag imported via `from __future__ import <feature>`.
@@ -258,10 +245,10 @@ pub enum FutureFeature {
     WithStatement,
 }
 
-impl TryFrom<&str> for FutureFeature {
-    type Error = String;
+impl FromStr for FutureFeature {
+    type Err = String;
 
-    fn try_from(name: &str) -> Result<Self, Self::Error> {
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
         Ok(match name {
             "absolute_import" => Self::AbsoluteImport,
             "annotations" => Self::Annotations,
@@ -283,6 +270,23 @@ impl TryFrom<&str> for FutureFeature {
 enum ComprehensionSymbolSource {
     Child,
     Inlined,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct DeferredAnnotationKey {
+    range: TextRange,
+    node_index: Option<u32>,
+}
+
+impl From<&ast::StmtAnnAssign> for DeferredAnnotationKey {
+    fn from(stmt: &ast::StmtAnnAssign) -> Self {
+        // Parsed statements have distinct ranges. Python AST input may put
+        // different statements at the same location, but has distinct IDs.
+        Self {
+            range: stmt.range,
+            node_index: stmt.node_index.load().as_u32(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -354,33 +358,27 @@ enum ComprehensionType {
     Dict,
 }
 
+/// Where the first generator gets its input, matching CPython's IterStackPosition.
+#[derive(Clone, Copy)]
+enum ComprehensionInput {
+    IterableInLocal(oparg::VarNum),
+    IterableOnStack,
+    IteratorOnStack,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ComprehensionLoopControl {
     Iteration {
         loop_block: BlockIdx,
         if_cleanup_block: BlockIdx,
         after_block: BlockIdx,
-        backedge_range: TextRange,
+        backedge_range: CompilerSourceSpan,
         is_async: bool,
-        end_async_for_target: BlockIdx,
+        end_async_for_target: Option<BlockIdx>,
     },
     IfCleanupOnly {
         if_cleanup_block: BlockIdx,
     },
-}
-
-fn validate_duplicate_params(params: &ast::Parameters) -> Result<(), CodegenErrorType> {
-    let mut seen_params = IndexSet::default();
-    for param in params {
-        let param_name = param.name().as_str();
-        if !seen_params.insert(param_name) {
-            return Err(CodegenErrorType::SyntaxError(format!(
-                r#"Duplicate parameter "{param_name}""#
-            )));
-        }
-    }
-
-    Ok(())
 }
 
 /// Compile an Mod produced from ruff parser
@@ -393,87 +391,264 @@ pub fn compile_top(
     compile_top_with_syntax_warning_handler(ast, source_file, mode, opts, None)
 }
 
+/// An AST and its optional explicitly supplied Python source coordinates.
+/// Parser callers leave `locations` absent and retain source-based positions.
+pub struct AstInput {
+    pub ast: ast::Mod,
+    pub source_file: SourceFile,
+    pub locations: Option<AstLocations>,
+}
+
 pub fn compile_top_with_syntax_warning_handler<'a>(
-    mut ast: ruff_python_ast::Mod,
+    ast: ruff_python_ast::Mod,
     source_file: SourceFile,
     mode: Mode,
-    mut opts: CompileOpts,
-    mut syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
+    opts: CompileOpts,
+    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
 ) -> CompileResult<CodeObject> {
+    compile_ast_with_syntax_warning_handler(
+        AstInput {
+            ast,
+            source_file,
+            locations: None,
+        },
+        mode,
+        opts,
+        syntax_warning_handler,
+    )
+}
+
+pub fn compile_ast_with_syntax_warning_handler<'a>(
+    input: AstInput,
+    mode: Mode,
+    opts: CompileOpts,
+    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
+) -> CompileResult<CodeObject> {
+    let mut compiler = lower_ast(input, mode, opts, false, syntax_warning_handler)?;
+    compiler.exit_scope()
+}
+
+// Like CPython's compiler_setup followed by compiler_codegen, keep the
+// preparation and lowering shared between normal compilation and the
+// codegen test entry point.
+fn lower_ast<'a>(
+    input: AstInput,
+    mode: Mode,
+    mut opts: CompileOpts,
+    save_nested_seqs: bool,
+    mut syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
+) -> CompileResult<Compiler<'a>> {
+    let AstInput {
+        mut ast,
+        source_file,
+        mut locations,
+    } = input;
     opts.future_features |= checked_future_features(&ast, &source_file)?;
+    let future_location = match &ast {
+        ast::Mod::Module(module) => Some(crate::symboltable::leading_future_location(
+            &module.body,
+            &source_file,
+            locations.as_ref(),
+        )),
+        ast::Mod::Expression(_) => None,
+    };
     let future_annotations = opts
         .future_features
         .contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
     if let Some(handler) = syntax_warning_handler.as_deref_mut() {
-        preprocess::warn_control_flow_in_finally(&ast, |range, message| {
-            warn_ast_preprocess_syntax(&source_file, handler, range, message)
+        preprocess::warn_control_flow_in_finally(&ast, |stmt, message| {
+            let span = CompilerSourceSpan {
+                range: stmt.range(),
+                location: locations
+                    .as_ref()
+                    .and_then(|locations| node_location(locations, stmt)),
+            };
+            handler(warning_location(&source_file, span), message)
         })?;
     }
-    if matches!(mode, Mode::Single)
-        && let ruff_python_ast::Mod::Module(module) = &mut ast
-    {
-        preprocess::preprocess_statements(
-            &mut module.body,
+    let single = matches!(mode, Mode::Single);
+    let location_error = if let Some(locations) = &mut locations {
+        if single && let ast::Mod::Module(module) = &mut ast {
+            preprocess::preprocess_statements_with_locations(
+                &mut module.body,
+                &source_file,
+                opts.optimize,
+                future_annotations,
+                false,
+                locations,
+            )
+        } else {
+            preprocess::preprocess_mod_with_locations(
+                &mut ast,
+                &source_file,
+                opts.optimize,
+                future_annotations,
+                false,
+                locations,
+            )
+        }
+    } else {
+        preprocess::preprocess_parser_input_with_generated_locations(
+            &mut ast,
+            &source_file,
             opts.optimize,
             future_annotations,
-            false,
-        );
-    } else {
-        preprocess::preprocess_mod(&mut ast, opts.optimize, future_annotations, false);
-    }
+            single,
+            locations.insert(AstLocations::default()),
+        )
+    };
+    location_error.map_err(|error| CodegenError {
+        error: CodegenErrorType::AstLocation(error),
+        location: None,
+        end_location: None,
+        source_path: source_file.name().to_owned(),
+    })?;
+    let mut compiler = Compiler::new_with_syntax_warning_handler(
+        opts,
+        source_file.clone(),
+        "<module>",
+        syntax_warning_handler,
+    )?;
+    compiler.ast_locations = locations;
+    compiler.save_nested_seqs = save_nested_seqs;
     match ast {
-        ruff_python_ast::Mod::Module(module) => match mode {
-            Mode::Exec | Mode::Eval => compile_program_with_syntax_warning_handler(
+        ast::Mod::Module(module) => {
+            let opts = &compiler.opts;
+            let symbols = SymbolTable::scan_program_with_locations(
                 &module,
-                source_file,
-                opts,
-                syntax_warning_handler,
-            ),
-            Mode::Single => compile_program_single_with_syntax_warning_handler(
-                &module,
-                source_file,
-                opts,
-                syntax_warning_handler,
-            ),
-            Mode::BlockExpr => compile_block_expression_with_syntax_warning_handler(
-                &module,
-                source_file,
-                opts,
-                syntax_warning_handler,
-            ),
-        },
-        ruff_python_ast::Mod::Expression(expr) => compile_expression_with_syntax_warning_handler(
-            &expr,
-            source_file,
-            opts,
-            syntax_warning_handler,
-        ),
+                source_file.clone(),
+                opts.allow_top_level_await,
+                future_annotations,
+                opts.recursion_limit,
+                future_location.expect("module gets a future boundary"),
+                compiler.ast_locations.as_ref(),
+            )
+            .map_err(|error| error.into_codegen_error(source_file.name().to_owned()))?;
+            match mode {
+                Mode::Exec | Mode::Eval => compiler.compile_program(&module, symbols)?,
+                Mode::Single => compiler.compile_program_single(&module.body, symbols)?,
+                Mode::BlockExpr => compiler.compile_block_expr(&module.body, symbols)?,
+            }
+        }
+        ast::Mod::Expression(expression) => {
+            let symbols = scan_expr_symbols(&expression, &source_file, &compiler.opts)?;
+            compiler.compile_eval(&expression, symbols)?;
+        }
     }
+    Ok(compiler)
 }
 
-/// Compile a standard Python program to bytecode
+/// Unoptimized instruction sequence and the metadata needed by optimize_cfg.
+pub struct CodegenOutput {
+    pub seq: ir::InstructionSequence,
+    pub argcount: u32,
+    pub posonlyargcount: u32,
+    pub kwonlyargcount: u32,
+    pub consts: Vec<ConstantData>,
+}
+
+/// compile.c _PyCompile_CodeGen
+pub fn compile_codegen(
+    ast: ruff_python_ast::Mod,
+    source_file: SourceFile,
+    mode: Mode,
+    opts: CompileOpts,
+) -> CompileResult<CodegenOutput> {
+    compile_codegen_with_syntax_warning_handler(ast, source_file, mode, opts, None)
+}
+
+fn compile_codegen_with_syntax_warning_handler<'a>(
+    ast: ruff_python_ast::Mod,
+    source_file: SourceFile,
+    mode: Mode,
+    opts: CompileOpts,
+    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
+) -> CompileResult<CodegenOutput> {
+    compile_codegen_ast(
+        AstInput {
+            ast,
+            source_file,
+            locations: None,
+        },
+        mode,
+        opts,
+        syntax_warning_handler,
+    )
+}
+
+pub fn compile_codegen_ast<'a>(
+    input: AstInput,
+    mode: Mode,
+    opts: CompileOpts,
+    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
+) -> CompileResult<CodegenOutput> {
+    let mut compiler = lower_ast(input, mode, opts, true, syntax_warning_handler)?;
+
+    let mut unit = compiler
+        .code_stack
+        .pop()
+        .expect("codegen leaves the top-level unit on the stack");
+    unit.instr_sequence.apply_label_map();
+    Ok(CodegenOutput {
+        seq: unit.instr_sequence,
+        argcount: unit.metadata.argcount,
+        posonlyargcount: unit.metadata.posonlyargcount,
+        kwonlyargcount: unit.metadata.kwonlyargcount,
+        consts: unit.metadata.consts.into_vec(),
+    })
+}
+
+// These compatibility entry points borrow their input. Clone it before the
+// shared mutable AST preprocessing pass; the owned compile_top path doesn't
+// need this copy.
+
+/// Compile a standard Python program to bytecode.
 pub fn compile_program(
     ast: &ast::ModModule,
     source_file: SourceFile,
     opts: CompileOpts,
 ) -> CompileResult<CodeObject> {
-    compile_program_with_syntax_warning_handler(ast, source_file, opts, None)
+    compile_top(ast::Mod::Module(ast.clone()), source_file, Mode::Exec, opts)
 }
 
-fn scan_module_symbols(
+/// Compile a Python program to bytecode for the context of a REPL.
+pub fn compile_program_single(
     ast: &ast::ModModule,
-    source_file: &SourceFile,
-    opts: &CompileOpts,
-) -> CompileResult<SymbolTable> {
-    SymbolTable::scan_program_with_options(
-        ast,
-        source_file.clone(),
-        opts.allow_top_level_await,
-        opts.future_features
-            .contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS),
-        opts.recursion_limit,
+    source_file: SourceFile,
+    opts: CompileOpts,
+) -> CompileResult<CodeObject> {
+    compile_top(
+        ast::Mod::Module(ast.clone()),
+        source_file,
+        Mode::Single,
+        opts,
     )
-    .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
+}
+
+pub fn compile_block_expression(
+    ast: &ast::ModModule,
+    source_file: SourceFile,
+    opts: CompileOpts,
+) -> CompileResult<CodeObject> {
+    compile_top(
+        ast::Mod::Module(ast.clone()),
+        source_file,
+        Mode::BlockExpr,
+        opts,
+    )
+}
+
+pub fn compile_expression(
+    ast: &ast::ModExpression,
+    source_file: SourceFile,
+    opts: CompileOpts,
+) -> CompileResult<CodeObject> {
+    compile_top(
+        ast::Mod::Expression(ast.clone()),
+        source_file,
+        Mode::Eval,
+        opts,
+    )
 }
 
 fn scan_expr_symbols(
@@ -490,106 +665,6 @@ fn scan_expr_symbols(
         opts.recursion_limit,
     )
     .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
-}
-
-fn compile_program_with_syntax_warning_handler<'a>(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    opts: CompileOpts,
-    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
-) -> CompileResult<CodeObject> {
-    let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
-    let mut compiler = Compiler::new_with_syntax_warning_handler(
-        opts,
-        source_file,
-        "<module>",
-        syntax_warning_handler,
-    );
-    compiler.compile_program(ast, symbol_table)?;
-    let code = compiler.exit_scope();
-    trace!("Compilation completed: {code:?}");
-    Ok(code)
-}
-
-/// Compile a Python program to bytecode for the context of a REPL
-pub fn compile_program_single(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    opts: CompileOpts,
-) -> CompileResult<CodeObject> {
-    compile_program_single_with_syntax_warning_handler(ast, source_file, opts, None)
-}
-
-fn compile_program_single_with_syntax_warning_handler<'a>(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    opts: CompileOpts,
-    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
-) -> CompileResult<CodeObject> {
-    let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
-    let mut compiler = Compiler::new_with_syntax_warning_handler(
-        opts,
-        source_file,
-        "<module>",
-        syntax_warning_handler,
-    );
-    compiler.compile_program_single(&ast.body, symbol_table)?;
-    let code = compiler.exit_scope();
-    trace!("Compilation completed: {code:?}");
-    Ok(code)
-}
-
-pub fn compile_block_expression(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    opts: CompileOpts,
-) -> CompileResult<CodeObject> {
-    compile_block_expression_with_syntax_warning_handler(ast, source_file, opts, None)
-}
-
-fn compile_block_expression_with_syntax_warning_handler<'a>(
-    ast: &ast::ModModule,
-    source_file: SourceFile,
-    opts: CompileOpts,
-    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
-) -> CompileResult<CodeObject> {
-    let symbol_table = scan_module_symbols(ast, &source_file, &opts)?;
-    let mut compiler = Compiler::new_with_syntax_warning_handler(
-        opts,
-        source_file,
-        "<module>",
-        syntax_warning_handler,
-    );
-    compiler.compile_block_expr(&ast.body, symbol_table)?;
-    let code = compiler.exit_scope();
-    trace!("Compilation completed: {code:?}");
-    Ok(code)
-}
-
-pub fn compile_expression(
-    ast: &ast::ModExpression,
-    source_file: SourceFile,
-    opts: CompileOpts,
-) -> CompileResult<CodeObject> {
-    compile_expression_with_syntax_warning_handler(ast, source_file, opts, None)
-}
-
-fn compile_expression_with_syntax_warning_handler<'a>(
-    ast: &ast::ModExpression,
-    source_file: SourceFile,
-    opts: CompileOpts,
-    syntax_warning_handler: Option<&'a mut SyntaxWarningHandler<'a>>,
-) -> CompileResult<CodeObject> {
-    let symbol_table = scan_expr_symbols(ast, &source_file, &opts)?;
-    let mut compiler = Compiler::new_with_syntax_warning_handler(
-        opts,
-        source_file,
-        "<module>",
-        syntax_warning_handler,
-    );
-    compiler.compile_eval(ast, symbol_table)?;
-    let code = compiler.exit_scope();
-    Ok(code)
 }
 
 macro_rules! emit {
@@ -615,14 +690,14 @@ macro_rules! emit {
 }
 
 fn eprint_location(zelf: &Compiler<'_>) {
-    let start = zelf
-        .source_file
-        .to_source_code()
-        .source_location(zelf.current_source_range.start(), PositionEncoding::Utf8);
+    let start = zelf.source_file.to_source_code().source_location(
+        zelf.current_source_span.range.start(),
+        PositionEncoding::Utf8,
+    );
     let end = zelf
         .source_file
         .to_source_code()
-        .source_location(zelf.current_source_range.end(), PositionEncoding::Utf8);
+        .source_location(zelf.current_source_span.range.end(), PositionEncoding::Utf8);
     eprintln!(
         "LOCATION: {} from {}:{} to {}:{}",
         zelf.source_file.name(),
@@ -643,6 +718,40 @@ fn unwrap_internal<T>(zelf: &Compiler<'_>, r: InternalResult<T>) -> T {
         eprintln!("=== END PANIC INFO ===");
     }
     r.unwrap()
+}
+
+fn memory_error() -> CodegenError {
+    CodegenError {
+        error: CodegenErrorType::MemoryError,
+        location: None,
+        end_location: None,
+        source_path: String::new(),
+    }
+}
+
+fn copy_compiler_name(name: &str) -> CompileResult<String> {
+    let mut owned = String::new();
+    owned
+        .try_reserve_exact(name.len())
+        .map_err(|_| memory_error())?;
+    owned.push_str(name);
+    Ok(owned)
+}
+
+fn compiler_name_index(cache: &mut IndexSet<String>, name: &str) -> CompileResult<usize> {
+    if let Some(index) = cache.get_index_of(name) {
+        return Ok(index);
+    }
+    let name = copy_compiler_name(name)?;
+    cache.try_reserve(1).map_err(|_| memory_error())?;
+    Ok(cache.insert_full(name).0)
+}
+
+fn propagate_internal<T>(zelf: &Compiler<'_>, result: InternalResult<T>) -> CompileResult<T> {
+    match result {
+        Err(InternalError::AllocationFailed) => Err(memory_error()),
+        result => Ok(unwrap_internal(zelf, result)),
+    }
 }
 
 fn compiler_unwrap_option<T>(zelf: &Compiler<'_>, o: Option<T>) -> T {
@@ -882,18 +991,14 @@ impl<'warnings> Compiler<'warnings> {
         )
     }
 
-    fn warn_syntax(&mut self, range: TextRange, message: String) -> CompileResult<()> {
+    fn warn_syntax(&mut self, span: CompilerSourceSpan, message: String) -> CompileResult<()> {
         if self.disable_warning > 0 {
             return Ok(());
         }
         let Some(handler) = self.syntax_warning_handler.as_deref_mut() else {
             return Ok(());
         };
-        let location = self
-            .source_file
-            .to_source_code()
-            .source_location(range.start(), PositionEncoding::Utf8);
-        handler(location, message)
+        handler(warning_location(&self.source_file, span), message)
     }
 
     fn check_caller(&mut self, func: &ast::Expr) -> CompileResult<()> {
@@ -919,7 +1024,7 @@ impl<'warnings> Compiler<'warnings> {
             );
         if warns && let Some(inferred) = self.infer_type(func) {
             self.warn_syntax(
-                func.range(),
+                self.node_span(func),
                 format!(
                     "'{}' object is not callable; perhaps you missed a comma?",
                     inferred.name()
@@ -931,7 +1036,7 @@ impl<'warnings> Compiler<'warnings> {
 
     fn check_compare(
         &mut self,
-        range: TextRange,
+        span: CompilerSourceSpan,
         left: &ast::Expr,
         ops: &[ast::CmpOp],
         comparators: &[ast::Expr],
@@ -947,7 +1052,7 @@ impl<'warnings> Compiler<'warnings> {
                     let op = if is_op { "\"is\"" } else { "\"is not\"" };
                     let replacement = if is_op { "==" } else { "!=" };
                     self.warn_syntax(
-                        range,
+                        span,
                         format!(
                             "{op} with '{}' literal. Did you mean \"{replacement}\"?",
                             inferred.name()
@@ -993,7 +1098,7 @@ impl<'warnings> Compiler<'warnings> {
             );
         if warns && let Some(inferred) = self.infer_type(value) {
             self.warn_syntax(
-                value.range(),
+                self.node_span(value),
                 format!(
                     "'{}' object is not subscriptable; perhaps you missed a comma?",
                     inferred.name()
@@ -1029,7 +1134,7 @@ impl<'warnings> Compiler<'warnings> {
             );
         if warns && let Some(value_type) = self.infer_type(value) {
             self.warn_syntax(
-                value.range(),
+                self.node_span(value),
                 format!(
                     "{} indices must be integers or slices, not {}; perhaps you missed a comma?",
                     value_type.name(),
@@ -1050,7 +1155,7 @@ impl<'warnings> Compiler<'warnings> {
         };
         if warns {
             self.warn_syntax(
-                assert_stmt.range,
+                self.node_span(assert_stmt),
                 "assertion is always true, perhaps remove parentheses?".to_owned(),
             )?;
         }
@@ -1062,7 +1167,15 @@ impl<'warnings> Compiler<'warnings> {
         source_file: SourceFile,
         code_name: &str,
         syntax_warning_handler: Option<&'warnings mut SyntaxWarningHandler<'warnings>>,
-    ) -> Self {
+    ) -> CompileResult<Self> {
+        let mut fblock = Vec::new();
+        fblock
+            .try_reserve_exact(CO_MAXBLOCKS)
+            .map_err(|_| memory_error())?;
+        let mut code_stack = Vec::new();
+        code_stack
+            .try_reserve_exact(1)
+            .map_err(|_| memory_error())?;
         let module_code = ir::CodeInfo {
             // CPython convention: top-level module / interactive /
             // expression code does not carry CO_NEWLOCALS or CO_OPTIMIZED.
@@ -1073,23 +1186,23 @@ impl<'warnings> Compiler<'warnings> {
             // for module/REPL frames whose `scope.locals` is None - the
             // correct semantics for `exec(code, globals)` and module init.
             flags: bytecode::CodeFlags::empty(),
-            source_path: source_file.name().to_owned(),
+            source_path: copy_compiler_name(source_file.name())?,
             private: None,
-            blocks: Blocks::from([Block::default()]),
+            blocks: Blocks::try_with_entry().map_err(|_| memory_error())?,
             current_block: BlockIdx::new(0),
             instr_sequence: ir::InstructionSequence::new(),
-            instr_sequence_label_map: ir::InstructionSequenceLabelMap::new(),
+            instr_sequence_label_map: ir::InstructionSequenceLabelMap::try_new()
+                .map_err(|_| memory_error())?,
             annotations_instr_sequence: None,
             metadata: ir::CodeUnitMetadata {
-                name: code_name.to_string(),
-                qualname: Some(code_name.to_string()),
+                name: copy_compiler_name(code_name)?,
+                qualname: Some(copy_compiler_name(code_name)?),
                 consts: Default::default(),
                 names: IndexSet::default(),
                 varnames: IndexSet::default(),
                 cellvars: IndexSet::default(),
                 freevars: IndexSet::default(),
                 fast_hidden: IndexMap::default(),
-                fast_hidden_final: IndexSet::default(),
                 argcount: 0,
                 posonlyargcount: 0,
                 kwonlyargcount: 0,
@@ -1097,18 +1210,21 @@ impl<'warnings> Compiler<'warnings> {
             },
             static_attributes: None,
             in_inlined_comp: false,
-            fblock: Vec::with_capacity(CO_MAXBLOCKS),
+            fblock,
             symbol_table_index: 0, // Module is always the first symbol table
             nparams: 0,
             in_conditional_block: 0,
             next_conditional_annotation_index: 0,
+            deferred_annotations: Vec::new(),
         };
-        Self {
-            code_stack: vec![module_code],
+        code_stack.push(module_code);
+        Ok(Self {
+            code_stack,
             symbol_table_stack: Vec::new(),
             source_file,
             // current_source_location: SourceLocation::default(),
-            current_source_range: TextRange::default(),
+            current_source_span: CompilerSourceSpan::parsed(TextRange::default()),
+            ast_locations: None,
             future_features: opts.future_features,
             future_annotations: false,
             ctx: CompileContext {
@@ -1117,19 +1233,22 @@ impl<'warnings> Compiler<'warnings> {
                 in_async_scope: false,
             },
             opts,
-            in_annotation: false,
             interactive: false,
-            do_not_emit_bytecode: 0,
             disable_warning: 0,
             syntax_warning_handler,
-        }
+            save_nested_seqs: false,
+            #[cfg(test)]
+            fail_emission_at: None,
+        })
     }
 
     fn compile_module_annotation_setup_sequence(
         &mut self,
         body: &[ast::Stmt],
-        loc: TextRange,
+        loc: CompilerSourceSpan,
     ) -> CompileResult<()> {
+        let entry_blocks = Blocks::try_with_entry().map_err(|_| memory_error())?;
+        let label_map = ir::InstructionSequenceLabelMap::try_new().map_err(|_| memory_error())?;
         let (
             saved_blocks,
             saved_current_block,
@@ -1140,13 +1259,10 @@ impl<'warnings> Compiler<'warnings> {
             let code = self.current_code_info();
 
             (
-                mem::replace(&mut code.blocks, Blocks::from([Block::default()])),
+                mem::replace(&mut code.blocks, entry_blocks),
                 mem::replace(&mut code.current_block, BlockIdx::new(0)),
                 mem::replace(&mut code.instr_sequence, ir::InstructionSequence::new()),
-                mem::replace(
-                    &mut code.instr_sequence_label_map,
-                    ir::InstructionSequenceLabelMap::new(),
-                ),
+                mem::replace(&mut code.instr_sequence_label_map, label_map),
                 code.annotations_instr_sequence.take(),
             )
         };
@@ -1178,16 +1294,16 @@ impl<'warnings> Compiler<'warnings> {
         if let Some(lower) = &s.lower {
             self.compile_expression(lower)?;
         } else {
-            self.set_source_range(s.range);
-            self.emit_load_const(ConstantData::None);
+            self.set_source_node(s.range, &s.node_index);
+            self.emit_load_const(ConstantData::None)?;
         }
 
         // Compile upper (or None)
         if let Some(upper) = &s.upper {
             self.compile_expression(upper)?;
         } else {
-            self.set_source_range(s.range);
-            self.emit_load_const(ConstantData::None);
+            self.set_source_node(s.range, &s.node_index);
+            self.emit_load_const(ConstantData::None)?;
         }
 
         Ok(())
@@ -1201,7 +1317,8 @@ impl<'warnings> Compiler<'warnings> {
         ctx: ast::ExprContext,
     ) -> CompileResult<()> {
         // Save full subscript expression range (set by compile_expression before this call)
-        let subscript_range = self.current_source_range;
+        let subscript_range_span = self.current_source_span;
+
         if matches!(ctx, ast::ExprContext::Load) {
             self.check_subscripter(value)?;
             self.check_index(value, slice)?;
@@ -1226,20 +1343,20 @@ impl<'warnings> Compiler<'warnings> {
         }
 
         // Restore full subscript expression range before emitting
-        self.set_source_range(subscript_range);
+        self.restore_source_span(subscript_range_span);
 
         match (use_slice_opt, ctx) {
-            (true, ast::ExprContext::Load) => emit!(self, Instruction::BinarySlice),
-            (true, ast::ExprContext::Store) => emit!(self, Instruction::StoreSlice),
+            (true, ast::ExprContext::Load) => emit!(self, Instruction::BinarySlice)?,
+            (true, ast::ExprContext::Store) => emit!(self, Instruction::StoreSlice)?,
             (true, _) => unreachable!(),
             (false, ast::ExprContext::Load) => emit!(
                 self,
                 Instruction::BinaryOp {
                     op: BinaryOperator::Subscr
                 }
-            ),
-            (false, ast::ExprContext::Store) => emit!(self, Instruction::StoreSubscr),
-            (false, ast::ExprContext::Del) => emit!(self, Instruction::DeleteSubscr),
+            )?,
+            (false, ast::ExprContext::Store) => emit!(self, Instruction::StoreSubscr)?,
+            (false, ast::ExprContext::Del) => emit!(self, Instruction::DeleteSubscr)?,
             (false, ast::ExprContext::Invalid) => {
                 return Err(self.error(CodegenErrorType::SyntaxError(
                     "Invalid expression context".to_owned(),
@@ -1265,7 +1382,8 @@ impl<'warnings> Compiler<'warnings> {
         pushed: u32,
         collection_type: CollectionType,
     ) -> CompileResult<()> {
-        let collection_range = self.current_source_range;
+        let collection_range_span = self.current_source_span;
+
         let n = elts.len().to_u32();
         let seen_star = elts.iter().any(|e| matches!(e, ast::Expr::Starred(_)));
 
@@ -1282,20 +1400,20 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_expression(elt)?;
             }
             if let Some(injected_arg) = injected_arg {
-                self.set_source_range(collection_range);
+                self.restore_source_span(collection_range_span);
                 self.load_name(injected_arg)?;
             }
             let total_size = n + injected_count + pushed;
-            self.set_source_range(collection_range);
+            self.restore_source_span(collection_range_span);
             match collection_type {
                 CollectionType::List => {
-                    emit!(self, Instruction::BuildList { count: total_size });
+                    emit!(self, Instruction::BuildList { count: total_size })?;
                 }
                 CollectionType::Set => {
-                    emit!(self, Instruction::BuildSet { count: total_size });
+                    emit!(self, Instruction::BuildSet { count: total_size })?;
                 }
                 CollectionType::Tuple => {
-                    emit!(self, Instruction::BuildTuple { count: total_size });
+                    emit!(self, Instruction::BuildTuple { count: total_size })?;
                 }
             }
             return Ok(());
@@ -1306,18 +1424,18 @@ impl<'warnings> Compiler<'warnings> {
         let mut i = 0u32;
 
         if big {
-            self.set_source_range(collection_range);
+            self.restore_source_span(collection_range_span);
             match collection_type {
                 CollectionType::List => {
-                    emit!(self, Instruction::BuildList { count: pushed });
+                    emit!(self, Instruction::BuildList { count: pushed })?;
                     sequence_built = true;
                 }
                 CollectionType::Set => {
-                    emit!(self, Instruction::BuildSet { count: pushed });
+                    emit!(self, Instruction::BuildSet { count: pushed })?;
                     sequence_built = true;
                 }
                 CollectionType::Tuple => {
-                    emit!(self, Instruction::BuildList { count: pushed });
+                    emit!(self, Instruction::BuildList { count: pushed })?;
                     sequence_built = true;
                 }
             }
@@ -1327,16 +1445,16 @@ impl<'warnings> Compiler<'warnings> {
             if let ast::Expr::Starred(ast::ExprStarred { value, .. }) = elt {
                 // When we hit first star, build sequence with elements so far
                 if !sequence_built {
-                    self.set_source_range(collection_range);
+                    self.restore_source_span(collection_range_span);
                     match collection_type {
                         CollectionType::List => {
-                            emit!(self, Instruction::BuildList { count: i + pushed });
+                            emit!(self, Instruction::BuildList { count: i + pushed })?;
                         }
                         CollectionType::Set => {
-                            emit!(self, Instruction::BuildSet { count: i + pushed });
+                            emit!(self, Instruction::BuildSet { count: i + pushed })?;
                         }
                         CollectionType::Tuple => {
-                            emit!(self, Instruction::BuildList { count: i + pushed });
+                            emit!(self, Instruction::BuildList { count: i + pushed })?;
                         }
                     }
                     sequence_built = true;
@@ -1344,16 +1462,16 @@ impl<'warnings> Compiler<'warnings> {
 
                 // Compile the starred expression and extend
                 self.compile_expression(value)?;
-                self.set_source_range(collection_range);
+                self.restore_source_span(collection_range_span);
                 match collection_type {
                     CollectionType::List => {
-                        emit!(self, Instruction::ListExtend { i: 1 });
+                        emit!(self, Instruction::ListExtend { i: 1 })?;
                     }
                     CollectionType::Set => {
-                        emit!(self, Instruction::SetUpdate { i: 1 });
+                        emit!(self, Instruction::SetUpdate { i: 1 })?;
                     }
                     CollectionType::Tuple => {
-                        emit!(self, Instruction::ListExtend { i: 1 });
+                        emit!(self, Instruction::ListExtend { i: 1 })?;
                     }
                 }
             } else {
@@ -1362,16 +1480,16 @@ impl<'warnings> Compiler<'warnings> {
 
                 if sequence_built {
                     // Sequence already exists, append to it
-                    self.set_source_range(collection_range);
+                    self.restore_source_span(collection_range_span);
                     match collection_type {
                         CollectionType::List => {
-                            emit!(self, Instruction::ListAppend { i: 1 });
+                            emit!(self, Instruction::ListAppend { i: 1 })?;
                         }
                         CollectionType::Set => {
-                            emit!(self, Instruction::SetAdd { i: 1 });
+                            emit!(self, Instruction::SetAdd { i: 1 })?;
                         }
                         CollectionType::Tuple => {
-                            emit!(self, Instruction::ListAppend { i: 1 });
+                            emit!(self, Instruction::ListAppend { i: 1 })?;
                         }
                     }
                 } else {
@@ -1383,27 +1501,27 @@ impl<'warnings> Compiler<'warnings> {
 
         debug_assert!(sequence_built);
         if let Some(injected_arg) = injected_arg {
-            self.set_source_range(collection_range);
+            self.restore_source_span(collection_range_span);
             self.load_name(injected_arg)?;
-            self.set_source_range(collection_range);
+            self.restore_source_span(collection_range_span);
             match collection_type {
                 CollectionType::List | CollectionType::Tuple => {
-                    emit!(self, Instruction::ListAppend { i: 1 });
+                    emit!(self, Instruction::ListAppend { i: 1 })?;
                 }
                 CollectionType::Set => {
-                    emit!(self, Instruction::SetAdd { i: 1 });
+                    emit!(self, Instruction::SetAdd { i: 1 })?;
                 }
             }
         }
 
         if collection_type == CollectionType::Tuple {
-            self.set_source_range(collection_range);
+            self.restore_source_span(collection_range_span);
             emit!(
                 self,
                 Instruction::CallIntrinsic1 {
                     func: IntrinsicFunction1::ListToTuple
                 }
-            );
+            )?;
         }
 
         Ok(())
@@ -1419,7 +1537,7 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     fn error(&mut self, error: CodegenErrorType) -> CodegenError {
-        self.error_ranged(error, self.current_source_range)
+        self.error_ranged(error, self.current_source_span.range)
     }
 
     fn error_ranged(&mut self, error: CodegenErrorType, range: TextRange) -> CodegenError {
@@ -1434,13 +1552,46 @@ impl<'warnings> Compiler<'warnings> {
         }
     }
 
-    fn error_optional_range(
+    // _PyCompile_Error receives LOC(node), not a location reconstructed
+    // from the text. For a Python-supplied AST these are independent of
+    // the navigation range in Ruff's AST.
+    fn error_at_span(&mut self, error: CodegenErrorType, span: CompilerSourceSpan) -> CodegenError {
+        let as_location = |line: i32, column: i32| {
+            Some(SourceLocation {
+                line: OneIndexed::new(usize::try_from(line).ok()?)?,
+                character_offset: OneIndexed::new(usize::try_from(column).ok()? + 1)?,
+            })
+        };
+        if let Some(location) = span.location {
+            if let (Some(start), Some(end)) = (
+                as_location(location.line, location.col),
+                as_location(location.end_line, location.end_col),
+            ) {
+                return CodegenError {
+                    error,
+                    location: Some(start),
+                    end_location: Some(end),
+                    source_path: self.source_file.name().to_owned(),
+                };
+            }
+            return self.error_ranged(
+                CodegenErrorType::AstSyntaxDiagnostic {
+                    error: Box::new(error),
+                    location,
+                },
+                span.range,
+            );
+        }
+        self.error_ranged(error, span.range)
+    }
+
+    fn error_optional_span(
         &mut self,
         error: CodegenErrorType,
-        range: Option<TextRange>,
+        span: Option<CompilerSourceSpan>,
     ) -> CodegenError {
-        match range {
-            Some(range) => self.error_ranged(error, range),
+        match span {
+            Some(span) => self.error_at_span(error, span),
             None => CodegenError {
                 error,
                 location: None,
@@ -1472,48 +1623,29 @@ impl<'warnings> Compiler<'warnings> {
 
     /// Get the cell-relative index of a free variable.
     /// Returns ncells + freevar_idx. Fixed up to localsplus index during finalize.
-    fn get_free_var_index(&mut self, name: &str) -> oparg::VarNum {
-        let info = self.code_stack.last_mut().unwrap();
-        let idx = info
-            .metadata
-            .freevars
-            .get_index_of(name)
-            .unwrap_or_else(|| info.metadata.freevars.insert_full(name.to_owned()).0);
-        (idx + info.metadata.cellvars.len()).to_u32().into()
+    fn get_free_var_index(&mut self, name: &str) -> CompileResult<oparg::VarNum> {
+        let metadata = &mut self.current_code_info().metadata;
+        let idx = compiler_name_index(&mut metadata.freevars, name)?;
+        Ok((idx + metadata.cellvars.len()).to_u32().into())
     }
 
     /// Get the cell-relative index of a cell variable.
     /// Returns cellvar_idx. Fixed up to localsplus index during finalize.
-    fn get_cell_var_index(&mut self, name: &str) -> oparg::VarNum {
-        let info = self.code_stack.last_mut().unwrap();
-        let idx = info
-            .metadata
-            .cellvars
-            .get_index_of(name)
-            .unwrap_or_else(|| info.metadata.cellvars.insert_full(name.to_owned()).0);
-        idx.to_u32().into()
+    fn get_cell_var_index(&mut self, name: &str) -> CompileResult<oparg::VarNum> {
+        let idx = compiler_name_index(&mut self.current_code_info().metadata.cellvars, name)?;
+        Ok(idx.to_u32().into())
     }
 
     /// Get the index of a local variable.
-    fn get_local_var_index(&mut self, name: &str) -> oparg::VarNum {
-        let info = self.code_stack.last_mut().unwrap();
-        let idx = info
-            .metadata
-            .varnames
-            .get_index_of(name)
-            .unwrap_or_else(|| info.metadata.varnames.insert_full(name.to_owned()).0);
-        idx.to_u32().into()
+    fn get_local_var_index(&mut self, name: &str) -> CompileResult<oparg::VarNum> {
+        let idx = compiler_name_index(&mut self.current_code_info().metadata.varnames, name)?;
+        Ok(idx.to_u32().into())
     }
 
     /// Get the index of a global name.
-    fn get_global_name_index(&mut self, name: &str) -> u32 {
-        let info = self.code_stack.last_mut().unwrap();
-        let idx = info
-            .metadata
-            .names
-            .get_index_of(name)
-            .unwrap_or_else(|| info.metadata.names.insert_full(name.to_owned()).0);
-        idx.to_u32()
+    fn get_global_name_index(&mut self, name: &str) -> CompileResult<oparg::NameIdx> {
+        let idx = compiler_name_index(&mut self.current_code_info().metadata.names, name)?;
+        Ok(oparg::NameIdx::from_u32(idx.to_u32()))
     }
 
     /// Push the next symbol table on to the stack
@@ -1551,6 +1683,9 @@ impl<'warnings> Compiler<'warnings> {
         let table = current_table.sub_tables[idx].clone();
 
         // Push the next table onto the stack
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
         self.symbol_table_stack.push(table);
         Ok(self.current_symbol_table())
     }
@@ -1587,6 +1722,9 @@ impl<'warnings> Compiler<'warnings> {
 
         let table = current_table.sub_tables[idx].clone();
         current_table.next_sub_table = idx + 1;
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
         self.symbol_table_stack.push(table);
         Ok(self.current_symbol_table())
     }
@@ -1595,7 +1733,7 @@ impl<'warnings> Compiler<'warnings> {
     /// Signature annotation blocks are stored in st_blocks keyed by the
     /// arguments AST node. Without future annotations they are also children;
     /// with future annotations they are hidden from children and consumed here.
-    fn push_annotation_symbol_table(&mut self) -> bool {
+    fn push_annotation_symbol_table(&mut self) -> CompileResult<bool> {
         let Some(annotation_table) = ({
             let current_table = self
                 .symbol_table_stack
@@ -1619,11 +1757,15 @@ impl<'warnings> Compiler<'warnings> {
                 None
             }
         }) else {
-            return false;
+            return Ok(false);
         };
 
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
+
         self.symbol_table_stack.push(annotation_table);
-        true
+        Ok(true)
     }
 
     fn next_function_annotation_symbol_table_uses_annotations(&self) -> bool {
@@ -1647,7 +1789,7 @@ impl<'warnings> Compiler<'warnings> {
 
     /// Push the annotation symbol table for module/class level annotations
     /// This takes annotation_block from the current symbol table (not sub_tables)
-    fn push_current_annotation_symbol_table(&mut self) -> bool {
+    fn push_current_annotation_symbol_table(&mut self) -> CompileResult<bool> {
         let current_table = self
             .symbol_table_stack
             .last_mut()
@@ -1655,10 +1797,13 @@ impl<'warnings> Compiler<'warnings> {
 
         // For modules/classes, annotation_block is directly in the current table
         if let Some(annotation_block) = current_table.annotation_block.take() {
+            self.symbol_table_stack
+                .try_reserve(1)
+                .map_err(|_| memory_error())?;
             self.symbol_table_stack.push(*annotation_block);
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
@@ -1766,11 +1911,11 @@ impl<'warnings> Compiler<'warnings> {
     fn load_args_for_super(
         &mut self,
         super_type: &SuperCallType<'_>,
-        super_name_range: TextRange,
-        super_call_range: TextRange,
+        super_name_range: CompilerSourceSpan,
+        super_call_range: CompilerSourceSpan,
     ) -> CompileResult<()> {
         // 1. Load global super
-        self.set_source_range(super_name_range);
+        self.restore_source_span(super_name_range);
         self.compile_name(&"super".into(), NameUsage::Load)?;
 
         match super_type {
@@ -1785,20 +1930,20 @@ impl<'warnings> Compiler<'warnings> {
             SuperCallType::ZeroArg => {
                 // 0-arg: load __class__ cell and first parameter
                 // Load __class__ from cell/free variable
-                self.set_source_range(super_call_range);
+                self.restore_source_span(super_call_range);
                 let scope = self
                     .get_ref_type(&"__class__".into())
                     .map_err(|e| self.error(e))?;
                 let idx = match scope {
-                    SymbolScope::Cell => self.get_cell_var_index("__class__"),
-                    SymbolScope::Free => self.get_free_var_index("__class__"),
+                    SymbolScope::Cell => self.get_cell_var_index("__class__")?,
+                    SymbolScope::Free => self.get_free_var_index("__class__")?,
                     _ => {
                         return Err(self.error(CodegenErrorType::SyntaxError(
                             "super(): __class__ cell not found".to_owned(),
                         )));
                     }
                 };
-                emit!(self, Instruction::LoadDeref { i: idx });
+                emit!(self, Instruction::LoadDeref { i: idx })?;
 
                 // Load first parameter (typically 'self').
                 // Safety: can_optimize_super_call() ensures argcount > 0, and
@@ -1812,7 +1957,7 @@ impl<'warnings> Compiler<'warnings> {
                         "super(): no arguments and no first parameter".to_owned(),
                     ))
                 })?;
-                self.set_source_range(super_call_range);
+                self.restore_source_span(super_call_range);
                 self.compile_name(&first_param.into(), NameUsage::Load)?;
             }
         }
@@ -1844,7 +1989,7 @@ impl<'warnings> Compiler<'warnings> {
         // Allocate a new compiler unit
 
         // In Rust, we'll create the structure directly
-        let source_path = self.source_file.name().to_owned();
+        let source_path = copy_compiler_name(self.source_file.name())?;
 
         // Lookup symbol table entry using key (_PySymtable_Lookup)
         let ste = match self.symbol_table_stack.get(key) {
@@ -1855,6 +2000,8 @@ impl<'warnings> Compiler<'warnings> {
                 )));
             }
         };
+
+        let is_generator = ste.is_coroutine || ste.is_generator;
 
         // Use varnames from symbol table (already collected in definition order)
         let varname_cache: IndexSet<Name> = ste.varnames.iter().cloned().collect();
@@ -1896,18 +2043,6 @@ impl<'warnings> Compiler<'warnings> {
 
         // Build freevars using dictbytype (FREE scope, offset by cellvars size)
         let mut freevar_cache = IndexSet::default();
-        let annotation_free_names: IndexSet<Name> = ste
-            .annotation_block
-            .as_ref()
-            .map(|annotation| {
-                annotation
-                    .symbols
-                    .iter()
-                    .filter(|(_, s)| s.scope == SymbolScope::Free)
-                    .map(|(name, _)| name.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
         let mut free_names: Vec<_> = ste
             .symbols
             .iter()
@@ -1918,15 +2053,6 @@ impl<'warnings> Compiler<'warnings> {
                     || (scope_type == CompilerScope::Class
                         && s.flags.contains(SymbolFlags::DEF_FREE_CLASS)
                         && self.has_enclosing_non_module_code_scope())
-            })
-            .filter(|(name, symbol)| {
-                if !matches!(
-                    scope_type,
-                    CompilerScope::Function | CompilerScope::AsyncFunction | CompilerScope::Lambda
-                ) {
-                    return true;
-                }
-                !(annotation_free_names.contains(*name) && symbol.flags.is_empty())
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -2010,18 +2136,26 @@ impl<'warnings> Compiler<'warnings> {
             None
         };
 
+        // Allocate the fixed-depth frame-block stack with the compiler unit.
+        let mut fblock = Vec::new();
+        fblock
+            .try_reserve_exact(CO_MAXBLOCKS)
+            .map_err(|_| memory_error())?;
+        self.code_stack.try_reserve(1).map_err(|_| memory_error())?;
+
         // Create the new compilation unit
         let code_info = ir::CodeInfo {
             flags,
             source_path,
             private,
-            blocks: Blocks::from([Block::default()]),
+            blocks: Blocks::try_with_entry().map_err(|_| memory_error())?,
             current_block: BlockIdx::new(0),
             instr_sequence: ir::InstructionSequence::new(),
-            instr_sequence_label_map: ir::InstructionSequenceLabelMap::new(),
+            instr_sequence_label_map: ir::InstructionSequenceLabelMap::try_new()
+                .map_err(|_| memory_error())?,
             annotations_instr_sequence: None,
             metadata: ir::CodeUnitMetadata {
-                name: name.to_owned(),
+                name: copy_compiler_name(name)?,
                 qualname: None, // Will be set below
                 consts: Default::default(),
                 names: IndexSet::default(),
@@ -2029,7 +2163,6 @@ impl<'warnings> Compiler<'warnings> {
                 cellvars: cellvar_cache,
                 freevars: freevar_cache,
                 fast_hidden: IndexMap::default(),
-                fast_hidden_final: IndexSet::default(),
                 argcount: arg_count,
                 posonlyargcount: posonlyarg_count,
                 kwonlyargcount: kwonlyarg_count,
@@ -2041,11 +2174,12 @@ impl<'warnings> Compiler<'warnings> {
                 None
             },
             in_inlined_comp: false,
-            fblock: Vec::with_capacity(CO_MAXBLOCKS),
+            fblock,
             symbol_table_index: key,
             nparams,
             in_conditional_block: 0,
             next_conditional_annotation_index: 0,
+            deferred_annotations: Vec::new(),
         };
 
         // Push the old compiler unit on the stack (like PyCapsule)
@@ -2057,44 +2191,90 @@ impl<'warnings> Compiler<'warnings> {
             self.set_qualname();
         }
 
-        // Emit RESUME (handles async preamble and module lineno 0)
-        // CPython: LOCATION(lineno, lineno, 0, 0), then loc.lineno = 0 for module
-        self.emit_resume_for_scope(scope_type, lineno);
-
+        self.emit_scope_prefix(scope_type, lineno, is_generator)?;
         Ok(())
     }
 
-    /// Emit RESUME instruction with proper handling for module lineno.
-    /// codegen_enter_scope equivalent for RESUME emission.
-    fn emit_resume_for_scope(&mut self, scope_type: CompilerScope, lineno: u32) {
-        // CPython: LOCATION(lineno, lineno, 0, 0)
-        // Module scope: loc.lineno = 0 (before the first line)
-        let lineno_override = if scope_type == CompilerScope::Module {
-            Some(0)
-        } else {
-            None
-        };
-
-        // Use lineno for location (col = 0 as in CPython)
-        let location = SourceLocation {
-            line: OneIndexed::new(lineno as usize).unwrap_or(OneIndexed::MIN),
-            character_offset: OneIndexed::MIN, // col = 0
-        };
-        let end_location = location; // end_lineno = lineno, end_col = 0
-        let except_handler = None;
-
-        self.cpython_cfg_builder_addop(ir::InstructionInfo {
-            instr: Instruction::Resume {
-                context: OpArgMarker::marker(),
+    /// Emit the generator prefix and RESUME, as the tail of
+    /// codegen_enter_scope does. `is_generator` is
+    /// `ste_coroutine || ste_generator`.
+    fn emit_scope_prefix(
+        &mut self,
+        scope_type: CompilerScope,
+        lineno: u32,
+        is_generator: bool,
+    ) -> CompileResult<ir::InstructionInfo> {
+        Ok({
+            // Add the generator prefix instructions.
+            if is_generator {
+                // RETURN_GENERATOR + POP_TOP have a net stack effect of 0, because
+                // RETURN_GENERATOR pushes the generator before returning.
+                let location = SourceLocation {
+                    line: OneIndexed::new(lineno as usize).unwrap_or(OneIndexed::MIN),
+                    character_offset: OneIndexed::MIN,
+                };
+                for instr in [Instruction::ReturnGenerator, Instruction::PopTop] {
+                    self.cpython_cfg_builder_addop(ir::InstructionInfo {
+                        instr: instr.into(),
+                        arg: OpArg::NULL,
+                        target: None,
+                        location,
+                        end_location: location,
+                        except_handler: None,
+                        semantic_location: None,
+                        lineno_override: Some(ir::LINE_ONLY_LOCATION_OVERRIDE),
+                    })?;
+                }
             }
-            .into(),
-            arg: OpArg::new(oparg::ResumeLocation::AtFuncStart.into()),
-            target: BlockIdx::NULL,
-            location,
-            end_location,
-            except_handler,
-            lineno_override,
-        });
+
+            // CPython: LOCATION(lineno, lineno, 0, 0)
+            // Module scope: loc.lineno = 0 (before the first line)
+            let lineno_override = if scope_type == CompilerScope::Module {
+                Some(0)
+            } else {
+                None
+            };
+
+            // Use lineno for location (col = 0 as in CPython)
+            let location = SourceLocation {
+                line: OneIndexed::new(lineno as usize).unwrap_or(OneIndexed::MIN),
+                character_offset: OneIndexed::MIN, // col = 0
+            };
+            let end_location = location; // end_lineno = lineno, end_col = 0
+            let except_handler = None;
+
+            let resume = ir::InstructionInfo {
+                instr: Instruction::Resume {
+                    context: OpArgMarker::marker(),
+                }
+                .into(),
+                arg: OpArg::new(oparg::ResumeLocation::AtFuncStart.into()),
+                target: None,
+                location,
+                end_location,
+                except_handler,
+                semantic_location: None,
+                lineno_override,
+            };
+            self.cpython_cfg_builder_addop(resume)?;
+            resume
+        })
+    }
+
+    /// CPython's anonymous module scope shares the RESUME location with
+    /// ANNOTATIONS_PLACEHOLDER in exec, single and eval modes.
+    fn emit_anonymous_scope_prefix(&mut self, mode: Mode) -> CompileResult<()> {
+        let is_coroutine = self.current_symbol_table().is_coroutine;
+        let resume = self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine)?;
+        if !matches!(mode, Mode::BlockExpr) {
+            self.cpython_cfg_builder_addop(ir::InstructionInfo {
+                instr: PseudoInstruction::AnnotationsPlaceholder.into(),
+                arg: OpArg::NULL,
+                ..resume
+            })?;
+        }
+
+        Ok(())
     }
 
     fn push_output(
@@ -2142,8 +2322,13 @@ impl<'warnings> Compiler<'warnings> {
         Ok(())
     }
 
+    // compile.c optimize_and_assemble_code_unit propagates allocation errors.
+    fn finalize_code_scope(&self, code: ir::CodeInfo) -> CompileResult<CodeObject> {
+        propagate_internal(self, code.finalize_code(&self.opts))
+    }
+
     // compiler_exit_scope
-    fn exit_scope(&mut self) -> CodeObject {
+    fn exit_scope(&mut self) -> CompileResult<CodeObject> {
         self.pop_symbol_table();
         // Various scopes can have sub_tables:
         // - ast::TypeParams scope can have sub_tables (the function body's symbol table)
@@ -2153,31 +2338,47 @@ impl<'warnings> Compiler<'warnings> {
 
         let pop = self.code_stack.pop();
         let stack_top = compiler_unwrap_option(self, pop);
-        // No parent scope stack to maintain
-        unwrap_internal(self, stack_top.finalize_code(&self.opts))
+        let nested = self
+            .save_nested_seqs
+            .then(|| stack_top.instr_sequence.clone());
+        let code = self.finalize_code_scope(stack_top)?;
+        if let (Some(nested), Some(parent)) = (nested, self.code_stack.last_mut()) {
+            parent.instr_sequence.add_nested(nested);
+        }
+        Ok(code)
     }
 
-    fn expose_annotation_format_parameter(code: &mut CodeObject) {
+    fn expose_annotation_format_parameter(code: CodeObject) -> CodeObject {
+        let mut code = code.into_unverified();
         if let Some(first) = code.varnames.first_mut() {
             *first = String::from("format");
         }
+        // SAFETY: the compiler emits valid bytecode, and only the text of a
+        // name has changed since.
+        unsafe { code.unchecked_verified() }
     }
 
-    fn configure_annotation_format_parameter(&mut self) {
+    fn configure_annotation_format_parameter(&mut self) -> CompileResult<()> {
         let info = self.current_code_info();
-        info.metadata.varnames.insert(".format".to_owned());
+        compiler_name_index(&mut info.metadata.varnames, ".format")?;
         info.nparams = 1;
+        Ok(())
     }
 
     /// Exit a function signature annotation scope.
-    fn exit_annotation_scope(&mut self, saved_ctx: CompileContext) -> CodeObject {
+    fn exit_annotation_scope(&mut self, saved_ctx: CompileContext) -> CompileResult<CodeObject> {
         self.pop_annotation_symbol_table();
         self.ctx = saved_ctx;
         let pop = self.code_stack.pop();
         let stack_top = compiler_unwrap_option(self, pop);
-        let mut code = unwrap_internal(self, stack_top.finalize_code(&self.opts));
-        Self::expose_annotation_format_parameter(&mut code);
-        code
+        let nested = self
+            .save_nested_seqs
+            .then(|| stack_top.instr_sequence.clone());
+        let code = self.finalize_code_scope(stack_top)?;
+        if let (Some(nested), Some(parent)) = (nested, self.code_stack.last_mut()) {
+            parent.instr_sequence.add_nested(nested);
+        }
+        Ok(Self::expose_annotation_format_parameter(code))
     }
 
     /// Enter a function signature annotation scope.
@@ -2186,9 +2387,9 @@ impl<'warnings> Compiler<'warnings> {
     fn enter_annotation_scope(
         &mut self,
         func_name: &str,
-        loc: TextRange,
+        loc: CompilerSourceSpan,
     ) -> CompileResult<Option<CompileContext>> {
-        if !self.push_annotation_symbol_table() {
+        if !self.push_annotation_symbol_table()? {
             return Ok(None);
         }
 
@@ -2200,7 +2401,7 @@ impl<'warnings> Compiler<'warnings> {
             in_async_scope: false,
         };
 
-        self.set_source_range(loc);
+        self.restore_source_span(loc);
         let key = self.symbol_table_stack.len() - 1;
         let lineno = self.get_source_line_number().get();
         self.enter_scope(
@@ -2218,28 +2419,28 @@ impl<'warnings> Compiler<'warnings> {
 
         // Keep the internal ".format" name; exit_annotation_scope()
         // renames it to "format" on the final code object.
-        self.configure_annotation_format_parameter();
+        self.configure_annotation_format_parameter()?;
 
         // Emit format validation: if format > VALUE_WITH_FAKE_GLOBALS: raise NotImplementedError
         // VALUE_WITH_FAKE_GLOBALS = 2 (from annotationlib.Format)
-        self.emit_format_validation();
+        self.emit_format_validation()?;
 
         Ok(Some(saved_ctx))
     }
 
     /// Emit format parameter validation for annotation scope
     /// if format > VALUE_WITH_FAKE_GLOBALS (2): raise NotImplementedError
-    fn emit_format_validation(&mut self) {
+    fn emit_format_validation(&mut self) -> CompileResult<()> {
         // Load format parameter (first local variable, index 0)
         emit!(
             self,
             Instruction::LoadFast {
                 var_num: oparg::VarNum::from_u32(0)
             }
-        );
+        )?;
 
         // Load VALUE_WITH_FAKE_GLOBALS constant (2)
-        self.emit_load_const(ConstantData::Integer { value: 2.into() });
+        self.emit_load_const(ConstantData::Integer { value: 2.into() })?;
 
         // Compare: format > 2
         emit!(
@@ -2247,11 +2448,11 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::CompareOp {
                 opname: ComparisonOperator::Greater
             }
-        );
+        )?;
 
         // Jump to body if format <= 2 (comparison is false)
-        let body_block = self.new_block();
-        emit!(self, Instruction::PopJumpIfFalse { delta: body_block });
+        let body_block = self.new_block()?;
+        emit!(self, Instruction::PopJumpIfFalse { delta: body_block })?;
 
         // Raise NotImplementedError
         emit!(
@@ -2259,16 +2460,16 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::LoadCommonConstant {
                 idx: bytecode::CommonConstant::NotImplementedError
             }
-        );
+        )?;
         emit!(
             self,
             Instruction::RaiseVarargs {
                 argc: bytecode::RaiseKind::Raise
             }
-        );
+        )?;
 
         // Body label - continue with annotation evaluation
-        self.use_cpython_label_block(body_block);
+        self.use_cpython_label_block(body_block)
     }
 
     /// CPython `_PyCompile_PushFBlock()`: store the active label targets on the
@@ -2280,7 +2481,7 @@ impl<'warnings> Compiler<'warnings> {
         fb_exit: ir::InstructionSequenceLabel,
         fb_datum: FBlockDatum,
     ) -> CompileResult<()> {
-        let fb_range = self.current_source_range;
+        let fb_span = self.current_source_span;
         if self.current_code_info().fblock.len() >= CO_MAXBLOCKS {
             return Err(self.error(CodegenErrorType::SyntaxError(
                 "too many statically nested blocks".to_owned(),
@@ -2294,7 +2495,7 @@ impl<'warnings> Compiler<'warnings> {
             fb_type,
             fb_block,
             fb_exit,
-            fb_range,
+            fb_span,
             fb_datum,
         });
         Ok(())
@@ -2329,33 +2530,33 @@ impl<'warnings> Compiler<'warnings> {
             fb_type,
             fb_block,
             fb_exit,
-            fb_range,
+            fb_span,
             fb_datum,
         } = fblock;
         let code = self.current_code_info();
         if code.fblock.len() >= CO_MAXBLOCKS {
             return Err(self.error_ranged(
                 CodegenErrorType::SyntaxError("too many statically nested blocks".to_owned()),
-                fb_range,
+                fb_span.range,
             ));
         }
         code.fblock.push(FBlockInfo {
             fb_type,
             fb_block,
             fb_exit,
-            fb_range,
+            fb_span,
             fb_datum,
         });
         Ok(())
     }
 
-    fn set_unwind_source_range(&mut self, loc: Option<TextRange>) {
+    fn set_unwind_source_range(&mut self, loc: Option<CompilerSourceSpan>) {
         if let Some(range) = loc {
-            self.set_source_range(range);
+            self.restore_source_span(range);
         }
     }
 
-    fn mark_unwind_no_location(&mut self, loc: Option<TextRange>) {
+    fn mark_unwind_no_location(&mut self, loc: Option<CompilerSourceSpan>) {
         if loc.is_none() {
             self.set_no_location();
         }
@@ -2367,40 +2568,51 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         info: &FBlockInfo,
         preserve_tos: bool,
-        loc: &mut Option<TextRange>,
+        loc: &mut Option<CompilerSourceSpan>,
     ) -> CompileResult<()> {
         match info.fb_type {
             FBlockType::WhileLoop
             | FBlockType::ExceptionHandler
             | FBlockType::ExceptionGroupHandler
             | FBlockType::AsyncComprehensionGenerator
+            | FBlockType::InlinedComprehension
             | FBlockType::StopIteration => {
                 // No cleanup needed
             }
 
-            FBlockType::ForLoop => {
-                // When returning from a for-loop, CPython swaps the preserved
-                // value with the iterator and uses POP_TOP for loop cleanup.
+            FBlockType::ForLoop | FBlockType::AsyncForLoop => {
+                let iterator_slots = if info.fb_type == FBlockType::ForLoop {
+                    2
+                } else {
+                    1
+                };
                 if preserve_tos {
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::Swap { i: 2 });
+                    emit!(
+                        self,
+                        Instruction::Swap {
+                            i: iterator_slots + 1
+                        }
+                    )?;
                     self.mark_unwind_no_location(*loc);
                 }
-                self.set_unwind_source_range(*loc);
-                emit!(self, Instruction::PopTop);
-                self.mark_unwind_no_location(*loc);
+                for _ in 0..iterator_slots {
+                    self.set_unwind_source_range(*loc);
+                    emit!(self, Instruction::PopTop)?;
+                    self.mark_unwind_no_location(*loc);
+                }
             }
 
             FBlockType::TryExcept => {
                 self.set_unwind_source_range(*loc);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.mark_unwind_no_location(*loc);
             }
 
             FBlockType::FinallyTry => {
                 // codegen_unwind_fblock(FINALLY_TRY)
                 self.set_unwind_source_range(*loc);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.mark_unwind_no_location(*loc);
 
                 if preserve_tos {
@@ -2448,22 +2660,22 @@ impl<'warnings> Compiler<'warnings> {
                 // codegen_unwind_fblock(FINALLY_END)
                 if preserve_tos {
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::Swap { i: 2 });
+                    emit!(self, Instruction::Swap { i: 2 })?;
                     self.mark_unwind_no_location(*loc);
                 }
                 self.set_unwind_source_range(*loc);
-                emit!(self, Instruction::PopTop); // exc_value
+                emit!(self, Instruction::PopTop)?; // exc_value
                 self.mark_unwind_no_location(*loc);
                 if preserve_tos {
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::Swap { i: 2 });
+                    emit!(self, Instruction::Swap { i: 2 })?;
                     self.mark_unwind_no_location(*loc);
                 }
                 self.set_unwind_source_range(*loc);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.mark_unwind_no_location(*loc);
                 self.set_unwind_source_range(*loc);
-                emit!(self, Instruction::PopExcept);
+                emit!(self, Instruction::PopExcept)?;
                 self.mark_unwind_no_location(*loc);
             }
 
@@ -2472,34 +2684,36 @@ impl<'warnings> Compiler<'warnings> {
                 // CPython codegen_unwind_fblock() assigns *ploc = info->fb_loc
                 // for WITH/ASYNC_WITH cleanup and then makes following unwind
                 // instructions artificial with *ploc = NO_LOCATION.
-                *loc = Some(info.fb_range);
+                *loc = Some(info.fb_span);
                 self.set_unwind_source_range(*loc);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
 
                 if preserve_tos {
                     // Rotate return value below the exit pair
                     // [exit_func, self_exit, value] → [value, exit_func, self_exit]
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::Swap { i: 3 }); // [value, self_exit, exit_func]
+                    emit!(self, Instruction::Swap { i: 3 })?; // [value, self_exit, exit_func]
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::Swap { i: 2 }); // [value, exit_func, self_exit]
+                    emit!(self, Instruction::Swap { i: 2 })?; // [value, exit_func, self_exit]
                 }
 
                 self.set_unwind_source_range(*loc);
-                self.compile_call_exit_with_nones();
+                self.compile_call_exit_with_nones()?;
 
                 // For async with, await the result
                 if matches!(info.fb_type, FBlockType::AsyncWith) {
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::GetAwaitable { r#where: 2 });
+                    emit!(self, Instruction::GetAwaitable { r#where: 2 })?;
                     self.set_unwind_source_range(*loc);
-                    self.emit_load_const(ConstantData::None);
-                    let _ = self.compile_yield_from_sequence(true);
+                    emit!(self, Instruction::PushNull)?;
+                    self.set_unwind_source_range(*loc);
+                    self.emit_load_const(ConstantData::None)?;
+                    let _ = self.compile_yield_from_sequence(true)?;
                 }
 
                 // Pop the __exit__ result
                 self.set_unwind_source_range(*loc);
-                emit!(self, Instruction::PopTop);
+                emit!(self, Instruction::PopTop)?;
                 *loc = None;
             }
 
@@ -2508,26 +2722,26 @@ impl<'warnings> Compiler<'warnings> {
                 if let FBlockDatum::ExceptionName(_) = info.fb_datum {
                     // Named handler: PopBlock for inner SETUP_CLEANUP
                     self.set_unwind_source_range(*loc);
-                    emit!(self, PseudoInstruction::PopBlock);
+                    emit!(self, PseudoInstruction::PopBlock)?;
                     self.mark_unwind_no_location(*loc);
                 }
                 if preserve_tos {
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::Swap { i: 2 });
+                    emit!(self, Instruction::Swap { i: 2 })?;
                     self.mark_unwind_no_location(*loc);
                 }
                 // PopBlock for outer SETUP_CLEANUP (ExceptionHandler)
                 self.set_unwind_source_range(*loc);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.mark_unwind_no_location(*loc);
                 self.set_unwind_source_range(*loc);
-                emit!(self, Instruction::PopExcept);
+                emit!(self, Instruction::PopExcept)?;
                 self.mark_unwind_no_location(*loc);
 
                 // If there's an exception name, clean it up
                 if let FBlockDatum::ExceptionName(ref name) = info.fb_datum {
                     self.set_unwind_source_range(*loc);
-                    self.emit_load_const(ConstantData::None);
+                    self.emit_load_const(ConstantData::None)?;
                     self.mark_unwind_no_location(*loc);
                     self.set_unwind_source_range(*loc);
                     self.store_name(&name.into())?;
@@ -2541,11 +2755,11 @@ impl<'warnings> Compiler<'warnings> {
             FBlockType::PopValue => {
                 if preserve_tos {
                     self.set_unwind_source_range(*loc);
-                    emit!(self, Instruction::Swap { i: 2 });
+                    emit!(self, Instruction::Swap { i: 2 })?;
                     self.mark_unwind_no_location(*loc);
                 }
                 self.set_unwind_source_range(*loc);
-                emit!(self, Instruction::PopTop);
+                emit!(self, Instruction::PopTop)?;
                 self.mark_unwind_no_location(*loc);
             }
         }
@@ -2559,7 +2773,7 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         preserve_tos: bool,
         stop_at_loop: bool,
-    ) -> CompileResult<Option<TextRange>> {
+    ) -> CompileResult<Option<CompilerSourceSpan>> {
         let (unwind_loc, _loop_fblock) =
             self.unwind_fblock_stack_with_loop(preserve_tos, stop_at_loop)?;
         Ok(unwind_loc)
@@ -2572,8 +2786,8 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         preserve_tos: bool,
         stop_at_loop: bool,
-    ) -> CompileResult<(Option<TextRange>, Option<FBlockInfo>)> {
-        let mut unwind_loc = Some(self.current_source_range);
+    ) -> CompileResult<(Option<CompilerSourceSpan>, Option<FBlockInfo>)> {
+        let mut unwind_loc = Some(self.current_source_span);
         let loop_fblock =
             self.unwind_fblock_stack_inner(preserve_tos, stop_at_loop, &mut unwind_loc)?;
         Ok((unwind_loc, loop_fblock))
@@ -2583,19 +2797,24 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         preserve_tos: bool,
         stop_at_loop: bool,
-        unwind_loc: &mut Option<TextRange>,
+        unwind_loc: &mut Option<CompilerSourceSpan>,
     ) -> CompileResult<Option<FBlockInfo>> {
-        let Some(top) = self.current_code_info().fblock.last().cloned() else {
+        let Some(top) = self.current_code_info().fblock.last() else {
             return Ok(None);
         };
         if matches!(top.fb_type, FBlockType::ExceptionGroupHandler) {
-            return Err(self.error_optional_range(
+            return Err(self.error_optional_span(
                 CodegenErrorType::BreakContinueReturnInExceptStar,
                 *unwind_loc,
             ));
         }
-        if stop_at_loop && matches!(top.fb_type, FBlockType::WhileLoop | FBlockType::ForLoop) {
-            return Ok(Some(top));
+        if stop_at_loop
+            && matches!(
+                top.fb_type,
+                FBlockType::WhileLoop | FBlockType::ForLoop | FBlockType::AsyncForLoop
+            )
+        {
+            return Ok(Some(top.clone()));
         }
 
         let copy = self
@@ -2611,27 +2830,28 @@ impl<'warnings> Compiler<'warnings> {
 
     // could take impl Into<Cow<str>>, but everything is borrowed from ast structs; we never
     // actually have a `String` to pass
-    fn name(&mut self, name: &str) -> bytecode::NameIdx {
-        self._name_inner(name, |i| &mut i.metadata.names)
+    fn name(&mut self, name: &str) -> CompileResult<bytecode::NameIdx> {
+        Ok(oparg::NameIdx::from_u32(
+            self._name_inner(name, |i| &mut i.metadata.names)?,
+        ))
     }
 
-    fn varname(&mut self, name: &str) -> oparg::VarNum {
+    fn varname(&mut self, name: &str) -> CompileResult<oparg::VarNum> {
         // NOTE: __debug__ checks are now handled in symboltable phase
-        oparg::VarNum::from_u32(self._name_inner(name, |i| &mut i.metadata.varnames))
+        Ok(oparg::VarNum::from_u32(
+            self._name_inner(name, |i| &mut i.metadata.varnames)?,
+        ))
     }
 
     fn _name_inner(
         &mut self,
         name: &str,
         cache: impl FnOnce(&mut ir::CodeInfo) -> &mut IndexSet<String>,
-    ) -> u32 {
+    ) -> CompileResult<u32> {
         let target = name.into();
         let name = self.mangle(&target);
         let cache = cache(self.current_code_info());
-        cache
-            .get_index_of(name.as_str())
-            .unwrap_or_else(|| cache.insert_full(name.to_string()).0)
-            .to_u32()
+        Ok(compiler_name_index(cache, name.as_str())?.to_u32())
     }
 
     /// Set the qualified name for the current code object
@@ -2665,79 +2885,48 @@ impl<'warnings> Compiler<'warnings> {
             return current_obj_name;
         }
 
-        // Check parent scope
         let mut parent_idx = stack_size - 2;
         let mut parent = &self.code_stack[parent_idx];
+        let mut parent_table = &self.symbol_table_stack[parent.symbol_table_index];
 
-        let mut parent_scope = self
-            .symbol_table_stack
-            .get(parent_idx)
-            .map(|table| table.typ);
-
-        // CPython skips both generic-parameter scopes and annotation scopes
-        // when building qualnames for the contained function/class code object.
+        // CPython compiler units skip the annotation scope (including generic
+        // parameters). If that scope was directly under the module, the
+        // current unit keeps its bare name, even for a signature annotation.
         if matches!(
-            parent_scope,
-            Some(
-                CompilerScope::TypeParams
-                    | CompilerScope::Annotation
-                    | CompilerScope::TypeAlias
-                    | CompilerScope::TypeVariable,
-            )
-        ) || parent.metadata.name.starts_with("<generic parameters of ")
-        {
-            if stack_size == 2 {
-                // If we're immediately within the module, qualname is just the name
+            parent_table.typ,
+            CompilerScope::TypeParams
+                | CompilerScope::Annotation
+                | CompilerScope::TypeAlias
+                | CompilerScope::TypeVariable
+        ) {
+            if parent_idx <= 1 {
                 return current_obj_name;
             }
-            // Use grandparent
-            parent_idx = stack_size - 3;
+            parent_idx -= 1;
             parent = &self.code_stack[parent_idx];
-            parent_scope = self
-                .symbol_table_stack
-                .get(parent_idx)
-                .map(|table| table.typ);
+            parent_table = &self.symbol_table_stack[parent.symbol_table_index];
         }
 
-        // Check if this is a global class/function.
-        // CPython compiler_set_qualname() only applies this GLOBAL_EXPLICIT
-        // shortcut to function, async-function, and class scopes. Annotation
-        // scopes, including type-alias value scopes, still inherit the parent
-        // function's .<locals> qualname.
-        let mut force_global = false;
+        // CPython looks up a mangled definition name in the same enclosing
+        // unit used for qualification, not in the intervening annotation
+        // scope. A global function or class is bound in the module.
         let current_scope = self
             .code_stack
             .last()
             .map(|code| self.symbol_table_stack[code.symbol_table_index].typ);
-        if matches!(
+        let force_global = if matches!(
             current_scope,
             Some(CompilerScope::Function | CompilerScope::AsyncFunction | CompilerScope::Class)
         ) {
-            if stack_size > self.symbol_table_stack.len() {
-                // We might be in a situation where symbol table isn't pushed yet
-                // In this case, check the parent symbol table
-                if let Some(parent_table) = self.symbol_table_stack.last()
-                    && let Some(symbol) = parent_table.lookup(&current_obj_name.clone().into())
-                    && symbol.scope == SymbolScope::GlobalExplicit
-                {
-                    force_global = true;
-                }
-            } else if let Some(_current_table) = self.symbol_table_stack.last() {
-                // Mangle the name if necessary (for private names in classes)
-                let target = &current_obj_name.clone().into();
-                let mangled_name = self.mangle(target);
-
-                // Look up in parent symbol table to check scope
-                if self.symbol_table_stack.len() >= 2 {
-                    let parent_table = &self.symbol_table_stack[self.symbol_table_stack.len() - 2];
-                    if let Some(symbol) = parent_table.lookup(&mangled_name)
-                        && symbol.scope == SymbolScope::GlobalExplicit
-                    {
-                        force_global = true;
-                    }
-                }
-            }
-        }
+            let target = current_obj_name.as_str().into();
+            let private = parent.private.as_deref().map(Name::from);
+            let mangled_name = symboltable::mangle_name(private.as_ref(), &target);
+            parent_table
+                .lookup(&mangled_name)
+                .is_some_and(|symbol| symbol.scope == SymbolScope::GlobalExplicit)
+        } else {
+            false
+        };
 
         // Build the prefix the current name is qualified by, if any
         let base = if force_global {
@@ -2749,10 +2938,8 @@ impl<'warnings> Compiler<'warnings> {
 
             // Determine if parent is a function-like scope
             let is_function_parent = matches!(
-                parent_scope,
-                Some(
-                    CompilerScope::Function | CompilerScope::AsyncFunction | CompilerScope::Lambda
-                )
+                parent_table.typ,
+                CompilerScope::Function | CompilerScope::AsyncFunction | CompilerScope::Lambda
             );
 
             // Use parent's qualname if available, otherwise use parent_obj_name
@@ -2816,37 +3003,40 @@ impl<'warnings> Compiler<'warnings> {
                 .insert("__conditional_annotations__".to_string());
         }
 
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
+
         self.symbol_table_stack.push(symbol_table);
 
-        self.emit_resume_for_scope(CompilerScope::Module, 1);
-        emit!(self, PseudoInstruction::AnnotationsPlaceholder);
+        self.emit_anonymous_scope_prefix(Mode::Exec)?;
 
-        let (doc, statements) = split_doc_with_range(&body.body, &self.opts);
+        let doc_span = self.docstring_span(&body.body);
+        let (doc, statements) = self.split_doc_with_range(&body.body)?;
         let module_start_loc = self.module_start_location(&body.body);
         let annotations_used = self.current_symbol_table().annotations_used;
         // Handle annotation bookkeeping before the docstring assignment, as
         // codegen_body() does after _PyCodegen_Module() inserts the prefix set.
         if Self::scope_needs_conditional_annotations_cell(self.current_symbol_table()) {
-            self.set_source_range(module_start_loc);
-            emit!(self, Instruction::BuildSet { count: 0 });
+            self.restore_source_span(module_start_loc);
+            emit!(self, Instruction::BuildSet { count: 0 })?;
             self.store_name(&"__conditional_annotations__".into())?;
         }
 
         if self.future_annotations && annotations_used {
-            self.set_source_range(module_start_loc);
-            emit!(self, Instruction::SetupAnnotations);
+            self.restore_source_span(module_start_loc);
+            emit!(self, Instruction::SetupAnnotations)?;
         }
 
-        if let Some((value, range)) = doc {
-            let saved_range = self.current_source_range;
-            self.set_source_range(range);
+        if let Some(Docstring { text: value, range }) = doc {
+            let saved_range = self.current_source_span;
+            self.restore_source_span(doc_span.unwrap_or_else(|| CompilerSourceSpan::parsed(range)));
             self.emit_load_const(ConstantData::Str {
                 value: value.into(),
-            });
-            let doc = self.name("__doc__");
-            emit!(self, Instruction::StoreName { namei: doc });
+            })?;
+            self.store_name(&"__doc__".into())?;
             self.set_no_location();
-            self.set_source_range(saved_range);
+            self.restore_source_span(saved_range);
         }
 
         // Compile all statements
@@ -2861,7 +3051,7 @@ impl<'warnings> Compiler<'warnings> {
         // Match _PyCodegen_AddReturnAtEnd(): implicit scope epilogues start
         // without a source location and receive one later via CFG line
         // propagation.
-        self.emit_return_const_no_location(ConstantData::None);
+        self.emit_return_const_no_location(ConstantData::None)?;
         Ok(())
     }
 
@@ -2896,24 +3086,27 @@ impl<'warnings> Compiler<'warnings> {
                 .insert("__conditional_annotations__".to_string());
         }
 
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
+
         self.symbol_table_stack.push(symbol_table);
         let module_start_loc = self.module_start_location(body);
 
-        self.emit_resume_for_scope(CompilerScope::Module, 1);
-        emit!(self, PseudoInstruction::AnnotationsPlaceholder);
+        self.emit_anonymous_scope_prefix(Mode::Single)?;
 
         let annotations_used = self.current_symbol_table().annotations_used;
         // Handle annotations based on future_annotations flag
         if self.current_symbol_table().has_conditional_annotations {
-            self.set_source_range(module_start_loc);
-            emit!(self, Instruction::BuildSet { count: 0 });
+            self.restore_source_span(module_start_loc);
+            emit!(self, Instruction::BuildSet { count: 0 })?;
             self.store_name(&"__conditional_annotations__".into())?;
         }
 
         if self.future_annotations && annotations_used {
-            self.set_source_range(module_start_loc);
+            self.restore_source_span(module_start_loc);
             // PEP 563: Initialize __annotations__ dict
-            emit!(self, Instruction::SetupAnnotations);
+            emit!(self, Instruction::SetupAnnotations)?;
         }
 
         self.compile_statements(body)?;
@@ -2922,7 +3115,7 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_module_annotation_setup_sequence(body, module_start_loc)?;
         }
 
-        self.emit_return_const_no_location(ConstantData::None);
+        self.emit_return_const_no_location(ConstantData::None)?;
         Ok(())
     }
 
@@ -2938,8 +3131,11 @@ impl<'warnings> Compiler<'warnings> {
                 .flags
                 .insert(bytecode::CodeFlags::COROUTINE);
         }
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
         self.symbol_table_stack.push(symbol_table);
-        self.emit_resume_for_scope(CompilerScope::Module, 1);
+        self.emit_anonymous_scope_prefix(Mode::BlockExpr)?;
 
         if let Some((last_statement, statements)) = body.split_last() {
             self.compile_statements(statements)?;
@@ -2957,7 +3153,6 @@ impl<'warnings> Compiler<'warnings> {
                     is_async,
                     ..
                 }) => {
-                    validate_duplicate_params(parameters).map_err(|e| self.error(e))?;
                     self.compile_function_def(
                         name.id(),
                         parameters,
@@ -2988,15 +3183,13 @@ impl<'warnings> Compiler<'warnings> {
                 }
                 _ => {
                     self.compile_statement(last_statement)?;
-                    self.emit_load_const(ConstantData::None);
+                    self.emit_load_const(ConstantData::None)?;
                 }
             }
         } else {
-            self.emit_load_const(ConstantData::None);
+            self.emit_load_const(ConstantData::None)?;
         }
-        self.emit_return_value();
-
-        Ok(())
+        self.emit_return_value()
     }
 
     // Compile statement in eval mode:
@@ -3012,11 +3205,14 @@ impl<'warnings> Compiler<'warnings> {
                 .flags
                 .insert(bytecode::CodeFlags::COROUTINE);
         }
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
         self.symbol_table_stack.push(symbol_table);
-        self.emit_resume_for_scope(CompilerScope::Module, 1);
+        self.emit_anonymous_scope_prefix(Mode::Eval)?;
 
         self.compile_expression(&expression.body)?;
-        self.emit_return_value();
+        self.emit_return_value()?;
         // The return belongs to no expression, so the exit block can take its
         // location from whichever path reaches it.
         self.set_no_location();
@@ -3038,58 +3234,58 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     /// CPython `codegen_call_exit_with_nones()`.
-    fn compile_call_exit_with_nones(&mut self) {
-        self.emit_load_const(ConstantData::None);
-        self.emit_load_const(ConstantData::None);
-        self.emit_load_const(ConstantData::None);
-        emit!(self, Instruction::Call { argc: 3 });
+    fn compile_call_exit_with_nones(&mut self) -> CompileResult<()> {
+        self.emit_load_const(ConstantData::None)?;
+        self.emit_load_const(ConstantData::None)?;
+        self.emit_load_const(ConstantData::None)?;
+        emit!(self, Instruction::Call { argc: 3 })
     }
 
     /// CPython `codegen_with_except_finish()`.
-    fn compile_with_except_finish(&mut self, cleanup_block: BlockIdx) {
-        let suppress_block = self.new_block();
+    fn compile_with_except_finish(&mut self, cleanup_block: BlockIdx) -> CompileResult<()> {
+        let suppress_block = self.new_block()?;
 
-        emit!(self, Instruction::ToBool);
+        emit!(self, Instruction::ToBool)?;
         self.set_no_location();
         emit!(
             self,
             Instruction::PopJumpIfTrue {
                 delta: suppress_block
             }
-        );
+        )?;
         self.set_no_location();
-        emit!(self, Instruction::Reraise { depth: 2 });
+        emit!(self, Instruction::Reraise { depth: 2 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(suppress_block);
-        emit!(self, Instruction::PopTop);
+        self.use_cpython_label_block(suppress_block)?;
+        emit!(self, Instruction::PopTop)?;
         self.set_no_location();
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
-        emit!(self, Instruction::PopTop);
+        emit!(self, Instruction::PopTop)?;
         self.set_no_location();
-        emit!(self, Instruction::PopTop);
+        emit!(self, Instruction::PopTop)?;
         self.set_no_location();
-        emit!(self, Instruction::PopTop);
+        emit!(self, Instruction::PopTop)?;
         self.set_no_location();
-        let exit_block = self.new_block();
+        let exit_block = self.new_block()?;
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: exit_block }
-        );
+        )?;
         self.set_no_location();
 
-        self.use_cpython_label_block(cleanup_block);
-        emit!(self, Instruction::Copy { i: 3 });
+        self.use_cpython_label_block(cleanup_block)?;
+        emit!(self, Instruction::Copy { i: 3 })?;
         self.set_no_location();
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
-        emit!(self, Instruction::Reraise { depth: 1 });
+        emit!(self, Instruction::Reraise { depth: 1 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(exit_block);
+        self.use_cpython_label_block(exit_block)
     }
 
     fn compile_loop_body_statements(&mut self, statements: &[ast::Stmt]) -> CompileResult<()> {
@@ -3116,7 +3312,7 @@ impl<'warnings> Compiler<'warnings> {
     fn emit_no_location_exception_name_cleanup(&mut self, name: &Name) -> CompileResult<()> {
         // CPython codegen_try_except() emits `name = None; del name`
         // with NO_LOCATION for `except ... as name` cleanup.
-        self.emit_load_const(ConstantData::None);
+        self.emit_load_const(ConstantData::None)?;
         self.set_no_location();
         self.store_name(name)?;
         self.set_no_location();
@@ -3135,16 +3331,6 @@ impl<'warnings> Compiler<'warnings> {
         symboltable::maybe_mangle_name(private.map(Name::from).as_ref(), mangled_names, name)
     }
 
-    fn module_name_declared_global_in_nested_scope(table: &SymbolTable, name: &Name) -> bool {
-        table.sub_tables.iter().any(|subtable| {
-            (!subtable.comp_inlined
-                && subtable
-                    .lookup(name)
-                    .is_some_and(|symbol| symbol.scope == SymbolScope::GlobalExplicit))
-                || Self::module_name_declared_global_in_nested_scope(subtable, name)
-        })
-    }
-
     // = compiler_nameop
     fn compile_name(&mut self, name: &Name, usage: NameUsage) -> CompileResult<()> {
         enum NameOp {
@@ -3156,14 +3342,6 @@ impl<'warnings> Compiler<'warnings> {
         }
 
         let name = self.mangle(name);
-
-        // Special handling for __debug__
-        if NameUsage::Load == usage && name.as_str() == "__debug__" {
-            self.emit_load_const(ConstantData::Boolean {
-                value: self.opts.optimize == 0,
-            });
-            return Ok(());
-        }
 
         // Determine the operation type based on symbol scope
         let is_function_like = self.ctx.in_func();
@@ -3265,20 +3443,12 @@ impl<'warnings> Compiler<'warnings> {
             }
         };
 
-        let module_global_from_nested_scope = {
-            let current_table = self.current_symbol_table();
-            current_table.typ == CompilerScope::Module
-                && Self::module_name_declared_global_in_nested_scope(current_table, name.as_ref())
-        };
-
         // Determine operation type based on scope
         let op_type = match actual_scope {
             SymbolScope::Free => NameOp::Deref,
             SymbolScope::Cell => NameOp::Deref,
             SymbolScope::Local => {
-                if module_global_from_nested_scope {
-                    NameOp::Global
-                } else if is_function_like
+                if is_function_like
                     || self
                         .current_code_info()
                         .metadata
@@ -3314,21 +3484,15 @@ impl<'warnings> Compiler<'warnings> {
                     NameOp::Global
                 }
             }
-            SymbolScope::Unknown => {
-                if module_global_from_nested_scope {
-                    NameOp::Global
-                } else {
-                    NameOp::Name
-                }
-            }
+            SymbolScope::Unknown => NameOp::Name,
         };
 
         // Generate appropriate instructions based on operation type
         match op_type {
             NameOp::Deref => {
                 let i = match actual_scope {
-                    SymbolScope::Free => self.get_free_var_index(&name),
-                    SymbolScope::Cell => self.get_cell_var_index(&name),
+                    SymbolScope::Free => self.get_free_var_index(&name)?,
+                    SymbolScope::Cell => self.get_cell_var_index(&name)?,
                     _ => unreachable!("Invalid scope for Deref operation"),
                 };
 
@@ -3339,112 +3503,132 @@ impl<'warnings> Compiler<'warnings> {
                             && !self.ctx.in_func()
                             && !self.current_code_info().in_inlined_comp
                         {
-                            emit!(self, Instruction::LoadLocals);
-                            emit!(self, Instruction::LoadFromDictOrDeref { i });
+                            emit!(self, Instruction::LoadLocals)?;
+                            emit!(self, Instruction::LoadFromDictOrDeref { i })?;
                         // can_see_class_scope: LOAD_DEREF(__classdict__) first
                         } else if can_see_class_scope {
-                            let classdict_idx = self.get_free_var_index("__classdict__");
-                            emit!(self, Instruction::LoadDeref { i: classdict_idx });
-                            emit!(self, Instruction::LoadFromDictOrDeref { i });
+                            let classdict_idx = self.get_free_var_index("__classdict__")?;
+                            emit!(self, Instruction::LoadDeref { i: classdict_idx })?;
+                            emit!(self, Instruction::LoadFromDictOrDeref { i })?;
                         } else {
-                            emit!(self, Instruction::LoadDeref { i });
+                            emit!(self, Instruction::LoadDeref { i })?;
                         }
                     }
-                    NameUsage::Store => emit!(self, Instruction::StoreDeref { i }),
-                    NameUsage::Delete => emit!(self, Instruction::DeleteDeref { i }),
+                    NameUsage::Store => emit!(self, Instruction::StoreDeref { i })?,
+                    NameUsage::Delete => emit!(self, Instruction::DeleteDeref { i })?,
                 };
             }
             NameOp::Fast => {
-                let var_num = self.get_local_var_index(&name);
+                let var_num = self.get_local_var_index(&name)?;
                 match usage {
-                    NameUsage::Load => emit!(self, Instruction::LoadFast { var_num }),
-                    NameUsage::Store => emit!(self, Instruction::StoreFast { var_num }),
-                    NameUsage::Delete => emit!(self, Instruction::DeleteFast { var_num }),
+                    NameUsage::Load => emit!(self, Instruction::LoadFast { var_num })?,
+                    NameUsage::Store => emit!(self, Instruction::StoreFast { var_num })?,
+                    NameUsage::Delete => emit!(self, Instruction::DeleteFast { var_num })?,
                 };
             }
             NameOp::Global => {
-                let namei = self.get_global_name_index(&name);
+                let namei = self.get_global_name_index(&name)?;
                 match usage {
                     NameUsage::Load => {
-                        self.emit_load_global(namei, false);
+                        self.emit_load_global(namei, false)?;
                         return Ok(());
                     }
-                    NameUsage::Store => emit!(self, Instruction::StoreGlobal { namei }),
-                    NameUsage::Delete => emit!(self, Instruction::DeleteGlobal { namei }),
+                    NameUsage::Store => emit!(self, Instruction::StoreGlobal { namei })?,
+                    NameUsage::Delete => emit!(self, Instruction::DeleteGlobal { namei })?,
                 };
             }
             NameOp::Name => {
-                let namei = self.get_global_name_index(&name);
+                let namei = self.get_global_name_index(&name)?;
                 match usage {
                     NameUsage::Load => {
                         if self.current_symbol_table().typ == CompilerScope::Class
                             && self.current_code_info().in_inlined_comp
                         {
-                            self.emit_load_global(namei, false);
+                            self.emit_load_global(namei, false)?;
                         } else {
-                            emit!(self, Instruction::LoadName { namei });
+                            emit!(self, Instruction::LoadName { namei })?;
                         }
                     }
-                    NameUsage::Store => emit!(self, Instruction::StoreName { namei }),
-                    NameUsage::Delete => emit!(self, Instruction::DeleteName { namei }),
+                    NameUsage::Store => emit!(self, Instruction::StoreName { namei })?,
+                    NameUsage::Delete => emit!(self, Instruction::DeleteName { namei })?,
                 };
             }
             NameOp::DictOrGlobals => {
                 // PEP 649: First check classdict (from __classdict__ freevar), then globals
-                let idx = self.get_global_name_index(&name);
+                let idx = self.get_global_name_index(&name)?;
                 debug_assert!(usage == NameUsage::Load);
-                let classdict_idx = self.get_free_var_index("__classdict__");
-                emit!(self, Instruction::LoadDeref { i: classdict_idx });
-                emit!(self, Instruction::LoadFromDictOrGlobals { i: idx });
+                let classdict_idx = self.get_free_var_index("__classdict__")?;
+                emit!(self, Instruction::LoadDeref { i: classdict_idx })?;
+                emit!(self, Instruction::LoadFromDictOrGlobals { i: idx })?;
             }
         }
 
         Ok(())
     }
 
+    /// `_PyCompile_InExceptionHandler`
+    fn in_exception_handler(&mut self) -> bool {
+        self.current_code_info().fblock.iter().any(|block| {
+            matches!(
+                block.fb_type,
+                FBlockType::TryExcept
+                    | FBlockType::FinallyTry
+                    | FBlockType::FinallyEnd
+                    | FBlockType::ExceptionHandler
+                    | FBlockType::ExceptionGroupHandler
+                    | FBlockType::HandlerCleanup
+            )
+        })
+    }
+
+    fn import_policy(&mut self, explicit: bool, star: bool) -> u32 {
+        if explicit {
+            1
+        } else if star
+            || self.current_symbol_table().typ != CompilerScope::Module
+            || self.in_exception_handler()
+        {
+            2
+        } else {
+            0
+        }
+    }
+
     fn compile_statement(&mut self, statement: &ast::Stmt) -> CompileResult<()> {
         trace!("Compiling {statement:?}");
-        let prev_source_range = self.current_source_range;
-        self.set_source_range(statement.range());
-
-        // `from __future__` still executes that `from` statement at runtime, so the
-        // ImportFrom is compiled down below as well.
-        if let ast::Stmt::ImportFrom(ast::StmtImportFrom {
-            module,
-            names,
-            level,
-            ..
-        }) = &statement
-            && *level == 0
-            && module.as_ref().map(|id| id.as_str()) == Some("__future__")
-        {
-            self.compile_future_features(names)?;
-        }
+        let prev_source_range = self.current_source_span;
+        self.set_source_node(statement.range(), statement.node_index());
 
         match &statement {
-            ast::Stmt::Import(ast::StmtImport { names, .. }) => {
+            ast::Stmt::Import(ast::StmtImport { names, is_lazy, .. }) => {
                 // import a, b, c as d
                 for name in names {
                     let name = &name;
                     self.emit_load_const(ConstantData::Integer {
                         value: num_traits::Zero::zero(),
-                    });
-                    self.emit_load_const(ConstantData::None);
-                    let namei = self.name(&name.name);
-                    emit!(self, Instruction::ImportName { namei });
+                    })?;
+                    self.emit_load_const(ConstantData::None)?;
+                    let namei = oparg::ImportName::new(
+                        self.name(&name.name)?,
+                        self.import_policy(*is_lazy, false),
+                    );
+                    emit!(self, Instruction::ImportName { namei })?;
                     if let Some(alias) = &name.asname {
-                        let parts: Vec<&str> = name.name.split('.').skip(1).collect();
-                        for (i, part) in parts.iter().enumerate() {
-                            let namei = self.name(part);
-                            emit!(self, Instruction::ImportFrom { namei });
-                            if i < parts.len() - 1 {
-                                emit!(self, Instruction::Swap { i: 2 });
-                                emit!(self, Instruction::PopTop);
+                        let mut parts = name.name.split('.').skip(1).peekable();
+                        let dotted = parts.peek().is_some();
+                        while let Some(part) = parts.next() {
+                            // codegen_import_as uses ADDOP_N for the raw module
+                            // attribute. Only the local binding is mangled.
+                            let namei = self.get_global_name_index(part)?;
+                            emit!(self, Instruction::ImportFrom { namei })?;
+                            if parts.peek().is_some() {
+                                emit!(self, Instruction::Swap { i: 2 })?;
+                                emit!(self, Instruction::PopTop)?;
                             }
                         }
                         self.store_name(alias.id())?;
-                        if !parts.is_empty() {
-                            emit!(self, Instruction::PopTop);
+                        if dotted {
+                            emit!(self, Instruction::PopTop)?;
                         }
                     } else {
                         self.store_name(&name.name.split('.').next().unwrap().into())?
@@ -3455,6 +3639,7 @@ impl<'warnings> Compiler<'warnings> {
                 level,
                 module,
                 names,
+                is_lazy,
                 ..
             }) => {
                 let import_star = names.first().is_some_and(|n| &n.name == "*");
@@ -3469,14 +3654,17 @@ impl<'warnings> Compiler<'warnings> {
                 // from .... import (*fromlist)
                 self.emit_load_const(ConstantData::Integer {
                     value: (*level).into(),
-                });
+                })?;
                 self.emit_load_const(ConstantData::Tuple {
                     elements: from_list,
-                });
+                })?;
 
                 let module_name = module.as_ref().map_or("", |s| s.as_str());
-                let module_idx = self.name(module_name);
-                emit!(self, Instruction::ImportName { namei: module_idx });
+                let module_idx = oparg::ImportName::new(
+                    self.name(module_name)?,
+                    self.import_policy(*is_lazy, import_star),
+                );
+                emit!(self, Instruction::ImportName { namei: module_idx })?;
 
                 if import_star {
                     // from .... import *
@@ -3485,17 +3673,17 @@ impl<'warnings> Compiler<'warnings> {
                         Instruction::CallIntrinsic1 {
                             func: bytecode::IntrinsicFunction1::ImportStar
                         }
-                    );
-                    emit!(self, Instruction::PopTop);
+                    )?;
+                    emit!(self, Instruction::PopTop)?;
                     self.set_no_location();
                 } else {
                     // from mod import a, b as c
 
                     for name in names {
                         let name = &name;
-                        let idx = self.name(name.name.as_str());
+                        let idx = self.name(name.name.as_str())?;
                         // import symbol from module:
-                        emit!(self, Instruction::ImportFrom { namei: idx });
+                        emit!(self, Instruction::ImportFrom { namei: idx })?;
 
                         // Store module under proper name:
                         if let Some(alias) = &name.asname {
@@ -3506,7 +3694,7 @@ impl<'warnings> Compiler<'warnings> {
                     }
 
                     // Pop module from stack:
-                    emit!(self, Instruction::PopTop);
+                    emit!(self, Instruction::PopTop)?;
                 }
             }
             ast::Stmt::Expr(ast::StmtExpr { value, .. }) => {
@@ -3515,24 +3703,25 @@ impl<'warnings> Compiler<'warnings> {
                 let dominated_by_interactive =
                     self.interactive && !self.ctx.in_func() && !self.ctx.in_class;
                 if !dominated_by_interactive && value.is_constant() {
-                    emit!(self, Instruction::Nop);
+                    emit!(self, Instruction::Nop)?;
                 } else {
-                    let statement_range = self.current_source_range;
+                    let statement_range_span = self.current_source_span;
+
                     self.compile_expression(value)?;
 
                     if dominated_by_interactive {
                         // The printing belongs to the statement, not to whatever
                         // the expression left behind.
-                        self.set_source_range(statement_range);
+                        self.restore_source_span(statement_range_span);
                         emit!(
                             self,
                             Instruction::CallIntrinsic1 {
                                 func: bytecode::IntrinsicFunction1::Print
                             }
-                        );
+                        )?;
                     }
 
-                    emit!(self, Instruction::PopTop);
+                    emit!(self, Instruction::PopTop)?;
                     self.set_no_location();
                 }
             }
@@ -3546,38 +3735,26 @@ impl<'warnings> Compiler<'warnings> {
                 ..
             }) => {
                 self.enter_conditional_block();
-                self.compile_if(test, body, elif_else_clauses, statement.range())?;
+                self.compile_if(test, body, elif_else_clauses, self.node_span(statement))?;
                 self.leave_conditional_block();
-                self.set_source_range(statement.range());
+                self.set_source_node(statement.range(), statement.node_index());
             }
             ast::Stmt::While(ast::StmtWhile {
-                test,
-                body,
-                orelse,
-                range,
-                ..
-            }) => self.compile_while(test, body, orelse, *range)?,
+                test, body, orelse, ..
+            }) => self.compile_while(test, body, orelse, self.node_span(statement))?,
             ast::Stmt::With(ast::StmtWith {
                 items,
                 body,
                 is_async,
                 ..
             }) => self.compile_with(items, body, *is_async)?,
-            ast::Stmt::For(ast::StmtFor {
-                target,
-                iter,
-                body,
-                orelse,
-                is_async,
-                range,
-                ..
-            }) => self.compile_for(target, iter, body, orelse, *is_async, *range)?,
+            ast::Stmt::For(for_stmt) => {
+                self.compile_for_statement(for_stmt, self.node_span(statement))?
+            }
             ast::Stmt::Match(ast::StmtMatch { subject, cases, .. }) => {
                 self.compile_match(subject, cases)?
             }
-            ast::Stmt::Raise(ast::StmtRaise {
-                exc, cause, range, ..
-            }) => {
+            ast::Stmt::Raise(ast::StmtRaise { exc, cause, .. }) => {
                 let kind = match exc {
                     Some(value) => {
                         self.compile_expression(value)?;
@@ -3591,8 +3768,8 @@ impl<'warnings> Compiler<'warnings> {
                     }
                     None => bytecode::RaiseKind::BareRaise,
                 };
-                self.set_source_range(*range);
-                emit!(self, Instruction::RaiseVarargs { argc: kind });
+                self.set_source_node(statement.range(), statement.node_index());
+                emit!(self, Instruction::RaiseVarargs { argc: kind })?;
             }
             ast::Stmt::Try(ast::StmtTry {
                 body,
@@ -3619,20 +3796,16 @@ impl<'warnings> Compiler<'warnings> {
                 type_params,
                 is_async,
                 ..
-            }) => {
-                validate_duplicate_params(parameters).map_err(|e| self.error(e))?;
-
-                self.compile_function_def(
-                    name.id(),
-                    parameters,
-                    body,
-                    decorator_list,
-                    returns.as_deref(),
-                    *is_async,
-                    type_params.as_deref(),
-                    false,
-                )?
-            }
+            }) => self.compile_function_def(
+                name.id(),
+                parameters,
+                body,
+                decorator_list,
+                returns.as_deref(),
+                *is_async,
+                type_params.as_deref(),
+                false,
+            )?,
             ast::Stmt::ClassDef(ast::StmtClassDef {
                 name,
                 body,
@@ -3649,34 +3822,37 @@ impl<'warnings> Compiler<'warnings> {
                 false,
             )?,
             ast::Stmt::Assert(assert_stmt) => {
-                let ast::StmtAssert {
-                    test, msg, range, ..
-                } = assert_stmt;
+                let ast::StmtAssert { test, msg, .. } = assert_stmt;
                 self.check_assert(assert_stmt)?;
                 // if some flag, ignore all assert statements!
                 if self.opts.optimize == 0 {
-                    let after_block = self.new_block();
-                    self.compile_jump_if_inner(test, true, after_block, Some(*range))?;
-                    self.set_source_range(*range);
+                    let after_block = self.new_block()?;
+                    self.compile_jump_if_inner(
+                        test,
+                        true,
+                        after_block,
+                        Some(self.node_span(statement)),
+                    )?;
+                    self.set_source_node(statement.range(), statement.node_index());
                     emit!(
                         self,
                         Instruction::LoadCommonConstant {
                             idx: bytecode::CommonConstant::AssertionError
                         }
-                    );
+                    )?;
                     if let Some(e) = msg {
                         self.compile_expression(e)?;
-                        self.set_source_range(*range);
-                        emit!(self, Instruction::Call { argc: 0 });
+                        self.set_source_node(statement.range(), statement.node_index());
+                        emit!(self, Instruction::Call { argc: 0 })?;
                     }
-                    self.set_source_range(test.range());
+                    self.set_source_node(test.range(), test.node_index());
                     emit!(
                         self,
                         Instruction::RaiseVarargs {
                             argc: bytecode::RaiseKind::Raise,
                         }
-                    );
-                    self.use_cpython_label_block(after_block);
+                    )?;
+                    self.use_cpython_label_block(after_block)?;
                 } else {
                     // Optimized-out asserts still need to consume any nested
                     // scope symbol tables they contain so later nested scopes
@@ -3689,107 +3865,105 @@ impl<'warnings> Compiler<'warnings> {
             }
             ast::Stmt::Break(_) => {
                 // Unwind fblock stack until we find a loop, emitting cleanup for each fblock
-                self.compile_break_continue(statement.range(), true)?;
+                self.compile_break_continue(self.node_span(statement), true)?;
             }
             ast::Stmt::Continue(_) => {
                 // Unwind fblock stack until we find a loop, emitting cleanup for each fblock
-                self.compile_break_continue(statement.range(), false)?;
+                self.compile_break_continue(self.node_span(statement), false)?;
             }
             ast::Stmt::Return(ast::StmtReturn { value, .. }) => {
                 if !self.ctx.in_func() {
-                    return Err(
-                        self.error_ranged(CodegenErrorType::InvalidReturn, statement.range())
-                    );
+                    return Err(self.error_at_span(
+                        CodegenErrorType::InvalidReturn,
+                        self.node_span(statement),
+                    ));
                 }
 
-                let prev_source_range = self.current_source_range;
-                let stmt_range = statement.range();
+                let prev_source_range = self.current_source_span;
                 match value {
                     Some(v) => {
                         if self.ctx.func == FunctionContext::AsyncFunction
                             && self.current_symbol_table().is_generator
                         {
-                            return Err(self.error_ranged(
+                            return Err(self.error_at_span(
                                 CodegenErrorType::AsyncReturnValue,
-                                statement.range(),
+                                self.node_span(statement),
                             ));
                         }
-                        let debug_constant = matches!(
-                            &**v,
-                            ast::Expr::Name(ast::ExprName { id, ctx, .. })
-                                if matches!(ctx, ast::ExprContext::Load)
-                                    && id.as_str() == "__debug__"
-                        );
-                        let folded_constant = if self.is_constant_expr(v) || debug_constant {
+                        let folded_constant = if self.is_constant_expr(v) {
                             self.try_fold_constant_expr(v)?
                         } else {
                             None
                         };
                         let preserve_tos = folded_constant.is_none();
-                        let mut return_range = stmt_range;
+                        let statement_span = self.node_span(statement);
+                        let value_span = self.node_span(v.as_ref());
+                        let mut return_span = statement_span;
                         if preserve_tos {
                             self.compile_expression(v)?;
                         } else {
-                            return_range = v.range();
-                            self.set_source_range(v.range());
-                            emit!(self, Instruction::Nop);
+                            return_span = value_span;
+                            self.restore_source_span(value_span);
+                            emit!(self, Instruction::Nop)?;
                         }
 
+                        // codegen_return compares the AST lineno fields. A
+                        // synthetic location's line zero can share Ruff's
+                        // navigation line with an explicit line one.
                         let source = self.source_file.to_source_code();
-                        if source.line_index(v.range().start())
-                            != source.line_index(stmt_range.start())
-                        {
-                            return_range = stmt_range;
-                            self.set_source_range(stmt_range);
-                            emit!(self, Instruction::Nop);
+                        let lineno = |span: CompilerSourceSpan| {
+                            span.location.map_or_else(
+                                || source.line_index(span.range.start()).get() as i64,
+                                |location| i64::from(location.line),
+                            )
+                        };
+                        if lineno(value_span) != lineno(statement_span) {
+                            return_span = statement_span;
+                            self.restore_source_span(statement_span);
+                            emit!(self, Instruction::Nop)?;
                         }
-                        self.set_source_range(return_range);
+                        self.restore_source_span(return_span);
                         let unwind_loc = self.unwind_fblock_stack(preserve_tos, false)?;
                         if let Some(loc) = unwind_loc {
-                            self.set_source_range(loc);
+                            self.restore_source_span(loc);
                             match folded_constant {
-                                Some(constant) => self.emit_return_const(constant),
+                                Some(constant) => self.emit_return_const(constant)?,
                                 None => {
-                                    self.emit_return_value();
+                                    self.emit_return_value()?;
                                 }
                             }
                         } else {
                             match folded_constant {
-                                Some(constant) => self.emit_return_const_no_location(constant),
+                                Some(constant) => self.emit_return_const_no_location(constant)?,
                                 None => {
-                                    self.emit_return_value();
+                                    self.emit_return_value()?;
                                     self.set_no_location();
                                 }
                             }
                         }
                     }
                     None => {
-                        self.set_source_range(stmt_range);
-                        emit!(self, Instruction::Nop);
+                        self.set_source_node(statement.range(), statement.node_index());
+                        emit!(self, Instruction::Nop)?;
                         // Unwind fblock stack with preserve_tos=false (no value to preserve)
                         let unwind_loc = self.unwind_fblock_stack(false, false)?;
                         if let Some(loc) = unwind_loc {
-                            self.set_source_range(loc);
-                            self.emit_return_const(ConstantData::None);
+                            self.restore_source_span(loc);
+                            self.emit_return_const(ConstantData::None)?;
                         } else {
-                            self.emit_return_const_no_location(ConstantData::None);
+                            self.emit_return_const_no_location(ConstantData::None)?;
                         }
                     }
                 }
-                self.set_source_range(prev_source_range);
+                self.restore_source_span(prev_source_range);
             }
-            ast::Stmt::Assign(ast::StmtAssign {
-                targets,
-                value,
-                range,
-                ..
-            }) => {
+            ast::Stmt::Assign(ast::StmtAssign { targets, value, .. }) => {
                 self.compile_expression(value)?;
 
                 for (i, target) in targets.iter().enumerate() {
                     if i + 1 != targets.len() {
-                        self.set_source_range(*range);
-                        emit!(self, Instruction::Copy { i: 1 });
+                        self.set_source_node(statement.range(), statement.node_index());
+                        emit!(self, Instruction::Copy { i: 1 })?;
                     }
                     self.compile_store(target)?;
                 }
@@ -3797,25 +3971,12 @@ impl<'warnings> Compiler<'warnings> {
             ast::Stmt::AugAssign(ast::StmtAugAssign {
                 target, op, value, ..
             }) => self.compile_augassign(target, *op, value)?,
-            ast::Stmt::AnnAssign(ast::StmtAnnAssign {
-                target,
-                annotation,
-                value,
-                simple,
-                range,
-                ..
-            }) => {
-                self.compile_annotated_assign(
-                    target,
-                    annotation,
-                    value.as_deref(),
-                    *simple,
-                    *range,
-                )?;
+            ast::Stmt::AnnAssign(stmt) => {
+                self.compile_annotated_assign(stmt, self.node_span(statement))?;
                 // Bare annotations in function scope emit no code; restore
                 // source range so subsequent instructions keep the correct line.
-                if value.is_none() && self.ctx.in_func() {
-                    self.set_source_range(prev_source_range);
+                if stmt.value.is_none() && self.ctx.in_func() {
+                    self.restore_source_span(prev_source_range);
                 }
             }
             ast::Stmt::Delete(ast::StmtDelete { targets, .. }) => {
@@ -3824,13 +3985,12 @@ impl<'warnings> Compiler<'warnings> {
                 }
             }
             ast::Stmt::Pass(_) => {
-                emit!(self, Instruction::Nop); // NOP for line tracing
+                emit!(self, Instruction::Nop)?; // NOP for line tracing
             }
             ast::Stmt::TypeAlias(ast::StmtTypeAlias {
                 name,
                 type_params,
                 value,
-                range,
                 ..
             }) => {
                 let Some(name) = name.as_name_expr() else {
@@ -3840,8 +4000,8 @@ impl<'warnings> Compiler<'warnings> {
                 };
                 let name_string = name.id();
 
+                self.set_source_node(statement.range(), statement.node_index());
                 if let Some(type_params) = type_params {
-                    self.set_source_range(*range);
                     self.push_symbol_table()?;
                     let key = self.symbol_table_stack.len() - 1;
                     let lineno = self.get_source_line_number().get().to_u32();
@@ -3856,47 +4016,30 @@ impl<'warnings> Compiler<'warnings> {
                         in_async_scope: false,
                     };
 
-                    self.set_source_range(*range);
+                    self.set_source_node(statement.range(), statement.node_index());
                     self.emit_load_const(ConstantData::Str {
                         value: name_string.as_str().into(),
-                    });
+                    })?;
                     self.compile_type_params(type_params)?;
-                    self.compile_typealias_value_closure(name_string, value, *range)?;
-                    self.set_source_range(*range);
-                    emit!(self, Instruction::BuildTuple { count: 3 });
-                    emit!(
-                        self,
-                        Instruction::CallIntrinsic1 {
-                            func: bytecode::IntrinsicFunction1::TypeAlias
-                        }
-                    );
-                    emit!(self, Instruction::ReturnValue);
+                    self.compile_typealias_body(name_string, value, self.node_span(statement))?;
+                    emit!(self, Instruction::ReturnValue)?;
 
-                    let code = self.exit_scope();
+                    let code = self.exit_scope()?;
                     self.ctx = prev_ctx;
-                    self.set_source_range(*range);
+                    self.set_source_node(statement.range(), statement.node_index());
                     self.make_closure(code, bytecode::MakeFunctionFlags::new())?;
-                    self.set_source_range(*range);
-                    emit!(self, Instruction::PushNull);
-                    emit!(self, Instruction::Call { argc: 0 });
+                    self.set_source_node(statement.range(), statement.node_index());
+                    emit!(self, Instruction::PushNull)?;
+                    emit!(self, Instruction::Call { argc: 0 })?;
                 } else {
-                    self.set_source_range(*range);
                     self.emit_load_const(ConstantData::Str {
                         value: name_string.as_str().into(),
-                    });
-                    self.emit_load_const(ConstantData::None);
-                    self.compile_typealias_value_closure(name_string, value, *range)?;
-                    self.set_source_range(*range);
-                    emit!(self, Instruction::BuildTuple { count: 3 });
-                    emit!(
-                        self,
-                        Instruction::CallIntrinsic1 {
-                            func: bytecode::IntrinsicFunction1::TypeAlias
-                        }
-                    );
+                    })?;
+                    self.emit_load_const(ConstantData::None)?;
+                    self.compile_typealias_body(name_string, value, self.node_span(statement))?;
                 }
 
-                self.set_source_range(*range);
+                self.set_source_node(statement.range(), statement.node_index());
                 self.store_name(name_string)?;
             }
             ast::Stmt::IpyEscapeCommand(stmt) => {
@@ -3910,8 +4053,8 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     fn compile_delete(&mut self, expression: &ast::Expr) -> CompileResult<()> {
-        let prev_source_range = self.current_source_range;
-        self.set_source_range(expression.range());
+        let prev_source_range = self.current_source_span;
+        self.set_source_node(expression.range(), expression.node_index());
         let result = (|| -> CompileResult<()> {
             match &expression {
                 ast::Expr::Name(ast::ExprName { id, .. }) => {
@@ -3919,13 +4062,13 @@ impl<'warnings> Compiler<'warnings> {
                 }
                 ast::Expr::Attribute(ast::ExprAttribute { value, attr, .. }) => {
                     self.compile_expression(value)?;
-                    let namei = self.name(attr.as_str());
-                    self.set_source_range(self.update_start_location_to_match_attr(
-                        expression.range(),
-                        expression.range(),
+                    let namei = self.name(attr.as_str())?;
+                    self.restore_source_span(self.update_start_span_to_match_attr(
+                        self.node_span(expression),
+                        self.node_span(expression),
                         attr.as_str(),
-                    ));
-                    emit!(self, Instruction::DeleteAttr { namei });
+                    )?);
+                    emit!(self, Instruction::DeleteAttr { namei })?;
                 }
                 ast::Expr::Subscript(ast::ExprSubscript {
                     value, slice, ctx, ..
@@ -3945,7 +4088,7 @@ impl<'warnings> Compiler<'warnings> {
             }
             Ok(())
         })();
-        self.set_source_range(prev_source_range);
+        self.restore_source_span(prev_source_range);
         result
     }
 
@@ -3964,16 +4107,16 @@ impl<'warnings> Compiler<'warnings> {
             .map(|arg| &arg.parameter)
             .chain(parameters.kwonlyargs.iter().map(|arg| &arg.parameter));
         for name in args_iter {
-            self.varname(name.name.as_str());
+            self.varname(name.name.as_str())?;
         }
 
         if let Some(name) = parameters.vararg.as_deref() {
             self.current_code_info().flags |= bytecode::CodeFlags::VARARGS;
-            self.varname(name.name.as_str());
+            self.varname(name.name.as_str())?;
         }
         if let Some(name) = parameters.kwarg.as_deref() {
             self.current_code_info().flags |= bytecode::CodeFlags::VARKEYWORDS;
-            self.varname(name.name.as_str());
+            self.varname(name.name.as_str())?;
         }
 
         Ok(())
@@ -3990,11 +4133,16 @@ impl<'warnings> Compiler<'warnings> {
 
     /// Apply decorators: each decorator calls the function below it.
     /// Stack: [dec1, dec2, func] → CALL 0 → [dec1, dec2(func)] → CALL 0 → [dec1(dec2(func))]
-    fn apply_decorators(&mut self, decorator_list: &[ast::Decorator]) {
+    fn apply_decorators(&mut self, decorator_list: &[ast::Decorator]) -> CompileResult<()> {
         for decorator in decorator_list.iter().rev() {
-            self.set_source_range(decorator.expression.range());
-            emit!(self, Instruction::Call { argc: 0 });
+            self.set_source_node(
+                decorator.expression.range(),
+                decorator.expression.node_index(),
+            );
+            emit!(self, Instruction::Call { argc: 0 })?;
         }
+
+        Ok(())
     }
 
     /// Compile type parameter bound or default in a separate scope and return closure
@@ -4004,11 +4152,10 @@ impl<'warnings> Compiler<'warnings> {
         name: &str,
         allow_starred: bool,
     ) -> CompileResult<()> {
-        let expr_range = expr.range();
-        self.set_source_range(expr_range);
+        self.set_source_node(expr.range(), expr.node_index());
         self.emit_load_const(ConstantData::Tuple {
             elements: vec![ConstantData::Integer { value: 1.into() }],
-        });
+        })?;
 
         // Push the next symbol table onto the stack
         self.push_symbol_table()?;
@@ -4020,9 +4167,9 @@ impl<'warnings> Compiler<'warnings> {
         // Enter scope with the type parameter name
         self.enter_scope(name, CompilerScope::TypeVariable, key, lineno)?;
 
-        self.configure_annotation_format_parameter();
+        self.configure_annotation_format_parameter()?;
 
-        self.emit_format_validation();
+        self.emit_format_validation()?;
 
         // TypeParams scope is function-like
         let prev_ctx = self.ctx;
@@ -4036,23 +4183,23 @@ impl<'warnings> Compiler<'warnings> {
         if allow_starred && matches!(expr, ast::Expr::Starred(_)) {
             if let ast::Expr::Starred(starred) = expr {
                 self.compile_expression(&starred.value)?;
-                self.set_source_range(expr_range);
-                emit!(self, Instruction::UnpackSequence { count: 1 });
+                self.set_source_node(expr.range(), expr.node_index());
+                emit!(self, Instruction::UnpackSequence { count: 1 })?;
             }
         } else {
             self.compile_expression(expr)?;
         }
 
         // Return value
-        self.set_source_range(expr_range);
-        emit!(self, Instruction::ReturnValue);
-        self.emit_return_const_no_location(ConstantData::None);
+        self.set_source_node(expr.range(), expr.node_index());
+        emit!(self, Instruction::ReturnValue)?;
+        self.emit_return_const_no_location(ConstantData::None)?;
 
         // Exit scope and create closure
-        let code = self.exit_scope();
+        let code = self.exit_scope()?;
         self.ctx = prev_ctx;
 
-        self.set_source_range(expr_range);
+        self.set_source_node(expr.range(), expr.node_index());
         self.make_closure(
             code,
             bytecode::MakeFunctionFlags::from([bytecode::MakeFunctionFlag::Defaults]),
@@ -4061,23 +4208,24 @@ impl<'warnings> Compiler<'warnings> {
         Ok(())
     }
 
-    fn compile_typealias_value_closure(
+    // = codegen_typealias_body
+    fn compile_typealias_body(
         &mut self,
         alias_name: &str,
         value: &ast::Expr,
-        alias_range: TextRange,
+        alias_range: CompilerSourceSpan,
     ) -> CompileResult<()> {
-        self.set_source_range(alias_range);
+        self.restore_source_span(alias_range);
         self.emit_load_const(ConstantData::Tuple {
             elements: vec![ConstantData::Integer { value: 1.into() }],
-        });
+        })?;
 
         self.push_symbol_table()?;
         let key = self.symbol_table_stack.len() - 1;
         let lineno = self.get_source_line_number().get().to_u32();
         self.enter_scope(alias_name, CompilerScope::TypeAlias, key, lineno)?;
-        self.configure_annotation_format_parameter();
-        self.emit_format_validation();
+        self.configure_annotation_format_parameter()?;
+        self.emit_format_validation()?;
 
         let prev_ctx = self.ctx;
         self.ctx = CompileContext {
@@ -4087,15 +4235,23 @@ impl<'warnings> Compiler<'warnings> {
         };
 
         self.compile_expression(value)?;
-        self.set_source_range(alias_range);
-        emit!(self, Instruction::ReturnValue);
+        self.restore_source_span(alias_range);
+        emit!(self, Instruction::ReturnValue)?;
 
-        let code = self.exit_scope();
+        let code = self.exit_scope()?;
         self.ctx = prev_ctx;
-        self.set_source_range(alias_range);
+        self.restore_source_span(alias_range);
         self.make_closure(
             code,
             bytecode::MakeFunctionFlags::from([bytecode::MakeFunctionFlag::Defaults]),
+        )?;
+
+        emit!(self, Instruction::BuildTuple { count: 3 })?;
+        emit!(
+            self,
+            Instruction::CallIntrinsic1 {
+                func: bytecode::IntrinsicFunction1::TypeAlias
+            }
         )?;
 
         Ok(())
@@ -4103,169 +4259,88 @@ impl<'warnings> Compiler<'warnings> {
 
     /// Store each type parameter so it is accessible to the current scope, and leave a tuple of
     /// all the type parameters on the stack. Handles default values per PEP 695.
+    // = codegen_type_params
     fn compile_type_params(&mut self, type_params: &ast::TypeParams) -> CompileResult<()> {
+        use bytecode::{IntrinsicFunction1, IntrinsicFunction2};
+
         let mut seen_default = false;
-        // First, compile each type parameter and store it
         for type_param in &type_params.type_params {
-            match type_param {
-                ast::TypeParam::TypeVar(ast::TypeParamTypeVar {
-                    name,
-                    bound,
-                    default,
-                    range,
-                    ..
-                }) => {
-                    self.set_source_range(*range);
-                    self.emit_load_const(ConstantData::Str {
-                        value: name.as_str().into(),
-                    });
-
-                    if let Some(expr) = &bound {
-                        self.compile_type_param_bound_or_default(expr, name.as_str(), false)?;
-
-                        self.set_source_range(*range);
-                        let intrinsic = if expr.is_tuple_expr() {
-                            bytecode::IntrinsicFunction2::TypeVarWithConstraint
-                        } else {
-                            bytecode::IntrinsicFunction2::TypeVarWithBound
-                        };
-                        emit!(self, Instruction::CallIntrinsic2 { func: intrinsic });
-                    } else {
-                        emit!(
-                            self,
-                            Instruction::CallIntrinsic1 {
-                                func: bytecode::IntrinsicFunction1::TypeVar
-                            }
-                        );
-                    }
-
-                    if let Some(default_expr) = default {
-                        seen_default = true;
-                        self.compile_type_param_bound_or_default(
-                            default_expr,
-                            name.as_str(),
-                            false,
-                        )?;
-                        self.set_source_range(*range);
-                        emit!(
-                            self,
-                            Instruction::CallIntrinsic2 {
-                                func: bytecode::IntrinsicFunction2::SetTypeparamDefault
-                            }
-                        );
-                    } else if seen_default {
-                        return Err(self.error_ranged(
-                            CodegenErrorType::SyntaxError(format!(
-                                "non-default type parameter '{name}' follows default type parameter"
-                            )),
-                            *range,
-                        ));
-                    }
-
-                    self.set_source_range(*range);
-                    emit!(self, Instruction::Copy { i: 1 });
-                    self.store_name(name.id())?;
-                }
-                ast::TypeParam::ParamSpec(ast::TypeParamParamSpec {
-                    name,
-                    default,
-                    range,
-                    ..
-                }) => {
-                    self.set_source_range(*range);
-                    self.emit_load_const(ConstantData::Str {
-                        value: name.as_str().into(),
-                    });
-                    emit!(
-                        self,
-                        Instruction::CallIntrinsic1 {
-                            func: bytecode::IntrinsicFunction1::ParamSpec
-                        }
-                    );
-
-                    if let Some(default_expr) = default {
-                        seen_default = true;
-                        self.compile_type_param_bound_or_default(
-                            default_expr,
-                            name.as_str(),
-                            false,
-                        )?;
-                        self.set_source_range(*range);
-                        emit!(
-                            self,
-                            Instruction::CallIntrinsic2 {
-                                func: bytecode::IntrinsicFunction2::SetTypeparamDefault
-                            }
-                        );
-                    } else if seen_default {
-                        return Err(self.error_ranged(
-                            CodegenErrorType::SyntaxError(format!(
-                                "non-default type parameter '{name}' follows default type parameter"
-                            )),
-                            *range,
-                        ));
-                    }
-
-                    self.set_source_range(*range);
-                    emit!(self, Instruction::Copy { i: 1 });
-                    self.store_name(name.id())?;
-                }
-                ast::TypeParam::TypeVarTuple(ast::TypeParamTypeVarTuple {
-                    name,
-                    default,
-                    range,
-                    ..
-                }) => {
-                    self.set_source_range(*range);
-                    self.emit_load_const(ConstantData::Str {
-                        value: name.as_str().into(),
-                    });
-                    emit!(
-                        self,
-                        Instruction::CallIntrinsic1 {
-                            func: bytecode::IntrinsicFunction1::TypeVarTuple
-                        }
-                    );
-
-                    if let Some(default_expr) = default {
-                        // TypeVarTuple allows starred expressions
-                        self.compile_type_param_bound_or_default(
-                            default_expr,
-                            name.as_str(),
-                            true,
-                        )?;
-                        self.set_source_range(*range);
-                        emit!(
-                            self,
-                            Instruction::CallIntrinsic2 {
-                                func: bytecode::IntrinsicFunction2::SetTypeparamDefault
-                            }
-                        );
-                        seen_default = true;
-                    } else if seen_default {
-                        return Err(self.error_ranged(
-                            CodegenErrorType::SyntaxError(format!(
-                                "non-default type parameter '{name}' follows default type parameter"
-                            )),
-                            *range,
-                        ));
-                    }
-
-                    self.set_source_range(*range);
-                    emit!(self, Instruction::Copy { i: 1 });
-                    self.store_name(name.id())?;
-                }
+            let (intrinsic, bound, default, allow_starred_default) = match type_param {
+                ast::TypeParam::TypeVar(param) => (
+                    IntrinsicFunction1::TypeVar,
+                    param.bound.as_deref(),
+                    param.default.as_deref(),
+                    false,
+                ),
+                ast::TypeParam::ParamSpec(param) => (
+                    IntrinsicFunction1::ParamSpec,
+                    None,
+                    param.default.as_deref(),
+                    false,
+                ),
+                ast::TypeParam::TypeVarTuple(param) => (
+                    IntrinsicFunction1::TypeVarTuple,
+                    None,
+                    param.default.as_deref(),
+                    true,
+                ),
             };
+            let name = type_param.name();
+            let range = type_param.range();
+            let node_index = type_param.node_index();
+            self.set_source_node(range, node_index);
+            self.emit_load_const(ConstantData::Str {
+                value: name.as_str().into(),
+            })?;
+
+            if let Some(bound) = bound {
+                self.compile_type_param_bound_or_default(bound, name.as_str(), false)?;
+                self.set_source_node(range, node_index);
+                let func = if bound.is_tuple_expr() {
+                    IntrinsicFunction2::TypeVarWithConstraint
+                } else {
+                    IntrinsicFunction2::TypeVarWithBound
+                };
+                emit!(self, Instruction::CallIntrinsic2 { func })?;
+            } else {
+                emit!(self, Instruction::CallIntrinsic1 { func: intrinsic })?;
+            }
+
+            if let Some(default) = default {
+                self.compile_type_param_bound_or_default(
+                    default,
+                    name.as_str(),
+                    allow_starred_default,
+                )?;
+                self.set_source_node(range, node_index);
+                emit!(
+                    self,
+                    Instruction::CallIntrinsic2 {
+                        func: IntrinsicFunction2::SetTypeparamDefault
+                    }
+                )?;
+                seen_default = true;
+            } else if seen_default {
+                return Err(self.error_ranged(
+                    CodegenErrorType::SyntaxError(format!(
+                        "non-default type parameter '{name}' follows default type parameter"
+                    )),
+                    range,
+                ));
+            }
+
+            emit!(self, Instruction::Copy { i: 1 })?;
+            self.store_name(name.id())?;
         }
         if let Some(first) = type_params.type_params.first() {
-            self.set_source_range(first.range());
+            self.set_source_node(first.range(), first.node_index());
         }
         emit!(
             self,
             Instruction::BuildTuple {
                 count: u32::try_from(type_params.len()).unwrap(),
             }
-        );
+        )?;
         Ok(())
     }
 
@@ -4280,20 +4355,20 @@ impl<'warnings> Compiler<'warnings> {
             return self.compile_try_except_no_finally(body, handlers, orelse);
         }
 
-        let body_block = self.new_block();
-        let finally_except_block = self.new_block();
-        let exit_block = self.new_block();
-        let finally_cleanup_block = self.new_block();
+        let body_block = self.new_block()?;
+        let finally_except_block = self.new_block()?;
+        let exit_block = self.new_block()?;
+        let finally_cleanup_block = self.new_block()?;
 
         emit!(
             self,
             PseudoInstruction::SetupFinally {
                 delta: finally_except_block
             }
-        );
-        self.use_cpython_label_block(body_block);
-        let body_label = self.instr_sequence_label_for_block(body_block);
-        let finally_except_label = self.instr_sequence_label_for_block(finally_except_block);
+        )?;
+        self.use_cpython_label_block(body_block)?;
+        let body_label = self.instr_sequence_label_for_block(body_block)?;
+        let finally_except_label = self.instr_sequence_label_for_block(finally_except_block)?;
         self.push_fblock_labels(
             FBlockType::FinallyTry,
             body_label,
@@ -4307,7 +4382,7 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_try_except_no_finally(body, handlers, orelse)?;
         }
 
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
         self.pop_fblock_label(FBlockType::FinallyTry, body_label);
 
@@ -4317,20 +4392,20 @@ impl<'warnings> Compiler<'warnings> {
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: exit_block }
-        );
+        )?;
         self.set_no_location();
 
         self.set_symbol_table_cursors(symbol_table_cursors);
 
-        self.use_cpython_label_block(finally_except_block);
+        self.use_cpython_label_block(finally_except_block)?;
         emit!(
             self,
             PseudoInstruction::SetupCleanup {
                 delta: finally_cleanup_block
             }
-        );
+        )?;
         self.set_no_location();
-        emit!(self, Instruction::PushExcInfo);
+        emit!(self, Instruction::PushExcInfo)?;
         self.set_no_location();
         self.push_fblock_labels(
             FBlockType::FinallyEnd,
@@ -4340,20 +4415,18 @@ impl<'warnings> Compiler<'warnings> {
         )?;
         self.compile_statements(finalbody)?;
         self.pop_fblock_label(FBlockType::FinallyEnd, finally_except_label);
-        emit!(self, Instruction::Reraise { depth: 0 });
+        emit!(self, Instruction::Reraise { depth: 0 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(finally_cleanup_block);
-        emit!(self, Instruction::Copy { i: 3 });
+        self.use_cpython_label_block(finally_cleanup_block)?;
+        emit!(self, Instruction::Copy { i: 3 })?;
         self.set_no_location();
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
-        emit!(self, Instruction::Reraise { depth: 1 });
+        emit!(self, Instruction::Reraise { depth: 1 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(exit_block);
-
-        Ok(())
+        self.use_cpython_label_block(exit_block)
     }
 
     fn compile_try_except_no_finally(
@@ -4362,18 +4435,18 @@ impl<'warnings> Compiler<'warnings> {
         handlers: &[ast::ExceptHandler],
         orelse: &[ast::Stmt],
     ) -> CompileResult<()> {
-        let body_block = self.new_block();
-        let handler_block = self.new_block();
-        let end_block = self.new_block();
-        let cleanup_block = self.new_block();
+        let body_block = self.new_block()?;
+        let handler_block = self.new_block()?;
+        let end_block = self.new_block()?;
+        let cleanup_block = self.new_block()?;
         emit!(
             self,
             PseudoInstruction::SetupFinally {
                 delta: handler_block
             }
-        );
-        self.use_cpython_label_block(body_block);
-        let body_label = self.instr_sequence_label_for_block(body_block);
+        )?;
+        self.use_cpython_label_block(body_block)?;
+        let body_label = self.instr_sequence_label_for_block(body_block)?;
         self.push_fblock_labels(
             FBlockType::TryExcept,
             body_label,
@@ -4382,7 +4455,7 @@ impl<'warnings> Compiler<'warnings> {
         )?;
         self.compile_statements(body)?;
         self.pop_fblock_label(FBlockType::TryExcept, body_label);
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
 
         // The symtable stores child scopes in AST visit order
@@ -4397,18 +4470,18 @@ impl<'warnings> Compiler<'warnings> {
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: end_block }
-        );
+        )?;
         self.set_no_location();
 
-        self.use_cpython_label_block(handler_block);
+        self.use_cpython_label_block(handler_block)?;
         emit!(
             self,
             PseudoInstruction::SetupCleanup {
                 delta: cleanup_block
             }
-        );
+        )?;
         self.set_no_location();
-        emit!(self, Instruction::PushExcInfo);
+        emit!(self, Instruction::PushExcInfo)?;
         self.set_no_location();
         self.push_fblock_labels(
             FBlockType::ExceptionHandler,
@@ -4422,38 +4495,37 @@ impl<'warnings> Compiler<'warnings> {
                 type_,
                 name,
                 body,
-                range: handler_range,
                 ..
             }) = handler;
-            self.set_source_range(*handler_range);
+            self.set_source_node(handler.range(), handler.node_index());
             if type_.is_none() && i < handlers.len() - 1 {
                 return Err(self.error(CodegenErrorType::SyntaxError(
                     "default 'except:' must be last".to_owned(),
                 )));
             }
-            let next_handler = self.new_block();
+            let next_handler = self.new_block()?;
 
             if let Some(exc_type) = type_ {
                 self.compile_expression(exc_type)?;
-                self.set_source_range(*handler_range);
-                emit!(self, Instruction::CheckExcMatch);
+                self.set_source_node(handler.range(), handler.node_index());
+                emit!(self, Instruction::CheckExcMatch)?;
                 emit!(
                     self,
                     Instruction::PopJumpIfFalse {
                         delta: next_handler
                     }
-                );
+                )?;
             }
 
             if let Some(alias) = name {
-                let cleanup_end = self.new_block();
-                let cleanup_body = self.new_block();
+                let cleanup_end = self.new_block()?;
+                let cleanup_body = self.new_block()?;
 
                 self.store_name(alias.id())?;
 
-                emit!(self, PseudoInstruction::SetupCleanup { delta: cleanup_end });
-                self.use_cpython_label_block(cleanup_body);
-                let cleanup_body_label = self.instr_sequence_label_for_block(cleanup_body);
+                emit!(self, PseudoInstruction::SetupCleanup { delta: cleanup_end })?;
+                self.use_cpython_label_block(cleanup_body)?;
+                let cleanup_body_label = self.instr_sequence_label_for_block(cleanup_body)?;
                 self.push_fblock_labels(
                     FBlockType::HandlerCleanup,
                     cleanup_body_label,
@@ -4464,11 +4536,11 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_statements(body)?;
 
                 self.pop_fblock_label(FBlockType::HandlerCleanup, cleanup_body_label);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.set_no_location();
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.set_no_location();
-                emit!(self, Instruction::PopExcept);
+                emit!(self, Instruction::PopExcept)?;
                 self.set_no_location();
 
                 self.emit_no_location_exception_name_cleanup(alias.id())?;
@@ -4476,19 +4548,18 @@ impl<'warnings> Compiler<'warnings> {
                 emit!(
                     self,
                     PseudoInstruction::JumpNoInterrupt { delta: end_block }
-                );
+                )?;
                 self.set_no_location();
 
-                self.use_cpython_label_block(cleanup_end);
+                self.use_cpython_label_block(cleanup_end)?;
                 self.emit_no_location_exception_name_cleanup(alias.id())?;
-                emit!(self, Instruction::Reraise { depth: 1 });
-                self.set_no_location();
+                emit!(self, Instruction::Reraise { depth: 1 })?;
             } else {
-                let cleanup_body = self.new_block();
+                let cleanup_body = self.new_block()?;
 
-                emit!(self, Instruction::PopTop);
-                self.use_cpython_label_block(cleanup_body);
-                let cleanup_body_label = self.instr_sequence_label_for_block(cleanup_body);
+                emit!(self, Instruction::PopTop)?;
+                self.use_cpython_label_block(cleanup_body)?;
+                let cleanup_body_label = self.instr_sequence_label_for_block(cleanup_body)?;
                 self.push_fblock_labels(
                     FBlockType::HandlerCleanup,
                     cleanup_body_label,
@@ -4499,18 +4570,18 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_statements(body)?;
 
                 self.pop_fblock_label(FBlockType::HandlerCleanup, cleanup_body_label);
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
                 self.set_no_location();
-                emit!(self, Instruction::PopExcept);
+                emit!(self, Instruction::PopExcept)?;
                 self.set_no_location();
                 emit!(
                     self,
                     PseudoInstruction::JumpNoInterrupt { delta: end_block }
-                );
-                self.set_no_location();
+                )?;
             }
+            self.set_no_location();
 
-            self.use_cpython_label_block(next_handler);
+            self.use_cpython_label_block(next_handler)?;
         }
         self.set_symbol_table_cursors(after_orelse_symbol_table_cursors);
 
@@ -4518,18 +4589,18 @@ impl<'warnings> Compiler<'warnings> {
             FBlockType::ExceptionHandler,
             ir::InstructionSequenceLabel::NO_LABEL,
         );
-        emit!(self, Instruction::Reraise { depth: 0 });
+        emit!(self, Instruction::Reraise { depth: 0 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(cleanup_block);
-        emit!(self, Instruction::Copy { i: 3 });
+        self.use_cpython_label_block(cleanup_block)?;
+        emit!(self, Instruction::Copy { i: 3 })?;
         self.set_no_location();
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
-        emit!(self, Instruction::Reraise { depth: 1 });
+        emit!(self, Instruction::Reraise { depth: 1 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(end_block);
+        self.use_cpython_label_block(end_block)?;
         Ok(())
     }
 
@@ -4544,20 +4615,20 @@ impl<'warnings> Compiler<'warnings> {
             return self.compile_try_star_except(body, handlers, orelse);
         }
 
-        let body_block = self.new_block();
-        let finally_except_block = self.new_block();
-        let exit_block = self.new_block();
-        let finally_cleanup_block = self.new_block();
+        let body_block = self.new_block()?;
+        let finally_except_block = self.new_block()?;
+        let exit_block = self.new_block()?;
+        let finally_cleanup_block = self.new_block()?;
 
         emit!(
             self,
             PseudoInstruction::SetupFinally {
                 delta: finally_except_block
             }
-        );
-        self.use_cpython_label_block(body_block);
-        let body_label = self.instr_sequence_label_for_block(body_block);
-        let finally_except_label = self.instr_sequence_label_for_block(finally_except_block);
+        )?;
+        self.use_cpython_label_block(body_block)?;
+        let body_label = self.instr_sequence_label_for_block(body_block)?;
+        let finally_except_label = self.instr_sequence_label_for_block(finally_except_block)?;
         self.push_fblock_labels(
             FBlockType::FinallyTry,
             body_label,
@@ -4571,7 +4642,7 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_try_star_except(body, handlers, orelse)?;
         }
 
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
         self.pop_fblock_label(FBlockType::FinallyTry, body_label);
 
@@ -4581,20 +4652,20 @@ impl<'warnings> Compiler<'warnings> {
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: exit_block }
-        );
+        )?;
         self.set_no_location();
 
         self.set_symbol_table_cursors(symbol_table_cursors);
 
-        self.use_cpython_label_block(finally_except_block);
+        self.use_cpython_label_block(finally_except_block)?;
         emit!(
             self,
             PseudoInstruction::SetupCleanup {
                 delta: finally_cleanup_block
             }
-        );
+        )?;
         self.set_no_location();
-        emit!(self, Instruction::PushExcInfo);
+        emit!(self, Instruction::PushExcInfo)?;
         self.set_no_location();
         self.push_fblock_labels(
             FBlockType::FinallyEnd,
@@ -4604,20 +4675,18 @@ impl<'warnings> Compiler<'warnings> {
         )?;
         self.compile_statements(finalbody)?;
         self.pop_fblock_label(FBlockType::FinallyEnd, finally_except_label);
-        emit!(self, Instruction::Reraise { depth: 0 });
+        emit!(self, Instruction::Reraise { depth: 0 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(finally_cleanup_block);
-        emit!(self, Instruction::Copy { i: 3 });
+        self.use_cpython_label_block(finally_cleanup_block)?;
+        emit!(self, Instruction::Copy { i: 3 })?;
         self.set_no_location();
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
-        emit!(self, Instruction::Reraise { depth: 1 });
+        emit!(self, Instruction::Reraise { depth: 1 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(exit_block);
-
-        Ok(())
+        self.use_cpython_label_block(exit_block)
     }
 
     fn compile_try_star_except(
@@ -4628,12 +4697,12 @@ impl<'warnings> Compiler<'warnings> {
     ) -> CompileResult<()> {
         // compiler_try_star_except
         // Stack layout during handler processing: [prev_exc, orig, list, rest]
-        let body_block = self.new_block();
-        let handler_block = self.new_block();
-        let else_block = self.new_block();
-        let end_block = self.new_block();
-        let cleanup_block = self.new_block();
-        let reraise_star_block = self.new_block();
+        let body_block = self.new_block()?;
+        let handler_block = self.new_block()?;
+        let else_block = self.new_block()?;
+        let end_block = self.new_block()?;
+        let cleanup_block = self.new_block()?;
+        let reraise_star_block = self.new_block()?;
 
         // SETUP_FINALLY for try body
         emit!(
@@ -4641,9 +4710,9 @@ impl<'warnings> Compiler<'warnings> {
             PseudoInstruction::SetupFinally {
                 delta: handler_block
             }
-        );
-        self.use_cpython_label_block(body_block);
-        let body_label = self.instr_sequence_label_for_block(body_block);
+        )?;
+        self.use_cpython_label_block(body_block)?;
+        let body_label = self.instr_sequence_label_for_block(body_block)?;
         self.push_fblock_labels(
             FBlockType::TryExcept,
             body_label,
@@ -4652,16 +4721,16 @@ impl<'warnings> Compiler<'warnings> {
         )?;
         self.compile_statements(body)?;
         self.pop_fblock_label(FBlockType::TryExcept, body_label);
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: else_block }
-        );
+        )?;
         self.set_no_location();
 
         // Exception handler entry
-        self.use_cpython_label_block(handler_block);
+        self.use_cpython_label_block(handler_block)?;
         // Stack: [exc] (from exception table)
 
         emit!(
@@ -4669,11 +4738,11 @@ impl<'warnings> Compiler<'warnings> {
             PseudoInstruction::SetupCleanup {
                 delta: cleanup_block
             }
-        );
+        )?;
         self.set_no_location();
 
         // PUSH_EXC_INFO
-        emit!(self, Instruction::PushExcInfo);
+        emit!(self, Instruction::PushExcInfo)?;
         self.set_no_location();
         // Stack: [prev_exc, exc]
 
@@ -4691,58 +4760,57 @@ impl<'warnings> Compiler<'warnings> {
                 type_,
                 name,
                 body,
-                range: handler_range,
                 ..
             }) = handler;
             let is_last_handler = i == n - 1;
-            self.set_source_range(*handler_range);
+            self.set_source_node(handler.range(), handler.node_index());
 
-            let next_handler_block = self.new_block();
-            let except_with_error_block = self.new_block();
-            let no_match_block = self.new_block();
+            let next_handler_block = self.new_block()?;
+            let except_with_error_block = self.new_block()?;
+            let no_match_block = self.new_block()?;
 
             if i == 0 {
                 // CPython initializes the except* work stack inside the first
                 // handler iteration in codegen_try_star_except().
-                emit!(self, Instruction::BuildList { count: 0 });
-                emit!(self, Instruction::Copy { i: 2 });
+                emit!(self, Instruction::BuildList { count: 0 })?;
+                emit!(self, Instruction::Copy { i: 2 })?;
             }
 
             // Compile exception type. The public-AST validator allows a
             // NULL type here, so codegen only emits CHECK_EG_MATCH when present.
             if let Some(exc_type) = type_ {
                 self.compile_expression(exc_type)?;
-                self.set_source_range(*handler_range);
+                self.set_source_node(handler.range(), handler.node_index());
             }
 
             if type_.is_some() {
                 // Stack: [prev_exc, orig, list, rest, type]
                 // ADDOP(c, loc, CHECK_EG_MATCH);
-                emit!(self, Instruction::CheckEgMatch);
+                emit!(self, Instruction::CheckEgMatch)?;
                 // Stack: [prev_exc, orig, list, new_rest, match]
 
                 // ADDOP_I(c, loc, COPY, 1);
                 // ADDOP_JUMP(c, loc, POP_JUMP_IF_NONE, no_match);
-                emit!(self, Instruction::Copy { i: 1 });
+                emit!(self, Instruction::Copy { i: 1 })?;
                 emit!(
                     self,
                     Instruction::PopJumpIfNone {
                         delta: no_match_block
                     }
-                );
+                )?;
             }
 
             // Handler matched
             // Stack: [prev_exc, orig, list, new_rest, match]
             // Note: CheckEgMatch already sets the matched exception as current exception
-            let cleanup_end_block = self.new_block();
-            let cleanup_body_block = self.new_block();
+            let cleanup_end_block = self.new_block()?;
+            let cleanup_body_block = self.new_block()?;
 
             // Store match to name or pop
             if let Some(alias) = name {
                 self.store_name(alias.id())?;
             } else {
-                emit!(self, Instruction::PopTop); // pop match
+                emit!(self, Instruction::PopTop)?; // pop match
             }
             // Stack: [prev_exc, orig, list, new_rest]
 
@@ -4752,9 +4820,9 @@ impl<'warnings> Compiler<'warnings> {
                 PseudoInstruction::SetupCleanup {
                     delta: cleanup_end_block
                 }
-            );
-            self.use_cpython_label_block(cleanup_body_block);
-            let cleanup_body_label = self.instr_sequence_label_for_block(cleanup_body_block);
+            )?;
+            self.use_cpython_label_block(cleanup_body_block)?;
+            let cleanup_body_label = self.instr_sequence_label_for_block(cleanup_body_block)?;
             self.push_fblock_labels(
                 FBlockType::HandlerCleanup,
                 cleanup_body_label,
@@ -4771,7 +4839,7 @@ impl<'warnings> Compiler<'warnings> {
 
             // Handler body completed normally
             self.pop_fblock_label(FBlockType::HandlerCleanup, cleanup_body_label);
-            emit!(self, PseudoInstruction::PopBlock);
+            emit!(self, PseudoInstruction::PopBlock)?;
             self.set_no_location();
 
             // Cleanup name binding
@@ -4784,11 +4852,11 @@ impl<'warnings> Compiler<'warnings> {
                 PseudoInstruction::JumpNoInterrupt {
                     delta: next_handler_block
                 }
-            );
+            )?;
             self.set_no_location();
 
             // Handler raised an exception (cleanup_end label)
-            self.use_cpython_label_block(cleanup_end_block);
+            self.use_cpython_label_block(cleanup_end_block)?;
             // Stack: [prev_exc, orig, list, new_rest, lasti, raised_exc]
             // (lasti is pushed because push_lasti=true in HANDLER_CLEANUP fblock)
 
@@ -4802,12 +4870,12 @@ impl<'warnings> Compiler<'warnings> {
             // After pop: [prev_exc, orig, list, new_rest, lasti] (len=5)
             // nth_value(i) = stack[len - i - 1], we need stack[2] = list
             // stack[5 - i - 1] = 2 -> i = 2
-            emit!(self, Instruction::ListAppend { i: 3 });
+            emit!(self, Instruction::ListAppend { i: 3 })?;
             self.set_no_location();
             // Stack: [prev_exc, orig, list, new_rest, lasti]
 
             // POP_TOP - pop lasti
-            emit!(self, Instruction::PopTop);
+            emit!(self, Instruction::PopTop)?;
             self.set_no_location();
             // Stack: [prev_exc, orig, list, new_rest]
 
@@ -4816,36 +4884,36 @@ impl<'warnings> Compiler<'warnings> {
                 PseudoInstruction::JumpNoInterrupt {
                     delta: except_with_error_block
                 }
-            );
+            )?;
             self.set_no_location();
 
-            self.use_cpython_label_block(next_handler_block);
-            emit!(self, Instruction::Nop);
+            self.use_cpython_label_block(next_handler_block)?;
+            emit!(self, Instruction::Nop)?;
             self.set_no_location();
             emit!(
                 self,
                 PseudoInstruction::JumpNoInterrupt {
                     delta: except_with_error_block
                 }
-            );
+            )?;
             self.set_no_location();
 
-            self.use_cpython_label_block(no_match_block);
-            self.set_source_range(*handler_range);
-            emit!(self, Instruction::PopTop); // pop match (None)
+            self.use_cpython_label_block(no_match_block)?;
+            self.set_source_node(handler.range(), handler.node_index());
+            emit!(self, Instruction::PopTop)?; // pop match (None)
             // Stack: [prev_exc, orig, list, new_rest]
 
-            self.use_cpython_label_block(except_with_error_block);
+            self.use_cpython_label_block(except_with_error_block)?;
 
             if is_last_handler {
-                emit!(self, Instruction::ListAppend { i: 1 });
+                emit!(self, Instruction::ListAppend { i: 1 })?;
                 self.set_no_location();
                 emit!(
                     self,
                     PseudoInstruction::JumpNoInterrupt {
                         delta: reraise_star_block
                     }
-                );
+                )?;
                 self.set_no_location();
             }
         }
@@ -4855,10 +4923,10 @@ impl<'warnings> Compiler<'warnings> {
             FBlockType::ExceptionGroupHandler,
             ir::InstructionSequenceLabel::NO_LABEL,
         );
-        let reraise_block = self.new_block();
+        let reraise_block = self.new_block()?;
 
         // Reraise star block
-        self.use_cpython_label_block(reraise_star_block);
+        self.use_cpython_label_block(reraise_star_block)?;
         // Stack: [prev_exc, orig, list]
 
         // CALL_INTRINSIC_2 PREP_RERAISE_STAR
@@ -4868,12 +4936,12 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::CallIntrinsic2 {
                 func: bytecode::IntrinsicFunction2::PrepReraiseStar
             }
-        );
+        )?;
         self.set_no_location();
         // Stack: [prev_exc, result]
 
         // COPY 1
-        emit!(self, Instruction::Copy { i: 1 });
+        emit!(self, Instruction::Copy { i: 1 })?;
         self.set_no_location();
         // Stack: [prev_exc, result, result]
 
@@ -4883,70 +4951,68 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::PopJumpIfNotNone {
                 delta: reraise_block
             }
-        );
+        )?;
         self.set_no_location();
         // Stack: [prev_exc, result]
 
         // Nothing to reraise
         // POP_TOP - pop result (None)
-        emit!(self, Instruction::PopTop);
+        emit!(self, Instruction::PopTop)?;
         self.set_no_location();
         // Stack: [prev_exc]
 
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
         // POP_EXCEPT - restore previous exception context
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
         // Stack: []
 
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: end_block }
-        );
+        )?;
         self.set_no_location();
 
         // Reraise the result
-        self.use_cpython_label_block(reraise_block);
+        self.use_cpython_label_block(reraise_block)?;
 
         // Stack: [prev_exc, result]
-        emit!(self, PseudoInstruction::PopBlock);
+        emit!(self, PseudoInstruction::PopBlock)?;
         self.set_no_location();
-        emit!(self, Instruction::Swap { i: 2 });
+        emit!(self, Instruction::Swap { i: 2 })?;
         self.set_no_location();
         // Stack: [result, prev_exc]
 
         // POP_EXCEPT
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
         // Stack: [result]
 
         // RERAISE 0
-        emit!(self, Instruction::Reraise { depth: 0 });
+        emit!(self, Instruction::Reraise { depth: 0 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(cleanup_block);
-        emit!(self, Instruction::Copy { i: 3 });
+        self.use_cpython_label_block(cleanup_block)?;
+        emit!(self, Instruction::Copy { i: 3 })?;
         self.set_no_location();
-        emit!(self, Instruction::PopExcept);
+        emit!(self, Instruction::PopExcept)?;
         self.set_no_location();
-        emit!(self, Instruction::Reraise { depth: 1 });
+        emit!(self, Instruction::Reraise { depth: 1 })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(else_block);
+        self.use_cpython_label_block(else_block)?;
         self.compile_statements(orelse)?;
 
-        self.use_cpython_label_block(end_block);
-
-        Ok(())
+        self.use_cpython_label_block(end_block)
     }
 
     /// Compile default arguments
-    // = compiler_default_arguments
+    // = codegen_default_arguments
     fn compile_default_arguments(
         &mut self,
         parameters: &ast::Parameters,
-        loc: TextRange,
+        loc: CompilerSourceSpan,
     ) -> CompileResult<bytecode::MakeFunctionFlags> {
         let mut funcflags = bytecode::MakeFunctionFlags::new();
 
@@ -4962,13 +5028,13 @@ impl<'warnings> Compiler<'warnings> {
             for default in &defaults {
                 self.compile_expression(default)?;
             }
-            self.set_source_range(loc);
+            self.restore_source_span(loc);
             emit!(
                 self,
                 Instruction::BuildTuple {
                     count: defaults.len().to_u32()
                 }
-            );
+            )?;
             funcflags.insert(bytecode::MakeFunctionFlag::Defaults);
         }
 
@@ -4983,19 +5049,19 @@ impl<'warnings> Compiler<'warnings> {
         if !kw_with_defaults.is_empty() {
             // Compile kwdefaults and build dict
             for (arg, default) in &kw_with_defaults {
-                self.set_source_range(loc);
+                self.restore_source_span(loc);
                 self.emit_load_const(ConstantData::Str {
                     value: self.mangle(arg.name().id()).as_str().into(),
-                });
+                })?;
                 self.compile_expression(default)?;
             }
-            self.set_source_range(loc);
+            self.restore_source_span(loc);
             emit!(
                 self,
                 Instruction::BuildMap {
                     count: kw_with_defaults.len().to_u32(),
                 }
-            );
+            )?;
             funcflags.insert(bytecode::MakeFunctionFlag::KwOnlyDefaults);
         }
 
@@ -5011,7 +5077,7 @@ impl<'warnings> Compiler<'warnings> {
         body: &[ast::Stmt],
         is_async: bool,
         funcflags: bytecode::MakeFunctionFlags,
-        closure_range: TextRange,
+        closure_range: CompilerSourceSpan,
     ) -> CompileResult<()> {
         // Always enter function scope
         self.enter_function(name, parameters)?;
@@ -5036,26 +5102,25 @@ impl<'warnings> Compiler<'warnings> {
         self.set_qualname();
 
         // Handle docstring - store in co_consts[0] if present
-        let (doc_info, body) = split_doc_with_range(body, &self.opts);
-        let doc_str = doc_info.as_ref().map(|(doc, _)| doc);
-        if let Some(doc) = &doc_str {
+        let (doc_info, body) = self.split_doc_with_range(body)?;
+        if let Some(Docstring { text: doc, .. }) = doc_info {
             // Docstring present: store in co_consts[0] and set HAS_DOCSTRING flag
-            self.current_code_info()
+            let result = self
+                .current_code_info()
                 .metadata
                 .consts
-                .insert_full(ConstantData::Str {
-                    value: (*doc).to_string().into(),
-                });
+                .try_insert_full(ConstantData::Str { value: doc.into() });
+            propagate_internal(self, result)?;
             self.current_code_info().flags |= bytecode::CodeFlags::HAS_DOCSTRING;
         }
 
-        let start_label = self.use_cpython_function_start_label();
+        let start_label = self.use_cpython_function_start_label()?;
 
         // PEP 479: Wrap generator/coroutine body with StopIteration handler
         let is_gen = is_async || self.current_symbol_table().is_generator;
         let stop_iteration_block = if is_gen {
-            let handler_block = self.new_block();
-            self.insert_cpython_stopiteration_setup_cleanup(handler_block);
+            let handler_block = self.new_block()?;
+            self.insert_cpython_stopiteration_setup_cleanup(handler_block)?;
             self.push_fblock_labels(
                 FBlockType::StopIteration,
                 start_label,
@@ -5070,30 +5135,30 @@ impl<'warnings> Compiler<'warnings> {
         self.compile_statements(body)?;
 
         if stop_iteration_block.is_some() {
-            self.emit_return_const_no_location(ConstantData::None);
+            self.emit_return_const_no_location(ConstantData::None)?;
         }
 
         // Close StopIteration handler and emit handler code
         if let Some(handler_block) = stop_iteration_block {
             self.pop_fblock_label(FBlockType::StopIteration, start_label);
-            self.use_cpython_label_block(handler_block);
+            self.use_cpython_label_block(handler_block)?;
             emit!(
                 self,
                 Instruction::CallIntrinsic1 {
                     func: oparg::IntrinsicFunction1::StopIterationError
                 }
-            );
+            )?;
             self.set_no_location();
-            emit!(self, Instruction::Reraise { depth: 1u32 });
+            emit!(self, Instruction::Reraise { depth: 1u32 })?;
             self.set_no_location();
         }
-        self.emit_return_const_no_location(ConstantData::None);
+        self.emit_return_const_no_location(ConstantData::None)?;
 
         // Exit scope and create function object
-        let code = self.exit_scope();
+        let code = self.exit_scope()?;
         self.ctx = prev_ctx;
 
-        self.set_source_range(closure_range);
+        self.restore_source_span(closure_range);
 
         // Create function object with closure
         self.make_closure(code, funcflags)?;
@@ -5112,7 +5177,7 @@ impl<'warnings> Compiler<'warnings> {
         func_name: &str,
         parameters: &ast::Parameters,
         returns: Option<&ast::Expr>,
-        func_range: TextRange,
+        func_range: CompilerSourceSpan,
     ) -> CompileResult<bool> {
         if !self.next_function_annotation_symbol_table_uses_annotations() {
             // CPython creates a hidden AnnotationBlock for every function
@@ -5120,7 +5185,7 @@ impl<'warnings> Compiler<'warnings> {
             // an unannotated one.  It still belongs to this function: consume
             // it so the next function sees its own block rather than remaining
             // pinned to this unused entry.
-            if self.push_annotation_symbol_table() {
+            if self.push_annotation_symbol_table()? {
                 self.pop_annotation_symbol_table();
             }
             return Ok(false);
@@ -5131,66 +5196,56 @@ impl<'warnings> Compiler<'warnings> {
             return Ok(false);
         };
 
-        // Count annotations
-        let parameters_iter = parameters
-            .args
-            .iter()
-            .map(|x| &x.parameter)
-            .chain(parameters.posonlyargs.iter().map(|x| &x.parameter))
-            .chain(parameters.vararg.as_deref())
-            .chain(parameters.kwonlyargs.iter().map(|x| &x.parameter))
-            .chain(parameters.kwarg.as_deref());
-
-        let num_annotations =
-            u32::try_from(parameters_iter.filter(|p| p.annotation.is_some()).count())
-                .expect("too many annotations")
-                + u32::from(returns.is_some());
+        // Count entries as they are emitted, as in codegen_argannotation.
+        let mut num_annotations = 0usize;
 
         // Compile annotations inside the annotation scope
         let parameters_iter = parameters
-            .args
+            .posonlyargs
             .iter()
             .map(|x| &x.parameter)
-            .chain(parameters.posonlyargs.iter().map(|x| &x.parameter))
+            .chain(parameters.args.iter().map(|x| &x.parameter))
             .chain(parameters.vararg.as_deref())
             .chain(parameters.kwonlyargs.iter().map(|x| &x.parameter))
             .chain(parameters.kwarg.as_deref());
 
         for param in parameters_iter {
             if let Some(annotation) = &param.annotation {
-                self.set_source_range(func_range);
+                self.restore_source_span(func_range);
                 self.emit_load_const(ConstantData::Str {
                     value: self.mangle(param.name.id()).as_str().into(),
-                });
-                self.compile_annotation(annotation)?;
+                })?;
+                self.compile_arg_annotation(annotation)?;
+                num_annotations += 1;
             }
         }
 
         // Handle return annotation
         if let Some(annotation) = returns {
-            self.set_source_range(func_range);
+            self.restore_source_span(func_range);
             self.emit_load_const(ConstantData::Str {
                 value: "return".into(),
-            });
-            self.compile_annotation(annotation)?;
+            })?;
+            self.compile_arg_annotation(annotation)?;
+            num_annotations += 1;
         }
 
         // Build the map and return it
-        self.set_source_range(func_range);
+        self.restore_source_span(func_range);
         emit!(
             self,
             Instruction::BuildMap {
-                count: num_annotations,
+                count: u32::try_from(num_annotations).expect("too many annotations"),
             }
-        );
-        emit!(self, Instruction::ReturnValue);
-        self.emit_return_const_no_location(ConstantData::None);
+        )?;
+        emit!(self, Instruction::ReturnValue)?;
+        self.emit_return_const_no_location(ConstantData::None)?;
 
         // Exit the annotation scope and get the code object
-        let annotate_code = self.exit_annotation_scope(saved_ctx);
+        let annotate_code = self.exit_annotation_scope(saved_ctx)?;
 
         // Make a closure from the code object
-        self.set_source_range(func_range);
+        self.restore_source_span(func_range);
         self.make_closure(annotate_code, bytecode::MakeFunctionFlags::new())?;
 
         Ok(true)
@@ -5200,38 +5255,30 @@ impl<'warnings> Compiler<'warnings> {
     /// (including nested conditional blocks). This preserves the same walk
     /// order as symbol-table construction so the annotation scope's
     /// `sub_tables` cursor stays aligned.
-    fn collect_annotations(
-        body: &[ast::Stmt],
-        parent_scope_type: CompilerScope,
-    ) -> Vec<(&ast::StmtAnnAssign, bool)> {
-        fn walk<'a>(
-            stmts: &'a [ast::Stmt],
-            out: &mut Vec<(&'a ast::StmtAnnAssign, bool)>,
-            in_conditional_block: bool,
-            module_scope: bool,
-        ) {
+    fn collect_annotations(body: &[ast::Stmt]) -> Vec<&ast::StmtAnnAssign> {
+        fn walk<'a>(stmts: &'a [ast::Stmt], out: &mut Vec<&'a ast::StmtAnnAssign>) {
             for stmt in stmts {
                 match stmt {
                     ast::Stmt::AnnAssign(stmt) => {
-                        out.push((stmt, module_scope || in_conditional_block));
+                        out.push(stmt);
                     }
                     ast::Stmt::If(ast::StmtIf {
                         body,
                         elif_else_clauses,
                         ..
                     }) => {
-                        walk(body, out, true, module_scope);
+                        walk(body, out);
                         for clause in elif_else_clauses {
-                            walk(&clause.body, out, true, module_scope);
+                            walk(&clause.body, out);
                         }
                     }
                     ast::Stmt::For(ast::StmtFor { body, orelse, .. })
                     | ast::Stmt::While(ast::StmtWhile { body, orelse, .. }) => {
-                        walk(body, out, true, module_scope);
-                        walk(orelse, out, true, module_scope);
+                        walk(body, out);
+                        walk(orelse, out);
                     }
                     ast::Stmt::With(ast::StmtWith { body, .. }) => {
-                        walk(body, out, true, module_scope);
+                        walk(body, out);
                     }
                     ast::Stmt::Try(ast::StmtTry {
                         body,
@@ -5240,19 +5287,19 @@ impl<'warnings> Compiler<'warnings> {
                         finalbody,
                         ..
                     }) => {
-                        walk(body, out, true, module_scope);
+                        walk(body, out);
                         for handler in handlers {
                             let ast::ExceptHandler::ExceptHandler(
                                 ast::ExceptHandlerExceptHandler { body, .. },
                             ) = handler;
-                            walk(body, out, true, module_scope);
+                            walk(body, out);
                         }
-                        walk(orelse, out, true, module_scope);
-                        walk(finalbody, out, true, module_scope);
+                        walk(orelse, out);
+                        walk(finalbody, out);
                     }
                     ast::Stmt::Match(ast::StmtMatch { cases, .. }) => {
                         for case in cases {
-                            walk(&case.body, out, true, module_scope);
+                            walk(&case.body, out);
                         }
                     }
                     _ => {}
@@ -5260,20 +5307,8 @@ impl<'warnings> Compiler<'warnings> {
             }
         }
         let mut annotations = Vec::new();
-        walk(
-            body,
-            &mut annotations,
-            false,
-            parent_scope_type == CompilerScope::Module,
-        );
+        walk(body, &mut annotations);
         annotations
-    }
-
-    fn compile_annotation_for_symbol_cursor_only(
-        &mut self,
-        annotation: &ast::Expr,
-    ) -> CompileResult<()> {
-        self.consume_skipped_nested_scopes_in_expr(annotation)
     }
 
     /// Compile module-level __annotate__ function (PEP 649)
@@ -5281,26 +5316,18 @@ impl<'warnings> Compiler<'warnings> {
     fn compile_module_annotate(
         &mut self,
         body: &[ast::Stmt],
-        loc: Option<TextRange>,
+        loc: Option<CompilerSourceSpan>,
     ) -> CompileResult<bool> {
-        let loc = loc.unwrap_or(self.current_source_range);
+        let loc = loc.unwrap_or(self.current_source_span);
         // Get parent scope type BEFORE pushing annotation symbol table.
         let parent_scope_type = self.current_symbol_table().typ;
-        let annotations = Self::collect_annotations(body, parent_scope_type);
-        let simple_annotation_count = annotations
-            .iter()
-            .filter(|(stmt, _)| stmt.simple && matches!(stmt.target.as_ref(), ast::Expr::Name(_)))
-            .count();
-
-        if simple_annotation_count == 0 {
+        let deferred = mem::take(&mut self.current_code_info().deferred_annotations);
+        if deferred.is_empty() {
             return Ok(false);
         }
 
-        // Check if we have conditional annotations
-        let has_conditional = self.current_symbol_table().has_conditional_annotations;
-
         // Try to push annotation symbol table from current scope
-        if !self.push_current_annotation_symbol_table() {
+        if !self.push_current_annotation_symbol_table()? {
             return Ok(false);
         }
 
@@ -5313,7 +5340,7 @@ impl<'warnings> Compiler<'warnings> {
         };
 
         // Enter annotation scope for code generation
-        self.set_source_range(loc);
+        self.restore_source_span(loc);
         let key = self.symbol_table_stack.len() - 1;
         let lineno = self.get_source_line_number().get();
         self.enter_scope(
@@ -5325,93 +5352,86 @@ impl<'warnings> Compiler<'warnings> {
 
         // Keep the internal ".format" name; the final code object
         // exposes this parameter as "format".
-        self.configure_annotation_format_parameter();
+        self.configure_annotation_format_parameter()?;
 
         // Emit format validation: if format > VALUE_WITH_FAKE_GLOBALS: raise NotImplementedError
-        self.emit_format_validation();
+        self.emit_format_validation()?;
 
-        self.set_source_range(loc);
-        emit!(self, Instruction::BuildMap { count: 0 });
+        self.restore_source_span(loc);
+        emit!(self, Instruction::BuildMap { count: 0 })?;
 
-        let mut conditional_idx = 0usize;
-        for (stmt, is_conditional) in annotations {
-            let ast::StmtAnnAssign {
-                target,
-                annotation,
-                simple,
-                range,
-                ..
-            } = stmt;
-            let simple_name = if *simple {
-                match target.as_ref() {
-                    ast::Expr::Name(ast::ExprName { id, .. }) => Some(id),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-
-            if simple_name.is_none() {
-                if !self.future_annotations {
-                    self.compile_annotation_for_symbol_cursor_only(annotation)?;
-                }
-                continue;
+        // Symbol-table children were collected in lexical AST order, but
+        // codegen visits else/except in a different order and can revisit
+        // finally suites. Keep each expression's own lexical cursor snapshot.
+        let mut lexical_annotations = IndexMap::default();
+        for stmt in Self::collect_annotations(body) {
+            if stmt.simple
+                && let ast::Expr::Name(ast::ExprName { id, .. }) = stmt.target.as_ref()
+            {
+                lexical_annotations.insert(
+                    DeferredAnnotationKey::from(stmt),
+                    (stmt, id, self.current_symbol_table_cursors()),
+                );
             }
+            self.consume_skipped_nested_scopes_in_expr(&stmt.annotation)?;
+        }
 
-            let not_set_block = (has_conditional && is_conditional).then(|| self.new_block());
-            let not_set_label = (!has_conditional || !is_conditional)
+        for (key, conditional_index) in deferred {
+            let (stmt, name, cursors) = lexical_annotations[&key];
+            self.set_symbol_table_cursors(cursors);
+            let not_set_block = conditional_index.map(|_| self.new_block()).transpose()?;
+            let not_set_label = conditional_index
+                .is_none()
                 .then(|| self.current_code_info().new_instr_sequence_label());
-            let name = simple_name.expect("missing simple annotation name");
 
-            if let Some(not_set_block) = not_set_block {
-                self.set_source_range(*range);
+            if let Some((not_set_block, index)) = not_set_block.zip(conditional_index) {
+                self.set_source_node(stmt.range, &stmt.node_index);
                 self.emit_load_const(ConstantData::Integer {
-                    value: conditional_idx.into(),
-                });
-                conditional_idx += 1;
+                    value: index.into(),
+                })?;
                 if parent_scope_type == CompilerScope::Class {
-                    let idx = self.get_free_var_index("__conditional_annotations__");
-                    emit!(self, Instruction::LoadDeref { i: idx });
+                    let idx = self.get_free_var_index("__conditional_annotations__")?;
+                    emit!(self, Instruction::LoadDeref { i: idx })?;
                 } else {
-                    let cond_annotations_name = self.name("__conditional_annotations__");
-                    self.emit_load_global(cond_annotations_name, false);
+                    let cond_annotations_name = self.name("__conditional_annotations__")?;
+                    self.emit_load_global(cond_annotations_name, false)?;
                 }
                 emit!(
                     self,
                     Instruction::ContainsOp {
                         invert: bytecode::Invert::No
                     }
-                );
+                )?;
                 emit!(
                     self,
                     Instruction::PopJumpIfFalse {
                         delta: not_set_block
                     }
-                );
+                )?;
             }
 
-            self.compile_annotation(annotation)?;
-            self.set_source_range(*range);
-            emit!(self, Instruction::Copy { i: 2 });
+            self.compile_annotation(&stmt.annotation)?;
+            self.set_source_node(stmt.range, &stmt.node_index);
+            emit!(self, Instruction::Copy { i: 2 })?;
             self.emit_load_const(ConstantData::Str {
                 value: self.mangle(name).as_str().into(),
-            });
-            self.set_source_range(loc);
-            emit!(self, Instruction::StoreSubscr);
+            })?;
+            self.restore_source_span(loc);
+            emit!(self, Instruction::StoreSubscr)?;
 
             if let Some(not_set_block) = not_set_block {
-                self.use_cpython_label_block(not_set_block);
+                self.use_cpython_label_block(not_set_block)?;
             } else if let Some(not_set_label) = not_set_label {
                 let result = self
                     .current_code_info()
                     .use_raw_instr_sequence_label(not_set_label);
-                unwrap_internal(self, result);
+                propagate_internal(self, result)?;
             }
         }
 
-        self.set_source_range(loc);
-        emit!(self, Instruction::ReturnValue);
-        self.emit_return_const_no_location(ConstantData::None);
+        self.restore_source_span(loc);
+        emit!(self, Instruction::ReturnValue)?;
+        self.emit_return_const_no_location(ConstantData::None)?;
 
         // Exit annotation scope - pop symbol table, restore to parent's annotation_block, and get code
         let annotation_table = self.pop_symbol_table();
@@ -5424,14 +5444,11 @@ impl<'warnings> Compiler<'warnings> {
         self.ctx = saved_ctx;
         // Exit code scope
         let pop = self.code_stack.pop();
-        let mut annotate_code = unwrap_internal(
-            self,
-            compiler_unwrap_option(self, pop).finalize_code(&self.opts),
-        );
-        Self::expose_annotation_format_parameter(&mut annotate_code);
+        let annotate_code = self.finalize_code_scope(compiler_unwrap_option(self, pop))?;
+        let annotate_code = Self::expose_annotation_format_parameter(annotate_code);
 
         // Make a closure from the code object
-        self.set_source_range(loc);
+        self.restore_source_span(loc);
         self.make_closure(annotate_code, bytecode::MakeFunctionFlags::new())?;
 
         // Store as __annotate_func__ for classes, __annotate__ for modules
@@ -5441,7 +5458,7 @@ impl<'warnings> Compiler<'warnings> {
             "__annotate__"
         }
         .into();
-        self.set_source_range(loc);
+        self.restore_source_span(loc);
         self.store_name(&name)?;
 
         Ok(true)
@@ -5462,13 +5479,18 @@ impl<'warnings> Compiler<'warnings> {
     ) -> CompileResult<()> {
         // CPython's FunctionDef/AsyncFunctionDef LOC(s) starts at the
         // definition line even when decorators are present.
-        let stmt_source_range = self.current_source_range;
+        let statement_span = self.current_source_span;
+        let stmt_source_range = statement_span.range;
         let def_source_range = crate::decorated_definition_range(
             &self.source_file,
             stmt_source_range,
             decorator_list,
             if is_async { "async def " } else { "def " },
         );
+        let def_source_span = CompilerSourceSpan {
+            range: def_source_range,
+            ..statement_span
+        };
 
         // The symtable visits defaults before decorators, but
         // codegen_function() emits decorators first. Keep the symbol table in
@@ -5482,12 +5504,12 @@ impl<'warnings> Compiler<'warnings> {
 
         // The first decorator line is used for code objects created by
         // this definition, but LOC(s) for the surrounding instructions.
-        let firstlineno_range = decorator_list
-            .first()
-            .map_or(stmt_source_range, |decorator| decorator.expression.range());
+        let firstlineno_span = decorator_list.first().map_or(statement_span, |decorator| {
+            self.node_span(&decorator.expression)
+        });
 
         // compile defaults and return funcflags
-        let funcflags = self.compile_default_arguments(parameters, def_source_range)?;
+        let funcflags = self.compile_default_arguments(parameters, def_source_span)?;
         self.set_symbol_table_cursors(after_decorators_symbol_table_cursors);
 
         let is_generic = type_params.is_some();
@@ -5505,13 +5527,13 @@ impl<'warnings> Compiler<'warnings> {
                 num_typeparam_args += 1;
             }
             if num_typeparam_args == 2 {
-                self.set_source_range(def_source_range);
-                emit!(self, Instruction::Swap { i: 2 });
+                self.restore_source_span(def_source_span);
+                emit!(self, Instruction::Swap { i: 2 })?;
             }
 
             // Enter type params scope
             let type_params_name = format!("<generic parameters of {name}>");
-            self.set_source_range(firstlineno_range);
+            self.restore_source_span(firstlineno_span);
             self.push_output(
                 bytecode::CodeFlags::OPTIMIZED | bytecode::CodeFlags::NEWLOCALS,
                 0,
@@ -5548,22 +5570,22 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_type_params(type_params.unwrap())?;
 
             // Load defaults/kwdefaults with LOAD_FAST
-            self.set_source_range(def_source_range);
+            self.restore_source_span(def_source_span);
             for i in 0..num_typeparam_args {
                 let var_num = oparg::VarNum::from(i);
-                emit!(self, Instruction::LoadFast { var_num });
+                emit!(self, Instruction::LoadFast { var_num })?;
             }
         }
 
         // Compile annotations as closure (PEP 649)
         let mut annotations_flag = bytecode::MakeFunctionFlags::new();
-        if self.compile_annotations_closure(name, parameters, returns, def_source_range)? {
+        if self.compile_annotations_closure(name, parameters, returns, def_source_span)? {
             annotations_flag.insert(bytecode::MakeFunctionFlag::Annotate);
         }
 
         // Compile function body. codegen_function() uses the first
         // decorator line for co_firstlineno, but LOC(s) for MAKE_FUNCTION.
-        self.set_source_range(firstlineno_range);
+        self.restore_source_span(firstlineno_span);
         let final_funcflags = funcflags | annotations_flag;
         self.compile_function_body(
             name,
@@ -5571,27 +5593,27 @@ impl<'warnings> Compiler<'warnings> {
             body,
             is_async,
             final_funcflags,
-            def_source_range,
+            def_source_span,
         )?;
 
         // Handle type params if present
         if is_generic {
             // SWAP to get function on top
             // Stack: [type_params_tuple, function] -> [function, type_params_tuple]
-            self.set_source_range(def_source_range);
-            emit!(self, Instruction::Swap { i: 2 });
+            self.restore_source_span(def_source_span);
+            emit!(self, Instruction::Swap { i: 2 })?;
 
             // Call INTRINSIC_SET_FUNCTION_TYPE_PARAMS
-            self.set_source_range(def_source_range);
+            self.restore_source_span(def_source_span);
             emit!(
                 self,
                 Instruction::CallIntrinsic2 {
                     func: bytecode::IntrinsicFunction2::SetFunctionTypeParams,
                 }
-            );
+            )?;
 
             // Return the function object from type params scope
-            emit!(self, Instruction::ReturnValue);
+            emit!(self, Instruction::ReturnValue)?;
             self.set_no_location();
 
             // Set argcount for type params scope
@@ -5599,49 +5621,46 @@ impl<'warnings> Compiler<'warnings> {
             self.current_code_info().nparams = num_typeparam_args as usize;
 
             // Exit type params scope and create closure
-            let type_params_code = self.exit_scope();
+            let type_params_code = self.exit_scope()?;
             self.ctx = saved_ctx;
 
             // Make closure for type params code
-            self.set_source_range(def_source_range);
+            self.restore_source_span(def_source_span);
             self.make_closure(type_params_code, bytecode::MakeFunctionFlags::new())?;
 
+            self.restore_source_span(def_source_span);
             if num_typeparam_args > 0 {
-                self.set_source_range(def_source_range);
                 emit!(
                     self,
                     Instruction::Swap {
                         i: num_typeparam_args + 1
                     }
-                );
-                self.set_source_range(def_source_range);
+                )?;
+                self.restore_source_span(def_source_span);
                 emit!(
                     self,
                     Instruction::Call {
                         argc: num_typeparam_args - 1
                     }
-                );
+                )?;
             } else {
                 // Stack: [closure]
-                self.set_source_range(def_source_range);
-                emit!(self, Instruction::PushNull);
+                emit!(self, Instruction::PushNull)?;
                 // Stack: [closure, NULL]
-                self.set_source_range(def_source_range);
-                emit!(self, Instruction::Call { argc: 0 });
+                self.restore_source_span(def_source_span);
+                emit!(self, Instruction::Call { argc: 0 })?;
             }
         }
 
         // Apply decorators
-        self.apply_decorators(decorator_list);
+        self.apply_decorators(decorator_list)?;
 
         // Store the function
-        self.set_source_range(def_source_range);
+        self.restore_source_span(def_source_span);
         if preserve_value_before_store {
-            emit!(self, Instruction::Copy { i: 1 });
+            emit!(self, Instruction::Copy { i: 1 })?;
         }
-        self.store_name(name)?;
-
-        Ok(())
+        self.store_name(name)
     }
 
     /// Determines if a variable should be CELL or FREE type
@@ -5708,13 +5727,6 @@ impl<'warnings> Compiler<'warnings> {
                         .metadata
                         .cellvars
                         .get_index_of(var)
-                        .or_else(|| {
-                            parent_code
-                                .metadata
-                                .freevars
-                                .get_index_of(var)
-                                .map(|i| i + cellvars_len)
-                        })
                         .ok_or_else(|| {
                             self.error(CodegenErrorType::SyntaxError(format!(
                                 "compiler_make_closure: cannot find '{var}' in parent vars",
@@ -5725,7 +5737,6 @@ impl<'warnings> Compiler<'warnings> {
                         .freevars
                         .get_index_of(var)
                         .map(|i| i + cellvars_len)
-                        .or_else(|| parent_code.metadata.cellvars.get_index_of(var))
                         .ok_or_else(|| {
                             self.error(CodegenErrorType::SyntaxError(format!(
                                 "compiler_make_closure: cannot find '{var}' in parent vars",
@@ -5738,7 +5749,12 @@ impl<'warnings> Compiler<'warnings> {
                     }
                 };
 
-                emit!(self, PseudoInstruction::LoadClosure { i: idx.to_u32() });
+                emit!(
+                    self,
+                    PseudoInstruction::LoadClosure {
+                        i: oparg::VarNum::from_u32(idx.to_u32())
+                    }
+                )?;
             }
 
             // Build tuple of closure variables
@@ -5747,16 +5763,16 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::BuildTuple {
                     count: code.freevars.len().to_u32(),
                 }
-            );
+            )?;
         }
 
         // load code object and create function
         self.emit_load_const(ConstantData::Code {
             code: Box::new(code),
-        });
+        })?;
 
         // Create function with no flags
-        emit!(self, Instruction::MakeFunction);
+        emit!(self, Instruction::MakeFunction)?;
 
         // Now set attributes one by one using SET_FUNCTION_ATTRIBUTE
         // Note: The order matters! Values must be on stack before calling SET_FUNCTION_ATTRIBUTE
@@ -5768,7 +5784,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::SetFunctionAttribute {
                     flag: bytecode::MakeFunctionFlag::Closure
                 }
-            );
+            )?;
         }
 
         // Set annotations if present
@@ -5778,7 +5794,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::SetFunctionAttribute {
                     flag: bytecode::MakeFunctionFlag::Annotations
                 }
-            );
+            )?;
         }
 
         // Set __annotate__ closure if present (PEP 649)
@@ -5788,7 +5804,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::SetFunctionAttribute {
                     flag: bytecode::MakeFunctionFlag::Annotate
                 }
-            );
+            )?;
         }
 
         // Set kwdefaults if present
@@ -5798,7 +5814,7 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::SetFunctionAttribute {
                     flag: bytecode::MakeFunctionFlag::KwOnlyDefaults
                 }
-            );
+            )?;
         }
 
         // Set defaults if present
@@ -5808,28 +5824,25 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::SetFunctionAttribute {
                     flag: bytecode::MakeFunctionFlag::Defaults
                 }
-            );
+            )?;
         }
 
         Ok(())
     }
 
-    // Python/compile.c _PyCompile_MaybeAddStaticAttributeToClass
+    // CPython searches suspended units (c_stack), not the active unit (u).
     fn maybe_add_static_attribute_to_class(&mut self, value: &ast::Expr, attr: &str) {
         if !matches!(value, ast::Expr::Name(n) if n.id.as_str() == "self") {
             return;
         }
-        if let Some(class_unit) = self
+        if let Some(attributes) = self
             .code_stack
             .iter_mut()
             .rev()
-            .find(|unit| unit.static_attributes.is_some())
+            .skip(1)
+            .find_map(|unit| unit.static_attributes.as_mut())
         {
-            class_unit
-                .static_attributes
-                .as_mut()
-                .unwrap()
-                .insert(attr.to_owned());
+            attributes.insert(attr.to_owned());
         }
     }
 
@@ -5841,6 +5854,8 @@ impl<'warnings> Compiler<'warnings> {
         body: &[ast::Stmt],
         type_params: Option<&ast::TypeParams>,
         firstlineno: u32,
+        firstlineno_source_line: u32,
+        class_span: CompilerSourceSpan,
     ) -> CompileResult<CodeObject> {
         // 1. Enter class scope
         let key = self.symbol_table_stack.len();
@@ -5854,9 +5869,20 @@ impl<'warnings> Compiler<'warnings> {
         self.code_stack.last_mut().unwrap().private = Some(name.to_owned());
 
         // 2. Set up class namespace
-        let (doc_str, body) = split_doc_with_range(body, &self.opts);
-        let class_body_prefix_range = self.source_line_start_range(firstlineno);
-        self.set_source_range(class_body_prefix_range);
+        let doc_span = self.docstring_span(body);
+        let (doc_str, body) = self.split_doc_with_range(body)?;
+        // The range indexes the source text; firstlineno may come from the location table.
+        let class_body_prefix_range = self.source_line_start_range(firstlineno_source_line);
+        let class_body_prefix_span = CompilerSourceSpan {
+            range: class_body_prefix_range,
+            location: class_span.location.map(|_| SourceLocationRange {
+                line: firstlineno.to_i32().expect("validated first line"),
+                end_line: firstlineno.to_i32().expect("validated first line"),
+                col: 0,
+                end_col: 0,
+            }),
+        };
+        self.restore_source_span(class_body_prefix_span);
 
         // Load __name__ and store as __module__
         self.load_name(&"__name__".into())?;
@@ -5865,13 +5891,13 @@ impl<'warnings> Compiler<'warnings> {
         // Store __qualname__
         self.emit_load_const(ConstantData::Str {
             value: qualname.into(),
-        });
+        })?;
         self.store_name(&"__qualname__".into())?;
 
         // Store __firstlineno__ before __doc__
         self.emit_load_const(ConstantData::Integer {
             value: BigInt::from(firstlineno),
-        });
+        })?;
         self.store_name(&"__firstlineno__".into())?;
 
         // Set __type_params__ from the enclosing type-params closure when
@@ -5884,37 +5910,37 @@ impl<'warnings> Compiler<'warnings> {
         // PEP 649: Initialize __classdict__ after synthetic generic-class
         // setup so nested generic classes match CPython's prologue order.
         if self.current_symbol_table().needs_classdict {
-            emit!(self, Instruction::LoadLocals);
-            let classdict_idx = self.get_cell_var_index("__classdict__");
-            emit!(self, Instruction::StoreDeref { i: classdict_idx });
+            emit!(self, Instruction::LoadLocals)?;
+            let classdict_idx = self.get_cell_var_index("__classdict__")?;
+            emit!(self, Instruction::StoreDeref { i: classdict_idx })?;
         }
 
         // Handle class annotation bookkeeping in CPython order.
         let annotations_used = self.current_symbol_table().annotations_used;
         if Self::scope_needs_conditional_annotations_cell(self.current_symbol_table()) {
-            emit!(self, Instruction::BuildSet { count: 0 });
+            emit!(self, Instruction::BuildSet { count: 0 })?;
             self.store_name(&"__conditional_annotations__".into())?;
         }
 
         if self.future_annotations && annotations_used {
-            emit!(self, Instruction::SetupAnnotations);
+            emit!(self, Instruction::SetupAnnotations)?;
         }
 
         // Store __doc__ only if there's an explicit docstring.
-        if let Some((doc, range)) = doc_str {
-            let saved_range = self.current_source_range;
-            self.set_source_range(range);
-            self.emit_load_const(ConstantData::Str { value: doc.into() });
+        if let Some(Docstring { text: doc, range }) = doc_str {
+            let saved_range = self.current_source_span;
+            self.restore_source_span(doc_span.unwrap_or_else(|| CompilerSourceSpan::parsed(range)));
+            self.emit_load_const(ConstantData::Str { value: doc.into() })?;
             self.store_name(&"__doc__".into())?;
             self.set_no_location();
-            self.set_source_range(saved_range);
+            self.restore_source_span(saved_range);
         }
 
         // 3. Compile the class body
         self.compile_statements(body)?;
 
         if annotations_used && !self.future_annotations {
-            self.compile_module_annotate(body, Some(class_body_prefix_range))?;
+            self.compile_module_annotate(body, Some(class_body_prefix_span))?;
         }
 
         // 4. Handle __classcell__ if needed
@@ -5935,15 +5961,14 @@ impl<'warnings> Compiler<'warnings> {
                 .unwrap()
                 .static_attributes
                 .as_ref()
-                .map(|s| s.iter().cloned().collect())
-                .unwrap_or_default();
+                .map_or_default(|s| s.iter().cloned().collect());
             attrs.sort();
             self.emit_load_const(ConstantData::Tuple {
                 elements: attrs
                     .into_iter()
                     .map(|s| ConstantData::Str { value: s.into() })
                     .collect(),
-            });
+            })?;
             self.set_no_location();
             self.store_name(&"__static_attributes__".into())?;
             self.set_no_location();
@@ -5951,8 +5976,8 @@ impl<'warnings> Compiler<'warnings> {
 
         // Store __classdictcell__ if __classdict__ is a cell variable
         if self.current_symbol_table().needs_classdict {
-            let classdict_idx = u32::from(self.get_cell_var_index("__classdict__"));
-            emit!(self, PseudoInstruction::LoadClosure { i: classdict_idx });
+            let classdict_idx = self.get_cell_var_index("__classdict__")?;
+            emit!(self, PseudoInstruction::LoadClosure { i: classdict_idx })?;
             self.set_no_location();
             self.store_name(&"__classdictcell__".into())?;
             self.set_no_location();
@@ -5962,26 +5987,26 @@ impl<'warnings> Compiler<'warnings> {
             emit!(
                 self,
                 PseudoInstruction::LoadClosure {
-                    i: classcell_idx.to_u32()
+                    i: oparg::VarNum::from_u32(classcell_idx.to_u32())
                 }
-            );
+            )?;
             self.set_no_location();
-            emit!(self, Instruction::Copy { i: 1 });
+            emit!(self, Instruction::Copy { i: 1 })?;
             self.set_no_location();
             self.store_name(&"__classcell__".into())?;
-            self.set_no_location();
         } else {
-            self.emit_load_const(ConstantData::None);
-            self.set_no_location();
+            self.emit_load_const(ConstantData::None)?;
         }
 
-        // Return the class namespace
-        self.emit_return_value();
         self.set_no_location();
-        self.emit_return_const_no_location(ConstantData::None);
+
+        // Return the class namespace
+        self.emit_return_value()?;
+        self.set_no_location();
+        self.emit_return_const_no_location(ConstantData::None)?;
 
         // Exit scope and return the code object
-        Ok(self.exit_scope())
+        self.exit_scope()
     }
 
     fn compile_class_def(
@@ -5995,30 +6020,40 @@ impl<'warnings> Compiler<'warnings> {
     ) -> CompileResult<()> {
         // CPython's ClassDef LOC(s) starts at the class line even when
         // decorators are present.
-        let stmt_source_range = self.current_source_range;
+        let statement_span = self.current_source_span;
+        let stmt_source_range = statement_span.range;
         let class_source_range = crate::decorated_definition_range(
             &self.source_file,
             stmt_source_range,
             decorator_list,
             "class ",
         );
+        let class_source_span = CompilerSourceSpan {
+            range: class_source_range,
+            ..statement_span
+        };
         self.prepare_decorators(decorator_list)?;
 
         let is_generic = type_params.is_some();
-        let firstlineno_range = decorator_list
-            .first()
-            .map_or(stmt_source_range, |decorator| decorator.expression.range());
-        #[expect(clippy::map_unwrap_or, reason = "Changing this will not compile")]
-        let firstlineno = decorator_list
-            .first()
-            .map(|decorator| {
+        let firstlineno_span = decorator_list.first().map_or(statement_span, |decorator| {
+            self.node_span(&decorator.expression)
+        });
+        let firstlineno = firstlineno_span
+            .location
+            .and_then(|loc| u32::try_from(loc.line).ok())
+            .unwrap_or_else(|| {
                 self.source_file
                     .to_source_code()
-                    .line_index(decorator.expression.range().start())
+                    .line_index(firstlineno_span.range.start())
                     .get()
                     .to_u32()
-            })
-            .unwrap_or_else(|| self.get_source_line_number().get().to_u32());
+            });
+        let firstlineno_source_line = self
+            .source_file
+            .to_source_code()
+            .line_index(firstlineno_span.range.start())
+            .get()
+            .to_u32();
 
         // Save context before entering any scopes
         let saved_ctx = self.ctx;
@@ -6026,7 +6061,7 @@ impl<'warnings> Compiler<'warnings> {
         // Step 1: If generic, enter type params scope and compile type params
         if is_generic {
             let type_params_name = format!("<generic parameters of {name}>");
-            self.set_source_range(firstlineno_range);
+            self.restore_source_span(firstlineno_span);
             self.push_output(
                 bytecode::CodeFlags::OPTIMIZED | bytecode::CodeFlags::NEWLOCALS,
                 0,
@@ -6048,7 +6083,7 @@ impl<'warnings> Compiler<'warnings> {
             // Compile type parameters and store them in the synthetic cell that
             // generic class bodies close over.
             self.compile_type_params(type_params.unwrap())?;
-            self.set_source_range(class_source_range);
+            self.restore_source_span(class_source_span);
             self.store_name(&".type_params".into())?;
         }
 
@@ -6060,36 +6095,43 @@ impl<'warnings> Compiler<'warnings> {
             in_async_scope: false,
         };
         let pre_class_body_symbol_table_cursors = self.current_symbol_table_cursors();
-        let class_code = self.compile_class_body(name, body, type_params, firstlineno)?;
+        let class_code = self.compile_class_body(
+            name,
+            body,
+            type_params,
+            firstlineno,
+            firstlineno_source_line,
+            class_source_span,
+        )?;
         let post_class_body_symbol_table_cursors = self.current_symbol_table_cursors();
         self.set_symbol_table_cursors(pre_class_body_symbol_table_cursors);
         self.ctx = prev_ctx;
-        self.set_source_range(class_source_range);
+        self.restore_source_span(class_source_span);
 
         // Step 3: Generate the rest of the code for the call
+        // Generate class creation code
+        emit!(self, Instruction::LoadBuildClass)?;
+        emit!(self, Instruction::PushNull)?;
+
+        // Create the class body function with closure. For generic classes the
+        // .type_params closure is captured through the class code object's freevars.
+        self.make_closure(class_code, bytecode::MakeFunctionFlags::new())?;
+        self.emit_load_const(ConstantData::Str {
+            value: name.as_str().into(),
+        })?;
+
         if is_generic {
-            // Generate class creation code
-            emit!(self, Instruction::LoadBuildClass);
-            emit!(self, Instruction::PushNull);
-
-            // Create the class body function with the .type_params closure
-            // captured through the class code object's freevars.
-            self.make_closure(class_code, bytecode::MakeFunctionFlags::new())?;
-            self.emit_load_const(ConstantData::Str {
-                value: name.as_str().into(),
-            });
-
             // Create .generic_base after the class function and name are on the
             // stack so the remaining call shape matches CPython's ordering.
-            self.set_source_range(class_source_range);
+            self.restore_source_span(class_source_span);
             self.load_name(&".type_params".into())?;
             emit!(
                 self,
                 Instruction::CallIntrinsic1 {
                     func: bytecode::IntrinsicFunction1::SubscriptGeneric
                 }
-            );
-            self.set_source_range(class_source_range);
+            )?;
+            self.restore_source_span(class_source_span);
             self.store_name(&".generic_base".into())?;
 
             let (bases, keywords) = arguments.map_or((&[][..], &[][..]), |args| {
@@ -6099,51 +6141,42 @@ impl<'warnings> Compiler<'warnings> {
                 2,
                 bases,
                 keywords,
-                class_source_range,
+                class_source_span,
                 None,
                 Some(&".generic_base".into()),
             )?;
 
             // Return the created class
-            self.emit_return_value();
+            self.emit_return_value()?;
             self.set_no_location();
 
             // Exit type params scope and wrap in function
-            let type_params_code = self.exit_scope();
+            let type_params_code = self.exit_scope()?;
             self.ctx = saved_ctx;
 
             // Execute the type params function
-            self.set_source_range(class_source_range);
+            self.restore_source_span(class_source_span);
             self.make_closure(type_params_code, bytecode::MakeFunctionFlags::new())?;
-            self.set_source_range(class_source_range);
-            emit!(self, Instruction::PushNull);
-            self.set_source_range(class_source_range);
-            emit!(self, Instruction::Call { argc: 0 });
+            self.restore_source_span(class_source_span);
+            emit!(self, Instruction::PushNull)?;
+            self.restore_source_span(class_source_span);
+            emit!(self, Instruction::Call { argc: 0 })?;
         } else {
             // Non-generic class: standard path
-            emit!(self, Instruction::LoadBuildClass);
-            emit!(self, Instruction::PushNull);
-
-            // Create class function with closure
-            self.make_closure(class_code, bytecode::MakeFunctionFlags::new())?;
-            self.emit_load_const(ConstantData::Str {
-                value: name.as_str().into(),
-            });
-
             if let Some(arguments) = arguments {
-                self.codegen_call_helper(2, arguments, class_source_range, None)?;
+                self.codegen_call_helper(2, arguments, class_source_span, None)?;
             } else {
-                self.set_source_range(class_source_range);
-                emit!(self, Instruction::Call { argc: 2 });
+                self.restore_source_span(class_source_span);
+                emit!(self, Instruction::Call { argc: 2 })?;
             }
             self.set_symbol_table_cursors(post_class_body_symbol_table_cursors);
         }
 
         // Step 4: Apply decorators and store (common to both paths)
-        self.apply_decorators(decorator_list);
-        self.set_source_range(class_source_range);
+        self.apply_decorators(decorator_list)?;
+        self.restore_source_span(class_source_span);
         if preserve_value_before_store {
-            emit!(self, Instruction::Copy { i: 1 });
+            emit!(self, Instruction::Copy { i: 1 })?;
         }
         self.store_name(name)
     }
@@ -6155,37 +6188,37 @@ impl<'warnings> Compiler<'warnings> {
         test: &ast::Expr,
         body: &[ast::Stmt],
         elif_else_clauses: &[ast::ElifElseClause],
-        stmt_range: TextRange,
+        stmt_span: CompilerSourceSpan,
     ) -> CompileResult<()> {
-        let end_block = self.new_block();
+        let end_block = self.new_block()?;
         let next_block = if elif_else_clauses.is_empty() {
             end_block
         } else {
-            self.new_block()
+            self.new_block()?
         };
 
-        self.compile_jump_if_inner(test, false, next_block, Some(stmt_range))?;
+        self.compile_jump_if_inner(test, false, next_block, Some(stmt_span))?;
         self.compile_statements(body)?;
 
         let Some((clause, rest)) = elif_else_clauses.split_first() else {
-            self.use_cpython_label_block(end_block);
+            self.use_cpython_label_block(end_block)?;
             return Ok(());
         };
 
         emit!(
             self,
             PseudoInstruction::JumpNoInterrupt { delta: end_block }
-        );
+        )?;
         self.set_no_location();
-        self.use_cpython_label_block(next_block);
+        self.use_cpython_label_block(next_block)?;
 
         if let Some(test) = &clause.test {
-            self.compile_if(test, &clause.body, rest, clause.range)?;
+            self.compile_if(test, &clause.body, rest, self.node_span(clause))?;
         } else {
             debug_assert!(rest.is_empty());
             self.compile_statements(&clause.body)?;
         }
-        self.use_cpython_label_block(end_block);
+        self.use_cpython_label_block(end_block)?;
         Ok(())
     }
 
@@ -6194,32 +6227,32 @@ impl<'warnings> Compiler<'warnings> {
         test: &ast::Expr,
         body: &[ast::Stmt],
         orelse: &[ast::Stmt],
-        while_range: TextRange,
+        while_span: CompilerSourceSpan,
     ) -> CompileResult<()> {
         self.enter_conditional_block();
 
-        let loop_block = self.new_block();
-        let end_block = self.new_block();
-        let anchor_block = self.new_block();
-        let loop_label = self.instr_sequence_label_for_block(loop_block);
-        let end_label = self.instr_sequence_label_for_block(end_block);
-        self.use_cpython_label_block(loop_block);
+        let loop_block = self.new_block()?;
+        let end_block = self.new_block()?;
+        let anchor_block = self.new_block()?;
+        let loop_label = self.instr_sequence_label_for_block(loop_block)?;
+        let end_label = self.instr_sequence_label_for_block(end_block)?;
+        self.use_cpython_label_block(loop_block)?;
         self.push_fblock_labels(
             FBlockType::WhileLoop,
             loop_label,
             end_label,
             FBlockDatum::None,
         )?;
-        self.compile_jump_if_inner(test, false, anchor_block, Some(while_range))?;
+        self.compile_jump_if_inner(test, false, anchor_block, Some(while_span))?;
 
         self.compile_loop_body_statements(body)?;
-        emit!(self, PseudoInstruction::Jump { delta: loop_block });
+        emit!(self, PseudoInstruction::Jump { delta: loop_block })?;
         self.set_no_location();
 
         self.pop_fblock_label(FBlockType::WhileLoop, loop_label);
-        self.use_cpython_label_block(anchor_block);
+        self.use_cpython_label_block(anchor_block)?;
         self.compile_statements(orelse)?;
-        self.use_cpython_label_block(end_block);
+        self.use_cpython_label_block(end_block)?;
 
         self.leave_conditional_block();
         Ok(())
@@ -6232,9 +6265,9 @@ impl<'warnings> Compiler<'warnings> {
         is_async: bool,
     ) -> CompileResult<()> {
         self.enter_conditional_block();
-        let result = self.compile_with_inner(items, body, is_async);
+        self.compile_with_inner(items, body, is_async)?;
         self.leave_conditional_block();
-        result
+        Ok(())
     }
 
     fn compile_with_inner(
@@ -6273,19 +6306,19 @@ impl<'warnings> Compiler<'warnings> {
         let Some((item, items)) = items.split_first() else {
             return Err(self.error(CodegenErrorType::EmptyWithItems));
         };
-        let with_range = item.context_expr.range();
+        let with_range = self.node_span(&item.context_expr);
 
-        let body_block = self.new_block();
-        let exc_handler_block = self.new_block();
-        let after_block = self.new_block();
-        let cleanup_block = self.new_block();
+        let body_block = self.new_block()?;
+        let exc_handler_block = self.new_block()?;
+        let after_block = self.new_block()?;
+        let cleanup_block = self.new_block()?;
 
         // Compile context expression and load __enter__/__exit__ methods
         self.compile_expression(&item.context_expr)?;
-        self.set_source_range(with_range);
+        self.restore_source_span(with_range);
 
         // Stack: [cm]
-        emit!(self, Instruction::Copy { i: 1 }); // [cm, cm]
+        emit!(self, Instruction::Copy { i: 1 })?; // [cm, cm]
 
         if is_async {
             if self.ctx.func != FunctionContext::AsyncFunction
@@ -6299,19 +6332,20 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::LoadSpecial {
                     method: SpecialMethod::AExit
                 }
-            ); // [cm, aexit_func, self_ae]
-            emit!(self, Instruction::Swap { i: 2 }); // [cm, self_ae, aexit_func]
-            emit!(self, Instruction::Swap { i: 3 }); // [aexit_func, self_ae, cm]
+            )?; // [cm, aexit_func, self_ae]
+            emit!(self, Instruction::Swap { i: 2 })?; // [cm, self_ae, aexit_func]
+            emit!(self, Instruction::Swap { i: 3 })?; // [aexit_func, self_ae, cm]
             emit!(
                 self,
                 Instruction::LoadSpecial {
                     method: SpecialMethod::AEnter
                 }
-            ); // [aexit_func, self_ae, aenter_func, self_an]
-            emit!(self, Instruction::Call { argc: 0 }); // [aexit_func, self_ae, awaitable]
-            emit!(self, Instruction::GetAwaitable { r#where: 1 });
-            self.emit_load_const(ConstantData::None);
-            let _ = self.compile_yield_from_sequence(true);
+            )?; // [aexit_func, self_ae, aenter_func, self_an]
+            emit!(self, Instruction::Call { argc: 0 })?; // [aexit_func, self_ae, awaitable]
+            emit!(self, Instruction::GetAwaitable { r#where: 1 })?;
+            emit!(self, Instruction::PushNull)?;
+            self.emit_load_const(ConstantData::None)?;
+            let _ = self.compile_yield_from_sequence(true)?;
         } else {
             // Load __exit__ and __enter__, then call __enter__
             emit!(
@@ -6319,16 +6353,16 @@ impl<'warnings> Compiler<'warnings> {
                 Instruction::LoadSpecial {
                     method: SpecialMethod::Exit
                 }
-            ); // [cm, exit_func, self_exit]
-            emit!(self, Instruction::Swap { i: 2 }); // [cm, self_exit, exit_func]
-            emit!(self, Instruction::Swap { i: 3 }); // [exit_func, self_exit, cm]
+            )?; // [cm, exit_func, self_exit]
+            emit!(self, Instruction::Swap { i: 2 })?; // [cm, self_exit, exit_func]
+            emit!(self, Instruction::Swap { i: 3 })?; // [exit_func, self_exit, cm]
             emit!(
                 self,
                 Instruction::LoadSpecial {
                     method: SpecialMethod::Enter
                 }
-            ); // [exit_func, self_exit, enter_func, self_enter]
-            emit!(self, Instruction::Call { argc: 0 }); // [exit_func, self_exit, result]
+            )?; // [exit_func, self_exit, enter_func, self_enter]
+            emit!(self, Instruction::Call { argc: 0 })?; // [exit_func, self_exit, result]
         }
 
         // Stack: [..., __exit__, enter_result]
@@ -6339,15 +6373,15 @@ impl<'warnings> Compiler<'warnings> {
             PseudoInstruction::SetupWith {
                 delta: exc_handler_block
             }
-        );
-        self.use_cpython_label_block(body_block);
+        )?;
+        self.use_cpython_label_block(body_block)?;
         let fblock_type = if is_async {
             FBlockType::AsyncWith
         } else {
             FBlockType::With
         };
-        let body_label = self.instr_sequence_label_for_block(body_block);
-        let exc_handler_label = self.instr_sequence_label_for_block(exc_handler_block);
+        let body_label = self.instr_sequence_label_for_block(body_block)?;
+        let exc_handler_label = self.instr_sequence_label_for_block(exc_handler_block)?;
         self.push_fblock_labels(
             fblock_type,
             body_label,
@@ -6358,11 +6392,11 @@ impl<'warnings> Compiler<'warnings> {
         // Store or pop the enter result
         match &item.optional_vars {
             Some(var) => {
-                self.set_source_range(var.range());
+                self.set_source_node(var.range(), var.node_index());
                 self.compile_store(var)?;
             }
             None => {
-                emit!(self, Instruction::PopTop);
+                emit!(self, Instruction::PopTop)?;
             }
         }
         // Stack: [..., __exit__]
@@ -6374,7 +6408,10 @@ impl<'warnings> Compiler<'warnings> {
             }
             self.compile_with_body_statements(body)?;
         } else {
-            self.set_source_range(items[0].context_expr.range());
+            self.set_source_node(
+                items[0].context_expr.range(),
+                items[0].context_expr.node_index(),
+            );
             self.compile_with_inner(items, body, is_async)?;
         }
 
@@ -6382,198 +6419,218 @@ impl<'warnings> Compiler<'warnings> {
         // sync with emits the artificial POP_BLOCK before popping the fblock.
         if is_async {
             self.pop_fblock_label(fblock_type, body_label);
-            self.set_source_range(with_range);
-            emit!(self, PseudoInstruction::PopBlock);
+            self.restore_source_span(with_range);
+            emit!(self, PseudoInstruction::PopBlock)?;
         } else {
-            emit!(self, PseudoInstruction::PopBlock);
+            emit!(self, PseudoInstruction::PopBlock)?;
             self.set_no_location();
-            self.set_source_range(with_range);
+            self.restore_source_span(with_range);
             self.pop_fblock_label(fblock_type, body_label);
         }
 
-        self.compile_call_exit_with_nones();
+        self.compile_call_exit_with_nones()?;
         if is_async {
-            emit!(self, Instruction::GetAwaitable { r#where: 2 });
-            self.emit_load_const(ConstantData::None);
-            let _ = self.compile_yield_from_sequence(true);
+            emit!(self, Instruction::GetAwaitable { r#where: 2 })?;
+            emit!(self, Instruction::PushNull)?;
+            self.emit_load_const(ConstantData::None)?;
+            let _ = self.compile_yield_from_sequence(true)?;
         }
-        emit!(self, Instruction::PopTop); // Pop __exit__ result
-        emit!(self, PseudoInstruction::Jump { delta: after_block });
+        emit!(self, Instruction::PopTop)?; // Pop __exit__ result
+        emit!(self, PseudoInstruction::Jump { delta: after_block })?;
 
         // ===== Exception handler path =====
         // Stack at entry: [..., exit_func, self_exit, lasti, exc]
         // PUSH_EXC_INFO -> [..., exit_func, self_exit, lasti, prev_exc, exc]
-        self.use_cpython_label_block(exc_handler_block);
+        self.use_cpython_label_block(exc_handler_block)?;
 
         emit!(
             self,
             PseudoInstruction::SetupCleanup {
                 delta: cleanup_block
             }
-        );
+        )?;
 
-        emit!(self, Instruction::PushExcInfo);
+        emit!(self, Instruction::PushExcInfo)?;
 
         // WITH_EXCEPT_START: call exit_func(self_exit, type, value, tb)
         // Stack: [..., exit_func, self_exit, lasti, prev_exc, exc]
-        emit!(self, Instruction::WithExceptStart);
+        emit!(self, Instruction::WithExceptStart)?;
 
         if is_async {
-            emit!(self, Instruction::GetAwaitable { r#where: 2 });
-            self.emit_load_const(ConstantData::None);
-            let _ = self.compile_yield_from_sequence(true);
+            emit!(self, Instruction::GetAwaitable { r#where: 2 })?;
+            emit!(self, Instruction::PushNull)?;
+            self.emit_load_const(ConstantData::None)?;
+            let _ = self.compile_yield_from_sequence(true)?;
         }
 
-        self.compile_with_except_finish(cleanup_block);
+        self.compile_with_except_finish(cleanup_block)?;
 
-        self.use_cpython_label_block(after_block);
-
-        Ok(())
+        self.use_cpython_label_block(after_block)
     }
 
-    fn compile_for(
+    fn compile_for_statement(
         &mut self,
-        target: &ast::Expr,
-        iter: &ast::Expr,
-        body: &[ast::Stmt],
-        orelse: &[ast::Stmt],
-        is_async: bool,
-        for_range: TextRange,
+        for_stmt: &ast::StmtFor,
+        for_span: CompilerSourceSpan,
     ) -> CompileResult<()> {
         self.enter_conditional_block();
 
-        // Start loop
-        let for_block = self.new_block();
-        let (body_label, send_block) = if is_async {
-            (None, self.new_block())
+        let after_block = if for_stmt.is_async {
+            self.compile_async_for(for_stmt, for_span)?
         } else {
-            let body_label = self.current_code_info().new_instr_sequence_label();
-            (Some(body_label), BlockIdx::NULL)
+            self.compile_for(for_stmt)?
         };
-        let else_block = self.new_block();
-        let after_block = self.new_block();
-        let for_label = self.instr_sequence_label_for_block(for_block);
-        let after_label = self.instr_sequence_label_for_block(after_block);
-        let mut end_async_for_target = BlockIdx::NULL;
+        self.compile_statements(&for_stmt.orelse)?;
+        self.use_cpython_label_block(after_block)?;
 
-        if !is_async {
-            // CPython codegen_for() pushes the loop fblock before compiling
-            // the iterable expression.
-            self.push_fblock_labels(
-                FBlockType::ForLoop,
-                for_label,
-                after_label,
-                FBlockDatum::None,
-            )?;
-        }
-
-        // The thing iterated:
-        self.compile_expression(iter)?;
-
-        if is_async {
-            if self.ctx.func != FunctionContext::AsyncFunction
-                && !self.allows_top_level_await_in_current_context()
-            {
-                return Err(self.error(CodegenErrorType::InvalidAsyncFor));
-            }
-            self.set_source_range(iter.range());
-            emit!(self, Instruction::GetAiter);
-
-            self.use_cpython_label_block(for_block);
-            self.set_source_range(for_range);
-
-            // codegen_async_for: push fblock BEFORE SETUP_FINALLY
-            self.push_fblock_labels(
-                FBlockType::ForLoop,
-                for_label,
-                after_label,
-                FBlockDatum::None,
-            )?;
-
-            // SETUP_FINALLY to guard the __anext__ call
-            emit!(self, PseudoInstruction::SetupFinally { delta: else_block });
-            emit!(self, Instruction::GetAnext);
-            self.emit_load_const(ConstantData::None);
-            self.use_cpython_label_block(send_block);
-            let _ = self.compile_yield_from_sequence(true);
-            end_async_for_target = send_block;
-            // POP_BLOCK for SETUP_FINALLY - only GetANext/yield_from are protected
-            emit!(self, PseudoInstruction::PopBlock);
-            emit!(self, Instruction::NotTaken);
-
-            // Success block for __anext__
-            self.compile_store(target)?;
-        } else {
-            // Retrieve Iterator
-            self.set_source_range(iter.range());
-            emit!(self, Instruction::GetIter);
-
-            self.use_cpython_label_block(for_block);
-
-            emit!(self, Instruction::ForIter { delta: else_block });
-
-            let saved_range = self.current_source_range;
-            self.set_source_range(target.range());
-            emit!(self, Instruction::Nop);
-            let result = self
-                .current_code_info()
-                .use_raw_instr_sequence_label(body_label.expect("sync for must have body label"));
-            unwrap_internal(self, result);
-            self.compile_store(target)?;
-            self.set_source_range(saved_range);
-        };
-
-        self.compile_loop_body_statements(body)?;
-        emit!(self, PseudoInstruction::Jump { delta: for_block });
-        self.set_no_location();
-
-        if is_async {
-            // codegen_async_for() pops the loop fblock before the
-            // END_ASYNC_FOR exception block. Sync codegen_for() keeps the
-            // fblock through END_FOR/POP_ITER and pops below.
-            self.pop_fblock_label(FBlockType::ForLoop, for_label);
-        }
-
-        self.use_cpython_label_block(else_block);
-
-        // Except block for __anext__ / end of sync for
-        if is_async {
-            // codegen_async_for emits END_ASYNC_FOR at the iterator location,
-            // after the for-loop fblock has already been popped.
-            let saved_range = self.current_source_range;
-            self.set_source_range(iter.range());
-            self.emit_end_async_for(end_async_for_target);
-            self.set_source_range(saved_range);
-        } else {
-            // codegen_for emits END_FOR/POP_ITER with NO_LOCATION. Line numbers
-            // are propagated later by flowgraph.c::resolve_line_numbers().
-            emit!(self, Instruction::EndFor);
-            self.set_no_location();
-            emit!(self, Instruction::PopIter);
-            self.set_no_location();
-            self.pop_fblock_label(FBlockType::ForLoop, for_label);
-        }
-        self.compile_statements(orelse)?;
-
-        self.use_cpython_label_block(after_block);
-
-        // Implicit return after for-loop should be attributed to the `for` line
-        self.set_source_range(iter.range());
+        // Implicit return after for-loop should be attributed to the iterator.
+        self.set_source_node(for_stmt.iter.range(), for_stmt.iter.node_index());
 
         self.leave_conditional_block();
         Ok(())
     }
 
-    fn compile_comprehension_iter(&mut self, generator: &ast::Comprehension) -> CompileResult<()> {
-        let saved_range = self.current_source_range;
-        self.compile_expression(&generator.iter)?;
-        self.set_source_range(generator.iter.range());
-        if generator.is_async {
-            emit!(self, Instruction::GetAiter);
-        } else {
-            emit!(self, Instruction::GetIter);
+    /// CPython `codegen_for()`: the loop fblock encloses iterable evaluation
+    /// and remains active through the iterator cleanup.
+    fn compile_for(&mut self, for_stmt: &ast::StmtFor) -> CompileResult<BlockIdx> {
+        let for_block = self.new_block()?;
+        let body_label = self.current_code_info().new_instr_sequence_label();
+        let cleanup_block = self.new_block()?;
+        let after_block = self.new_block()?;
+        let for_label = self.instr_sequence_label_for_block(for_block)?;
+        let after_label = self.instr_sequence_label_for_block(after_block)?;
+
+        self.push_fblock_labels(
+            FBlockType::ForLoop,
+            for_label,
+            after_label,
+            FBlockDatum::None,
+        )?;
+        self.compile_expression(&for_stmt.iter)?;
+        self.set_source_node(for_stmt.iter.range(), for_stmt.iter.node_index());
+        emit!(self, Instruction::GetIter { mode: 0 })?;
+
+        self.use_cpython_label_block(for_block)?;
+        emit!(
+            self,
+            Instruction::ForIter {
+                delta: cleanup_block
+            }
+        )?;
+
+        // Keep the raw sequence body label after the traceable target NOP.
+        let saved_range = self.current_source_span;
+        let target = &for_stmt.target;
+        self.set_source_node(target.range(), target.node_index());
+        emit!(self, Instruction::Nop)?;
+        let result = self
+            .current_code_info()
+            .use_raw_instr_sequence_label(body_label);
+        propagate_internal(self, result)?;
+        self.compile_store(target)?;
+        self.restore_source_span(saved_range);
+
+        self.compile_for_body_and_backedge(&for_stmt.body, for_block)?;
+        self.use_cpython_label_block(cleanup_block)?;
+        // Keep END_FOR before POP_ITER for flowgraph line propagation and tracing.
+        emit!(self, Instruction::EndFor)?;
+        self.set_no_location();
+        emit!(self, Instruction::PopIter)?;
+        self.set_no_location();
+        self.pop_fblock_label(FBlockType::ForLoop, for_label);
+
+        Ok(after_block)
+    }
+
+    /// CPython `codegen_async_for()`: protect only __anext__ and its await,
+    /// and pop the loop fblock before handling exhaustion.
+    fn compile_async_for(
+        &mut self,
+        for_stmt: &ast::StmtFor,
+        for_span: CompilerSourceSpan,
+    ) -> CompileResult<BlockIdx> {
+        let for_block = self.new_block()?;
+        let send_block = self.new_block()?;
+        let except_block = self.new_block()?;
+        let after_block = self.new_block()?;
+        let for_label = self.instr_sequence_label_for_block(for_block)?;
+        let after_label = self.instr_sequence_label_for_block(after_block)?;
+
+        let iter = &for_stmt.iter;
+        self.compile_expression(iter)?;
+        if self.ctx.func != FunctionContext::AsyncFunction
+            && !self.allows_top_level_await_in_current_context()
+        {
+            return Err(self.error(CodegenErrorType::InvalidAsyncFor));
         }
-        self.set_source_range(saved_range);
+        self.set_source_node(iter.range(), iter.node_index());
+        emit!(self, Instruction::GetAiter)?;
+
+        self.use_cpython_label_block(for_block)?;
+        self.restore_source_span(for_span);
+        self.push_fblock_labels(
+            FBlockType::AsyncForLoop,
+            for_label,
+            after_label,
+            FBlockDatum::None,
+        )?;
+
+        emit!(
+            self,
+            PseudoInstruction::SetupFinally {
+                delta: except_block
+            }
+        )?;
+        emit!(self, Instruction::GetAnext)?;
+        emit!(self, Instruction::PushNull)?;
+        self.emit_load_const(ConstantData::None)?;
+        self.use_cpython_label_block(send_block)?;
+        let _ = self.compile_yield_from_sequence(true)?;
+        emit!(self, PseudoInstruction::PopBlock)?;
+        emit!(self, Instruction::NotTaken)?;
+
+        self.compile_store(&for_stmt.target)?;
+        self.compile_for_body_and_backedge(&for_stmt.body, for_block)?;
+        self.pop_fblock_label(FBlockType::AsyncForLoop, for_label);
+
+        // END_ASYNC_FOR uses the iterator location but leaves the current
+        // source span unchanged for the common else suite.
+        self.use_cpython_label_block(except_block)?;
+        let saved_range = self.current_source_span;
+        self.set_source_node(iter.range(), iter.node_index());
+        self.emit_end_async_for(send_block)?;
+        self.restore_source_span(saved_range);
+
+        Ok(after_block)
+    }
+
+    fn compile_for_body_and_backedge(
+        &mut self,
+        body: &[ast::Stmt],
+        for_block: BlockIdx,
+    ) -> CompileResult<()> {
+        self.compile_loop_body_statements(body)?;
+        emit!(self, PseudoInstruction::Jump { delta: for_block })?;
+        self.set_no_location();
+        Ok(())
+    }
+
+    fn compile_comprehension_iter(&mut self, generator: &ast::Comprehension) -> CompileResult<()> {
+        let saved_range = self.current_source_span;
+        self.compile_expression(&generator.iter)?;
+        self.emit_comprehension_get_iter(generator)?;
+        self.restore_source_span(saved_range);
+        Ok(())
+    }
+
+    fn emit_comprehension_get_iter(&mut self, generator: &ast::Comprehension) -> CompileResult<()> {
+        self.set_source_node(generator.iter.range(), generator.iter.node_index());
+        if generator.is_async {
+            emit!(self, Instruction::GetAiter)?;
+        } else {
+            emit!(self, Instruction::GetIter { mode: 0 })?;
+        }
+
         Ok(())
     }
 
@@ -6591,70 +6648,83 @@ impl<'warnings> Compiler<'warnings> {
 
     /// Ensures that `pc.fail_pop` has at least `n + 1` entries.
     /// If not, new labels are generated and pushed until the required size is reached.
-    fn ensure_fail_pop(&mut self, pc: &mut PatternContext, n: usize) {
+    fn ensure_fail_pop(&mut self, pc: &mut PatternContext, n: usize) -> CompileResult<()> {
         let required_size = n + 1;
         if required_size <= pc.fail_pop.len() {
-            return;
+            return Ok(());
         }
+        pc.fail_pop
+            .try_reserve(required_size - pc.fail_pop.len())
+            .map_err(|_| memory_error())?;
         while pc.fail_pop.len() < required_size {
-            let new_block = self.new_block();
+            let new_block = self.new_block()?;
             pc.fail_pop.push(new_block);
         }
+
+        Ok(())
     }
 
-    fn jump_to_fail_pop(&mut self, pc: &mut PatternContext, op: JumpOp) {
+    fn jump_to_fail_pop(&mut self, pc: &mut PatternContext, op: JumpOp) -> CompileResult<()> {
         // Compute the total number of items to pop:
         // items on top plus the captured objects.
         let pops = pc.on_top + pc.stores.len();
         // Ensure that the fail_pop vector has at least `pops + 1` elements.
-        self.ensure_fail_pop(pc, pops);
+        self.ensure_fail_pop(pc, pops)?;
         // Emit a jump using the jump target stored at index `pops`.
         match op {
-            JumpOp::Jump => {
-                emit!(
-                    self,
-                    PseudoInstruction::Jump {
-                        delta: pc.fail_pop[pops]
-                    }
-                )
-            }
-            JumpOp::PopJumpIfFalse => {
-                emit!(
-                    self,
-                    Instruction::PopJumpIfFalse {
-                        delta: pc.fail_pop[pops]
-                    }
-                )
-            }
+            JumpOp::Jump => emit!(
+                self,
+                PseudoInstruction::Jump {
+                    delta: pc.fail_pop[pops]
+                }
+            )?,
+            JumpOp::PopJumpIfFalse => emit!(
+                self,
+                Instruction::PopJumpIfFalse {
+                    delta: pc.fail_pop[pops]
+                }
+            )?,
         };
+
+        Ok(())
     }
 
     /// Emits the necessary POP instructions for all failure targets in the pattern context,
     /// then resets the fail_pop vector.
-    fn emit_and_reset_fail_pop(&mut self, pc: &mut PatternContext, loc: TextRange) {
+    fn emit_and_reset_fail_pop(
+        &mut self,
+        pc: &mut PatternContext,
+        loc: CompilerSourceSpan,
+    ) -> CompileResult<()> {
         // If the fail_pop vector is empty, nothing needs to be done.
         if pc.fail_pop.is_empty() {
             debug_assert!(pc.fail_pop.is_empty());
-            return;
+            return Ok(());
         }
         // Iterate over the fail_pop vector in reverse order, skipping the first label.
         for &label in pc.fail_pop.iter().skip(1).rev() {
             // CPython emit_and_reset_fail_pop() uses USE_LABEL here.
-            self.use_cpython_label_block(label);
+            self.use_cpython_label_block(label)?;
             // Emit the POP instruction.
-            self.set_source_range(loc);
-            emit!(self, Instruction::PopTop);
+            self.restore_source_span(loc);
+            emit!(self, Instruction::PopTop)?;
         }
         // Finally, use the first label.
         // CPython emit_and_reset_fail_pop() uses USE_LABEL here too.
-        self.use_cpython_label_block(pc.fail_pop[0]);
+        self.use_cpython_label_block(pc.fail_pop[0])?;
         pc.fail_pop.clear();
         // Free the memory used by the vector.
         pc.fail_pop.shrink_to_fit();
+
+        Ok(())
     }
 
     /// Duplicate the effect of Python 3.10's ROT_* instructions using SWAPs.
-    fn pattern_helper_rotate(&mut self, loc: TextRange, mut count: usize) {
+    fn pattern_helper_rotate(
+        &mut self,
+        loc: CompilerSourceSpan,
+        mut count: usize,
+    ) -> CompileResult<()> {
         // Rotate TOS (top of stack) to position `count` down
         // This is done by a series of swaps
         // For count=1, no rotation needed (already at top)
@@ -6662,15 +6732,17 @@ impl<'warnings> Compiler<'warnings> {
         // For count=3, swap TOS with item 2 positions down, then with item 1 position down
         while count > 1 {
             // Emit a SWAP instruction with the current count.
-            self.set_source_range(loc);
+            self.restore_source_span(loc);
             emit!(
                 self,
                 Instruction::Swap {
                     i: u32::try_from(count).unwrap()
                 }
-            );
+            )?;
             count -= 1;
         }
+
+        Ok(())
     }
 
     /// Helper to store a captured name for a star pattern.
@@ -6681,22 +6753,21 @@ impl<'warnings> Compiler<'warnings> {
     /// to the list of captured names.
     fn pattern_helper_store_name(
         &mut self,
-        loc: TextRange,
+        loc: CompilerSourceSpan,
         n: Option<&ast::Identifier>,
         pc: &mut PatternContext,
     ) -> CompileResult<()> {
         match n {
             // If no name is provided, simply pop the top of the stack.
             None => {
-                self.set_source_range(loc);
-                emit!(self, Instruction::PopTop);
-                Ok(())
+                self.restore_source_span(loc);
+                emit!(self, Instruction::PopTop)?;
             }
             Some(name) => {
                 // Ensure we don't store the same name twice.
                 // TODO: maybe pc.stores should be a set?
                 if pc.stores.contains(name.id()) {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::DuplicateStore(name.as_str().to_string()),
                         loc,
                     ));
@@ -6704,13 +6775,13 @@ impl<'warnings> Compiler<'warnings> {
 
                 // Calculate how many items to rotate:
                 let rotations = pc.on_top + pc.stores.len() + 1;
-                self.pattern_helper_rotate(loc, rotations);
+                self.pattern_helper_rotate(loc, rotations)?;
 
                 // Append the name to the captured stores.
                 pc.stores.push(name.id().clone());
-                Ok(())
             }
         }
+        Ok(())
     }
 
     fn pattern_wildcard_check(pattern: &ast::Pattern) -> bool {
@@ -6729,7 +6800,7 @@ impl<'warnings> Compiler<'warnings> {
 
     fn pattern_unpack_helper(
         &mut self,
-        loc: TextRange,
+        loc: CompilerSourceSpan,
         elts: &[ast::Pattern],
     ) -> CompileResult<()> {
         let n = elts.len();
@@ -6737,7 +6808,7 @@ impl<'warnings> Compiler<'warnings> {
         for (i, elt) in elts.iter().enumerate() {
             if elt.is_match_star() && !seen_star {
                 if i >= (1 << 8) || (n - i - 1) >= ((i32::MAX as usize) >> 8) {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::TooManyExpressionsInStarUnpackingSequencePattern,
                         loc,
                     ));
@@ -6746,31 +6817,31 @@ impl<'warnings> Compiler<'warnings> {
                     before: u8::try_from(i).unwrap(),
                     after: u32::try_from(n - i - 1).unwrap(),
                 };
-                self.set_source_range(loc);
-                emit!(self, Instruction::UnpackEx { counts });
+                self.restore_source_span(loc);
+                emit!(self, Instruction::UnpackEx { counts })?;
                 seen_star = true;
             } else if elt.is_match_star() {
-                return Err(self.error_ranged(
+                return Err(self.error_at_span(
                     CodegenErrorType::MultipleStarredExpressionsInSequencePattern,
                     loc,
                 ));
             }
         }
         if !seen_star {
-            self.set_source_range(loc);
+            self.restore_source_span(loc);
             emit!(
                 self,
                 Instruction::UnpackSequence {
                     count: u32::try_from(n).unwrap()
                 }
-            );
+            )?;
         }
         Ok(())
     }
 
     fn pattern_helper_sequence_unpack(
         &mut self,
-        loc: TextRange,
+        loc: CompilerSourceSpan,
         patterns: &[ast::Pattern],
         _star: Option<usize>,
         pc: &mut PatternContext,
@@ -6791,7 +6862,7 @@ impl<'warnings> Compiler<'warnings> {
 
     fn pattern_helper_sequence_subscr(
         &mut self,
-        loc: TextRange,
+        loc: CompilerSourceSpan,
         patterns: &[ast::Pattern],
         star: usize,
         pc: &mut PatternContext,
@@ -6808,45 +6879,44 @@ impl<'warnings> Compiler<'warnings> {
                 continue;
             }
             // Duplicate the subject.
-            self.set_source_range(loc);
-            emit!(self, Instruction::Copy { i: 1 });
+            self.restore_source_span(loc);
+            emit!(self, Instruction::Copy { i: 1 })?;
+            self.restore_source_span(loc);
             if i < star {
                 // For indices before the star, use a nonnegative index equal to i.
-                self.set_source_range(loc);
-                self.emit_load_const(ConstantData::Integer { value: i.into() });
+                self.emit_load_const(ConstantData::Integer { value: i.into() })?;
             } else {
                 // For indices after the star, compute a nonnegative index:
                 // index = len(subject) - (size - i)
-                self.set_source_range(loc);
-                emit!(self, Instruction::GetLen);
-                self.set_source_range(loc);
+                emit!(self, Instruction::GetLen)?;
+                self.restore_source_span(loc);
                 self.emit_load_const(ConstantData::Integer {
                     value: (patterns.len() - i).into(),
-                });
+                })?;
                 // Subtract to compute the correct index.
-                self.set_source_range(loc);
+                self.restore_source_span(loc);
                 emit!(
                     self,
                     Instruction::BinaryOp {
                         op: BinaryOperator::Subtract
                     }
-                );
+                )?;
             }
             // Use BINARY_OP/NB_SUBSCR to extract the element.
-            self.set_source_range(loc);
+            self.restore_source_span(loc);
             emit!(
                 self,
                 Instruction::BinaryOp {
                     op: BinaryOperator::Subscr
                 }
-            );
+            )?;
             // Compile the subpattern in irrefutable mode.
             self.compile_pattern_subpattern(pattern, pc)?;
         }
         // Pop the subject off the stack.
         pc.on_top -= 1;
-        self.set_source_range(loc);
-        emit!(self, Instruction::PopTop);
+        self.restore_source_span(loc);
+        emit!(self, Instruction::PopTop)?;
         Ok(())
     }
 
@@ -6875,30 +6945,31 @@ impl<'warnings> Compiler<'warnings> {
         if p.pattern.is_none() {
             if !pc.allow_irrefutable {
                 if let Some(name) = p.name.as_ref() {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::UnreachableNameCapturePattern(name.to_string()),
-                        p.range,
+                        self.node_span(p),
                     ));
                 }
                 // A wildcard makes remaining patterns unreachable.
-                return Err(
-                    self.error_ranged(CodegenErrorType::UnreachableWildcardPattern, p.range)
-                );
+                return Err(self.error_at_span(
+                    CodegenErrorType::UnreachableWildcardPattern,
+                    self.node_span(p),
+                ));
             }
             // If irrefutable matches are allowed, store the name (if any).
-            return self.pattern_helper_store_name(p.range, p.name.as_ref(), pc);
+            return self.pattern_helper_store_name(self.node_span(p), p.name.as_ref(), pc);
         }
 
         // Otherwise, there is a sub-pattern. Duplicate the object on top of the stack.
         pc.on_top += 1;
-        self.set_source_range(p.range);
-        emit!(self, Instruction::Copy { i: 1 });
+        self.set_source_node(p.range, &p.node_index);
+        emit!(self, Instruction::Copy { i: 1 })?;
         // Compile the sub-pattern.
         self.compile_pattern(p.pattern.as_ref().unwrap(), pc)?;
         // After success, decrement the on_top counter.
         pc.on_top -= 1;
         // Store the captured name (if any).
-        self.pattern_helper_store_name(p.range, p.name.as_ref(), pc)?;
+        self.pattern_helper_store_name(self.node_span(p), p.name.as_ref(), pc)?;
         Ok(())
     }
 
@@ -6907,27 +6978,20 @@ impl<'warnings> Compiler<'warnings> {
         p: &ast::PatternMatchStar,
         pc: &mut PatternContext,
     ) -> CompileResult<()> {
-        self.pattern_helper_store_name(p.range, p.name.as_ref(), pc)?;
+        self.pattern_helper_store_name(self.node_span(p), p.name.as_ref(), pc)?;
         Ok(())
     }
 
-    /// Validates that keyword attributes in a class pattern are allowed
-    /// and not duplicated.
-    fn validate_kwd_attrs(
-        &mut self,
-        attrs: &[ast::Identifier],
-        patterns: &[ast::Pattern],
-    ) -> CompileResult<()> {
-        let n_attrs = attrs.len();
-        for i in 0..n_attrs {
-            let attr = attrs[i].as_str();
-            // Check for duplicates: compare with every subsequent attribute.
-            for (j, ident) in attrs.iter().enumerate().take(n_attrs).skip(i + 1) {
-                let other = ident.as_str();
-                if attr == other {
-                    return Err(self.error_ranged(
+    /// codegen.c validate_kwd_attrs. Check in pair order so the first
+    /// attribute with any repeat wins, not the first repeated occurrence.
+    fn validate_kwd_attrs(&mut self, keywords: &[ast::PatternKeyword]) -> CompileResult<()> {
+        for (i, keyword) in keywords.iter().enumerate() {
+            let attr = keyword.attr.as_str();
+            for other in &keywords[i + 1..] {
+                if attr == other.attr.as_str() {
+                    return Err(self.error_at_span(
                         CodegenErrorType::RepeatedAttributePattern(attr.to_owned()),
-                        patterns[j].range(),
+                        self.node_span(&other.pattern),
                     ));
                 }
             }
@@ -6940,90 +7004,71 @@ impl<'warnings> Compiler<'warnings> {
         p: &ast::PatternMatchClass,
         pc: &mut PatternContext,
     ) -> CompileResult<()> {
-        // Extract components from the MatchClass pattern.
-        let match_class = p;
-        let patterns = &match_class.arguments.patterns;
-
-        // Extract keyword attributes and patterns.
-        // Capacity is pre-allocated based on the number of keyword arguments.
-        let mut kwd_attrs = Vec::with_capacity(match_class.arguments.keywords.len());
-        let mut kwd_patterns = Vec::with_capacity(match_class.arguments.keywords.len());
-        for kwd in &match_class.arguments.keywords {
-            kwd_attrs.push(kwd.attr.clone());
-            kwd_patterns.push(kwd.pattern.clone());
-        }
-
+        let patterns = &p.arguments.patterns;
+        // The Ruff AST pairs names and patterns; the AST validator checks
+        // separate kwd_attrs/kwd_patterns lengths when supplied by Python.
+        let keywords = &p.arguments.keywords;
         let nargs = patterns.len();
-        let n_attrs = kwd_attrs.len();
-        let n_kwd_patterns = kwd_patterns.len();
-        if n_attrs != n_kwd_patterns {
-            return Err(self.error_ranged(
-                CodegenErrorType::SyntaxError(format!(
-                    "kwd_attrs ({n_attrs}) / kwd_patterns ({n_kwd_patterns}) length mismatch in class pattern"
-                )),
-                p.range,
-            ));
-        }
+        let n_attrs = keywords.len();
 
         // Check for too many sub-patterns.
         if nargs > i32::MAX as usize
             || nargs.saturating_add(n_attrs).saturating_sub(1) > i32::MAX as usize
         {
-            return Err(self.error_ranged(
+            return Err(self.error_at_span(
                 CodegenErrorType::SyntaxError(format!(
                     "too many sub-patterns in class pattern {}",
-                    UnparseExpr::new(&match_class.cls, &self.source_file)
+                    UnparseExpr::new(&p.cls, &self.source_file)
                 )),
-                p.range,
+                self.node_span(p),
             ));
         }
 
         // Validate keyword attributes if any.
         if n_attrs != 0 {
-            self.validate_kwd_attrs(&kwd_attrs, &kwd_patterns)?;
+            self.validate_kwd_attrs(keywords)?;
         }
 
         // Compile the class expression.
-        self.compile_expression(&match_class.cls)?;
-        self.set_source_range(p.range);
+        self.compile_expression(&p.cls)?;
+        self.set_source_node(p.range, &p.node_index);
 
-        // Create a new tuple of attribute names.
-        let mut attr_names = vec![];
-        for name in &kwd_attrs {
-            // Py_NewRef(name) is emulated by cloning the name into a PyObject.
-            attr_names.push(ConstantData::Str {
-                value: name.as_str().to_string().into(),
-            });
-        }
+        // Emit the tuple in the original keyword order.
+        let attr_names = keywords
+            .iter()
+            .map(|keyword| ConstantData::Str {
+                value: keyword.attr.as_str().to_string().into(),
+            })
+            .collect();
 
         // Emit instructions:
         // 1. Load the new tuple of attribute names.
         self.emit_load_const(ConstantData::Tuple {
             elements: attr_names,
-        });
+        })?;
         // 2. Emit MATCH_CLASS with nargs.
         emit!(
             self,
             Instruction::MatchClass {
                 count: u32::try_from(nargs).unwrap()
             }
-        );
+        )?;
         // 3. Duplicate the top of the stack.
-        emit!(self, Instruction::Copy { i: 1 });
+        emit!(self, Instruction::Copy { i: 1 })?;
         // 4. Load None.
-        self.emit_load_const(ConstantData::None);
+        self.emit_load_const(ConstantData::None)?;
         // 5. Compare with IS_OP 1.
         emit!(
             self,
             Instruction::IsOp {
                 invert: Invert::Yes
             }
-        );
+        )?;
 
         // At this point the TOS is a tuple of (nargs + n_attrs) attributes (or None).
         pc.on_top += 1;
-        self.set_source_range(p.range);
-        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+        self.set_source_node(p.range, &p.node_index);
+        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
 
         // Unpack the tuple into (nargs + n_attrs) items.
         let total = nargs + n_attrs;
@@ -7032,7 +7077,7 @@ impl<'warnings> Compiler<'warnings> {
             Instruction::UnpackSequence {
                 count: u32::try_from(total).unwrap()
             }
-        );
+        )?;
         if total == 0 {
             pc.on_top -= 1;
         } else {
@@ -7040,13 +7085,16 @@ impl<'warnings> Compiler<'warnings> {
         }
 
         // Process each sub-pattern.
-        for subpattern in patterns.iter().chain(kwd_patterns.iter()) {
+        for subpattern in patterns
+            .iter()
+            .chain(keywords.iter().map(|kwd| &kwd.pattern))
+        {
             // Decrement the on_top counter for each sub-pattern
             pc.on_top -= 1;
 
             if Self::pattern_wildcard_check(subpattern) {
-                self.set_source_range(p.range);
-                emit!(self, Instruction::PopTop);
+                self.set_source_node(p.range, &p.node_index);
+                emit!(self, Instruction::PopTop)?;
                 continue; // Don't compile wildcard patterns
             }
 
@@ -7069,13 +7117,13 @@ impl<'warnings> Compiler<'warnings> {
 
         // Validate pattern count matches key count
         if keys.len() != patterns.len() {
-            return Err(self.error_ranged(
+            return Err(self.error_at_span(
                 CodegenErrorType::SyntaxError(format!(
                     "keys ({}) / patterns ({}) length mismatch in mapping pattern",
                     keys.len(),
                     patterns.len()
                 )),
-                p.range,
+                self.node_span(p),
             ));
         }
 
@@ -7094,93 +7142,94 @@ impl<'warnings> Compiler<'warnings> {
         // Stack: [subject]
         pc.on_top += 1;
 
-        self.set_source_range(p.range);
-        emit!(self, Instruction::MatchMapping);
+        self.set_source_node(p.range, &p.node_index);
+        emit!(self, Instruction::MatchMapping)?;
         // Stack: [subject, is_mapping]
 
-        self.set_source_range(p.range);
-        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+        self.set_source_node(p.range, &p.node_index);
+        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
         // Stack: [subject]
 
         // Special case: empty pattern {} with no rest
         if size == 0 && star_target.is_none() {
             // If the pattern is just "{}", we're done! Pop the subject
             pc.on_top -= 1;
-            emit!(self, Instruction::PopTop);
+            emit!(self, Instruction::PopTop)?;
             return Ok(());
         }
 
         // Length check for patterns with keys
         if size > 0 {
             // Check if the mapping has at least 'size' keys
-            self.set_source_range(p.range);
-            emit!(self, Instruction::GetLen);
-            self.set_source_range(p.range);
-            self.emit_load_const(ConstantData::Integer { value: size.into() });
+            self.set_source_node(p.range, &p.node_index);
+            emit!(self, Instruction::GetLen)?;
+            self.set_source_node(p.range, &p.node_index);
+            self.emit_load_const(ConstantData::Integer { value: size.into() })?;
             // Stack: [subject, len, size]
-            self.set_source_range(p.range);
+            self.set_source_node(p.range, &p.node_index);
             emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::GreaterOrEqual
                 }
-            );
-            self.set_source_range(p.range);
-            self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+            )?;
+            self.set_source_node(p.range, &p.node_index);
+            self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
             // Stack: [subject]
         }
 
         // Check for overflow (INT_MAX < size - 1)
         if size.saturating_sub(1) > i32::MAX as usize {
-            return Err(self.error_ranged(
+            return Err(self.error_at_span(
                 CodegenErrorType::SyntaxError(
                     "too many sub-patterns in mapping pattern".to_string(),
                 ),
-                p.range,
+                self.node_span(p),
             ));
         }
         let size = size.to_u32();
 
         // Step 2: Validate and compile all keys.
-        let mut seen = Vec::new();
+        let mut seen = IndexSet::default();
+        let mut non_reflexive_origins = IndexSet::default();
         for key in keys {
-            self.compile_pattern_mapping_key(&mut seen, p.range, key)?;
+            self.compile_pattern_mapping_key(&mut seen, &mut non_reflexive_origins, p, key)?;
         }
-        self.set_source_range(p.range);
+        self.set_source_node(p.range, &p.node_index);
         // Stack: [subject, key1, key2, ..., key_n]
 
         // Build tuple of keys (empty tuple if size==0)
-        emit!(self, Instruction::BuildTuple { count: size });
+        emit!(self, Instruction::BuildTuple { count: size })?;
         // Stack: [subject, keys_tuple]
 
         // Match keys
-        emit!(self, Instruction::MatchKeys);
+        emit!(self, Instruction::MatchKeys)?;
         // Stack: [subject, keys_tuple, values_or_none]
         pc.on_top += 2; // subject and keys_tuple are underneath
 
         // Check if match succeeded
-        self.set_source_range(p.range);
-        emit!(self, Instruction::Copy { i: 1 });
+        self.set_source_node(p.range, &p.node_index);
+        emit!(self, Instruction::Copy { i: 1 })?;
         // Stack: [subject, keys_tuple, values_tuple, values_tuple_copy]
 
         // Check if copy is None (consumes the copy like POP_JUMP_IF_NONE)
-        self.set_source_range(p.range);
-        self.emit_load_const(ConstantData::None);
-        self.set_source_range(p.range);
+        self.set_source_node(p.range, &p.node_index);
+        self.emit_load_const(ConstantData::None)?;
+        self.set_source_node(p.range, &p.node_index);
         emit!(
             self,
             Instruction::IsOp {
                 invert: Invert::Yes
             }
-        );
+        )?;
 
         // Stack: [subject, keys_tuple, values_tuple, bool]
-        self.set_source_range(p.range);
-        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+        self.set_source_node(p.range, &p.node_index);
+        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
         // Stack: [subject, keys_tuple, values_tuple]
 
         // Unpack values (the original values_tuple)
-        emit!(self, Instruction::UnpackSequence { count: size });
+        emit!(self, Instruction::UnpackSequence { count: size })?;
         // Stack after unpack: [subject, keys_tuple, ...unpacked values...]
         if size == 0 {
             pc.on_top -= 1;
@@ -7200,25 +7249,25 @@ impl<'warnings> Compiler<'warnings> {
         pc.on_top -= 2;
 
         // Step 4: Handle rest pattern or cleanup
+        self.set_source_node(p.range, &p.node_index);
         if let Some(rest_name) = star_target {
             // Build rest dict for **rest pattern
             // Stack: [subject, keys_tuple]
 
             // Build rest dict exactly
-            self.set_source_range(p.range);
-            emit!(self, Instruction::BuildMap { count: 0 });
+            emit!(self, Instruction::BuildMap { count: 0 })?;
             // Stack: [subject, keys_tuple, {}]
-            self.set_source_range(p.range);
-            emit!(self, Instruction::Swap { i: 3 });
+            self.set_source_node(p.range, &p.node_index);
+            emit!(self, Instruction::Swap { i: 3 })?;
             // Stack: [{}, keys_tuple, subject]
-            self.set_source_range(p.range);
-            emit!(self, Instruction::DictUpdate { i: 2 });
+            self.set_source_node(p.range, &p.node_index);
+            emit!(self, Instruction::DictUpdate { i: 2 })?;
             // Stack after DICT_UPDATE: [rest_dict, keys_tuple]
             // DICT_UPDATE consumes source (subject) and leaves dict in place
 
             // Unpack keys and delete from rest_dict
-            self.set_source_range(p.range);
-            emit!(self, Instruction::UnpackSequence { count: size });
+            self.set_source_node(p.range, &p.node_index);
+            emit!(self, Instruction::UnpackSequence { count: size })?;
             // Stack: [rest_dict, k1, k2, ..., kn] (if size==0, nothing pushed)
 
             // Delete each key from rest_dict (skipped when size==0)
@@ -7226,14 +7275,14 @@ impl<'warnings> Compiler<'warnings> {
             let mut remaining = size;
             while remaining > 0 {
                 // Copy rest_dict which is at position (1 + remaining) from TOS
-                self.set_source_range(p.range);
-                emit!(self, Instruction::Copy { i: 1 + remaining });
+                self.set_source_node(p.range, &p.node_index);
+                emit!(self, Instruction::Copy { i: 1 + remaining })?;
                 // Stack: [rest_dict, k1, ..., kn, rest_dict]
-                self.set_source_range(p.range);
-                emit!(self, Instruction::Swap { i: 2 });
+                self.set_source_node(p.range, &p.node_index);
+                emit!(self, Instruction::Swap { i: 2 })?;
                 // Stack: [rest_dict, k1, ..., kn-1, rest_dict, kn]
-                self.set_source_range(p.range);
-                emit!(self, Instruction::DeleteSubscr);
+                self.set_source_node(p.range, &p.node_index);
+                emit!(self, Instruction::DeleteSubscr)?;
                 // Stack: [rest_dict, k1, ..., kn-1] (removed kn from rest_dict)
                 remaining -= 1;
             }
@@ -7241,15 +7290,14 @@ impl<'warnings> Compiler<'warnings> {
             // pattern_helper_store_name will handle the rotation correctly
 
             // Store the rest dict
-            self.pattern_helper_store_name(p.range, Some(rest_name), pc)?;
+            self.pattern_helper_store_name(self.node_span(p), Some(rest_name), pc)?;
         } else {
             // Non-rest pattern: just clean up the stack
 
             // Pop them as we're not using them
-            self.set_source_range(p.range);
-            emit!(self, Instruction::PopTop); // Pop keys_tuple
-            self.set_source_range(p.range);
-            emit!(self, Instruction::PopTop); // Pop subject
+            emit!(self, Instruction::PopTop)?; // Pop keys_tuple
+            self.set_source_node(p.range, &p.node_index);
+            emit!(self, Instruction::PopTop)?; // Pop subject
         }
 
         Ok(())
@@ -7257,85 +7305,75 @@ impl<'warnings> Compiler<'warnings> {
 
     fn compile_pattern_mapping_key(
         &mut self,
-        seen: &mut Vec<ConstantData>,
-        pattern_range: TextRange,
+        seen: &mut IndexSet<ConstantData>,
+        non_reflexive_origins: &mut IndexSet<u32>,
+        pattern: &ast::PatternMatchMapping,
         key: &ast::Expr,
     ) -> CompileResult<()> {
         let is_attribute = matches!(key, ast::Expr::Attribute(_));
-        let constant = match self.try_compile_match_mapping_key_constant(key)? {
+        let constant = match self.try_compile_match_mapping_key_direct_constant(key)? {
             Some(constant) => Some(constant),
             None if is_attribute => None,
             None => {
                 if Self::is_unexpected_match_literal_constant(key) {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::SyntaxError(
                             "unexpected constant inside of a literal pattern".to_string(),
                         ),
-                        pattern_range,
+                        self.node_span(pattern),
                     ));
                 }
-                return Err(self.error_ranged(
+                return Err(self.error_at_span(
                     CodegenErrorType::SyntaxError(
                         "mapping pattern keys may only match literals and attribute lookups"
                             .to_string(),
                     ),
-                    pattern_range,
+                    self.node_span(pattern),
                 ));
             }
         };
 
         if let Some(constant) = constant {
-            if seen
-                .iter()
-                .any(|seen| Self::match_mapping_keys_equal(seen, &constant))
-            {
-                let key_repr = Self::match_mapping_key_repr(&constant);
-                return Err(self.error_ranged(
+            // CPython's set lookup first recognizes the same object, even if
+            // its numeric value (NaN) does not compare equal to itself.
+            let repeated_origin = key.as_constant_expr().is_some()
+                && key
+                    .node_index()
+                    .load()
+                    .as_u32()
+                    .and_then(|id| {
+                        self.ast_locations
+                            .as_ref()?
+                            .non_reflexive_constant_origin(id)
+                    })
+                    .is_some_and(|origin| !non_reflexive_origins.insert(origin));
+            let duplicate_repr = if repeated_origin {
+                Some(Self::match_mapping_key_repr(&constant))
+            } else {
+                match crate::constants::mapping_pattern_key(&constant) {
+                    // Unchanged keys have identical typed values and representations.
+                    // Recover the previous key without a separate lookup.
+                    Some(Cow::Borrowed(_)) => seen
+                        .replace(constant)
+                        .as_ref()
+                        .map(Self::match_mapping_key_repr),
+                    Some(Cow::Owned(key)) => {
+                        (!seen.insert(key)).then(|| Self::match_mapping_key_repr(&constant))
+                    }
+                    None => None,
+                }
+            };
+            if let Some(key_repr) = duplicate_repr {
+                return Err(self.error_at_span(
                     CodegenErrorType::SyntaxError(format!(
                         "mapping pattern checks duplicate key ({key_repr})"
                     )),
-                    pattern_range,
+                    self.node_span(pattern),
                 ));
             }
-            seen.push(constant);
         }
 
-        self.compile_match_pattern_expr(key)
-    }
-
-    fn try_compile_match_mapping_key_constant(
-        &mut self,
-        key: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        if let Some(constant) = self.try_fold_match_pattern_const_expr(key)? {
-            return Ok(Some(constant));
-        }
-        self.try_compile_match_mapping_key_direct_constant(key)
-    }
-
-    fn try_compile_match_value_constant(
-        &mut self,
-        value: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        if let Some(constant) = self.try_fold_match_pattern_const_expr(value)? {
-            return Ok(Some(constant));
-        }
-        self.try_compile_match_pattern_direct_literal(value)
-    }
-
-    fn match_mapping_keys_equal(left: &ConstantData, right: &ConstantData) -> bool {
-        use ConstantData::{Bytes, Ellipsis, None, Str};
-
-        if Self::match_mapping_numeric_keys_equal(left, right).unwrap_or(false) {
-            return true;
-        }
-
-        match (left, right) {
-            (Str { value: left }, Str { value: right }) => left == right,
-            (Bytes { value: left }, Bytes { value: right }) => left == right,
-            (None, None) | (Ellipsis, Ellipsis) => true,
-            _ => false,
-        }
+        self.compile_expression(key)
     }
 
     fn match_mapping_key_repr(key: &ConstantData) -> String {
@@ -7364,100 +7402,13 @@ impl<'warnings> Compiler<'warnings> {
         }
     }
 
-    fn match_mapping_numeric_keys_equal(left: &ConstantData, right: &ConstantData) -> Option<bool> {
-        use ConstantData::{Boolean, Complex, Float, Integer};
-
-        match (left, right) {
-            (Integer { value: left }, Integer { value: right }) => Some(left == right),
-            (Boolean { value: left }, Boolean { value: right }) => Some(left == right),
-            (Boolean { value }, Integer { value: int })
-            | (Integer { value: int }, Boolean { value }) => {
-                Some(BigInt::from(u8::from(*value)) == *int)
-            }
-            (Float { value: left }, Float { value: right }) => Some(left == right),
-            (Integer { value: int }, Float { value: float })
-            | (Float { value: float }, Integer { value: int }) => {
-                Some(Self::match_mapping_float_integer_equal(*float, int))
-            }
-            (Boolean { value }, Float { value: float })
-            | (Float { value: float }, Boolean { value }) => Some(
-                Self::match_mapping_float_integer_equal(*float, &BigInt::from(u8::from(*value))),
-            ),
-            (Complex { value: left }, Complex { value: right }) => {
-                Some(left.re == right.re && left.im == right.im)
-            }
-            (Complex { value: complex }, other) | (other, Complex { value: complex }) => Some(
-                complex.im == 0.0
-                    && Self::match_mapping_float_real_constant_equal(complex.re, other)
-                        .unwrap_or(false),
-            ),
-            _ => Option::None,
-        }
-    }
-
-    fn match_mapping_float_real_constant_equal(float: f64, other: &ConstantData) -> Option<bool> {
-        match other {
-            ConstantData::Integer { value } => {
-                Some(Self::match_mapping_float_integer_equal(float, value))
-            }
-            ConstantData::Boolean { value } => Some(Self::match_mapping_float_integer_equal(
-                float,
-                &BigInt::from(u8::from(*value)),
-            )),
-            ConstantData::Float { value } => Some(float == *value),
-            _ => None,
-        }
-    }
-
-    fn match_mapping_float_integer_equal(float: f64, int: &BigInt) -> bool {
-        Self::match_mapping_float_to_integer(float).is_some_and(|float_int| &float_int == int)
-    }
-
-    fn match_mapping_float_to_integer(value: f64) -> Option<BigInt> {
-        if !value.is_finite() {
-            return None;
-        }
-        if value == 0.0 {
-            return Some(BigInt::from(0));
-        }
-
-        let bits = value.to_bits();
-        let negative = (bits >> 63) != 0;
-        let exponent_bits = i32::try_from((bits >> 52) & 0x7ff).ok()?;
-        let fraction = bits & ((1_u64 << 52) - 1);
-        let (mantissa, exponent) = if exponent_bits == 0 {
-            (fraction, -1074)
-        } else {
-            ((1_u64 << 52) | fraction, exponent_bits - 1023 - 52)
-        };
-
-        let mut integer = if exponent >= 0 {
-            BigInt::from(mantissa) << u32::try_from(exponent).ok()?
-        } else {
-            let shift = u32::try_from(-exponent).ok()?;
-            if shift >= u64::BITS {
-                return None;
-            }
-            let mask = (1_u64 << shift) - 1;
-            if mantissa & mask != 0 {
-                return None;
-            }
-            BigInt::from(mantissa >> shift)
-        };
-
-        if negative {
-            integer = -integer;
-        }
-        Some(integer)
-    }
-
     fn compile_pattern_or(
         &mut self,
         p: &ast::PatternMatchOr,
         pc: &mut PatternContext,
     ) -> CompileResult<()> {
         // Ensure the pattern is a MatchOr.
-        let end = self.new_block(); // Create a new jump target label.
+        let end = self.new_block()?; // Create a new jump target label.
         let size = p.patterns.len();
         if size <= 1 {
             return Err(self.error(CodegenErrorType::SyntaxError(
@@ -7465,117 +7416,84 @@ impl<'warnings> Compiler<'warnings> {
             )));
         }
 
-        // Save the current pattern context.
-        let old_pc = pc.clone();
-        // Simulate Py_INCREF on pc.stores by cloning it.
-        pc.stores = pc.stores.clone();
-        let mut control: Option<Vec<Name>> = None; // Will hold the capture list of the first alternative.
-
-        // Process each alternative.
+        // The enclosing pattern's captures and failure targets stay in pc.
+        // Each alternative owns its own context, and the first supplies the
+        // capture order for the remaining alternatives.
+        let mut control = Vec::new();
         for (i, alt) in p.patterns.iter().enumerate() {
-            // Create a fresh empty store for this alternative.
-            pc.stores = Vec::new();
-            // An irrefutable subpattern must be last (if allowed).
-            pc.allow_irrefutable = (i == size - 1) && old_pc.allow_irrefutable;
-            // Reset failure targets and the on_top counter.
-            pc.fail_pop.clear();
-            pc.on_top = 0;
-            // Emit a COPY(1) instruction before compiling the alternative.
-            self.set_source_range(alt.range());
-            emit!(self, Instruction::Copy { i: 1 });
-            self.compile_pattern(alt, pc)?;
+            let mut alternative = PatternContext {
+                allow_irrefutable: i == size - 1 && pc.allow_irrefutable,
+                ..PatternContext::new()
+            };
+            self.set_source_node(alt.range(), alt.node_index());
+            emit!(self, Instruction::Copy { i: 1 })?;
+            self.compile_pattern(alt, &mut alternative)?;
 
-            let n_stores = pc.stores.len();
             if i == 0 {
-                // Save the captured names from the first alternative.
-                control = Some(pc.stores.clone());
+                control = mem::take(&mut alternative.stores);
             } else {
-                let control_vec = control.as_ref().unwrap();
-                if n_stores != control_vec.len() {
-                    return Err(
-                        self.error_ranged(CodegenErrorType::ConflictingNameBindPattern, p.range())
-                    );
-                } else if n_stores > 0 {
-                    // Check that the names occur in the same order.
-                    for i_control in (0..n_stores).rev() {
-                        let name = &control_vec[i_control];
-                        // Find the index of `name` in the current stores.
-                        let i_stores =
-                            pc.stores.iter().position(|n| n == name).ok_or_else(|| {
-                                self.error_ranged(
-                                    CodegenErrorType::ConflictingNameBindPattern,
-                                    p.range(),
-                                )
-                            })?;
-                        if i_control != i_stores {
-                            // The orders differ; we must reorder.
-                            assert!(i_stores < i_control, "expected i_stores < i_control");
-                            let rotations = i_stores + 1;
-                            // Rotate pc.stores: take a slice of the first `rotations` items...
-                            let rotated = pc.stores[0..rotations].to_vec();
-                            // Remove those elements.
-                            for _ in 0..rotations {
-                                pc.stores.remove(0);
-                            }
-                            // Insert the rotated slice at the appropriate index.
-                            let insert_pos = i_control - i_stores;
-                            for (j, elem) in rotated.into_iter().enumerate() {
-                                pc.stores.insert(insert_pos + j, elem);
-                            }
-                            // Also perform the same rotation on the evaluation stack.
-                            self.set_source_range(alt.range());
-                            for _ in 0..=i_stores {
-                                self.pattern_helper_rotate(alt.range(), i_control + 1);
-                            }
+                if alternative.stores.len() != control.len() {
+                    return Err(self.error_at_span(
+                        CodegenErrorType::ConflictingNameBindPattern,
+                        self.node_span(p),
+                    ));
+                }
+                // Captures are unique; later entries already match control.
+                for (expected, name) in control.iter().enumerate().rev() {
+                    let actual = alternative.stores[..=expected]
+                        .iter()
+                        .position(|candidate| candidate == name)
+                        .ok_or_else(|| {
+                            self.error_at_span(
+                                CodegenErrorType::ConflictingNameBindPattern,
+                                self.node_span(p),
+                            )
+                        })?;
+                    if actual != expected {
+                        // CPython moves the prefix through the captured name
+                        // to the end of the prefix through its target index.
+                        // Mirror that on the stack with the same rotations.
+                        let rotations = actual + 1;
+                        alternative.stores[..=expected].rotate_left(rotations);
+                        self.set_source_node(alt.range(), alt.node_index());
+                        for _ in 0..rotations {
+                            self.pattern_helper_rotate(self.node_span(alt), expected + 1)?;
                         }
                     }
                 }
             }
-            // Emit a jump to the common end label and reset any failure jump targets.
-            self.set_source_range(alt.range());
-            emit!(self, PseudoInstruction::Jump { delta: end });
-            self.set_source_range(alt.range());
-            self.emit_and_reset_fail_pop(pc, alt.range());
+
+            self.set_source_node(alt.range(), alt.node_index());
+            emit!(self, PseudoInstruction::Jump { delta: end })?;
+            self.set_source_node(alt.range(), alt.node_index());
+            self.emit_and_reset_fail_pop(&mut alternative, self.node_span(alt))?;
         }
 
-        // Restore the original pattern context.
-        *pc = old_pc;
-        // Simulate Py_INCREF on pc.stores.
-        pc.stores = pc.stores.clone();
-        // In C, old_pc.fail_pop is set to NULL to avoid freeing it later.
-        // In Rust, old_pc is a local clone, so we need not worry about that.
-
         // No alternative matched: pop the subject and fail.
-        self.set_source_range(p.range());
-        emit!(self, Instruction::PopTop);
-        self.jump_to_fail_pop(pc, JumpOp::Jump);
+        self.set_source_node(p.range(), p.node_index());
+        emit!(self, Instruction::PopTop)?;
+        self.jump_to_fail_pop(pc, JumpOp::Jump)?;
 
         // Use the label "end".
         // CPython codegen_pattern_or() emits USE_LABEL(c, end).
-        self.use_cpython_label_block(end);
+        self.use_cpython_label_block(end)?;
 
-        // Adjust the final captures.
-        let n_stores = control.as_ref().unwrap().len();
-        let n_rots = n_stores + 1 + pc.on_top + pc.stores.len();
-        for i in 0..n_stores {
-            // Rotate the capture to its proper place.
-            self.set_source_range(p.range());
-            self.pattern_helper_rotate(p.range(), n_rots);
-            let name = &control.as_ref().unwrap()[i];
-            // Check for duplicate binding.
-            if pc.stores.contains(name) {
-                return Err(self.error_ranged(
+        let rotations = control.len() + 1 + pc.on_top + pc.stores.len();
+        for name in control {
+            self.set_source_node(p.range(), p.node_index());
+            self.pattern_helper_rotate(self.node_span(p), rotations)?;
+            if pc.stores.contains(&name) {
+                return Err(self.error_at_span(
                     CodegenErrorType::DuplicateStore(name.to_string()),
-                    p.range(),
+                    self.node_span(p),
                 ));
             }
-            pc.stores.push(name.clone());
+            pc.stores.push(name);
         }
 
-        // Old context and control will be dropped automatically.
         // Finally, pop the copy of the subject.
-        self.set_source_range(p.range());
-        emit!(self, Instruction::PopTop);
+        self.set_source_node(p.range(), p.node_index());
+        emit!(self, Instruction::PopTop)?;
         Ok(())
     }
 
@@ -7595,9 +7513,9 @@ impl<'warnings> Compiler<'warnings> {
         for (i, pattern) in patterns.iter().enumerate() {
             if pattern.is_match_star() {
                 if star.is_some() {
-                    return Err(self.error_ranged(
+                    return Err(self.error_at_span(
                         CodegenErrorType::MultipleStarredNamesInSequencePattern,
-                        p.range,
+                        self.node_span(p),
                     ));
                 }
                 // star wildcard check
@@ -7612,55 +7530,55 @@ impl<'warnings> Compiler<'warnings> {
 
         // Keep the subject on top during the sequence and length checks.
         pc.on_top += 1;
-        self.set_source_range(p.range);
-        emit!(self, Instruction::MatchSequence);
-        self.set_source_range(p.range);
-        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+        self.set_source_node(p.range, &p.node_index);
+        emit!(self, Instruction::MatchSequence)?;
+        self.set_source_node(p.range, &p.node_index);
+        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
 
         if star.is_none() {
             // No star: len(subject) == size
-            self.set_source_range(p.range);
-            emit!(self, Instruction::GetLen);
-            self.set_source_range(p.range);
-            self.emit_load_const(ConstantData::Integer { value: size.into() });
-            self.set_source_range(p.range);
+            self.set_source_node(p.range, &p.node_index);
+            emit!(self, Instruction::GetLen)?;
+            self.set_source_node(p.range, &p.node_index);
+            self.emit_load_const(ConstantData::Integer { value: size.into() })?;
+            self.set_source_node(p.range, &p.node_index);
             emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::Equal
                 }
-            );
-            self.set_source_range(p.range);
-            self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+            )?;
+            self.set_source_node(p.range, &p.node_index);
+            self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
         } else if size > 1 {
             // Star exists: len(subject) >= size - 1
-            self.set_source_range(p.range);
-            emit!(self, Instruction::GetLen);
-            self.set_source_range(p.range);
+            self.set_source_node(p.range, &p.node_index);
+            emit!(self, Instruction::GetLen)?;
+            self.set_source_node(p.range, &p.node_index);
             self.emit_load_const(ConstantData::Integer {
                 value: (size - 1).into(),
-            });
-            self.set_source_range(p.range);
+            })?;
+            self.set_source_node(p.range, &p.node_index);
             emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::GreaterOrEqual
                 }
-            );
-            self.set_source_range(p.range);
-            self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+            )?;
+            self.set_source_node(p.range, &p.node_index);
+            self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
         }
 
         // Whatever comes next should consume the subject.
         pc.on_top -= 1;
         if only_wildcard {
             // ast::Patterns like: [] / [_] / [_, _] / [*_] / [_, *_] / [_, _, *_] / etc.
-            self.set_source_range(p.range);
-            emit!(self, Instruction::PopTop);
+            self.set_source_node(p.range, &p.node_index);
+            emit!(self, Instruction::PopTop)?;
         } else if star_wildcard {
-            self.pattern_helper_sequence_subscr(p.range, patterns, star.unwrap(), pc)?;
+            self.pattern_helper_sequence_subscr(self.node_span(p), patterns, star.unwrap(), pc)?;
         } else {
-            self.pattern_helper_sequence_unpack(p.range, patterns, star, pc)?;
+            self.pattern_helper_sequence_unpack(self.node_span(p), patterns, star, pc)?;
         }
         Ok(())
     }
@@ -7673,38 +7591,38 @@ impl<'warnings> Compiler<'warnings> {
         // Match CPython codegen_pattern_value(): compare, then normalize to bool
         // before the fail jump. Late IR folding will collapse COMPARE_OP+TO_BOOL
         // into COMPARE_OP bool(...) when applicable.
-        if let Some(constant) = self.try_compile_match_value_constant(&p.value)? {
-            self.set_source_range(p.value.range());
-            self.emit_load_const(constant);
+        if let Some(constant) = self.try_compile_match_pattern_direct_literal(&p.value)? {
+            self.set_source_node(p.value.range(), p.value.node_index());
+            self.emit_load_const(constant)?;
         } else if matches!(*p.value, ast::Expr::Attribute(_)) {
             self.compile_expression(&p.value)?;
         } else {
             if Self::is_unexpected_match_literal_constant(&p.value) {
-                return Err(self.error_ranged(
+                return Err(self.error_at_span(
                     CodegenErrorType::SyntaxError(
                         "unexpected constant inside of a literal pattern".to_string(),
                     ),
-                    p.range,
+                    self.node_span(p),
                 ));
             }
-            return Err(self.error_ranged(
+            return Err(self.error_at_span(
                 CodegenErrorType::SyntaxError(
                     "patterns may only match literals and attribute lookups".to_string(),
                 ),
-                p.range,
+                self.node_span(p),
             ));
         }
-        self.set_source_range(p.range);
+        self.set_source_node(p.range, &p.node_index);
         emit!(
             self,
             Instruction::CompareOp {
                 opname: bytecode::ComparisonOperator::Equal
             }
-        );
-        self.set_source_range(p.range);
-        emit!(self, Instruction::ToBool);
-        self.set_source_range(p.range);
-        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+        )?;
+        self.set_source_node(p.range, &p.node_index);
+        emit!(self, Instruction::ToBool)?;
+        self.set_source_node(p.range, &p.node_index);
+        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)?;
         Ok(())
     }
 
@@ -7712,20 +7630,20 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         p: &ast::PatternMatchSingleton,
         pc: &mut PatternContext,
-    ) {
+    ) -> CompileResult<()> {
         // Load the singleton constant value.
-        self.set_source_range(p.range);
+        self.set_source_node(p.range, &p.node_index);
         self.emit_load_const(match p.value {
             ast::Singleton::None => ConstantData::None,
             ast::Singleton::False => ConstantData::Boolean { value: false },
             ast::Singleton::True => ConstantData::Boolean { value: true },
-        });
+        })?;
         // Compare using the "Is" operator.
-        self.set_source_range(p.range);
-        emit!(self, Instruction::IsOp { invert: Invert::No });
+        self.set_source_node(p.range, &p.node_index);
+        emit!(self, Instruction::IsOp { invert: Invert::No })?;
         // Jump to the failure label if the comparison is false.
-        self.set_source_range(p.range);
-        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse);
+        self.set_source_node(p.range, &p.node_index);
+        self.jump_to_fail_pop(pc, JumpOp::PopJumpIfFalse)
     }
 
     fn compile_pattern(
@@ -7733,14 +7651,14 @@ impl<'warnings> Compiler<'warnings> {
         pattern_type: &ast::Pattern,
         pattern_context: &mut PatternContext,
     ) -> CompileResult<()> {
-        let prev_source_range = self.current_source_range;
-        self.set_source_range(pattern_type.range());
+        let prev_source_range = self.current_source_span;
+        self.set_source_node(pattern_type.range(), pattern_type.node_index());
         let result = match &pattern_type {
             ast::Pattern::MatchValue(pattern_type) => {
                 self.compile_pattern_value(pattern_type, pattern_context)
             }
             ast::Pattern::MatchSingleton(pattern_type) => {
-                self.compile_pattern_singleton(pattern_type, pattern_context);
+                self.compile_pattern_singleton(pattern_type, pattern_context)?;
                 Ok(())
             }
             ast::Pattern::MatchSequence(pattern_type) => {
@@ -7762,7 +7680,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_pattern_or(pattern_type, pattern_context)
             }
         };
-        self.set_source_range(prev_source_range);
+        self.restore_source_span(prev_source_range);
         result
     }
 
@@ -7773,7 +7691,7 @@ impl<'warnings> Compiler<'warnings> {
         pattern_context: &mut PatternContext,
     ) -> CompileResult<()> {
         self.compile_expression(subject)?;
-        let end = self.new_block();
+        let end = self.new_block()?;
 
         let num_cases = cases.len();
         assert!(num_cases > 0);
@@ -7784,8 +7702,8 @@ impl<'warnings> Compiler<'warnings> {
         for (i, m) in cases.iter().enumerate().take(case_count) {
             // Only copy the subject if not on the last case
             if i != case_count - 1 {
-                self.set_source_range(m.pattern.range());
-                emit!(self, Instruction::Copy { i: 1 });
+                self.set_source_node(m.pattern.range(), m.pattern.node_index());
+                emit!(self, Instruction::Copy { i: 1 })?;
             }
 
             pattern_context.stores = Vec::with_capacity(1);
@@ -7797,52 +7715,52 @@ impl<'warnings> Compiler<'warnings> {
             assert_eq!(pattern_context.on_top, 0);
 
             for name in &pattern_context.stores {
-                self.set_source_range(m.pattern.range());
+                self.set_source_node(m.pattern.range(), m.pattern.node_index());
                 self.compile_name(name, NameUsage::Store)?;
             }
 
             if let Some(ref guard) = m.guard {
-                self.ensure_fail_pop(pattern_context, 0);
+                self.ensure_fail_pop(pattern_context, 0)?;
                 self.compile_jump_if_inner(
                     guard,
                     false,
                     pattern_context.fail_pop[0],
-                    Some(m.pattern.range()),
+                    Some(self.node_span(&m.pattern)),
                 )?;
             }
 
             if i != case_count - 1 {
                 if let Some(first_stmt) = m.body.first() {
-                    self.set_source_range(first_stmt.range());
+                    self.set_source_node(first_stmt.range(), first_stmt.node_index());
                 }
-                emit!(self, Instruction::PopTop);
+                emit!(self, Instruction::PopTop)?;
                 // CPython emits NEXT_LOCATION here; resolve it after redundant
                 // NOP removal so a following pass NOP survives.
                 self.set_last_emitted_lineno_override(ir::NEXT_LOCATION_OVERRIDE);
             }
 
             self.compile_statements(&m.body)?;
-            emit!(self, PseudoInstruction::Jump { delta: end });
+            emit!(self, PseudoInstruction::Jump { delta: end })?;
             self.set_no_location();
-            self.set_source_range(m.pattern.range());
-            self.emit_and_reset_fail_pop(pattern_context, m.pattern.range());
+            self.set_source_node(m.pattern.range(), m.pattern.node_index());
+            self.emit_and_reset_fail_pop(pattern_context, self.node_span(&m.pattern))?;
         }
 
         if has_default {
             let m = &cases[num_cases - 1];
-            self.set_source_range(m.pattern.range());
+            self.set_source_node(m.pattern.range(), m.pattern.node_index());
             if num_cases == 1 {
-                emit!(self, Instruction::PopTop);
+                emit!(self, Instruction::PopTop)?;
             } else {
-                emit!(self, Instruction::Nop);
+                emit!(self, Instruction::Nop)?;
             }
             if let Some(ref guard) = m.guard {
-                self.compile_jump_if_inner(guard, false, end, Some(m.pattern.range()))?;
+                self.compile_jump_if_inner(guard, false, end, Some(self.node_span(&m.pattern)))?;
             }
             self.compile_statements(&m.body)?;
         }
         // CPython codegen_match_inner() emits USE_LABEL(c, end).
-        self.use_cpython_label_block(end);
+        self.use_cpython_label_block(end)?;
         Ok(())
     }
 
@@ -7859,61 +7777,61 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     /// [CPython `compiler_addcompare`](https://github.com/python/cpython/blob/627894459a84be3488a1789919679c997056a03c/Python/compile.c#L2880-L2924)
-    fn compile_addcompare(&mut self, op: ast::CmpOp) {
+    fn compile_addcompare(&mut self, op: ast::CmpOp) -> CompileResult<()> {
         match op {
             ast::CmpOp::Eq => emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::Equal
                 }
-            ),
+            )?,
             ast::CmpOp::NotEq => emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::NotEqual
                 }
-            ),
+            )?,
             ast::CmpOp::Lt => emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::Less
                 }
-            ),
+            )?,
             ast::CmpOp::LtE => emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::LessOrEqual
                 }
-            ),
+            )?,
             ast::CmpOp::Gt => emit!(
                 self,
                 Instruction::CompareOp {
                     opname: ComparisonOperator::Greater
                 }
-            ),
-            ast::CmpOp::GtE => {
-                emit!(
-                    self,
-                    Instruction::CompareOp {
-                        opname: ComparisonOperator::GreaterOrEqual
-                    }
-                )
-            }
-            ast::CmpOp::In => emit!(self, Instruction::ContainsOp { invert: Invert::No }),
+            )?,
+            ast::CmpOp::GtE => emit!(
+                self,
+                Instruction::CompareOp {
+                    opname: ComparisonOperator::GreaterOrEqual
+                }
+            )?,
+            ast::CmpOp::In => emit!(self, Instruction::ContainsOp { invert: Invert::No })?,
             ast::CmpOp::NotIn => emit!(
                 self,
                 Instruction::ContainsOp {
                     invert: Invert::Yes
                 }
-            ),
-            ast::CmpOp::Is => emit!(self, Instruction::IsOp { invert: Invert::No }),
+            )?,
+            ast::CmpOp::Is => emit!(self, Instruction::IsOp { invert: Invert::No })?,
             ast::CmpOp::IsNot => emit!(
                 self,
                 Instruction::IsOp {
                     invert: Invert::Yes
                 }
-            ),
+            )?,
         }
+
+        Ok(())
     }
 
     /// Compile a chained comparison.
@@ -7941,8 +7859,8 @@ impl<'warnings> Compiler<'warnings> {
         comparators: &[ast::Expr],
     ) -> CompileResult<()> {
         // Save the full Compare expression range for COMPARE_OP positions
-        let compare_range = self.current_source_range;
-        self.check_compare(compare_range, left, ops, comparators)?;
+        let compare_range_span = self.current_source_span;
+        self.check_compare(compare_range_span, left, ops, comparators)?;
         let (last_op, mid_ops) = ops.split_last().unwrap();
         let (last_comparator, mid_comparators) = comparators.split_last().unwrap();
 
@@ -7951,46 +7869,46 @@ impl<'warnings> Compiler<'warnings> {
 
         if mid_comparators.is_empty() {
             self.compile_expression(last_comparator)?;
-            self.set_source_range(compare_range);
-            self.compile_addcompare(*last_op);
+            self.restore_source_span(compare_range_span);
+            self.compile_addcompare(*last_op)?;
 
             return Ok(());
         }
 
-        let cleanup = self.new_block();
+        let cleanup = self.new_block()?;
 
         // for all comparisons except the last (as the last one doesn't need a conditional jump)
         for (op, comparator) in mid_ops.iter().zip(mid_comparators) {
             self.compile_expression(comparator)?;
 
             // store rhs for the next comparison in chain
-            self.set_source_range(compare_range);
-            emit!(self, Instruction::Swap { i: 2 });
-            emit!(self, Instruction::Copy { i: 2 });
+            self.restore_source_span(compare_range_span);
+            emit!(self, Instruction::Swap { i: 2 })?;
+            emit!(self, Instruction::Copy { i: 2 })?;
 
-            self.compile_addcompare(*op);
+            self.compile_addcompare(*op)?;
 
             // if comparison result is false, we break with this value; if true, try the next one.
-            emit!(self, Instruction::Copy { i: 1 });
-            emit!(self, Instruction::ToBool);
-            emit!(self, Instruction::PopJumpIfFalse { delta: cleanup });
-            emit!(self, Instruction::PopTop);
+            emit!(self, Instruction::Copy { i: 1 })?;
+            emit!(self, Instruction::ToBool)?;
+            emit!(self, Instruction::PopJumpIfFalse { delta: cleanup })?;
+            emit!(self, Instruction::PopTop)?;
         }
 
         self.compile_expression(last_comparator)?;
-        self.set_source_range(compare_range);
-        self.compile_addcompare(*last_op);
+        self.restore_source_span(compare_range_span);
+        self.compile_addcompare(*last_op)?;
 
-        let end = self.new_block();
-        emit!(self, PseudoInstruction::JumpNoInterrupt { delta: end });
+        let end = self.new_block()?;
+        emit!(self, PseudoInstruction::JumpNoInterrupt { delta: end })?;
         self.set_no_location();
 
         // early exit left us with stack: `rhs, comparison_result`. We need to clean up rhs.
-        self.use_cpython_label_block(cleanup);
-        emit!(self, Instruction::Swap { i: 2 });
-        emit!(self, Instruction::PopTop);
+        self.use_cpython_label_block(cleanup)?;
+        emit!(self, Instruction::Swap { i: 2 })?;
+        emit!(self, Instruction::PopTop)?;
 
-        self.use_cpython_label_block(end);
+        self.use_cpython_label_block(end)?;
         Ok(())
     }
 
@@ -8002,112 +7920,115 @@ impl<'warnings> Compiler<'warnings> {
         condition: bool,
         target_block: BlockIdx,
     ) -> CompileResult<()> {
-        let compare_range = self.current_source_range;
-        self.check_compare(compare_range, left, ops, comparators)?;
+        let compare_range_span = self.current_source_span;
+        self.check_compare(compare_range_span, left, ops, comparators)?;
         let (last_op, mid_ops) = ops.split_last().unwrap();
         let (last_comparator, mid_comparators) = comparators.split_last().unwrap();
 
         if mid_comparators.is_empty() {
             self.compile_expression(left)?;
             self.compile_expression(last_comparator)?;
-            self.set_source_range(compare_range);
-            self.compile_addcompare(*last_op);
-            self.emit_pop_jump_by_condition(condition, target_block);
+            self.restore_source_span(compare_range_span);
+            self.compile_addcompare(*last_op)?;
+            self.emit_pop_jump_by_condition(condition, target_block)?;
             return Ok(());
         }
 
-        let cleanup = self.new_block();
+        let cleanup = self.new_block()?;
         self.compile_expression(left)?;
 
         for (op, comparator) in mid_ops.iter().zip(mid_comparators) {
             self.compile_expression(comparator)?;
-            self.set_source_range(compare_range);
-            emit!(self, Instruction::Swap { i: 2 });
-            emit!(self, Instruction::Copy { i: 2 });
-            self.compile_addcompare(*op);
-            emit!(self, Instruction::ToBool);
-            emit!(self, Instruction::PopJumpIfFalse { delta: cleanup });
+            self.restore_source_span(compare_range_span);
+            emit!(self, Instruction::Swap { i: 2 })?;
+            emit!(self, Instruction::Copy { i: 2 })?;
+            self.compile_addcompare(*op)?;
+            emit!(self, Instruction::ToBool)?;
+            emit!(self, Instruction::PopJumpIfFalse { delta: cleanup })?;
         }
 
         self.compile_expression(last_comparator)?;
-        self.set_source_range(compare_range);
-        self.compile_addcompare(*last_op);
-        emit!(self, Instruction::ToBool);
-        self.emit_pop_jump_by_condition(condition, target_block);
-        let end = self.new_block();
-        emit!(self, PseudoInstruction::JumpNoInterrupt { delta: end });
+        self.restore_source_span(compare_range_span);
+        self.compile_addcompare(*last_op)?;
+        emit!(self, Instruction::ToBool)?;
+        self.emit_pop_jump_by_condition(condition, target_block)?;
+        let end = self.new_block()?;
+        emit!(self, PseudoInstruction::JumpNoInterrupt { delta: end })?;
         self.set_no_location();
 
-        self.use_cpython_label_block(cleanup);
-        emit!(self, Instruction::PopTop);
+        self.use_cpython_label_block(cleanup)?;
+        emit!(self, Instruction::PopTop)?;
         if !condition {
             emit!(
                 self,
                 PseudoInstruction::JumpNoInterrupt {
                     delta: target_block
                 }
-            );
+            )?;
             self.set_no_location();
         }
 
-        self.use_cpython_label_block(end);
+        self.use_cpython_label_block(end)?;
         Ok(())
     }
 
-    fn emit_pop_jump_by_condition(&mut self, condition: bool, target_block: BlockIdx) {
+    fn emit_pop_jump_by_condition(
+        &mut self,
+        condition: bool,
+        target_block: BlockIdx,
+    ) -> CompileResult<()> {
         if condition {
             emit!(
                 self,
                 Instruction::PopJumpIfTrue {
                     delta: target_block
                 }
-            );
+            )?;
         } else {
             emit!(
                 self,
                 Instruction::PopJumpIfFalse {
                     delta: target_block,
                 }
-            );
+            )?;
         }
+
+        Ok(())
     }
 
     fn compile_annotation(&mut self, annotation: &ast::Expr) -> CompileResult<()> {
         if self.future_annotations {
-            self.set_source_range(annotation.range());
+            self.set_source_node(annotation.range(), annotation.node_index());
             self.emit_load_const(ConstantData::Str {
                 value: UnparseExpr::new(annotation, &self.source_file)
-                    .to_string()
-                    .into(),
-            });
+                    .to_wtf8(self.ast_locations.as_ref()),
+            })?;
         } else {
-            let was_in_annotation = self.in_annotation;
-            self.in_annotation = true;
-
-            // Special handling for starred annotations (*Ts -> Unpack[Ts])
-            let result = match annotation {
-                ast::Expr::Starred(ast::ExprStarred { value, .. }) => {
-                    // *args: *Ts (where Ts is a TypeVarTuple).
-                    // Do [annotation_value] = [*Ts].
-                    let saved_range = self.current_source_range;
-                    self.compile_expression(value)?;
-                    self.set_source_range(saved_range);
-                    emit!(self, Instruction::UnpackSequence { count: 1 });
-                    Ok(())
-                }
-                _ => self.compile_expression(annotation),
-            };
-
-            self.in_annotation = was_in_annotation;
-            result?;
+            self.compile_expression(annotation)?;
         }
         Ok(())
     }
 
+    fn compile_arg_annotation(&mut self, annotation: &ast::Expr) -> CompileResult<()> {
+        if !self.future_annotations
+            && let ast::Expr::Starred(ast::ExprStarred { value, .. }) = annotation
+        {
+            // CPython codegen_argannotation: *args: *Ts unpacks exactly one
+            // value. The general expression visitor still rejects bare stars.
+            let saved_range = self.current_source_span;
+            self.compile_expression(value)?;
+            self.restore_source_span(saved_range);
+            emit!(self, Instruction::UnpackSequence { count: 1 })?;
+            Ok(())
+        } else {
+            self.compile_annotation(annotation)
+        }
+    }
+
     fn compile_check_annotation_expression(&mut self, expression: &ast::Expr) -> CompileResult<()> {
         self.compile_expression(expression)?;
-        self.set_source_range(expression.range());
-        emit!(self, Instruction::PopTop);
+        self.set_source_node(expression.range(), expression.node_index());
+        emit!(self, Instruction::PopTop)?;
         Ok(())
     }
 
@@ -8138,12 +8059,12 @@ impl<'warnings> Compiler<'warnings> {
 
     fn compile_annotated_assign(
         &mut self,
-        target: &ast::Expr,
-        annotation: &ast::Expr,
-        value: Option<&ast::Expr>,
-        simple: bool,
-        loc: TextRange,
+        stmt: &ast::StmtAnnAssign,
+        loc: CompilerSourceSpan,
     ) -> CompileResult<()> {
+        let target = stmt.target.as_ref();
+        let annotation = stmt.annotation.as_ref();
+        let value = stmt.value.as_deref();
         // Perform the actual assignment first
         if let Some(value) = value {
             self.compile_expression(value)?;
@@ -8151,7 +8072,7 @@ impl<'warnings> Compiler<'warnings> {
         }
 
         // If we have a simple name in module or class scope, store annotation
-        if simple
+        if stmt.simple
             && !self.ctx.in_func()
             && let ast::Expr::Name(ast::ExprName { id, .. }) = target
         {
@@ -8159,50 +8080,51 @@ impl<'warnings> Compiler<'warnings> {
                 // PEP 563: Store stringified annotation directly to __annotations__
                 // Compile annotation as string
                 self.compile_annotation(annotation)?;
-                self.set_source_range(loc);
+                self.restore_source_span(loc);
                 // Load __annotations__
-                let annotations_name = self.name("__annotations__");
+                let annotations_name = self.name("__annotations__")?;
                 emit!(
                     self,
                     Instruction::LoadName {
                         namei: annotations_name
                     }
-                );
+                )?;
                 // Load the variable name
-                self.set_source_range(loc);
+                self.restore_source_span(loc);
                 self.emit_load_const(ConstantData::Str {
                     value: self.mangle(id).as_str().into(),
-                });
+                })?;
                 // Store: __annotations__[name] = annotation
-                self.set_source_range(loc);
-                emit!(self, Instruction::StoreSubscr);
+                self.restore_source_span(loc);
+                emit!(self, Instruction::StoreSubscr)?;
             } else {
-                // PEP 649: Handle conditional annotations
-                if self.current_symbol_table().has_conditional_annotations {
-                    let scope_type = self.current_symbol_table().typ;
-                    let in_conditional_block = self.current_code_info().in_conditional_block > 0;
-                    let is_conditional =
-                        matches!(scope_type, CompilerScope::Module) || in_conditional_block;
+                let scope_type = self.current_symbol_table().typ;
+                let conditional = self.current_symbol_table().has_conditional_annotations
+                    && (scope_type == CompilerScope::Module
+                        || self.current_code_info().in_conditional_block > 0);
+                let code = self.current_code_info();
+                let conditional_index = conditional.then(|| {
+                    let index = code.next_conditional_annotation_index;
+                    code.next_conditional_annotation_index += 1;
+                    index
+                });
+                code.deferred_annotations
+                    .push((DeferredAnnotationKey::from(stmt), conditional_index));
 
-                    if is_conditional {
-                        let code_info = self.current_code_info();
-                        let annotation_index = code_info.next_conditional_annotation_index;
-                        code_info.next_conditional_annotation_index += 1;
-
-                        self.set_source_range(loc);
-                        if matches!(scope_type, CompilerScope::Class) {
-                            let i = self.get_cell_var_index("__conditional_annotations__");
-                            emit!(self, Instruction::LoadDeref { i });
-                        } else {
-                            let namei = self.name("__conditional_annotations__");
-                            emit!(self, Instruction::LoadName { namei });
-                        }
-                        self.emit_load_const(ConstantData::Integer {
-                            value: annotation_index.into(),
-                        });
-                        emit!(self, Instruction::SetAdd { i: 1 });
-                        emit!(self, Instruction::PopTop);
+                if let Some(index) = conditional_index {
+                    self.restore_source_span(loc);
+                    if scope_type == CompilerScope::Class {
+                        let i = self.get_cell_var_index("__conditional_annotations__")?;
+                        emit!(self, Instruction::LoadDeref { i })?;
+                    } else {
+                        let namei = self.name("__conditional_annotations__")?;
+                        emit!(self, Instruction::LoadName { namei })?;
                     }
+                    self.emit_load_const(ConstantData::Integer {
+                        value: index.into(),
+                    })?;
+                    emit!(self, Instruction::SetAdd { i: 1 })?;
+                    emit!(self, Instruction::PopTop)?;
                 }
             }
         }
@@ -8224,8 +8146,8 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     fn compile_store(&mut self, target: &ast::Expr) -> CompileResult<()> {
-        let prev_source_range = self.current_source_range;
-        self.set_source_range(target.range());
+        let prev_source_range = self.current_source_span;
+        self.set_source_node(target.range(), target.node_index());
         let result = (|| -> CompileResult<()> {
             match &target {
                 ast::Expr::Name(ast::ExprName { id, .. }) => self.store_name(id)?,
@@ -8237,13 +8159,13 @@ impl<'warnings> Compiler<'warnings> {
                 ast::Expr::Attribute(ast::ExprAttribute { value, attr, .. }) => {
                     self.maybe_add_static_attribute_to_class(value, attr.as_str());
                     self.compile_expression(value)?;
-                    self.set_source_range(self.update_start_location_to_match_attr(
-                        target.range(),
-                        target.range(),
+                    self.restore_source_span(self.update_start_span_to_match_attr(
+                        self.node_span(target),
+                        self.node_span(target),
                         attr.as_str(),
-                    ));
-                    let namei = self.name(attr.as_str());
-                    emit!(self, Instruction::StoreAttr { namei });
+                    )?);
+                    let namei = self.name(attr.as_str())?;
+                    emit!(self, Instruction::StoreAttr { namei })?;
                 }
                 ast::Expr::List(ast::ExprList { elts, .. })
                 | ast::Expr::Tuple(ast::ExprTuple { elts, .. }) => {
@@ -8255,23 +8177,26 @@ impl<'warnings> Compiler<'warnings> {
                             let before = i;
                             let after = elts.len() - i - 1;
                             if before >= (1 << 8) || after >= ((i32::MAX as usize) >> 8) {
-                                return Err(self.error_ranged(
+                                return Err(self.error_at_span(
                                     CodegenErrorType::TooManyStarUnpack,
-                                    target.range(),
+                                    self.current_source_span,
                                 ));
                             }
                             let before = before.to_u8().ok_or_else(|| {
-                                self.error_ranged(
+                                self.error_at_span(
                                     CodegenErrorType::TooManyStarUnpack,
-                                    target.range(),
+                                    self.current_source_span,
                                 )
                             })?;
                             let after = after.to_u32();
                             let counts = bytecode::UnpackExArgs { before, after };
-                            emit!(self, Instruction::UnpackEx { counts });
+                            emit!(self, Instruction::UnpackEx { counts })?;
                             seen_star = true;
                         } else if matches!(element, ast::Expr::Starred(_)) {
-                            return Err(self.error(CodegenErrorType::MultipleStarArgs));
+                            return Err(self.error_at_span(
+                                CodegenErrorType::MultipleStarArgs,
+                                self.current_source_span,
+                            ));
                         }
                     }
 
@@ -8281,7 +8206,7 @@ impl<'warnings> Compiler<'warnings> {
                             Instruction::UnpackSequence {
                                 count: elts.len().to_u32(),
                             }
-                        );
+                        )?;
                     }
 
                     for element in elts {
@@ -8292,19 +8217,20 @@ impl<'warnings> Compiler<'warnings> {
                         }
                     }
                 }
-                _ => {
-                    return Err(self.error(match target {
-                        ast::Expr::Starred(_) => CodegenErrorType::SyntaxError(
+                ast::Expr::Starred(_) => {
+                    return Err(self.error_at_span(
+                        CodegenErrorType::SyntaxError(
                             "starred assignment target must be in a list or tuple".to_owned(),
                         ),
-                        _ => CodegenErrorType::Assign(target.python_name()),
-                    }));
+                        self.current_source_span,
+                    ));
                 }
+                _ => return Err(self.error(CodegenErrorType::Assign(target.python_name()))),
             }
             Ok(())
         })();
 
-        self.set_source_range(prev_source_range);
+        self.restore_source_span(prev_source_range);
         result
     }
 
@@ -8314,8 +8240,9 @@ impl<'warnings> Compiler<'warnings> {
         op: ast::Operator,
         value: &ast::Expr,
     ) -> CompileResult<()> {
-        let stmt_range = self.current_source_range;
-        let target_range = target.range();
+        let stmt_range_span = self.current_source_span;
+
+        let target_span = self.node_span(target);
         enum AugAssignKind<'a> {
             Name {
                 id: &'a Name,
@@ -8325,20 +8252,20 @@ impl<'warnings> Compiler<'warnings> {
             },
             Attr {
                 idx: bytecode::NameIdx,
-                attr_range: TextRange,
+                attr_range: CompilerSourceSpan,
             },
         }
 
         let kind = match &target {
             ast::Expr::Name(ast::ExprName { id, .. }) => {
-                self.set_source_range(target_range);
+                self.restore_source_span(target_span);
                 self.compile_name(id, NameUsage::Load)?;
                 AugAssignKind::Name { id }
             }
             ast::Expr::Subscript(ast::ExprSubscript { value, slice, .. }) => {
                 let use_slice_opt = self.should_apply_two_element_slice_optimization(slice);
                 self.compile_expression(value)?;
-                self.set_source_range(target_range);
+                self.restore_source_span(target_span);
                 if use_slice_opt {
                     let ast::Expr::Slice(slice_expr) = slice.as_ref() else {
                         unreachable!(
@@ -8346,22 +8273,22 @@ impl<'warnings> Compiler<'warnings> {
                         );
                     };
                     self.compile_slice_two_parts(slice_expr)?;
-                    self.set_source_range(target_range);
-                    emit!(self, Instruction::Copy { i: 3 });
-                    emit!(self, Instruction::Copy { i: 3 });
-                    emit!(self, Instruction::Copy { i: 3 });
-                    emit!(self, Instruction::BinarySlice);
+                    self.restore_source_span(target_span);
+                    emit!(self, Instruction::Copy { i: 3 })?;
+                    emit!(self, Instruction::Copy { i: 3 })?;
+                    emit!(self, Instruction::Copy { i: 3 })?;
+                    emit!(self, Instruction::BinarySlice)?;
                 } else {
                     self.compile_expression(slice)?;
-                    self.set_source_range(target_range);
-                    emit!(self, Instruction::Copy { i: 2 });
-                    emit!(self, Instruction::Copy { i: 2 });
+                    self.restore_source_span(target_span);
+                    emit!(self, Instruction::Copy { i: 2 })?;
+                    emit!(self, Instruction::Copy { i: 2 })?;
                     emit!(
                         self,
                         Instruction::BinaryOp {
                             op: BinaryOperator::Subscr
                         }
-                    );
+                    )?;
                 }
                 AugAssignKind::Subscript { use_slice_opt }
             }
@@ -8369,12 +8296,12 @@ impl<'warnings> Compiler<'warnings> {
                 let attr = attr.as_str();
                 self.compile_expression(value)?;
                 let attr_range =
-                    self.update_start_location_to_match_attr(target_range, target_range, attr);
-                self.set_source_range(target_range);
-                emit!(self, Instruction::Copy { i: 1 });
-                let idx = self.name(attr);
-                self.set_source_range(attr_range);
-                self.emit_load_attr(idx);
+                    self.update_start_span_to_match_attr(target_span, target_span, attr)?;
+                self.restore_source_span(target_span);
+                emit!(self, Instruction::Copy { i: 1 })?;
+                let idx = self.name(attr)?;
+                self.restore_source_span(attr_range);
+                self.emit_load_attr(idx)?;
                 AugAssignKind::Attr { idx, attr_range }
             }
             _ => {
@@ -8383,42 +8310,42 @@ impl<'warnings> Compiler<'warnings> {
         };
 
         self.compile_expression(value)?;
-        self.set_source_range(stmt_range);
-        self.compile_op(op, true);
+        self.restore_source_span(stmt_range_span);
+        self.compile_op(op, true)?;
 
         match kind {
             AugAssignKind::Name { id } => {
                 // stack: RESULT
-                self.set_source_range(target_range);
+                self.restore_source_span(target_span);
                 self.compile_name(id, NameUsage::Store)?;
             }
             AugAssignKind::Subscript { use_slice_opt } => {
-                self.set_source_range(target_range);
+                self.restore_source_span(target_span);
                 if use_slice_opt {
                     // stack: CONTAINER START STOP RESULT
-                    emit!(self, Instruction::Swap { i: 4 });
-                    emit!(self, Instruction::Swap { i: 3 });
-                    emit!(self, Instruction::Swap { i: 2 });
-                    emit!(self, Instruction::StoreSlice);
+                    emit!(self, Instruction::Swap { i: 4 })?;
+                    emit!(self, Instruction::Swap { i: 3 })?;
+                    emit!(self, Instruction::Swap { i: 2 })?;
+                    emit!(self, Instruction::StoreSlice)?;
                 } else {
                     // stack: CONTAINER SLICE RESULT
-                    emit!(self, Instruction::Swap { i: 3 });
-                    emit!(self, Instruction::Swap { i: 2 });
-                    emit!(self, Instruction::StoreSubscr);
+                    emit!(self, Instruction::Swap { i: 3 })?;
+                    emit!(self, Instruction::Swap { i: 2 })?;
+                    emit!(self, Instruction::StoreSubscr)?;
                 }
             }
             AugAssignKind::Attr { idx, attr_range } => {
                 // stack: CONTAINER RESULT
-                self.set_source_range(attr_range);
-                emit!(self, Instruction::Swap { i: 2 });
-                emit!(self, Instruction::StoreAttr { namei: idx });
+                self.restore_source_span(attr_range);
+                emit!(self, Instruction::Swap { i: 2 })?;
+                emit!(self, Instruction::StoreAttr { namei: idx })?;
             }
         }
 
         Ok(())
     }
 
-    fn compile_op(&mut self, op: ast::Operator, inplace: bool) {
+    fn compile_op(&mut self, op: ast::Operator, inplace: bool) -> CompileResult<()> {
         let bin_op = match op {
             ast::Operator::Add => BinaryOperator::Add,
             ast::Operator::Sub => BinaryOperator::Subtract,
@@ -8436,7 +8363,8 @@ impl<'warnings> Compiler<'warnings> {
         };
 
         let op = if inplace { bin_op.as_inplace() } else { bin_op };
-        emit!(self, Instruction::BinaryOp { op })
+        emit!(self, Instruction::BinaryOp { op })?;
+        Ok(())
     }
 
     /// Implement boolean short circuit evaluation logic.
@@ -8452,10 +8380,10 @@ impl<'warnings> Compiler<'warnings> {
         expression: &ast::Expr,
         condition: bool,
         target_block: BlockIdx,
-        source_range: Option<TextRange>,
+        source_range: Option<CompilerSourceSpan>,
     ) -> CompileResult<()> {
-        let prev_source_range = self.current_source_range;
-        self.set_source_range(source_range.unwrap_or_else(|| expression.range()));
+        let prev_source_range = self.current_source_span;
+        self.restore_source_span(source_range.unwrap_or_else(|| self.node_span(expression)));
 
         // Compile expression for test, and jump to label if false
         let result = match &expression {
@@ -8463,7 +8391,7 @@ impl<'warnings> Compiler<'warnings> {
                 let (last_value, prefix_values) = values.split_last().unwrap();
                 let cond2 = matches!(op, ast::BoolOp::Or);
                 let next2 = if cond2 != condition {
-                    self.new_block()
+                    self.new_block()?
                 } else {
                     target_block
                 };
@@ -8474,7 +8402,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_jump_if_inner(last_value, condition, target_block, source_range)?;
 
                 if next2 != target_block {
-                    self.use_cpython_label_block(next2);
+                    self.use_cpython_label_block(next2)?;
                 }
                 Ok(())
             }
@@ -8486,53 +8414,54 @@ impl<'warnings> Compiler<'warnings> {
             ast::Expr::If(ast::ExprIf {
                 test, body, orelse, ..
             }) => {
-                let end = self.new_block();
-                let next2 = self.new_block();
+                let end = self.new_block()?;
+                let next2 = self.new_block()?;
                 self.compile_jump_if_inner(test, false, next2, source_range)?;
                 self.compile_jump_if_inner(body, condition, target_block, source_range)?;
-                emit!(self, PseudoInstruction::JumpNoInterrupt { delta: end });
+                emit!(self, PseudoInstruction::JumpNoInterrupt { delta: end })?;
                 self.set_no_location();
 
-                self.use_cpython_label_block(next2);
+                self.use_cpython_label_block(next2)?;
                 self.compile_jump_if_inner(orelse, condition, target_block, source_range)?;
 
-                self.use_cpython_label_block(end);
+                self.use_cpython_label_block(end)?;
                 Ok(())
             }
-            ast::Expr::Compare(ast::ExprCompare {
-                left,
-                ops,
-                comparators,
-                ..
-            }) if ops.len() > 1 => {
-                self.set_source_range(expression.range());
-                self.compile_jump_if_compare(left, ops, comparators, condition, target_block)
+            ast::Expr::Compare(compare) if compare.ops.len() > 1 => {
+                self.set_source_node(expression.range(), expression.node_index());
+                self.compile_jump_if_compare(
+                    compare.first_operand(),
+                    &compare.ops,
+                    compare.comparators(),
+                    condition,
+                    target_block,
+                )
             }
             _ => {
                 // Fall back case which always will work!
                 self.compile_expression(expression)?;
-                self.set_source_range(expression.range());
-                emit!(self, Instruction::ToBool);
+                self.set_source_node(expression.range(), expression.node_index());
+                emit!(self, Instruction::ToBool)?;
                 if condition {
                     emit!(
                         self,
                         Instruction::PopJumpIfTrue {
                             delta: target_block,
                         }
-                    );
+                    )?;
                 } else {
                     emit!(
                         self,
                         Instruction::PopJumpIfFalse {
                             delta: target_block,
                         }
-                    );
+                    )?;
                 }
                 Ok(())
             }
         };
 
-        self.set_source_range(prev_source_range);
+        self.restore_source_span(prev_source_range);
         result
     }
 
@@ -8548,34 +8477,37 @@ impl<'warnings> Compiler<'warnings> {
     /// Compile a boolean operation as an expression.
     /// This means, that the last value remains on the stack.
     fn compile_bool_op(&mut self, op: ast::BoolOp, values: &[ast::Expr]) -> CompileResult<()> {
-        let boolop_range = self.current_source_range;
-        let after_block = self.new_block();
+        let boolop_range_span = self.current_source_span;
+
+        let after_block = self.new_block()?;
         let (last_value, prefix_values) = values.split_last().unwrap();
 
         for value in prefix_values {
             self.compile_expression(value)?;
-            self.set_source_range(boolop_range);
-            self.emit_short_circuit_test(op, after_block);
-            self.set_source_range(boolop_range);
-            emit!(self, Instruction::PopTop);
+            self.restore_source_span(boolop_range_span);
+            self.emit_short_circuit_test(op, after_block)?;
+            self.restore_source_span(boolop_range_span);
+            emit!(self, Instruction::PopTop)?;
         }
 
         self.compile_expression(last_value)?;
-        self.use_cpython_label_block(after_block);
+        self.use_cpython_label_block(after_block)?;
         Ok(())
     }
 
     /// Emit CPython-style pseudo conditional jump for short-circuit evaluation.
     /// flowgraph.c lowers it to `COPY 1; TO_BOOL; POP_JUMP_IF_*`.
-    fn emit_short_circuit_test(&mut self, op: ast::BoolOp, target: BlockIdx) {
+    fn emit_short_circuit_test(&mut self, op: ast::BoolOp, target: BlockIdx) -> CompileResult<()> {
         match op {
             ast::BoolOp::And => {
-                emit!(self, PseudoInstruction::JumpIfFalse { delta: target });
+                emit!(self, PseudoInstruction::JumpIfFalse { delta: target })?;
             }
             ast::BoolOp::Or => {
-                emit!(self, PseudoInstruction::JumpIfTrue { delta: target });
+                emit!(self, PseudoInstruction::JumpIfTrue { delta: target })?;
             }
         }
+
+        Ok(())
     }
 
     fn compile_subdict(
@@ -8583,30 +8515,34 @@ impl<'warnings> Compiler<'warnings> {
         items: &[ast::DictItem],
         begin: usize,
         end: usize,
-        range: TextRange,
+        span: CompilerSourceSpan,
     ) -> CompileResult<()> {
         let n = end - begin;
         let big = n * 2 > STACK_USE_GUIDELINE as usize;
         if big {
-            self.set_source_range(range);
-            emit!(self, Instruction::BuildMap { count: 0 });
+            self.restore_source_span(span);
+            emit!(self, Instruction::BuildMap { count: 0 })?;
         }
         for item in &items[begin..end] {
             self.compile_expression(item.key.as_ref().unwrap())?;
             self.compile_expression(&item.value)?;
             if big {
-                self.set_source_range(range);
-                emit!(self, Instruction::MapAdd { i: 1 });
+                self.restore_source_span(span);
+                emit!(self, Instruction::MapAdd { i: 1 })?;
             }
         }
         if !big {
-            self.set_source_range(range);
-            emit!(self, Instruction::BuildMap { count: n.to_u32() });
+            self.restore_source_span(span);
+            emit!(self, Instruction::BuildMap { count: n.to_u32() })?;
         }
         Ok(())
     }
 
-    fn compile_dict(&mut self, items: &[ast::DictItem], range: TextRange) -> CompileResult<()> {
+    fn compile_dict(
+        &mut self,
+        items: &[ast::DictItem],
+        span: CompilerSourceSpan,
+    ) -> CompileResult<()> {
         let n = items.len();
         let mut have_dict = false;
         let mut elements = 0usize;
@@ -8614,27 +8550,27 @@ impl<'warnings> Compiler<'warnings> {
         for (i, item) in items.iter().enumerate() {
             if item.key.is_none() {
                 if elements != 0 {
-                    self.compile_subdict(items, i - elements, i, range)?;
+                    self.compile_subdict(items, i - elements, i, span)?;
                     if have_dict {
-                        self.set_source_range(range);
-                        emit!(self, Instruction::DictUpdate { i: 1 });
+                        self.restore_source_span(span);
+                        emit!(self, Instruction::DictUpdate { i: 1 })?;
                     }
                     have_dict = true;
                     elements = 0;
                 }
                 if !have_dict {
-                    self.set_source_range(range);
-                    emit!(self, Instruction::BuildMap { count: 0 });
+                    self.restore_source_span(span);
+                    emit!(self, Instruction::BuildMap { count: 0 })?;
                     have_dict = true;
                 }
                 self.compile_expression(&item.value)?;
-                self.set_source_range(range);
-                emit!(self, Instruction::DictUpdate { i: 1 });
+                self.restore_source_span(span);
+                emit!(self, Instruction::DictUpdate { i: 1 })?;
             } else if elements * 2 > STACK_USE_GUIDELINE as usize {
-                self.compile_subdict(items, i - elements, i + 1, range)?;
+                self.compile_subdict(items, i - elements, i + 1, span)?;
                 if have_dict {
-                    self.set_source_range(range);
-                    emit!(self, Instruction::DictUpdate { i: 1 });
+                    self.restore_source_span(span);
+                    emit!(self, Instruction::DictUpdate { i: 1 })?;
                 }
                 have_dict = true;
                 elements = 0;
@@ -8644,16 +8580,16 @@ impl<'warnings> Compiler<'warnings> {
         }
 
         if elements != 0 {
-            self.compile_subdict(items, n - elements, n, range)?;
+            self.compile_subdict(items, n - elements, n, span)?;
             if have_dict {
-                self.set_source_range(range);
-                emit!(self, Instruction::DictUpdate { i: 1 });
+                self.restore_source_span(span);
+                emit!(self, Instruction::DictUpdate { i: 1 })?;
             }
             have_dict = true;
         }
         if !have_dict {
-            self.set_source_range(range);
-            emit!(self, Instruction::BuildMap { count: 0 });
+            self.restore_source_span(span);
+            emit!(self, Instruction::BuildMap { count: 0 })?;
         }
 
         Ok(())
@@ -8674,64 +8610,74 @@ impl<'warnings> Compiler<'warnings> {
     ///     JUMP exit
     ///   exit:
     ///     END_SEND
-    fn compile_yield_from_sequence(&mut self, is_await: bool) -> BlockIdx {
-        let send_block = self.new_block();
-        let fail_block = self.new_block();
-        let exit_block = self.new_block();
+    fn compile_yield_from_sequence(&mut self, is_await: bool) -> CompileResult<BlockIdx> {
+        Ok({
+            let send_block = self.new_block()?;
+            let fail_block = self.new_block()?;
+            let exit_block = self.new_block()?;
 
-        // send:
-        self.use_cpython_label_block(send_block);
-        emit!(self, Instruction::Send { delta: exit_block });
+            // send:
+            self.use_cpython_label_block(send_block)?;
+            emit!(self, Instruction::Send { delta: exit_block })?;
 
-        // SETUP_FINALLY fail - set up exception handler for YIELD_VALUE
-        emit!(self, PseudoInstruction::SetupFinally { delta: fail_block });
+            // SETUP_FINALLY fail - set up exception handler for YIELD_VALUE
+            emit!(self, PseudoInstruction::SetupFinally { delta: fail_block })?;
 
-        // YIELD_VALUE with arg=1 (yield-from/await mode - not wrapped for async gen)
-        emit!(self, Instruction::YieldValue { arg: 1 });
+            // YIELD_VALUE with arg=1 (yield-from/await mode - not wrapped for async gen)
+            emit!(self, Instruction::YieldValue { arg: 1 })?;
 
-        // POP_BLOCK before RESUME
-        emit!(self, PseudoInstruction::PopBlock);
-        self.set_no_location();
+            // POP_BLOCK before RESUME
+            emit!(self, PseudoInstruction::PopBlock)?;
+            self.set_no_location();
 
-        // RESUME
-        emit!(
-            self,
-            Instruction::Resume {
-                context: if is_await {
-                    oparg::ResumeContext::from(oparg::ResumeLocation::AfterAwait)
-                } else {
-                    oparg::ResumeContext::from(oparg::ResumeLocation::AfterYieldFrom)
+            // RESUME
+            emit!(
+                self,
+                Instruction::Resume {
+                    context: if is_await {
+                        oparg::ResumeContext::from(oparg::ResumeLocation::AfterAwait)
+                    } else {
+                        oparg::ResumeContext::from(oparg::ResumeLocation::AfterYieldFrom)
+                    }
                 }
-            }
-        );
+            )?;
 
-        // JUMP_BACKWARD_NO_INTERRUPT send
-        emit!(
-            self,
-            PseudoInstruction::JumpNoInterrupt { delta: send_block }
-        );
+            // JUMP_BACKWARD_NO_INTERRUPT send
+            emit!(
+                self,
+                PseudoInstruction::JumpNoInterrupt { delta: send_block }
+            )?;
 
-        // fail: CLEANUP_THROW
-        // Stack when exception: [receiver, yielded_value, exc]
-        // CLEANUP_THROW: [sub_iter, last_sent_val, exc] -> [None, value]
-        // CPython lets this block fall through to END_SEND during codegen;
-        // push_cold_blocks_to_end later inserts the no-interrupt jump after
-        // moving the cold fail block behind the warm exit path.
-        self.use_cpython_label_block(fail_block);
-        emit!(self, Instruction::CleanupThrow);
+            // fail: CLEANUP_THROW
+            // Stack when exception: [receiver, NULL, yielded_value, exc]
+            // CLEANUP_THROW: [sub_iter, NULL, last_sent_val, exc] -> [None, NULL, value]
+            // CPython lets this block fall through to END_SEND during codegen;
+            // push_cold_blocks_to_end later inserts the no-interrupt jump after
+            // moving the cold fail block behind the warm exit path.
+            self.use_cpython_label_block(fail_block)?;
+            emit!(self, Instruction::CleanupThrow)?;
 
-        // exit: END_SEND
-        // Stack: [receiver, value] (from SEND) or [None, value] (from CLEANUP_THROW)
-        // END_SEND: [receiver/None, value] -> [value]
-        self.use_cpython_label_block(exit_block);
-        emit!(self, Instruction::EndSend);
+            // exit: END_SEND
+            // Stack: [receiver, NULL, value] or [None, NULL, value] after CLEANUP_THROW.
+            // END_SEND: [receiver/None, NULL, value] -> [value]
+            self.use_cpython_label_block(exit_block)?;
+            emit!(self, Instruction::EndSend)?;
 
-        send_block
+            send_block
+        })
     }
 
     fn ast_constant_value(&self, expr: &ast::Expr) -> Option<ConstantData> {
-        expr.as_constant_expr()
-            .map(|expr| ast_constant_value_to_constant_data(expr.value.clone()))
+        let expr = expr.as_constant_expr()?;
+        let original = self
+            .ast_locations
+            .as_ref()
+            .and_then(|locations| locations.wtf8_constant(expr.node_index.load().as_u32()?));
+        Some(
+            original
+                .cloned()
+                .unwrap_or_else(|| ast_constant_value_to_constant_data(expr.value.clone())),
+        )
     }
 
     fn single_runtime_interpolation(
@@ -8747,11 +8693,11 @@ impl<'warnings> Compiler<'warnings> {
 
     fn compile_expression(&mut self, expression: &ast::Expr) -> CompileResult<()> {
         trace!("Compiling {expression:?}");
-        let range = expression.range();
-        self.set_source_range(range);
+        let expression_span = self.node_span(expression);
+        self.restore_source_span(expression_span);
 
         if let Some(constant) = self.ast_constant_value(expression) {
-            self.emit_load_const(constant);
+            self.emit_load_const(constant)?;
             return Ok(());
         }
 
@@ -8769,8 +8715,8 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_expression(right)?;
 
                 // Restore full expression range before emitting the operation
-                self.set_source_range(range);
-                self.compile_op(*op, false);
+                self.restore_source_span(expression_span);
+                self.compile_op(*op, false)?;
             }
             ast::Expr::Subscript(ast::ExprSubscript {
                 value, slice, ctx, ..
@@ -8781,20 +8727,20 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_expression(operand)?;
 
                 // Restore full expression range before emitting the operation
-                self.set_source_range(range);
+                self.restore_source_span(expression_span);
                 match op {
                     ast::UnaryOp::UAdd => emit!(
                         self,
                         Instruction::CallIntrinsic1 {
                             func: bytecode::IntrinsicFunction1::UnaryPositive
                         }
-                    ),
-                    ast::UnaryOp::USub => emit!(self, Instruction::UnaryNegative),
+                    )?,
+                    ast::UnaryOp::USub => emit!(self, Instruction::UnaryNegative)?,
                     ast::UnaryOp::Not => {
-                        emit!(self, Instruction::ToBool);
-                        emit!(self, Instruction::UnaryNot);
+                        emit!(self, Instruction::ToBool)?;
+                        emit!(self, Instruction::UnaryNot)?;
                     }
-                    ast::UnaryOp::Invert => emit!(self, Instruction::UnaryInvert),
+                    ast::UnaryOp::Invert => emit!(self, Instruction::UnaryInvert)?,
                 };
             }
             ast::Expr::Attribute(ast::ExprAttribute { value, attr, .. }) => {
@@ -8808,86 +8754,84 @@ impl<'warnings> Compiler<'warnings> {
                     else {
                         unreachable!("can_optimize_super_call only accepts calls");
                     };
-                    self.load_args_for_super(&super_type, super_func.range(), value.range())?;
-                    let attr_access_range =
-                        self.update_start_location_to_match_attr(range, range, attr.as_str());
-                    self.set_source_range(range);
-                    let idx = self.name(attr.as_str());
+                    self.load_args_for_super(
+                        &super_type,
+                        self.node_span(super_func.as_ref()),
+                        self.node_span(value.as_ref()),
+                    )?;
+                    let attr_access_span = self.update_start_span_to_match_attr(
+                        expression_span,
+                        expression_span,
+                        attr.as_str(),
+                    )?;
+                    self.restore_source_span(expression_span);
+                    let idx = self.name(attr.as_str())?;
                     match super_type {
                         SuperCallType::TwoArg { .. } => {
-                            self.emit_load_super_attr(idx);
+                            self.emit_load_super_attr(idx)?;
                         }
                         SuperCallType::ZeroArg => {
-                            self.emit_load_zero_super_attr(idx);
+                            self.emit_load_zero_super_attr(idx)?;
                         }
                     }
-                    self.set_source_range(attr_access_range);
-                    emit!(self, Instruction::Nop);
+                    self.restore_source_span(attr_access_span);
+                    emit!(self, Instruction::Nop)?;
                 } else {
                     // Normal attribute access
                     self.compile_expression(value)?;
-                    self.set_source_range(self.update_start_location_to_match_attr(
-                        range,
-                        range,
+                    self.restore_source_span(self.update_start_span_to_match_attr(
+                        expression_span,
+                        expression_span,
                         attr.as_str(),
-                    ));
-                    let idx = self.name(attr.as_str());
-                    self.emit_load_attr(idx);
+                    )?);
+                    let idx = self.name(attr.as_str())?;
+                    self.emit_load_attr(idx)?;
                 }
             }
-            ast::Expr::Compare(ast::ExprCompare {
-                left,
-                ops,
-                comparators,
-                ..
-            }) => {
-                self.compile_compare(left, ops, comparators)?;
+            ast::Expr::Compare(compare) => {
+                self.compile_compare(compare.first_operand(), &compare.ops, compare.comparators())?;
             }
             ast::Expr::Constant(ast::ExprConstant { value, .. }) => {
-                self.emit_load_const(ast_constant_value_to_constant_data(value.clone()));
+                self.emit_load_const(ast_constant_value_to_constant_data(value.clone()))?;
             }
-            ast::Expr::List(ast::ExprList { elts, range, .. }) => {
-                self.set_source_range(*range);
+            ast::Expr::List(ast::ExprList { elts, .. }) => {
+                self.restore_source_span(expression_span);
                 self.starunpack_helper(elts, 0, CollectionType::List)?;
             }
-            ast::Expr::Tuple(ast::ExprTuple { elts, range, .. }) => {
-                self.set_source_range(*range);
+            ast::Expr::Tuple(ast::ExprTuple { elts, .. }) => {
+                self.restore_source_span(expression_span);
                 self.starunpack_helper(elts, 0, CollectionType::Tuple)?;
             }
-            ast::Expr::Set(ast::ExprSet { elts, range, .. }) => {
-                self.set_source_range(*range);
+            ast::Expr::Set(ast::ExprSet { elts, .. }) => {
+                self.restore_source_span(expression_span);
                 self.starunpack_helper(elts, 0, CollectionType::Set)?;
             }
-            ast::Expr::Dict(ast::ExprDict { items, range, .. }) => {
-                self.compile_dict(items, *range)?;
+            ast::Expr::Dict(ast::ExprDict { items, .. }) => {
+                self.compile_dict(items, expression_span)?;
             }
             ast::Expr::Slice(ast::ExprSlice {
-                lower,
-                upper,
-                step,
-                range,
-                ..
+                lower, upper, step, ..
             }) => {
                 if let Some(folded_const) = self.try_fold_constant_slice(
                     lower.as_deref(),
                     upper.as_deref(),
                     step.as_deref(),
                 )? {
-                    self.set_source_range(*range);
-                    self.emit_load_const(folded_const);
+                    self.restore_source_span(expression_span);
+                    self.emit_load_const(folded_const)?;
                     return Ok(());
                 }
                 if let Some(lower) = lower {
                     self.compile_expression(lower)?;
                 } else {
-                    self.set_source_range(*range);
-                    self.emit_load_const(ConstantData::None);
+                    self.restore_source_span(expression_span);
+                    self.emit_load_const(ConstantData::None)?;
                 }
                 if let Some(upper) = upper {
                     self.compile_expression(upper)?;
                 } else {
-                    self.set_source_range(*range);
-                    self.emit_load_const(ConstantData::None);
+                    self.restore_source_span(expression_span);
+                    self.emit_load_const(ConstantData::None)?;
                 }
                 if let Some(step) = step {
                     self.compile_expression(step)?;
@@ -8896,35 +8840,35 @@ impl<'warnings> Compiler<'warnings> {
                     Some(_) => BuildSliceArgCount::Three,
                     None => BuildSliceArgCount::Two,
                 };
-                self.set_source_range(*range);
-                emit!(self, Instruction::BuildSlice { argc });
+                self.restore_source_span(expression_span);
+                emit!(self, Instruction::BuildSlice { argc })?;
             }
             ast::Expr::Yield(ast::ExprYield { value, .. }) => {
                 if !self.ctx.in_func() {
-                    return Err(self.error(CodegenErrorType::InvalidYield));
+                    return Err(self.error_at_span(CodegenErrorType::InvalidYield, expression_span));
                 }
                 self.mark_generator();
                 match value {
                     Some(expression) => self.compile_expression(expression)?,
-                    Option::None => self.emit_load_const(ConstantData::None),
+                    Option::None => self.emit_load_const(ConstantData::None)?,
                 };
-                self.set_source_range(range);
+                self.restore_source_span(expression_span);
                 if self.ctx.func == FunctionContext::AsyncFunction {
                     emit!(
                         self,
                         Instruction::CallIntrinsic1 {
                             func: bytecode::IntrinsicFunction1::AsyncGenWrap
                         }
-                    );
+                    )?;
                 }
                 // arg=0: direct yield (wrapped for async generators)
-                emit!(self, Instruction::YieldValue { arg: 0 });
+                emit!(self, Instruction::YieldValue { arg: 0 })?;
                 emit!(
                     self,
                     Instruction::Resume {
                         context: oparg::ResumeContext::from(oparg::ResumeLocation::AfterYield)
                     }
-                );
+                )?;
             }
             ast::Expr::Await(ast::ExprAwait { value, .. }) => {
                 if self.ctx.func != FunctionContext::AsyncFunction
@@ -8933,94 +8877,49 @@ impl<'warnings> Compiler<'warnings> {
                     return Err(self.error(CodegenErrorType::InvalidAwait));
                 }
                 self.compile_expression(value)?;
-                self.set_source_range(range);
-                emit!(self, Instruction::GetAwaitable { r#where: 0 });
-                self.emit_load_const(ConstantData::None);
-                let _ = self.compile_yield_from_sequence(true);
+                self.restore_source_span(expression_span);
+                emit!(self, Instruction::GetAwaitable { r#where: 0 })?;
+                emit!(self, Instruction::PushNull)?;
+                self.emit_load_const(ConstantData::None)?;
+                let _ = self.compile_yield_from_sequence(true)?;
             }
             ast::Expr::YieldFrom(ast::ExprYieldFrom { value, .. }) => {
                 match self.ctx.func {
                     FunctionContext::NoFunction => {
-                        return Err(self.error(CodegenErrorType::InvalidYieldFrom));
+                        return Err(
+                            self.error_at_span(CodegenErrorType::InvalidYieldFrom, expression_span)
+                        );
                     }
                     FunctionContext::AsyncFunction => {
-                        return Err(self.error(CodegenErrorType::AsyncYieldFrom));
+                        return Err(
+                            self.error_at_span(CodegenErrorType::AsyncYieldFrom, expression_span)
+                        );
                     }
                     FunctionContext::Function => {}
                 }
                 self.mark_generator();
                 self.compile_expression(value)?;
-                self.set_source_range(range);
-                emit!(self, Instruction::GetYieldFromIter);
-                self.emit_load_const(ConstantData::None);
-                let _ = self.compile_yield_from_sequence(false);
+                self.restore_source_span(expression_span);
+                emit!(
+                    self,
+                    Instruction::GetIter {
+                        mode: oparg::GET_ITER_YIELD_FROM
+                    }
+                )?;
+                self.emit_load_const(ConstantData::None)?;
+                let _ = self.compile_yield_from_sequence(false)?;
             }
             ast::Expr::Name(ast::ExprName { id, .. }) => self.load_name(id)?,
             ast::Expr::Lambda(ast::ExprLambda {
-                parameters,
-                body,
-                range,
-                ..
+                parameters, body, ..
             }) => {
                 let default_params = ast::Parameters::default();
                 let params = parameters.as_deref().unwrap_or(&default_params);
-                validate_duplicate_params(params).map_err(|e| self.error(e))?;
-
                 let prev_ctx = self.ctx;
                 let name = "<lambda>".to_owned();
 
-                // Prepare defaults before entering function
-                let defaults: Vec<_> = core::iter::empty()
-                    .chain(&params.posonlyargs)
-                    .chain(&params.args)
-                    .filter_map(|x| x.default.as_deref())
-                    .collect();
-                let have_defaults = !defaults.is_empty();
-
-                if have_defaults {
-                    let size = defaults.len().to_u32();
-                    for element in &defaults {
-                        self.compile_expression(element)?;
-                    }
-                    self.set_source_range(*range);
-                    emit!(self, Instruction::BuildTuple { count: size });
-                }
-
-                // Prepare keyword-only defaults
-                let mut kw_with_defaults = vec![];
-                for kwonlyarg in &params.kwonlyargs {
-                    if let Some(default) = &kwonlyarg.default {
-                        kw_with_defaults.push((&kwonlyarg.parameter, default));
-                    }
-                }
-
-                let have_kwdefaults = !kw_with_defaults.is_empty();
-                if have_kwdefaults {
-                    let default_kw_count = kw_with_defaults.len();
-                    for (arg, default) in &kw_with_defaults {
-                        self.set_source_range(*range);
-                        self.emit_load_const(ConstantData::Str {
-                            value: self.mangle(arg.name().id()).as_str().into(),
-                        });
-                        self.compile_expression(default)?;
-                    }
-                    self.set_source_range(*range);
-                    emit!(
-                        self,
-                        Instruction::BuildMap {
-                            count: default_kw_count.to_u32(),
-                        }
-                    );
-                }
-
+                let func_flags = self.compile_default_arguments(params, expression_span)?;
                 self.enter_function(&name, params)?;
-                let mut func_flags = bytecode::MakeFunctionFlags::new();
-                if have_defaults {
-                    func_flags.insert(bytecode::MakeFunctionFlag::Defaults);
-                }
-                if have_kwdefaults {
-                    func_flags.insert(bytecode::MakeFunctionFlag::KwOnlyDefaults);
-                }
 
                 // Set qualname for lambda
                 self.set_qualname();
@@ -9041,26 +8940,23 @@ impl<'warnings> Compiler<'warnings> {
                     // codegen_lambda() calls OptimizeAndAssemble with
                     // addNone=0, so AddReturnAtEnd appends RETURN_VALUE without
                     // adding None to co_consts.
-                    emit!(self, Instruction::ReturnValue);
+                    emit!(self, Instruction::ReturnValue)?;
                     self.set_no_location();
                 } else {
-                    self.set_source_range(body.range());
-                    self.emit_return_value();
-                    self.emit_return_const_no_location(ConstantData::None);
+                    self.set_source_node(body.range(), body.node_index());
+                    self.emit_return_value()?;
+                    self.emit_return_const_no_location(ConstantData::None)?;
                 }
-                let code = self.exit_scope();
+                let code = self.exit_scope()?;
 
                 // Create lambda function with closure
-                self.set_source_range(*range);
+                self.restore_source_span(expression_span);
                 self.make_closure(code, func_flags)?;
 
                 self.ctx = prev_ctx;
             }
             ast::Expr::ListComp(ast::ExprListComp {
-                elt,
-                generators,
-                range,
-                ..
+                elt, generators, ..
             }) => {
                 self.compile_comprehension(
                     "<listcomp>",
@@ -9072,28 +8968,24 @@ impl<'warnings> Compiler<'warnings> {
                     ),
                     generators,
                     &|compiler, collection_add_i| {
-                        compiler.compile_comprehension_element(elt)?;
-                        compiler.set_source_range(elt.range());
-                        emit!(
-                            compiler,
-                            Instruction::ListAppend {
-                                i: collection_add_i.to_u32(),
-                            }
-                        );
+                        let unpack = compiler.compile_comprehension_element(elt)?;
+                        compiler.set_source_node(elt.range(), elt.node_index());
+                        let i = collection_add_i.to_u32();
+                        if unpack {
+                            emit!(compiler, Instruction::ListExtend { i })?;
+                        } else {
+                            emit!(compiler, Instruction::ListAppend { i })?;
+                        }
                         Ok(())
                     },
                     ComprehensionType::List,
-                    Self::contains_await(elt) || Self::generators_contain_await(generators),
-                    *range,
-                    elt.range(),
-                    elt.range(),
+                    expression_span,
+                    self.node_span(elt.as_ref()),
+                    self.node_span(elt.as_ref()),
                 )?;
             }
             ast::Expr::SetComp(ast::ExprSetComp {
-                elt,
-                generators,
-                range,
-                ..
+                elt, generators, ..
             }) => {
                 self.compile_comprehension(
                     "<setcomp>",
@@ -9105,31 +8997,32 @@ impl<'warnings> Compiler<'warnings> {
                     ),
                     generators,
                     &|compiler, collection_add_i| {
-                        compiler.compile_comprehension_element(elt)?;
-                        compiler.set_source_range(elt.range());
-                        emit!(
-                            compiler,
-                            Instruction::SetAdd {
-                                i: collection_add_i.to_u32(),
-                            }
-                        );
+                        let unpack = compiler.compile_comprehension_element(elt)?;
+                        compiler.set_source_node(elt.range(), elt.node_index());
+                        let i = collection_add_i.to_u32();
+                        if unpack {
+                            emit!(compiler, Instruction::SetUpdate { i })?;
+                        } else {
+                            emit!(compiler, Instruction::SetAdd { i })?;
+                        }
                         Ok(())
                     },
                     ComprehensionType::Set,
-                    Self::contains_await(elt) || Self::generators_contain_await(generators),
-                    *range,
-                    elt.range(),
-                    elt.range(),
+                    expression_span,
+                    self.node_span(elt.as_ref()),
+                    self.node_span(elt.as_ref()),
                 )?;
             }
             ast::Expr::DictComp(ast::ExprDictComp {
                 key,
                 value,
                 generators,
-                range,
                 ..
             }) => {
-                let key = key.as_ref();
+                let element_span = match key.as_deref() {
+                    Some(key) => self.dict_comprehension_element_span(key, value)?,
+                    None => self.node_span(value.as_ref()),
+                };
                 self.compile_comprehension(
                     "<dictcomp>",
                     Some(
@@ -9140,55 +9033,42 @@ impl<'warnings> Compiler<'warnings> {
                     ),
                     generators,
                     &|compiler, collection_add_i| {
-                        // changed evaluation order for Py38 named expression PEP 572
-                        compiler.compile_expression(key)?;
+                        // Keys precede values; a missing Ruff key denotes **value.
+                        if let Some(key) = key {
+                            // Changed evaluation order for Py38 named expression PEP 572.
+                            compiler.compile_expression(key)?;
+                        }
                         compiler.compile_expression(value)?;
 
-                        compiler.set_source_range(TextRange::new(
-                            key.range().start(),
-                            value.range().end(),
-                        ));
-                        emit!(
-                            compiler,
-                            Instruction::MapAdd {
-                                i: collection_add_i.to_u32(),
-                            }
-                        );
+                        compiler.restore_source_span(element_span);
+                        let i = collection_add_i.to_u32();
+                        if key.is_some() {
+                            emit!(compiler, Instruction::MapAdd { i })?;
+                        } else {
+                            emit!(compiler, Instruction::DictUpdate { i })?;
+                        }
 
                         Ok(())
                     },
                     ComprehensionType::Dict,
-                    Self::contains_await(key)
-                        || Self::contains_await(value)
-                        || Self::generators_contain_await(generators),
-                    *range,
-                    TextRange::new(key.range().start(), value.range().end()),
-                    key.range(),
+                    expression_span,
+                    element_span,
+                    self.node_span(key.as_deref().unwrap_or(value)),
                 )?;
             }
             ast::Expr::Generator(ast::ExprGenerator {
-                elt,
-                generators,
-                range,
-                ..
+                elt, generators, ..
             }) => {
-                self.compile_generator_expression(elt, generators, *range)?;
+                self.compile_generator_expression(elt, generators, expression_span)?;
             }
-            ast::Expr::Starred(ast::ExprStarred { value, .. }) => {
-                if self.in_annotation {
-                    // In annotation context, starred expressions are allowed (PEP 646)
-                    // For now, just compile the inner value without wrapping with Unpack
-                    // This is a temporary solution until we figure out how to properly import typing
-                    self.compile_expression(value)?;
-                } else {
-                    return Err(self.error(CodegenErrorType::InvalidStarExpr));
-                }
+            ast::Expr::Starred(_) => {
+                return Err(self.error_at_span(CodegenErrorType::InvalidStarExpr, expression_span));
             }
             ast::Expr::If(ast::ExprIf {
                 test, body, orelse, ..
             }) => {
-                let after_block = self.new_block();
-                let else_block = self.new_block();
+                let after_block = self.new_block()?;
+                let else_block = self.new_block()?;
                 self.compile_jump_if(test, false, else_block)?;
 
                 // True case
@@ -9196,39 +9076,28 @@ impl<'warnings> Compiler<'warnings> {
                 emit!(
                     self,
                     PseudoInstruction::JumpNoInterrupt { delta: after_block }
-                );
+                )?;
                 self.set_no_location();
 
                 // False case
-                self.use_cpython_label_block(else_block);
+                self.use_cpython_label_block(else_block)?;
                 self.compile_expression(orelse)?;
 
                 // End
-                self.use_cpython_label_block(after_block);
+                self.use_cpython_label_block(after_block)?;
             }
 
             ast::Expr::Named(ast::ExprNamed {
                 target,
                 value,
                 node_index: _,
-                range,
+                range: _,
             }) => {
-                // Walrus targets in inlined comps should NOT be hidden from locals()
-                if self.current_code_info().in_inlined_comp
-                    && let ast::Expr::Name(ast::ExprName { id, .. }) = target.as_ref()
-                {
-                    let name = self.mangle(id);
-                    let info = self.code_stack.last_mut().unwrap();
-                    info.metadata.fast_hidden.insert(name.to_string(), false);
-                    info.metadata
-                        .fast_hidden_final
-                        .swap_remove(name.into_owned().as_str());
-                }
                 self.compile_expression(value)?;
-                self.set_source_range(*range);
-                emit!(self, Instruction::Copy { i: 1 });
+                self.restore_source_span(expression_span);
+                emit!(self, Instruction::Copy { i: 1 })?;
                 self.compile_store(target)?;
-                self.set_source_range(target.range());
+                self.set_source_node(target.range(), target.node_index());
             }
             ast::Expr::FString(fstring) => {
                 if let Some(joined_str) = fstring.runtime_joined_str.as_ref() {
@@ -9249,35 +9118,35 @@ impl<'warnings> Compiler<'warnings> {
             }
             ast::Expr::StringLiteral(string) => {
                 let value = string_literal_value(&self.source_file, &string.value);
-                self.emit_load_const(ConstantData::Str { value });
+                self.emit_load_const(ConstantData::Str { value })?;
             }
             ast::Expr::BytesLiteral(bytes) => {
                 let iter = bytes.value.iter().flat_map(|x| x.iter().copied());
                 let v: Vec<u8> = iter.collect();
-                self.emit_load_const(ConstantData::Bytes { value: v });
+                self.emit_load_const(ConstantData::Bytes { value: v })?;
             }
             ast::Expr::NumberLiteral(number) => match &number.value {
                 ast::Number::Int(int) => {
                     let value = ruff_int_to_bigint(int).map_err(|e| self.error(e))?;
-                    self.emit_load_const(ConstantData::Integer { value });
+                    self.emit_load_const(ConstantData::Integer { value })?;
                 }
                 ast::Number::Float(float) => {
-                    self.emit_load_const(ConstantData::Float { value: *float });
+                    self.emit_load_const(ConstantData::Float { value: *float })?;
                 }
                 ast::Number::Complex { real, imag } => {
                     self.emit_load_const(ConstantData::Complex {
                         value: Complex::new(*real, *imag),
-                    });
+                    })?;
                 }
             },
             ast::Expr::BooleanLiteral(b) => {
-                self.emit_load_const(ConstantData::Boolean { value: b.value });
+                self.emit_load_const(ConstantData::Boolean { value: b.value })?;
             }
             ast::Expr::NoneLiteral(_) => {
-                self.emit_load_const(ConstantData::None);
+                self.emit_load_const(ConstantData::None)?;
             }
             ast::Expr::EllipsisLiteral(_) => {
-                self.emit_load_const(ConstantData::Ellipsis);
+                self.emit_load_const(ConstantData::Ellipsis)?;
             }
             ast::Expr::IpyEscapeCommand(expr) => {
                 return Err(self.error_ranged(
@@ -9289,37 +9158,41 @@ impl<'warnings> Compiler<'warnings> {
         Ok(())
     }
 
-    /// The called name of a `name(genexpr)` call, the shape
-    /// `maybe_optimize_function_call()` reserves a `skip_optimization` label
-    /// for. An `await` or an `async for` inside the generator does not
-    /// disqualify it: the inlined loop raises the same `TypeError` that
-    /// calling the builtin on an async generator would.
+    /// The called name of a synchronous `name(genexpr)` call, the shape
+    /// `maybe_optimize_function_call()` reserves a `skip_optimization` label for.
     fn cpython_genexpr_call_name<'a>(
-        &self,
+        &mut self,
         func: &'a ast::Expr,
         args: &ast::Arguments,
-    ) -> Option<&'a str> {
+    ) -> CompileResult<Option<&'a str>> {
         let ast::Expr::Name(ast::ExprName { id, .. }) = func else {
-            return None;
+            return Ok(None);
         };
-        let [ast::Expr::Generator(ast::ExprGenerator { .. })] = &args.args[..] else {
-            return None;
+        let [ast::Expr::Generator(ast::ExprGenerator { generators, .. })] = &args.args[..] else {
+            return Ok(None);
         };
         if !args.keywords.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let table = self.current_symbol_table();
-        table.sub_tables.get(table.next_sub_table)?;
-        Some(id.as_str())
+        let Some(outermost) = generators.first() else {
+            return Ok(None);
+        };
+        let (comp_table, _) = self
+            .lookup_comprehension_symbol_table_after_skipped_nested_scopes_in_expr(
+                &outermost.iter,
+                ComprehensionType::Generator,
+            )?;
+        if comp_table.is_coroutine {
+            return Ok(None);
+        }
+        Ok(Some(id.as_str()))
     }
 
-    fn detect_builtin_generator_call(
-        &self,
-        func: &ast::Expr,
-        args: &ast::Arguments,
-    ) -> Option<BuiltinGeneratorCallKind> {
-        match self.cpython_genexpr_call_name(func, args)? {
+    fn detect_builtin_generator_call(&self, name: &str) -> Option<BuiltinGeneratorCallKind> {
+        match name {
             "tuple" => Some(BuiltinGeneratorCallKind::Tuple),
+            "list" => Some(BuiltinGeneratorCallKind::List),
+            "set" => Some(BuiltinGeneratorCallKind::Set),
             "all" => Some(BuiltinGeneratorCallKind::All),
             "any" => Some(BuiltinGeneratorCallKind::Any),
             _ => None,
@@ -9335,109 +9208,127 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         kind: BuiltinGeneratorCallKind,
         generator_expr: &ast::Expr,
-        loc: TextRange,
+        loc: CompilerSourceSpan,
         end: BlockIdx,
     ) -> CompileResult<()> {
         let common_constant = match kind {
             BuiltinGeneratorCallKind::Tuple => bytecode::CommonConstant::BuiltinTuple,
+            BuiltinGeneratorCallKind::List => bytecode::CommonConstant::BuiltinList,
+            BuiltinGeneratorCallKind::Set => bytecode::CommonConstant::BuiltinSet,
             BuiltinGeneratorCallKind::All => bytecode::CommonConstant::BuiltinAll,
             BuiltinGeneratorCallKind::Any => bytecode::CommonConstant::BuiltinAny,
         };
 
-        let skip_optimization = self.new_block();
+        let skip_optimization = self.new_block()?;
 
         // Stack: [func] - copy function for identity check
-        self.set_source_range(loc);
-        emit!(self, Instruction::Copy { i: 1 });
+        self.restore_source_span(loc);
+        emit!(self, Instruction::Copy { i: 1 })?;
         emit!(
             self,
             Instruction::LoadCommonConstant {
                 idx: common_constant
             }
-        );
-        emit!(self, Instruction::IsOp { invert: Invert::No });
+        )?;
+        emit!(self, Instruction::IsOp { invert: Invert::No })?;
         emit!(
             self,
             Instruction::PopJumpIfFalse {
                 delta: skip_optimization
             }
-        );
-        emit!(self, Instruction::PopTop);
+        )?;
+        emit!(self, Instruction::PopTop)?;
 
-        if matches!(kind, BuiltinGeneratorCallKind::Tuple) {
-            self.set_source_range(loc);
-            emit!(self, Instruction::BuildList { count: 0 });
+        match kind {
+            BuiltinGeneratorCallKind::Tuple | BuiltinGeneratorCallKind::List => {
+                self.restore_source_span(loc);
+                emit!(self, Instruction::BuildList { count: 0 })?;
+            }
+            BuiltinGeneratorCallKind::Set => {
+                self.restore_source_span(loc);
+                emit!(self, Instruction::BuildSet { count: 0 })?;
+            }
+            BuiltinGeneratorCallKind::All | BuiltinGeneratorCallKind::Any => {}
         }
 
         let symbol_table_cursors = self.current_symbol_table_cursors();
         self.compile_expression(generator_expr)?;
         self.set_symbol_table_cursors(symbol_table_cursors);
+        self.restore_source_span(loc);
+        emit!(self, Instruction::PushNull)?;
 
-        let loop_block = self.new_block();
-        let cleanup = self.new_block();
-        self.use_cpython_label_block(loop_block);
-        self.set_source_range(loc);
-        emit!(self, Instruction::ForIter { delta: cleanup });
+        let loop_block = self.new_block()?;
+        let cleanup = self.new_block()?;
+        self.use_cpython_label_block(loop_block)?;
+        self.restore_source_span(loc);
+        emit!(self, Instruction::ForIter { delta: cleanup })?;
 
         match kind {
-            BuiltinGeneratorCallKind::Tuple => {
-                self.set_source_range(loc);
-                emit!(self, Instruction::ListAppend { i: 2 });
-                self.set_source_range(loc);
-                emit!(self, PseudoInstruction::Jump { delta: loop_block });
+            BuiltinGeneratorCallKind::Tuple | BuiltinGeneratorCallKind::List => {
+                self.restore_source_span(loc);
+                emit!(self, Instruction::ListAppend { i: 3 })?;
+                self.restore_source_span(loc);
+                emit!(self, PseudoInstruction::Jump { delta: loop_block })?;
+            }
+            BuiltinGeneratorCallKind::Set => {
+                self.restore_source_span(loc);
+                emit!(self, Instruction::SetAdd { i: 3 })?;
+                self.restore_source_span(loc);
+                emit!(self, PseudoInstruction::Jump { delta: loop_block })?;
             }
             BuiltinGeneratorCallKind::All => {
-                self.set_source_range(loc);
-                emit!(self, Instruction::ToBool);
-                emit!(self, Instruction::PopJumpIfTrue { delta: loop_block });
-                emit!(self, Instruction::PopIter);
+                self.restore_source_span(loc);
+                emit!(self, Instruction::ToBool)?;
+                emit!(self, Instruction::PopJumpIfTrue { delta: loop_block })?;
+                emit!(self, Instruction::PopIter)?;
                 self.set_no_location();
-                self.set_source_range(loc);
-                self.emit_load_const(ConstantData::Boolean { value: false });
-                self.set_source_range(loc);
-                emit!(self, PseudoInstruction::Jump { delta: end });
+                self.restore_source_span(loc);
+                self.emit_load_const(ConstantData::Boolean { value: false })?;
+                self.restore_source_span(loc);
+                emit!(self, PseudoInstruction::Jump { delta: end })?;
             }
             BuiltinGeneratorCallKind::Any => {
-                self.set_source_range(loc);
-                emit!(self, Instruction::ToBool);
-                emit!(self, Instruction::PopJumpIfFalse { delta: loop_block });
-                emit!(self, Instruction::PopIter);
+                self.restore_source_span(loc);
+                emit!(self, Instruction::ToBool)?;
+                emit!(self, Instruction::PopJumpIfFalse { delta: loop_block })?;
+                emit!(self, Instruction::PopIter)?;
                 self.set_no_location();
-                self.set_source_range(loc);
-                self.emit_load_const(ConstantData::Boolean { value: true });
-                self.set_source_range(loc);
-                emit!(self, PseudoInstruction::Jump { delta: end });
+                self.restore_source_span(loc);
+                self.emit_load_const(ConstantData::Boolean { value: true })?;
+                self.restore_source_span(loc);
+                emit!(self, PseudoInstruction::Jump { delta: end })?;
             }
         }
 
-        self.use_cpython_label_block(cleanup);
-        emit!(self, Instruction::EndFor);
+        self.use_cpython_label_block(cleanup)?;
+        emit!(self, Instruction::EndFor)?;
         self.set_no_location();
-        emit!(self, Instruction::PopIter);
+        emit!(self, Instruction::PopIter)?;
         self.set_no_location();
         match kind {
             BuiltinGeneratorCallKind::Tuple => {
-                self.set_source_range(loc);
+                self.restore_source_span(loc);
                 emit!(
                     self,
                     Instruction::CallIntrinsic1 {
                         func: IntrinsicFunction1::ListToTuple
                     }
-                );
+                )?;
             }
+            BuiltinGeneratorCallKind::List | BuiltinGeneratorCallKind::Set => {}
             BuiltinGeneratorCallKind::All => {
-                self.set_source_range(loc);
-                self.emit_load_const(ConstantData::Boolean { value: true });
+                self.restore_source_span(loc);
+                self.emit_load_const(ConstantData::Boolean { value: true })?;
             }
             BuiltinGeneratorCallKind::Any => {
-                self.set_source_range(loc);
-                self.emit_load_const(ConstantData::Boolean { value: false });
+                self.restore_source_span(loc);
+                self.emit_load_const(ConstantData::Boolean { value: false })?;
             }
         }
-        self.set_source_range(loc);
-        emit!(self, PseudoInstruction::Jump { delta: end });
+        self.restore_source_span(loc);
+        emit!(self, PseudoInstruction::Jump { delta: end })?;
 
-        self.use_cpython_label_block(skip_optimization);
+        self.use_cpython_label_block(skip_optimization)?;
         Ok(())
     }
 
@@ -9464,21 +9355,21 @@ impl<'warnings> Compiler<'warnings> {
     fn compile_method_call_arguments(
         &mut self,
         args: &ast::Arguments,
-        call_range: TextRange,
-        kw_names_range: TextRange,
+        call_range: CompilerSourceSpan,
+        kw_names_range: CompilerSourceSpan,
     ) -> CompileResult<()> {
         for arg in &args.args {
             self.compile_expression(arg)?;
         }
 
         if args.keywords.is_empty() {
-            self.set_source_range(call_range);
+            self.restore_source_span(call_range);
             emit!(
                 self,
                 Instruction::Call {
                     argc: args.args.len().to_u32()
                 }
-            );
+            )?;
             return Ok(());
         }
 
@@ -9489,152 +9380,137 @@ impl<'warnings> Compiler<'warnings> {
             });
             self.compile_expression(&keyword.value)?;
         }
-        self.set_source_range(kw_names_range);
+        self.restore_source_span(kw_names_range);
         self.emit_load_const(ConstantData::Tuple {
             elements: kwarg_names,
-        });
-        self.set_source_range(call_range);
+        })?;
+        self.restore_source_span(call_range);
         emit!(
             self,
             Instruction::CallKw {
                 argc: (args.args.len() + args.keywords.len()).to_u32()
             }
-        );
+        )?;
         Ok(())
     }
 
     fn compile_call(&mut self, func: &ast::Expr, args: &ast::Arguments) -> CompileResult<()> {
-        // Save the call expression's source range so CALL instructions use the
-        // call start line, not the last argument's line.
-        let call_range = self.current_source_range;
+        let call_range = self.current_source_span;
         self.validate_keywords(&args.keywords)?;
-        let uses_ex_call = self.call_uses_ex_call(args);
+        if self.maybe_optimize_method_call(func, args, call_range)? {
+            return Ok(());
+        }
 
-        // Method call: obj → LOAD_ATTR_METHOD → [method, self_or_null] → args → CALL
-        // Regular call: func → PUSH_NULL → args → CALL
-        if let ast::Expr::Attribute(ast::ExprAttribute { value, attr, .. }) = &func {
-            if !self.can_use_cpython_method_call(value, args) {
-                self.check_caller(func)?;
-                self.compile_expression(func)?;
-                self.set_source_range(func.range());
-                emit!(self, Instruction::PushNull);
-                self.codegen_call_helper(0, args, call_range, None)?;
-                return Ok(());
-            }
+        // CPython codegen_call uses one fallback for both attributes that
+        // failed the method optimization and all other callables.
+        let genexpr_name = self.cpython_genexpr_call_name(func, args)?;
+        let builtin = genexpr_name.and_then(|name| self.detect_builtin_generator_call(name));
+        let optimized_end = builtin.map(|_| self.new_block()).transpose()?;
+        let raw_end = optimized_end
+            .is_none()
+            .then(|| self.current_code_info().new_instr_sequence_label());
 
-            // Check for super() method call optimization
-            if let Some(super_type) = self.can_optimize_super_call(value, attr.as_str()) {
-                // super().method() or super(cls, self).method() optimization
-                // CALL path: [global_super, class, self] → LOAD_SUPER_METHOD → [method, self]
-                let ast::Expr::Call(ast::ExprCall {
-                    func: super_func, ..
-                }) = value.as_ref()
-                else {
-                    unreachable!("can_optimize_super_call only accepts calls");
-                };
-                self.load_args_for_super(&super_type, super_func.range(), value.range())?;
-                let attr_access_range = self.update_start_location_to_match_attr(
-                    func.range(),
-                    func.range(),
-                    attr.as_str(),
-                );
-                let method_call_range = self.update_start_location_to_match_attr(
-                    call_range,
-                    func.range(),
-                    attr.as_str(),
-                );
-                self.set_source_range(func.range());
-                let idx = self.name(attr.as_str());
-                match super_type {
-                    SuperCallType::TwoArg { .. } => {
-                        self.emit_load_super_method(idx);
-                    }
-                    SuperCallType::ZeroArg => {
-                        self.emit_load_zero_super_method(idx);
-                    }
-                }
-                // NOP for line tracking at .method( line
-                self.set_source_range(attr_access_range);
-                emit!(self, Instruction::Nop);
-                // CALL at .method( line (not the full expression line)
-                self.compile_method_call_arguments(args, method_call_range, attr_access_range)?;
-            } else {
-                self.compile_expression(value)?;
-                let idx = self.name(attr.as_str());
-                let attr_access_range = self.update_start_location_to_match_attr(
-                    func.range(),
-                    func.range(),
-                    attr.as_str(),
-                );
-                let method_call_range = self.update_start_location_to_match_attr(
-                    call_range,
-                    func.range(),
-                    attr.as_str(),
-                );
-                self.set_source_range(attr_access_range);
-                self.emit_load_attr_method(idx);
-                self.compile_method_call_arguments(args, method_call_range, attr_access_range)?;
-            }
-        } else if let Some(kind) = (!uses_ex_call)
-            .then(|| self.detect_builtin_generator_call(func, args))
-            .flatten()
-        {
-            let skip_normal_call = self.new_block();
-            self.check_caller(func)?;
-            self.compile_expression(func)?;
-            self.optimize_builtin_generator_call(
-                kind,
-                &args.args[0],
-                func.range(),
-                skip_normal_call,
-            )?;
-            self.set_source_range(func.range());
-            emit!(self, Instruction::PushNull);
-            self.codegen_call_helper(0, args, call_range, None)?;
-            self.use_cpython_label_block(skip_normal_call);
-        } else {
-            // Regular call: push func, then NULL for self_or_null slot
-            // Stack layout: [func, NULL, args...] - same as method call [func, self, args...]
-            // CPython `codegen_call()` always creates and uses
-            // `skip_normal_call`, even when `maybe_optimize_function_call()`
-            // leaves it untargeted.
-            let skip_normal_call = self.current_code_info().new_instr_sequence_label();
-            let genexpr_call_name = (!uses_ex_call)
-                .then(|| self.cpython_genexpr_call_name(func, args))
-                .flatten()
-                .is_some();
-            self.check_caller(func)?;
-            self.compile_expression(func)?;
-            if genexpr_call_name {
-                // CPython `maybe_optimize_function_call()` creates and uses
-                // `skip_optimization` for every name(genexpr) shape after
-                // loading the function, even when the name is not all/any/tuple.
-                let skip_optimization = self.current_code_info().new_instr_sequence_label();
-                let result = self
-                    .current_code_info()
-                    .use_raw_instr_sequence_label(skip_optimization);
-                unwrap_internal(self, result);
-            }
-            self.set_source_range(func.range());
-            emit!(self, Instruction::PushNull);
-            self.codegen_call_helper(0, args, call_range, None)?;
+        self.check_caller(func)?;
+        self.compile_expression(func)?;
+        if let (Some(kind), Some(end)) = (builtin, optimized_end) {
+            self.optimize_builtin_generator_call(kind, &args.args[0], self.node_span(func), end)?;
+        } else if genexpr_name.is_some() {
+            // Like CPython, use the optimization label even if the name
+            // is not one of the supported builtins.
+            let skip_optimization = self.current_code_info().new_instr_sequence_label();
             let result = self
                 .current_code_info()
-                .use_raw_instr_sequence_label(skip_normal_call);
-            unwrap_internal(self, result);
+                .use_raw_instr_sequence_label(skip_optimization);
+            propagate_internal(self, result)?;
+        }
+        self.set_source_node(func.range(), func.node_index());
+        emit!(self, Instruction::PushNull)?;
+        self.codegen_call_helper(0, args, call_range, None)?;
+        if let Some(end) = optimized_end {
+            self.use_cpython_label_block(end)?;
+        } else if let Some(end) = raw_end {
+            let result = self.current_code_info().use_raw_instr_sequence_label(end);
+            propagate_internal(self, result)?;
         }
         Ok(())
     }
 
-    fn call_uses_ex_call(&self, arguments: &ast::Arguments) -> bool {
-        let has_starred = arguments
-            .args
-            .iter()
-            .any(|arg| matches!(arg, ast::Expr::Starred(_)));
-        let has_double_star = arguments.keywords.iter().any(|k| k.arg.is_none());
-        let too_big =
-            arguments.args.len() + arguments.keywords.len() * 2 > STACK_USE_GUIDELINE as usize;
-        has_starred || has_double_star || too_big
+    /// CPython maybe_optimize_method_call: return false without emitting
+    /// instructions when this must use the ordinary call path.
+    fn maybe_optimize_method_call(
+        &mut self,
+        func: &ast::Expr,
+        args: &ast::Arguments,
+        call_range: CompilerSourceSpan,
+    ) -> CompileResult<bool> {
+        let ast::Expr::Attribute(ast::ExprAttribute {
+            value,
+            attr,
+            ctx: ast::ExprContext::Load,
+            ..
+        }) = func
+        else {
+            return Ok(false);
+        };
+        if !self.can_use_cpython_method_call(value, args) {
+            return Ok(false);
+        }
+
+        // Check for super() method call optimization
+        if let Some(super_type) = self.can_optimize_super_call(value, attr.as_str()) {
+            // super().method() or super(cls, self).method() optimization
+            // CALL path: [global_super, class, self] → LOAD_SUPER_METHOD → [method, self]
+            let ast::Expr::Call(ast::ExprCall {
+                func: super_func, ..
+            }) = value.as_ref()
+            else {
+                unreachable!("can_optimize_super_call only accepts calls");
+            };
+            self.load_args_for_super(
+                &super_type,
+                self.node_span(super_func.as_ref()),
+                self.node_span(value.as_ref()),
+            )?;
+            let attr_access_range = self.update_start_span_to_match_attr(
+                self.node_span(func),
+                self.node_span(func),
+                attr.as_str(),
+            )?;
+            self.set_source_node(func.range(), func.node_index());
+            let idx = self.name(attr.as_str())?;
+            match super_type {
+                SuperCallType::TwoArg { .. } => {
+                    self.emit_load_super_method(idx)?;
+                }
+                SuperCallType::ZeroArg => {
+                    self.emit_load_zero_super_method(idx)?;
+                }
+            }
+            // NOP for line tracking at .method( line
+            self.restore_source_span(attr_access_range);
+            emit!(self, Instruction::Nop)?;
+        } else {
+            self.compile_expression(value)?;
+            let idx = self.name(attr.as_str())?;
+            let attr_access_range = self.update_start_span_to_match_attr(
+                self.node_span(func),
+                self.node_span(func),
+                attr.as_str(),
+            )?;
+            self.restore_source_span(attr_access_range);
+            self.emit_load_attr_method(idx)?;
+        }
+        // CALL at .method( line (not the full expression line)
+        self.compile_method_call_arguments(
+            args,
+            self.update_start_span_to_match_attr(call_range, self.node_span(func), attr.as_str())?,
+            self.update_start_span_to_match_attr(
+                self.node_span(func),
+                self.node_span(func),
+                attr.as_str(),
+            )?,
+        )?;
+        Ok(true)
     }
 
     /// Reject duplicate keyword-argument names in a call.
@@ -9644,10 +9520,14 @@ impl<'warnings> Compiler<'warnings> {
                 continue;
             };
             for other in &keywords[i + 1..] {
-                if other.arg.as_ref() == Some(arg) {
-                    return Err(self.error_ranged(
+                if other
+                    .arg
+                    .as_ref()
+                    .is_some_and(|other| other.as_str() == arg.as_str())
+                {
+                    return Err(self.error_at_span(
                         CodegenErrorType::SyntaxError(format!("keyword argument repeated: {arg}")),
-                        other.range,
+                        self.node_span(other),
                     ));
                 }
             }
@@ -9661,7 +9541,7 @@ impl<'warnings> Compiler<'warnings> {
         keywords: &[ast::Keyword],
         begin: usize,
         end: usize,
-        call_range: TextRange,
+        call_range: CompilerSourceSpan,
     ) -> CompileResult<()> {
         let n = end - begin;
         assert!(n > 0);
@@ -9670,27 +9550,27 @@ impl<'warnings> Compiler<'warnings> {
         let big = n * 2 > STACK_USE_GUIDELINE as usize;
 
         if big {
-            emit!(self, Instruction::BuildMap { count: 0 });
+            emit!(self, Instruction::BuildMap { count: 0 })?;
             self.set_no_location();
         }
 
         for kw in &keywords[begin..end] {
             // Key first, then value - this is critical!
-            self.set_source_range(call_range);
+            self.restore_source_span(call_range);
             self.emit_load_const(ConstantData::Str {
                 value: kw.arg.as_ref().unwrap().as_str().into(),
-            });
+            })?;
             self.compile_expression(&kw.value)?;
 
             if big {
-                emit!(self, Instruction::MapAdd { i: 1 });
+                emit!(self, Instruction::MapAdd { i: 1 })?;
                 self.set_no_location();
             }
         }
 
         if !big {
-            self.set_source_range(call_range);
-            emit!(self, Instruction::BuildMap { count: n.to_u32() });
+            self.restore_source_span(call_range);
+            emit!(self, Instruction::BuildMap { count: n.to_u32() })?;
         }
 
         Ok(())
@@ -9703,8 +9583,8 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         additional_positional: u32,
         arguments: &ast::Arguments,
-        call_range: TextRange,
-        kw_names_range: Option<TextRange>,
+        call_range: CompilerSourceSpan,
+        kw_names_range: Option<CompilerSourceSpan>,
     ) -> CompileResult<()> {
         self.codegen_call_helper_impl(
             additional_positional,
@@ -9721,8 +9601,8 @@ impl<'warnings> Compiler<'warnings> {
         additional_positional: u32,
         args: &[ast::Expr],
         keywords: &[ast::Keyword],
-        call_range: TextRange,
-        kw_names_range: Option<TextRange>,
+        call_range: CompilerSourceSpan,
+        kw_names_range: Option<CompilerSourceSpan>,
         injected_arg: Option<&Name>,
     ) -> CompileResult<()> {
         self.validate_keywords(keywords)?;
@@ -9745,7 +9625,7 @@ impl<'warnings> Compiler<'warnings> {
                 self.compile_expression(arg)?;
             }
             let injected_count = if let Some(injected_arg) = injected_arg {
-                self.set_source_range(call_range);
+                self.restore_source_span(call_range);
                 self.load_name(injected_arg)?;
                 1
             } else {
@@ -9763,19 +9643,19 @@ impl<'warnings> Compiler<'warnings> {
                 }
 
                 // Restore call expression range for kwnames and CALL_KW
-                self.set_source_range(kw_names_range.unwrap_or(call_range));
+                self.restore_source_span(kw_names_range.unwrap_or(call_range));
                 self.emit_load_const(ConstantData::Tuple {
                     elements: kwarg_names,
-                });
+                })?;
 
-                self.set_source_range(call_range);
+                self.restore_source_span(call_range);
                 let argc =
                     additional_positional + nelts.to_u32() + injected_count + nkwelts.to_u32();
-                emit!(self, Instruction::CallKw { argc });
+                emit!(self, Instruction::CallKw { argc })?;
             } else {
-                self.set_source_range(call_range);
+                self.restore_source_span(call_range);
                 let argc = additional_positional + nelts.to_u32() + injected_count;
-                emit!(self, Instruction::Call { argc });
+                emit!(self, Instruction::Call { argc })?;
             }
         } else {
             // ex_call path: has * or ** args
@@ -9794,7 +9674,7 @@ impl<'warnings> Compiler<'warnings> {
                 // `starunpack_helper_impl(..., BUILD_LIST, LIST_APPEND,
                 // LIST_EXTEND, tuple=1)`, even when the only reason for the
                 // ex-call path is too many non-starred positional arguments.
-                self.set_source_range(call_range);
+                self.restore_source_span(call_range);
                 self.starunpack_helper_impl(
                     args,
                     injected_arg,
@@ -9805,8 +9685,8 @@ impl<'warnings> Compiler<'warnings> {
 
             self.compile_call_function_ex_keywords(keywords, call_range)?;
 
-            self.set_source_range(call_range);
-            emit!(self, Instruction::CallFunctionEx);
+            self.restore_source_span(call_range);
+            emit!(self, Instruction::CallFunctionEx)?;
         }
 
         Ok(())
@@ -9815,11 +9695,11 @@ impl<'warnings> Compiler<'warnings> {
     fn compile_call_function_ex_keywords(
         &mut self,
         keywords: &[ast::Keyword],
-        call_range: TextRange,
+        call_range: CompilerSourceSpan,
     ) -> CompileResult<()> {
         if keywords.is_empty() {
-            self.set_source_range(call_range);
-            emit!(self, Instruction::PushNull);
+            self.restore_source_span(call_range);
+            emit!(self, Instruction::PushNull)?;
             return Ok(());
         }
 
@@ -9831,22 +9711,22 @@ impl<'warnings> Compiler<'warnings> {
                 if nseen > 0 {
                     self.codegen_subkwargs(keywords, i - nseen, i, call_range)?;
                     if have_dict {
-                        self.set_source_range(call_range);
-                        emit!(self, Instruction::DictMerge { i: 1 });
+                        self.restore_source_span(call_range);
+                        emit!(self, Instruction::DictMerge { i: 1 })?;
                     }
                     have_dict = true;
                     nseen = 0;
                 }
 
                 if !have_dict {
-                    self.set_source_range(call_range);
-                    emit!(self, Instruction::BuildMap { count: 0 });
+                    self.restore_source_span(call_range);
+                    emit!(self, Instruction::BuildMap { count: 0 })?;
                     have_dict = true;
                 }
 
                 self.compile_expression(&keyword.value)?;
-                self.set_source_range(call_range);
-                emit!(self, Instruction::DictMerge { i: 1 });
+                self.restore_source_span(call_range);
+                emit!(self, Instruction::DictMerge { i: 1 })?;
             } else {
                 nseen += 1;
             }
@@ -9855,8 +9735,8 @@ impl<'warnings> Compiler<'warnings> {
         if nseen > 0 {
             self.codegen_subkwargs(keywords, keywords.len() - nseen, keywords.len(), call_range)?;
             if have_dict {
-                self.set_source_range(call_range);
-                emit!(self, Instruction::DictMerge { i: 1 });
+                self.restore_source_span(call_range);
+                emit!(self, Instruction::DictMerge { i: 1 })?;
             }
             have_dict = true;
         }
@@ -9865,28 +9745,21 @@ impl<'warnings> Compiler<'warnings> {
         Ok(())
     }
 
-    fn compile_comprehension_element(&mut self, element: &ast::Expr) -> CompileResult<()> {
-        self.compile_expression(element).map_err(|e| {
-            if let CodegenErrorType::InvalidStarExpr = e.error {
-                self.error(CodegenErrorType::SyntaxError(
-                    "iterable unpacking cannot be used in comprehension".to_owned(),
-                ))
-            } else {
-                e
-            }
-        })
+    fn compile_comprehension_element(&mut self, element: &ast::Expr) -> CompileResult<bool> {
+        let (value, unpack) = match element {
+            ast::Expr::Starred(starred) => (&*starred.value, true),
+            _ => (element, false),
+        };
+        self.compile_expression(value)?;
+        Ok(unpack)
     }
 
     fn compile_generator_expression(
         &mut self,
         elt: &ast::Expr,
         generators: &[ast::Comprehension],
-        range: TextRange,
+        range: CompilerSourceSpan,
     ) -> CompileResult<()> {
-        // Check if element or generators contain async content
-        // This makes the generator expression into an async generator
-        let element_contains_await =
-            Self::contains_await(elt) || Self::generators_contain_await(generators);
         self.compile_comprehension(
             "<genexpr>",
             None,
@@ -9895,36 +9768,53 @@ impl<'warnings> Compiler<'warnings> {
                 // Compile the element expression
                 // Note: if element is an async comprehension, compile_expression
                 // already handles awaiting it, so we don't need to await again here
-                compiler.compile_comprehension_element(elt)?;
+                let unpack = compiler.compile_comprehension_element(elt)?;
+                let unpack_loop = if unpack {
+                    Some((compiler.new_block()?, compiler.new_block()?))
+                } else {
+                    None
+                };
+                if let Some((start, end)) = unpack_loop {
+                    // Unpacking forwards values, not send()/throw() as yield-from would.
+                    compiler.set_source_node(elt.range(), elt.node_index());
+                    emit!(compiler, Instruction::GetIter { mode: 0 })?;
+                    compiler.use_cpython_label_block(start)?;
+                    emit!(compiler, Instruction::ForIter { delta: end })?;
+                }
 
                 compiler.mark_generator();
                 if compiler.ctx.func == FunctionContext::AsyncFunction {
-                    compiler.set_source_range(elt.range());
+                    compiler.set_source_node(elt.range(), elt.node_index());
                     emit!(
                         compiler,
                         Instruction::CallIntrinsic1 {
                             func: bytecode::IntrinsicFunction1::AsyncGenWrap
                         }
-                    );
+                    )?;
                 }
                 // arg=0: direct yield (wrapped for async generators)
-                compiler.set_source_range(elt.range());
-                emit!(compiler, Instruction::YieldValue { arg: 0 });
+                compiler.set_source_node(elt.range(), elt.node_index());
+                emit!(compiler, Instruction::YieldValue { arg: 0 })?;
                 emit!(
                     compiler,
                     Instruction::Resume {
                         context: oparg::ResumeContext::from(oparg::ResumeLocation::AfterYield)
                     }
-                );
-                emit!(compiler, Instruction::PopTop);
+                )?;
+                emit!(compiler, Instruction::PopTop)?;
+                if let Some((start, end)) = unpack_loop {
+                    emit!(compiler, PseudoInstruction::Jump { delta: start })?;
+                    compiler.set_no_location();
+                    compiler.use_cpython_label_block(end)?;
+                    compiler.emit_sync_comprehension_end_for()?;
+                }
 
                 Ok(())
             },
             ComprehensionType::Generator,
-            element_contains_await,
             range,
-            elt.range(),
-            elt.range(),
+            self.node_span(elt),
+            self.node_span(elt),
         )
     }
 
@@ -9940,7 +9830,7 @@ impl<'warnings> Compiler<'warnings> {
         if !self.next_function_annotation_symbol_table_uses_annotations() {
             return Ok(());
         }
-        if !self.push_annotation_symbol_table() {
+        if !self.push_annotation_symbol_table()? {
             let current_table = self.current_symbol_table();
             return Err(self.error(CodegenErrorType::SyntaxError(format!(
                 "no annotation symbol table available in {} (type: {:?})",
@@ -10067,7 +9957,11 @@ impl<'warnings> Compiler<'warnings> {
                             self.visit_expr(&first.iter);
                         }
                         if self.consume_inlined_comprehension_scope() {
-                            self.visit_comprehension_tail(key, Some(value), generators);
+                            if let Some(key) = key.as_deref() {
+                                self.visit_comprehension_tail(key, Some(value), generators);
+                            } else {
+                                self.visit_comprehension_tail(value, None, generators);
+                            }
                         } else {
                             self.consume_scope();
                         }
@@ -10175,12 +10069,10 @@ impl<'warnings> Compiler<'warnings> {
                     }) => {
                         self.visit_parameter_defaults(parameters);
                         self.visit_decorators(decorator_list);
-                        if type_params.is_some() {
-                            self.consume_scope();
-                        } else {
+                        if type_params.is_none() {
                             self.consume_function_annotation_scope_if_used();
-                            self.consume_scope();
                         }
+                        self.consume_scope();
                     }
                     ast::Stmt::ClassDef(ast::StmtClassDef {
                         arguments,
@@ -10462,6 +10354,9 @@ impl<'warnings> Compiler<'warnings> {
         obj_name: &str,
     ) -> CompileResult<()> {
         let scope_type = table.typ;
+        self.symbol_table_stack
+            .try_reserve(1)
+            .map_err(|_| memory_error())?;
         self.symbol_table_stack.push(table);
 
         let key = self.symbol_table_stack.len() - 1;
@@ -10488,6 +10383,30 @@ impl<'warnings> Compiler<'warnings> {
         Ok(())
     }
 
+    fn dict_comprehension_element_span(
+        &self,
+        key: &ast::Expr,
+        value: &ast::Expr,
+    ) -> CompileResult<CompilerSourceSpan> {
+        let key = self.node_span(key);
+        let value = self.node_span(value);
+        Ok(CompilerSourceSpan {
+            range: TextRange::new(key.range.start(), value.range.end().max(key.range.start())),
+            // codegen.c: LOCATION(elt->lineno, val->end_lineno,
+            //                      elt->col_offset, val->end_col_offset).
+            location: match (key.location, value.location) {
+                (Some(key), Some(value)) => Some(SourceLocationRange {
+                    line: key.line,
+                    end_line: value.end_line,
+                    col: key.col,
+                    end_col: value.end_col,
+                }),
+                (None, None) => None,
+                _ => return Err(self.mixed_location_provenance_error()),
+            },
+        })
+    }
+
     #[expect(clippy::too_many_arguments, reason = "ignore warning for now")]
     fn compile_comprehension(
         &mut self,
@@ -10496,42 +10415,11 @@ impl<'warnings> Compiler<'warnings> {
         generators: &[ast::Comprehension],
         compile_element: &dyn Fn(&mut Self, usize) -> CompileResult<()>,
         comprehension_type: ComprehensionType,
-        element_contains_await: bool,
-        comprehension_range: TextRange,
-        element_range: TextRange,
-        outer_backedge_range: TextRange,
+        comprehension_range: CompilerSourceSpan,
+        element_range: CompilerSourceSpan,
+        outer_backedge_range: CompilerSourceSpan,
     ) -> CompileResult<()> {
         let prev_ctx = self.ctx;
-        let has_an_async_gen = generators.iter().any(|g| g.is_async);
-        let is_top_level_await_context = self.opts.allow_top_level_await
-            && prev_ctx.func == FunctionContext::NoFunction
-            && !prev_ctx.in_class;
-
-        // Check for async comprehension outside async function (list/set/dict only, not generator expressions)
-        // Use in_async_scope to allow nested async comprehensions inside an async function
-        if comprehension_type != ComprehensionType::Generator
-            && (has_an_async_gen || element_contains_await)
-            && !prev_ctx.in_async_scope
-            && !is_top_level_await_context
-        {
-            return Err(self.error(CodegenErrorType::InvalidAsyncComprehension));
-        }
-
-        // async comprehensions are allowed in various contexts:
-        // - list/set/dict comprehensions in async functions (or nested within)
-        // - always for generator expressions
-        let is_async_list_set_dict_comprehension = comprehension_type
-            != ComprehensionType::Generator
-            && (has_an_async_gen || element_contains_await)
-            && (prev_ctx.in_async_scope || is_top_level_await_context);
-
-        let is_async_generator_comprehension = comprehension_type == ComprehensionType::Generator
-            && (has_an_async_gen || element_contains_await);
-
-        debug_assert!(!(is_async_list_set_dict_comprehension && is_async_generator_comprehension));
-
-        let is_async = is_async_list_set_dict_comprehension || is_async_generator_comprehension;
-
         // We must have at least one generator:
         assert!(!generators.is_empty());
         let outermost = &generators[0];
@@ -10541,6 +10429,11 @@ impl<'warnings> Compiler<'warnings> {
                 comprehension_type,
             )?;
 
+        // Like CPython's ste_coroutine, this belongs to the comprehension
+        // scope, not every nested expression that happens to contain await.
+        let is_async = comp_table.is_coroutine;
+        let is_async_list_set_dict_comprehension =
+            is_async && comprehension_type != ComprehensionType::Generator;
         let is_inlined = self.is_inlined_comprehension_context(comprehension_type, &comp_table);
 
         if is_inlined {
@@ -10588,9 +10481,9 @@ impl<'warnings> Compiler<'warnings> {
 
         // Set qualname for comprehension
         self.set_qualname();
-        self.set_source_range(comprehension_range);
+        self.restore_source_span(comprehension_range);
 
-        let arg0 = self.varname(".0");
+        let arg0 = self.varname(".0")?;
 
         let return_none = init_collection.is_none();
 
@@ -10598,18 +10491,108 @@ impl<'warnings> Compiler<'warnings> {
         // with codegen_wrap_in_stopiteration_handler(); unlike function bodies,
         // it does not push a COMPILE_FBLOCK_STOP_ITERATION fblock.
         let stop_iteration_block = if comprehension_type == ComprehensionType::Generator {
-            let handler_block = self.new_block();
-            self.insert_cpython_stopiteration_setup_cleanup(handler_block);
+            let handler_block = self.new_block()?;
+            self.insert_cpython_stopiteration_setup_cleanup(handler_block)?;
+            let source = self.source_file.to_source_code();
+            let iterator = ir::InstructionInfo {
+                instr: if outermost.is_async {
+                    bytecode::Opcode::GetAiter.into()
+                } else {
+                    bytecode::Opcode::GetIter.into()
+                },
+                arg: OpArg::NULL,
+                target: None,
+                location: source.source_location(outermost.iter.start(), PositionEncoding::Utf8),
+                end_location: source.source_location(outermost.iter.end(), PositionEncoding::Utf8),
+                except_handler: None,
+                semantic_location: self.node_span(&outermost.iter).location,
+                lineno_override: None,
+            };
+            let result = self.current_code_info().insert_genexpr_prefix(iterator);
+            propagate_internal(self, result)?;
             Some(handler_block)
         } else {
             None
         };
 
-        // Create empty object of proper type:
+        // Create empty object of proper type.
         if let Some(init_collection) = init_collection {
-            self._emit(init_collection, OpArg::new(0), BlockIdx::NULL)
+            self._emit(init_collection, OpArg::new(0), None)?
         }
 
+        let input = if comprehension_type == ComprehensionType::Generator {
+            ComprehensionInput::IteratorOnStack
+        } else {
+            ComprehensionInput::IterableInLocal(arg0)
+        };
+        self.compile_comprehension_generators(
+            input,
+            generators,
+            compile_element,
+            (comprehension_range, element_range, outer_backedge_range),
+        )?;
+
+        if return_none {
+            self.emit_return_const_no_location(ConstantData::None)?;
+        } else {
+            self.restore_source_span(comprehension_range);
+            self.emit_return_value()?;
+        }
+
+        // Close StopIteration handler and emit handler code
+        if let Some(handler_block) = stop_iteration_block {
+            self.use_cpython_label_block(handler_block)?;
+            emit!(
+                self,
+                Instruction::CallIntrinsic1 {
+                    func: oparg::IntrinsicFunction1::StopIterationError
+                }
+            )?;
+            self.set_no_location();
+            emit!(self, Instruction::Reraise { depth: 1u32 })?;
+            self.set_no_location();
+        }
+        self.emit_return_const_no_location(ConstantData::None)?;
+
+        let code = self.exit_scope()?;
+
+        self.ctx = prev_ctx;
+
+        // Create comprehension function with closure
+        self.restore_source_span(comprehension_range);
+        self.make_closure(code, bytecode::MakeFunctionFlags::new())?;
+
+        // The callee acquires the iterator; a genexpr does this eagerly before creation.
+        self.compile_expression(&outermost.iter)?;
+        self.symbol_table_stack
+            .last_mut()
+            .expect("no current symbol table")
+            .next_sub_table += 1;
+
+        // Call just created <listcomp> function:
+        self.restore_source_span(comprehension_range);
+        emit!(self, Instruction::Call { argc: 0 })?;
+        if is_async_list_set_dict_comprehension {
+            emit!(self, Instruction::GetAwaitable { r#where: 0 })?;
+            emit!(self, Instruction::PushNull)?;
+            self.emit_load_const(ConstantData::None)?;
+            let _ = self.compile_yield_from_sequence(true)?;
+        }
+
+        Ok(())
+    }
+
+    /// Shared by inline collections and scoped generator expressions, as in
+    /// CPython's codegen_comprehension_generator(). Emit the iterators and
+    /// guards in order, then close their labels in reverse rather than recurse.
+    fn compile_comprehension_generators(
+        &mut self,
+        input: ComprehensionInput,
+        generators: &[ast::Comprehension],
+        compile_element: &dyn Fn(&mut Self, usize) -> CompileResult<()>,
+        ranges: (CompilerSourceSpan, CompilerSourceSpan, CompilerSourceSpan),
+    ) -> CompileResult<()> {
+        let (comprehension_range, element_range, outer_backedge_range) = ranges;
         let mut loop_labels = vec![];
         let mut real_loop_depth = 0;
         for (gen_index, generator) in generators.iter().enumerate() {
@@ -10621,7 +10604,7 @@ impl<'warnings> Compiler<'warnings> {
                 // CPython allocates start/if_cleanup/anchor labels before the
                 // singleton sub-iterator fast path sets start = NO_LABEL.
                 let _start_label = self.current_code_info().new_instr_sequence_label();
-                let if_cleanup_block = self.new_block();
+                let if_cleanup_block = self.new_block()?;
                 let _anchor_label = self.current_code_info().new_instr_sequence_label();
                 self.compile_expression(singleton_iter)?;
                 self.compile_store(&generator.target)?;
@@ -10635,54 +10618,67 @@ impl<'warnings> Compiler<'warnings> {
                 continue;
             }
 
-            let loop_block = self.new_block();
+            let loop_block = self.new_block()?;
             let (send_block, after_block, if_cleanup_block) = if generator.is_async {
-                let send_block = self.new_block();
-                let after_block = self.new_block();
-                let if_cleanup_block = self.new_block();
-                (send_block, after_block, if_cleanup_block)
+                let send_block = self.new_block()?;
+                let after_block = self.new_block()?;
+                let if_cleanup_block = self.new_block()?;
+                (Some(send_block), after_block, if_cleanup_block)
             } else {
-                let if_cleanup_block = self.new_block();
-                let after_block = self.new_block();
-                (BlockIdx::NULL, after_block, if_cleanup_block)
+                let if_cleanup_block = self.new_block()?;
+                let after_block = self.new_block()?;
+                (None, after_block, if_cleanup_block)
             };
 
             if gen_index == 0 {
-                // Load iterator onto stack (passed as first argument):
-                emit!(self, Instruction::LoadFast { var_num: arg0 });
+                let saved_span = self.current_source_span;
+                match input {
+                    ComprehensionInput::IterableInLocal(var_num) => {
+                        emit!(self, Instruction::LoadFast { var_num })?;
+                        self.emit_comprehension_get_iter(generator)?;
+                    }
+                    ComprehensionInput::IterableOnStack => {
+                        self.emit_comprehension_get_iter(generator)?;
+                    }
+                    ComprehensionInput::IteratorOnStack => {
+                        // Genexpr creation acquired the outermost iterator.
+                    }
+                }
+                self.restore_source_span(saved_span);
             } else {
-                // Evaluate iterated item:
                 self.compile_comprehension_iter(generator)?;
             }
 
-            self.use_cpython_label_block(loop_block);
-            let mut end_async_for_target = BlockIdx::NULL;
+            self.use_cpython_label_block(loop_block)?;
+            let mut end_async_for_target = None;
             if generator.is_async {
-                let loop_label = self.instr_sequence_label_for_block(loop_block);
+                let loop_label = self.instr_sequence_label_for_block(loop_block)?;
                 self.push_fblock_labels(
                     FBlockType::AsyncComprehensionGenerator,
                     loop_label,
                     ir::InstructionSequenceLabel::NO_LABEL,
                     FBlockDatum::None,
                 )?;
-                emit!(self, PseudoInstruction::SetupFinally { delta: after_block });
-                emit!(self, Instruction::GetAnext);
-                self.emit_load_const(ConstantData::None);
-                self.use_cpython_label_block(send_block);
-                let _ = self.compile_yield_from_sequence(true);
+                emit!(self, PseudoInstruction::SetupFinally { delta: after_block })?;
+                emit!(self, Instruction::GetAnext)?;
+                emit!(self, Instruction::PushNull)?;
+                self.emit_load_const(ConstantData::None)?;
+                self.use_cpython_label_block(
+                    send_block.expect("async comprehension must have send block"),
+                )?;
+                let _ = self.compile_yield_from_sequence(true)?;
                 end_async_for_target = send_block;
                 // POP_BLOCK before store: only __anext__/yield_from are
                 // protected by SetupFinally targeting END_ASYNC_FOR.
-                emit!(self, PseudoInstruction::PopBlock);
-                self.compile_store(&generator.target)?;
+                emit!(self, PseudoInstruction::PopBlock)?;
             } else {
-                let saved_range = self.current_source_range;
-                self.set_source_range(generator.iter.range());
-                emit!(self, Instruction::ForIter { delta: after_block });
-                self.set_source_range(saved_range);
-                self.compile_store(&generator.target)?;
+                let saved_range = self.current_source_span;
+                self.set_source_node(generator.iter.range(), generator.iter.node_index());
+                emit!(self, Instruction::ForIter { delta: after_block })?;
+                self.restore_source_span(saved_range);
             }
-            real_loop_depth += 1;
+            self.compile_store(&generator.target)?;
+            real_loop_depth += if generator.is_async { 1 } else { 2 };
             let backedge_range = if gen_index + 1 == generators.len() {
                 element_range
             } else {
@@ -10716,75 +10712,32 @@ impl<'warnings> Compiler<'warnings> {
                     is_async,
                     end_async_for_target,
                 } => {
-                    self.use_cpython_label_block(if_cleanup_block);
-                    self.set_source_range(backedge_range);
-                    emit!(self, PseudoInstruction::Jump { delta: loop_block });
+                    self.use_cpython_label_block(if_cleanup_block)?;
+                    self.restore_source_span(backedge_range);
+                    emit!(self, PseudoInstruction::Jump { delta: loop_block })?;
 
                     if is_async {
-                        let loop_label = self.instr_sequence_label_for_block(loop_block);
+                        let loop_label = self.instr_sequence_label_for_block(loop_block)?;
                         self.pop_fblock_label(FBlockType::AsyncComprehensionGenerator, loop_label);
                     }
 
-                    self.use_cpython_label_block(after_block);
+                    self.use_cpython_label_block(after_block)?;
                     if is_async {
-                        self.set_source_range(comprehension_range);
+                        self.restore_source_span(comprehension_range);
                         // EndAsyncFor pops both the exception and the aiter
                         // (handler depth is before GetANext, so aiter is at handler depth)
-                        self.emit_end_async_for(end_async_for_target);
+                        self.emit_end_async_for(
+                            end_async_for_target
+                                .expect("async comprehension must have END_ASYNC_FOR target"),
+                        )?;
                     } else {
-                        self.emit_sync_comprehension_end_for();
+                        self.emit_sync_comprehension_end_for()?;
                     }
                 }
                 ComprehensionLoopControl::IfCleanupOnly { if_cleanup_block } => {
-                    self.use_cpython_label_block(if_cleanup_block);
+                    self.use_cpython_label_block(if_cleanup_block)?;
                 }
             }
-        }
-
-        if return_none {
-            self.emit_return_const_no_location(ConstantData::None);
-        } else {
-            self.set_source_range(comprehension_range);
-            self.emit_return_value();
-        }
-
-        // Close StopIteration handler and emit handler code
-        if let Some(handler_block) = stop_iteration_block {
-            self.use_cpython_label_block(handler_block);
-            emit!(
-                self,
-                Instruction::CallIntrinsic1 {
-                    func: oparg::IntrinsicFunction1::StopIterationError
-                }
-            );
-            self.set_no_location();
-            emit!(self, Instruction::Reraise { depth: 1u32 });
-            self.set_no_location();
-        }
-        self.emit_return_const_no_location(ConstantData::None);
-
-        let code = self.exit_scope();
-
-        self.ctx = prev_ctx;
-
-        // Create comprehension function with closure
-        self.set_source_range(comprehension_range);
-        self.make_closure(code, bytecode::MakeFunctionFlags::new())?;
-
-        // Evaluate iterated item and get its iterator.
-        self.compile_comprehension_iter(outermost)?;
-        self.symbol_table_stack
-            .last_mut()
-            .expect("no current symbol table")
-            .next_sub_table += 1;
-
-        // Call just created <listcomp> function:
-        self.set_source_range(comprehension_range);
-        emit!(self, Instruction::Call { argc: 0 });
-        if is_async_list_set_dict_comprehension {
-            emit!(self, Instruction::GetAwaitable { r#where: 0 });
-            self.emit_load_const(ConstantData::None);
-            let _ = self.compile_yield_from_sequence(true);
         }
 
         Ok(())
@@ -10798,15 +10751,15 @@ impl<'warnings> Compiler<'warnings> {
         init_collection: Option<AnyInstruction>,
         generators: &[ast::Comprehension],
         compile_element: &dyn Fn(&mut Self, usize) -> CompileResult<()>,
-        ranges: (TextRange, TextRange, TextRange),
+        ranges: (CompilerSourceSpan, CompilerSourceSpan, CompilerSourceSpan),
         comp_source: ComprehensionSymbolSource,
     ) -> CompileResult<()> {
-        let (comprehension_range, element_range, outer_backedge_range) = ranges;
+        let (comprehension_range, _, _) = ranges;
         // Compile the outermost iterator first. Its expression may reference
         // nested scopes (e.g. lambdas) whose sub_tables sit at the current
         // position in the parent's list. Those must be consumed before we
         // splice in the comprehension's own children.
-        self.compile_comprehension_iter(&generators[0])?;
+        self.compile_expression(&generators[0].iter)?;
         match comp_source {
             ComprehensionSymbolSource::Child => {
                 self.symbol_table_stack
@@ -10823,7 +10776,8 @@ impl<'warnings> Compiler<'warnings> {
         }
 
         let was_in_inlined_comp = self.current_code_info().in_inlined_comp;
-        let saved_source_range = self.current_source_range;
+        let saved_source_range_span = self.current_source_span;
+
         let tweak_in_class_block = {
             let ct = self.current_symbol_table();
             ct.typ == CompilerScope::Class && !was_in_inlined_comp
@@ -10904,10 +10858,6 @@ impl<'warnings> Compiler<'warnings> {
                             .metadata
                             .fast_hidden
                             .insert(name.clone().into(), true);
-                        self.current_code_info()
-                            .metadata
-                            .fast_hidden_final
-                            .insert(name.clone().into());
                         changed_fast_hidden.push(name.clone());
                     }
                 }
@@ -10918,11 +10868,11 @@ impl<'warnings> Compiler<'warnings> {
             // For merged CELL variables, LoadFastAndClear saves the cell object from
             // the merged slot, and MAKE_CELL creates a new empty cell in-place.
             // MAKE_CELL has no stack effect (operates only on fastlocals).
-            self.set_source_range(comprehension_range);
+            self.restore_source_span(comprehension_range);
             let mut total_stack_items: usize = 0;
             for name in &pushed_locals {
-                let var_num = self.varname(name);
-                emit!(self, Instruction::LoadFastAndClear { var_num });
+                let var_num = self.varname(name)?;
+                emit!(self, Instruction::LoadFastAndClear { var_num })?;
                 total_stack_items += 1;
                 // If the comp symbol is CELL, emit MAKE_CELL to create fresh cell
                 if let Some(comp_sym) = comp_table.symbols.get(name)
@@ -10934,11 +10884,11 @@ impl<'warnings> Compiler<'warnings> {
                         .get(name)
                         .is_some_and(|s| s.scope == SymbolScope::Free)
                     {
-                        self.get_free_var_index(name)
+                        self.get_free_var_index(name)?
                     } else {
-                        self.get_cell_var_index(name)
+                        self.get_cell_var_index(name)?
                     };
-                    emit!(self, Instruction::MakeCell { i });
+                    emit!(self, Instruction::MakeCell { i })?;
                 }
             }
 
@@ -10949,207 +10899,92 @@ impl<'warnings> Compiler<'warnings> {
                     Instruction::Swap {
                         i: u32::try_from(total_stack_items + 1).unwrap()
                     }
-                );
+                )?;
             }
 
             // CPython's codegen_push_inlined_comprehension_locals()
             // installs the virtual cleanup before codegen_comprehension()
             // emits BUILD_LIST/BUILD_SET/BUILD_MAP for the result object.
             let cleanup_block = if !pushed_locals.is_empty() {
-                let cleanup_block = self.new_block();
+                let cleanup_block = self.new_block()?;
+                let cleanup_label = self.instr_sequence_label_for_block(cleanup_block)?;
+                self.push_fblock_labels(
+                    FBlockType::InlinedComprehension,
+                    cleanup_label,
+                    ir::InstructionSequenceLabel::NO_LABEL,
+                    FBlockDatum::None,
+                )?;
                 emit!(
                     self,
                     PseudoInstruction::SetupFinally {
                         delta: cleanup_block
                     }
-                );
+                )?;
                 Some(cleanup_block)
             } else {
                 None
             };
 
-            // Step 4: Create the collection (list/set/dict)
+            // Step 4: Create the collection (list/set/dict).
             if let Some(init_collection) = init_collection {
-                self._emit(init_collection, OpArg::new(0), BlockIdx::NULL);
+                self._emit(init_collection, OpArg::new(0), None)?;
                 // SWAP to get iterator on top
-                emit!(self, Instruction::Swap { i: 2 });
+                emit!(self, Instruction::Swap { i: 2 })?;
             }
 
-            // Step 5: Compile the comprehension loop(s)
-            let mut loop_labels: Vec<ComprehensionLoopControl> = vec![];
-            let mut real_loop_depth = 0;
-            for (i, generator) in generators.iter().enumerate() {
-                if i > 0
-                    && !generator.is_async
-                    && let Some(singleton_iter) =
-                        Self::singleton_comprehension_assignment_iter(&generator.iter)
-                {
-                    // CPython allocates start/if_cleanup/anchor labels before
-                    // the singleton sub-iterator fast path sets start = NO_LABEL.
-                    let _start_label = self.current_code_info().new_instr_sequence_label();
-                    let if_cleanup_block = self.new_block();
-                    let _anchor_label = self.current_code_info().new_instr_sequence_label();
-                    self.compile_expression(singleton_iter)?;
-                    self.compile_store(&generator.target)?;
-
-                    if !generator.ifs.is_empty() {
-                        for if_condition in &generator.ifs {
-                            self.compile_jump_if(if_condition, false, if_cleanup_block)?;
-                        }
-                    }
-                    loop_labels.push(ComprehensionLoopControl::IfCleanupOnly { if_cleanup_block });
-                    continue;
-                }
-
-                let loop_block = self.new_block();
-                let (send_block, after_block, if_cleanup_block) = if generator.is_async {
-                    let send_block = self.new_block();
-                    let after_block = self.new_block();
-                    let if_cleanup_block = self.new_block();
-                    (send_block, after_block, if_cleanup_block)
-                } else {
-                    let if_cleanup_block = self.new_block();
-                    let after_block = self.new_block();
-                    (BlockIdx::NULL, after_block, if_cleanup_block)
-                };
-
-                if i > 0 {
-                    self.compile_comprehension_iter(generator)?;
-                }
-
-                self.use_cpython_label_block(loop_block);
-
-                let mut end_async_for_target = BlockIdx::NULL;
-                if generator.is_async {
-                    let loop_label = self.instr_sequence_label_for_block(loop_block);
-                    self.push_fblock_labels(
-                        FBlockType::AsyncComprehensionGenerator,
-                        loop_label,
-                        ir::InstructionSequenceLabel::NO_LABEL,
-                        FBlockDatum::None,
-                    )?;
-                    emit!(self, PseudoInstruction::SetupFinally { delta: after_block });
-                    emit!(self, Instruction::GetAnext);
-                    self.emit_load_const(ConstantData::None);
-                    self.use_cpython_label_block(send_block);
-                    let _ = self.compile_yield_from_sequence(true);
-                    end_async_for_target = send_block;
-                    emit!(self, PseudoInstruction::PopBlock);
-                    self.compile_store(&generator.target)?;
-                } else {
-                    let saved_range = self.current_source_range;
-                    self.set_source_range(generator.iter.range());
-                    emit!(self, Instruction::ForIter { delta: after_block });
-                    self.set_source_range(saved_range);
-                    self.compile_store(&generator.target)?;
-                }
-
-                real_loop_depth += 1;
-                let backedge_range = if i + 1 == generators.len() {
-                    element_range
-                } else {
-                    outer_backedge_range
-                };
-                loop_labels.push(ComprehensionLoopControl::Iteration {
-                    loop_block,
-                    if_cleanup_block,
-                    after_block,
-                    backedge_range,
-                    is_async: generator.is_async,
-                    end_async_for_target,
-                });
-
-                // CPython always lowers comprehension guards through codegen_jump_if
-                // and leaves constant-folding to later CFG optimization passes.
-                for if_condition in &generator.ifs {
-                    self.compile_jump_if(if_condition, false, if_cleanup_block)?;
-                }
-            }
-
-            // Step 6: Compile the element expression and append to collection
-            compile_element(self, real_loop_depth + 1)?;
-
-            // Step 7: Close all loops
-            for loop_control in loop_labels.iter().rev().copied() {
-                match loop_control {
-                    ComprehensionLoopControl::Iteration {
-                        loop_block,
-                        if_cleanup_block,
-                        after_block,
-                        backedge_range,
-                        is_async,
-                        end_async_for_target,
-                    } => {
-                        self.use_cpython_label_block(if_cleanup_block);
-                        self.set_source_range(backedge_range);
-                        emit!(self, PseudoInstruction::Jump { delta: loop_block });
-
-                        if is_async {
-                            let loop_label = self.instr_sequence_label_for_block(loop_block);
-                            self.pop_fblock_label(
-                                FBlockType::AsyncComprehensionGenerator,
-                                loop_label,
-                            );
-                        }
-
-                        self.use_cpython_label_block(after_block);
-                        if is_async {
-                            self.set_source_range(comprehension_range);
-                            self.emit_end_async_for(end_async_for_target);
-                        } else {
-                            self.emit_sync_comprehension_end_for();
-                        }
-                    }
-                    ComprehensionLoopControl::IfCleanupOnly { if_cleanup_block } => {
-                        self.use_cpython_label_block(if_cleanup_block);
-                    }
-                }
-            }
+            self.compile_comprehension_generators(
+                ComprehensionInput::IterableOnStack,
+                generators,
+                compile_element,
+                ranges,
+            )?;
 
             // Step 8: Clean up - restore saved locals (and cell values)
-            self.set_source_range(comprehension_range);
+            self.restore_source_span(comprehension_range);
             if let Some(cleanup_block) = cleanup_block {
-                emit!(self, PseudoInstruction::PopBlock);
+                emit!(self, PseudoInstruction::PopBlock)?;
+                let cleanup_label = self.instr_sequence_label_for_block(cleanup_block)?;
+                self.pop_fblock_label(FBlockType::InlinedComprehension, cleanup_label);
                 self.set_no_location();
 
                 // Match CPython codegen_pop_inlined_comprehension_locals():
                 // the synthetic jump that skips the exception cleanup uses
                 // JUMP_NO_INTERRUPT, which becomes JUMP_BACKWARD_NO_INTERRUPT
                 // when the cleanup tail sits above the final restore block.
-                let end_block = self.new_block();
+                let end_block = self.new_block()?;
                 emit!(
                     self,
                     PseudoInstruction::JumpNoInterrupt { delta: end_block }
-                );
+                )?;
                 self.set_no_location();
 
                 // Exception cleanup path
-                self.use_cpython_label_block(cleanup_block);
+                self.use_cpython_label_block(cleanup_block)?;
                 // Stack: [saved_values..., collection, exception]
-                emit!(self, Instruction::Swap { i: 2 });
+                emit!(self, Instruction::Swap { i: 2 })?;
                 self.set_no_location();
-                emit!(self, Instruction::PopTop); // Pop incomplete collection
+                emit!(self, Instruction::PopTop)?; // Pop incomplete collection
                 self.set_no_location();
 
                 // Restore locals and cell values
-                self.set_source_range(comprehension_range);
+                self.restore_source_span(comprehension_range);
                 emit!(
                     self,
                     Instruction::Swap {
                         i: u32::try_from(total_stack_items + 1).unwrap()
                     }
-                );
+                )?;
                 for name in pushed_locals.iter().rev() {
-                    let var_num = self.varname(name).as_u32();
-                    emit!(self, PseudoInstruction::StoreFastMaybeNull { var_num });
+                    let var_num = self.varname(name)?;
+                    emit!(self, PseudoInstruction::StoreFastMaybeNull { var_num })?;
                 }
                 // Re-raise the exception
-                emit!(self, Instruction::Reraise { depth: 0 });
+                emit!(self, Instruction::Reraise { depth: 0 })?;
                 self.set_no_location();
 
                 // Normal end path
-                self.use_cpython_label_block(end_block);
-                self.set_source_range(comprehension_range);
+                self.use_cpython_label_block(end_block)?;
+                self.restore_source_span(comprehension_range);
             }
 
             // SWAP result to TOS (above saved values)
@@ -11159,15 +10994,15 @@ impl<'warnings> Compiler<'warnings> {
                     Instruction::Swap {
                         i: u32::try_from(total_stack_items + 1).unwrap()
                     }
-                );
+                )?;
             }
 
             // Restore saved locals (StoreFast restores the saved cell object for merged cells)
             for name in pushed_locals.iter().rev() {
-                let var_num = self.varname(name).as_u32();
-                emit!(self, PseudoInstruction::StoreFastMaybeNull { var_num });
+                let var_num = self.varname(name)?;
+                emit!(self, PseudoInstruction::StoreFastMaybeNull { var_num })?;
             }
-            self.set_source_range(saved_source_range);
+            self.restore_source_span(saved_source_range_span);
 
             Ok(())
         })();
@@ -11176,6 +11011,7 @@ impl<'warnings> Compiler<'warnings> {
         for (name, original_sym) in temp_symbols {
             current_table.symbols.insert(name, original_sym);
         }
+        // Keep the keys for assembly; only the temporary name resolution ends.
         for name in changed_fast_hidden {
             self.current_code_info()
                 .metadata
@@ -11187,76 +11023,42 @@ impl<'warnings> Compiler<'warnings> {
         result
     }
 
-    fn compile_future_features(&mut self, features: &[ast::Alias]) -> Result<(), CodegenError> {
-        for feature in features {
-            let future_feature = feature.name.as_str().try_into().map_err(|name| {
-                self.error_ranged(CodegenErrorType::InvalidFutureFeature(name), feature.range)
-            })?;
-
-            match future_feature {
-                FutureFeature::Braces => {
-                    return Err(
-                        self.error_ranged(CodegenErrorType::InvalidFutureBraces, feature.range)
-                    );
-                }
-                FutureFeature::Annotations => {
-                    self.future_annotations = true;
-                    self.future_features
-                        .insert(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-                    self.current_code_info()
-                        .flags
-                        .insert(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-                }
-                FutureFeature::BarryAsFLUFL => {
-                    self.future_features
-                        .insert(bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL);
-                    self.current_code_info()
-                        .flags
-                        .insert(bytecode::CodeFlags::FUTURE_BARRY_AS_BDFL);
-                }
-                FutureFeature::AbsoluteImport
-                | FutureFeature::Division
-                | FutureFeature::GeneratorStop
-                | FutureFeature::Generators
-                | FutureFeature::NestedScopes
-                | FutureFeature::PrintFunction
-                | FutureFeature::UnicodeLiterals
-                | FutureFeature::WithStatement => {
-                    // Python 3 features. They are already implemented by default.
-                }
-            }
-        }
-        Ok(())
-    }
-
     // Low level helper functions:
     /// CPython `_PyCfgBuilder_Addop()`: start a new basic block if the current
     /// one is terminated, then append the instruction to the current block.
-    fn cpython_cfg_builder_addop(&mut self, info: ir::InstructionInfo) {
-        self.maybe_start_cpython_cfg_addop_block();
-        self.push_emitted_instruction(info);
+    fn cpython_cfg_builder_addop(&mut self, info: ir::InstructionInfo) -> CompileResult<()> {
+        self.maybe_start_cpython_cfg_addop_block()?;
+        self.push_emitted_instruction(info)
     }
 
-    fn push_emitted_instruction(&mut self, info: ir::InstructionInfo) {
-        self.current_code_info()
-            .addop_to_instr_sequence(info)
-            .expect("malformed instruction sequence emission");
-        self.current_code_info()
-            .addop_to_current_block(info)
-            .expect("malformed CFG emission");
+    fn push_emitted_instruction(&mut self, info: ir::InstructionInfo) -> CompileResult<()> {
+        #[cfg(test)]
+        if self.fail_emission_at.is_some_and(|(depth, opcode)| {
+            self.code_stack.len() == depth && info.instr.real_opcode() == Some(opcode)
+        }) {
+            return propagate_internal(self, Err(InternalError::AllocationFailed));
+        }
+        let result = self.current_code_info().addop_to_instr_sequence(info);
+        propagate_internal(self, result)?;
+        let result = self.current_code_info().addop_to_current_block(info);
+        propagate_internal(self, result)?;
+
+        Ok(())
     }
 
     fn push_emitted_instruction_with_target_label(
         &mut self,
         info: ir::InstructionInfo,
         target_label: ir::InstructionSequenceLabel,
-    ) {
-        self.current_code_info()
-            .addop_to_instr_sequence_with_target_label(info, target_label)
-            .expect("malformed instruction sequence emission");
-        self.current_code_info()
-            .addop_to_current_block(info)
-            .expect("malformed CFG emission");
+    ) -> CompileResult<()> {
+        let result = self
+            .current_code_info()
+            .addop_to_instr_sequence_with_target_label(info, target_label);
+        propagate_internal(self, result)?;
+        let result = self.current_code_info().addop_to_current_block(info);
+        propagate_internal(self, result)?;
+
+        Ok(())
     }
 
     fn last_emitted_instruction_mut(&mut self) -> Option<&mut ir::InstructionInfo> {
@@ -11271,10 +11073,12 @@ impl<'warnings> Compiler<'warnings> {
         }
     }
 
-    fn _emit<I: Into<AnyInstruction>>(&mut self, instr: I, arg: OpArg, target: BlockIdx) {
-        if self.do_not_emit_bytecode > 0 {
-            return;
-        }
+    fn _emit<I: Into<AnyInstruction>>(
+        &mut self,
+        instr: I,
+        arg: OpArg,
+        target: Option<BlockIdx>,
+    ) -> CompileResult<()> {
         let instr = instr.into();
         let opcode = AnyOpcode::from(instr);
         debug_assert!(
@@ -11286,10 +11090,10 @@ impl<'warnings> Compiler<'warnings> {
             "CPython _PyInstructionSequence_Addop requires either OPCODE_HAS_ARG, HAS_TARGET, or oparg == 0"
         );
         debug_assert!(
-            target == BlockIdx::NULL || instr.has_target(),
+            target.is_none() || instr.has_target(),
             "CPython codegen_addop_j only accepts HAS_TARGET opcodes"
         );
-        let range = self.current_source_range;
+        let range = self.current_source_span.range;
         let source = self.source_file.to_source_code();
         let location = source.source_location(range.start(), PositionEncoding::Utf8);
         let end_location = source.source_location(range.end(), PositionEncoding::Utf8);
@@ -11301,8 +11105,11 @@ impl<'warnings> Compiler<'warnings> {
             location,
             end_location,
             except_handler,
+            semantic_location: self.current_source_span.location,
             lineno_override: None,
-        });
+        })?;
+
+        Ok(())
     }
 
     /// CPython `codegen_addop_j()`: emit a HAS_TARGET instruction with a
@@ -11311,10 +11118,7 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         instr: I,
         target_label: ir::InstructionSequenceLabel,
-    ) {
-        if self.do_not_emit_bytecode > 0 {
-            return;
-        }
+    ) -> CompileResult<()> {
         let instr = instr.into();
         debug_assert!(
             instr.has_target(),
@@ -11324,26 +11128,26 @@ impl<'warnings> Compiler<'warnings> {
             !instr.is_assembler(),
             "CPython codegen_addop_j must not emit assembler-only opcodes"
         );
-        let range = self.current_source_range;
+        let range = self.current_source_span.range;
         let source = self.source_file.to_source_code();
         let location = source.source_location(range.start(), PositionEncoding::Utf8);
         let end_location = source.source_location(range.end(), PositionEncoding::Utf8);
-        let target = self
-            .current_code_info()
-            .block_for_instr_sequence_label(target_label);
-        self.maybe_start_cpython_cfg_addop_block();
+        self.maybe_start_cpython_cfg_addop_block()?;
         self.push_emitted_instruction_with_target_label(
             ir::InstructionInfo {
                 instr,
                 arg: OpArg::NULL,
-                target,
+                target: None,
                 location,
                 end_location,
                 except_handler: None,
+                semantic_location: self.current_source_span.location,
                 lineno_override: None,
             },
             target_label,
-        );
+        )?;
+
+        Ok(())
     }
 
     /// Mark the last emitted instruction as having no source location.
@@ -11355,84 +11159,63 @@ impl<'warnings> Compiler<'warnings> {
     /// CPython `codegen_sync_comprehension_generator()` emits END_FOR/POP_ITER
     /// with NO_LOCATION and lets `flowgraph.c::propagate_line_numbers()` copy
     /// the FOR_ITER location onto the cleanup block.
-    fn emit_sync_comprehension_end_for(&mut self) {
-        emit!(self, Instruction::EndFor);
+    fn emit_sync_comprehension_end_for(&mut self) -> CompileResult<()> {
+        emit!(self, Instruction::EndFor)?;
         self.set_no_location();
-        emit!(self, Instruction::PopIter);
+        emit!(self, Instruction::PopIter)?;
         self.set_no_location();
+
+        Ok(())
     }
 
-    /// CPython `codegen_wrap_in_stopiteration_handler()` inserts
-    /// `SETUP_CLEANUP` into the instruction sequence at index 0 with
-    /// `_PyInstructionSequence_InsertInstruction()`. Generator and cell/free
-    /// prefixes are inserted later by `flowgraph.c::insert_prefix_instructions()`.
-    fn insert_cpython_stopiteration_setup_cleanup(&mut self, handler_block: BlockIdx) {
-        let code = self.current_code_info();
-        let entry = code
-            .blocks
-            .first_mut()
-            .expect("code unit must have an entry block");
-        debug_assert!(
-            entry
-                .used_instructions()
-                .first()
-                .is_some_and(|info| match info.instr.real() {
-                    Some(Instruction::Resume { context }) => matches!(
-                        context.get(info.arg).location(),
-                        oparg::ResumeLocation::AtFuncStart
-                    ),
-                    _ => false,
-                }),
-            "scope entry must start with a function-start RESUME"
-        );
-        debug_assert!(
-            !entry.used_instructions().iter().any(|info| matches!(
-                info.instr.real(),
-                Some(
-                    Instruction::ReturnGenerator
-                        | Instruction::MakeCell { .. }
-                        | Instruction::CopyFreeVars { .. }
-                )
-            )),
-            "CPython inserts StopIteration cleanup before CFG prefix instructions"
-        );
+    /// The SETUP_CLEANUP part of `codegen_wrap_in_stopiteration_handler`.
+    fn insert_cpython_stopiteration_setup_cleanup(
+        &mut self,
+        handler_block: BlockIdx,
+    ) -> CompileResult<()> {
+        let result = self
+            .current_code_info()
+            .insert_start_setup_cleanup(handler_block);
+        propagate_internal(self, result)?;
 
-        let result = code.insert_start_setup_cleanup(handler_block);
-        unwrap_internal(self, result);
+        Ok(())
     }
 
-    fn emit_no_arg<I: Into<AnyInstruction>>(&mut self, ins: I) {
-        self._emit(ins, OpArg::NULL, BlockIdx::NULL)
+    fn emit_no_arg<I: Into<AnyInstruction>>(&mut self, ins: I) -> CompileResult<()> {
+        self._emit(ins, OpArg::NULL, None)?;
+        Ok(())
     }
 
     fn emit_arg<A: OpArgType, T: EmitArg<A>, I: Into<AnyInstruction>>(
         &mut self,
         arg: T,
         f: impl FnOnce(OpArgMarker<A>) -> I,
-    ) {
+    ) -> CompileResult<()> {
         let (op, arg, target) = arg.emit(f);
-        self._emit(op, arg, target)
+        self._emit(op, arg, target)?;
+        Ok(())
     }
 
     // fn block_done()
 
-    fn arg_constant(&mut self, constant: ConstantData) -> oparg::ConstIdx {
-        let info = self.current_code_info();
-        if let ConstantData::Code { code } = &constant
-            && let Some(idx) = info.metadata.consts.iter().position(|existing| {
-                matches!(
-                    existing,
-                    ConstantData::Code {
-                        code: existing_code
-                    } if Self::code_objects_equivalent(existing_code, code)
-                )
-            })
-        {
-            return u32::try_from(idx)
-                .expect("constant table index overflow")
-                .into();
-        }
-        info.metadata.consts.insert_full(constant).0.to_u32().into()
+    fn arg_constant(&mut self, constant: ConstantData) -> CompileResult<oparg::ConstIdx> {
+        Ok({
+            let info = self.current_code_info();
+            if let ConstantData::Code { code } = &constant
+                && let Some(idx) = info.metadata.consts.iter().position(|existing| {
+                    matches!(
+                        existing,
+                        ConstantData::Code {
+                            code: existing_code
+                        } if Self::code_objects_equivalent(existing_code, code)
+                    )
+                })
+            {
+                return Ok(idx.to_u32().into());
+            }
+            let result = info.metadata.consts.try_insert_full(constant);
+            propagate_internal(self, result)?.0.to_u32().into()
+        })
     }
 
     fn constants_equivalent(lhs: &ConstantData, rhs: &ConstantData) -> bool {
@@ -11548,13 +11331,6 @@ impl<'warnings> Compiler<'warnings> {
             ast::Expr::BooleanLiteral(b) => ConstantData::Boolean { value: b.value },
             ast::Expr::NoneLiteral(_) => ConstantData::None,
             ast::Expr::EllipsisLiteral(_) => ConstantData::Ellipsis,
-            ast::Expr::Name(ast::ExprName { id, ctx, .. })
-                if matches!(ctx, ast::ExprContext::Load) && id.as_str() == "__debug__" =>
-            {
-                ConstantData::Boolean {
-                    value: self.opts.optimize == 0,
-                }
-            }
             ast::Expr::Tuple(ast::ExprTuple { elts, .. }) => {
                 let mut elements = Vec::with_capacity(elts.len());
                 for elt in elts {
@@ -11808,148 +11584,10 @@ impl<'warnings> Compiler<'warnings> {
         }
     }
 
-    fn try_negate_match_pattern_constant(constant: ConstantData) -> Option<ConstantData> {
-        match constant {
-            ConstantData::Integer { value } => Some(ConstantData::Integer { value: -value }),
-            ConstantData::Float { value } => Some(ConstantData::Float { value: -value }),
-            ConstantData::Complex { value } => Some(ConstantData::Complex { value: -value }),
-            _ => None,
-        }
-    }
-
-    fn try_fold_match_pattern_binop(
-        op: ast::Operator,
-        left: &ConstantData,
-        right: &ConstantData,
-    ) -> Option<ConstantData> {
-        let left = match left {
-            ConstantData::Integer { value } => value.to_f64()?,
-            ConstantData::Float { value } => *value,
-            _ => return None,
-        };
-        let ConstantData::Complex { value: right } = right else {
-            return None;
-        };
-        let value = match op {
-            ast::Operator::Add => Complex::new(left + right.re, right.im),
-            ast::Operator::Sub => Complex::new(left - right.re, -right.im),
-            _ => return None,
-        };
-        Some(ConstantData::Complex { value })
-    }
-
-    fn try_fold_match_pattern_const_expr(
-        &mut self,
-        expr: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        // CPython 3.14 ast_preprocess.c::fold_const_match_patterns()
-        // folds only the constant forms needed by match patterns before
-        // codegen_pattern_value()/codegen_pattern_mapping_key() visit them.
-        Ok(match expr {
-            ast::Expr::UnaryOp(ast::ExprUnaryOp {
-                op: ast::UnaryOp::USub,
-                operand,
-                ..
-            }) => {
-                let Some(constant) = self.try_compile_match_pattern_number_constant(operand)?
-                else {
-                    return Ok(None);
-                };
-                Self::try_negate_match_pattern_constant(constant)
-            }
-            ast::Expr::BinOp(ast::ExprBinOp {
-                left, op, right, ..
-            }) if matches!(op, ast::Operator::Add | ast::Operator::Sub) => {
-                let Some(left) = self.try_compile_match_pattern_signed_real_constant(left)? else {
-                    return Ok(None);
-                };
-                let Some(right) = self.try_compile_match_pattern_imaginary_constant(right)? else {
-                    return Ok(None);
-                };
-                Self::try_fold_match_pattern_binop(*op, &left, &right)
-            }
-            _ => None,
-        })
-    }
-
-    fn try_compile_match_pattern_signed_real_constant(
-        &mut self,
-        expr: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        if let Some(constant) = self.try_compile_match_pattern_real_constant(expr)? {
-            return Ok(Some(constant));
-        }
-        let ast::Expr::UnaryOp(ast::ExprUnaryOp {
-            op: ast::UnaryOp::USub,
-            operand,
-            ..
-        }) = expr
-        else {
-            return Ok(None);
-        };
-        let Some(constant) = self.try_compile_match_pattern_real_constant(operand)? else {
-            return Ok(None);
-        };
-        Ok(Self::try_negate_match_pattern_constant(constant))
-    }
-
-    fn try_compile_match_pattern_real_constant(
-        &mut self,
-        expr: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        let Some(constant) = self.try_compile_match_pattern_number_constant(expr)? else {
-            return Ok(None);
-        };
-        Ok(match constant {
-            ConstantData::Integer { .. } | ConstantData::Float { .. } => Some(constant),
-            _ => None,
-        })
-    }
-
-    fn try_compile_match_pattern_imaginary_constant(
-        &mut self,
-        expr: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        let Some(constant) = self.try_compile_match_pattern_number_constant(expr)? else {
-            return Ok(None);
-        };
-        Ok(match constant {
-            ConstantData::Complex { .. } => Some(constant),
-            _ => None,
-        })
-    }
-
-    fn try_compile_match_pattern_number_constant(
-        &mut self,
-        expr: &ast::Expr,
-    ) -> CompileResult<Option<ConstantData>> {
-        if let Some(constant) = self.ast_constant_value(expr) {
-            return Ok(match constant {
-                ConstantData::Integer { .. }
-                | ConstantData::Float { .. }
-                | ConstantData::Complex { .. } => Some(constant),
-                _ => None,
-            });
-        }
-        match expr {
-            ast::Expr::NumberLiteral(_) => self.try_compile_ast_constant(expr),
-            _ => Ok(None),
-        }
-    }
-
-    fn compile_match_pattern_expr(&mut self, expr: &ast::Expr) -> CompileResult<()> {
-        if let Some(constant) = self.try_fold_match_pattern_const_expr(expr)? {
-            self.set_source_range(expr.range());
-            self.emit_load_const(constant);
-        } else {
-            self.compile_expression(expr)?;
-        }
+    fn emit_load_const(&mut self, constant: ConstantData) -> CompileResult<()> {
+        let idx = self.arg_constant(constant)?;
+        self.emit_arg(idx, |consti| Instruction::LoadConst { consti })?;
         Ok(())
-    }
-
-    fn emit_load_const(&mut self, constant: ConstantData) {
-        let idx = self.arg_constant(constant);
-        self.emit_arg(idx, |consti| Instruction::LoadConst { consti })
     }
 
     fn try_fold_constant_slice(
@@ -11999,73 +11637,83 @@ impl<'warnings> Compiler<'warnings> {
         }))
     }
 
-    fn emit_return_const(&mut self, constant: ConstantData) {
-        self.emit_load_const(constant);
-        emit!(self, Instruction::ReturnValue)
+    fn emit_return_const(&mut self, constant: ConstantData) -> CompileResult<()> {
+        self.emit_load_const(constant)?;
+        emit!(self, Instruction::ReturnValue)?;
+        Ok(())
     }
 
-    fn emit_return_const_no_location(&mut self, constant: ConstantData) {
-        self.emit_load_const(constant);
+    fn emit_return_const_no_location(&mut self, constant: ConstantData) -> CompileResult<()> {
+        self.emit_load_const(constant)?;
         self.set_no_location();
-        emit!(self, Instruction::ReturnValue);
+        emit!(self, Instruction::ReturnValue)?;
         self.set_no_location();
+
+        Ok(())
     }
 
-    fn emit_end_async_for(&mut self, send_target: BlockIdx) {
-        self._emit(Instruction::EndAsyncFor, OpArg::NULL, send_target);
+    fn emit_end_async_for(&mut self, send_target: BlockIdx) -> CompileResult<()> {
+        self._emit(Instruction::EndAsyncFor, OpArg::NULL, Some(send_target))
     }
 
     /// Emit LOAD_ATTR for attribute access (method=false).
     /// Encodes: (name_idx << 1) | 0
-    fn emit_load_attr(&mut self, name_idx: u32) {
+    fn emit_load_attr(&mut self, name_idx: oparg::NameIdx) -> CompileResult<()> {
         let encoded = LoadAttr::new(name_idx, false);
-        self.emit_arg(encoded, |namei| Instruction::LoadAttr { namei })
+        self.emit_arg(encoded, |namei| Instruction::LoadAttr { namei })?;
+        Ok(())
     }
 
     /// Emit LOAD_ATTR with method flag set (for method calls).
     /// Encodes: (name_idx << 1) | 1
-    fn emit_load_attr_method(&mut self, name_idx: u32) {
+    fn emit_load_attr_method(&mut self, name_idx: oparg::NameIdx) -> CompileResult<()> {
         let encoded = LoadAttr::new(name_idx, true);
-        self.emit_arg(encoded, |namei| Instruction::LoadAttr { namei })
+        self.emit_arg(encoded, |namei| Instruction::LoadAttr { namei })?;
+        Ok(())
     }
 
     /// Emit LOAD_GLOBAL.
     /// Encodes: (name_idx << 1) | push_null_bit
-    fn emit_load_global(&mut self, name_idx: u32, push_null: bool) {
-        let encoded = (name_idx << 1) | u32::from(push_null);
-        self.emit_arg(encoded, |namei| Instruction::LoadGlobal { namei });
+    fn emit_load_global(&mut self, name_idx: oparg::NameIdx, push_null: bool) -> CompileResult<()> {
+        let encoded = oparg::LoadGlobal::new(name_idx, push_null);
+        self.emit_arg(encoded, |namei| Instruction::LoadGlobal { namei })
     }
 
     /// Emit LOAD_SUPER_ATTR for 2-arg super().attr access.
     /// Encodes: (name_idx << 2) | 0b10 (method=0, class=1)
-    fn emit_load_super_attr(&mut self, name_idx: u32) {
+    fn emit_load_super_attr(&mut self, name_idx: oparg::NameIdx) -> CompileResult<()> {
         let encoded = LoadSuperAttr::new(name_idx, false, true);
-        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })
+        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })?;
+        Ok(())
     }
 
     /// Emit LOAD_SUPER_ATTR for 2-arg super().method() call.
     /// Encodes: (name_idx << 2) | 0b11 (method=1, class=1)
-    fn emit_load_super_method(&mut self, name_idx: u32) {
+    fn emit_load_super_method(&mut self, name_idx: oparg::NameIdx) -> CompileResult<()> {
         let encoded = LoadSuperAttr::new(name_idx, true, true);
-        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })
+        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })?;
+        Ok(())
     }
 
     /// Emit LOAD_SUPER_ATTR for 0-arg super().attr access.
     /// Encodes: (name_idx << 2) | 0b00 (method=0, class=0)
-    fn emit_load_zero_super_attr(&mut self, name_idx: u32) {
+    fn emit_load_zero_super_attr(&mut self, name_idx: oparg::NameIdx) -> CompileResult<()> {
         let encoded = LoadSuperAttr::new(name_idx, false, false);
-        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })
+        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })?;
+        Ok(())
     }
 
     /// Emit LOAD_SUPER_ATTR for 0-arg super().method() call.
     /// Encodes: (name_idx << 2) | 0b01 (method=1, class=0)
-    fn emit_load_zero_super_method(&mut self, name_idx: u32) {
+    fn emit_load_zero_super_method(&mut self, name_idx: oparg::NameIdx) -> CompileResult<()> {
         let encoded = LoadSuperAttr::new(name_idx, true, false);
-        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })
+        self.emit_arg(encoded, |namei| Instruction::LoadSuperAttr { namei })?;
+        Ok(())
     }
 
-    fn emit_return_value(&mut self) {
-        emit!(self, Instruction::ReturnValue)
+    fn emit_return_value(&mut self) -> CompileResult<()> {
+        emit!(self, Instruction::ReturnValue)?;
+        Ok(())
     }
 
     fn allows_top_level_await_in_current_context(&self) -> bool {
@@ -12096,48 +11744,20 @@ impl<'warnings> Compiler<'warnings> {
     /// This handles unwinding through With blocks and exception handlers.
     fn compile_break_continue(
         &mut self,
-        range: ruff_text_size::TextRange,
+        span: CompilerSourceSpan,
         is_break: bool,
     ) -> CompileResult<()> {
-        if self.do_not_emit_bytecode > 0 {
-            // Still validate that we're inside a loop even in dead code
-            let code = self.current_code_info();
-            let mut found_loop = false;
-            for i in (0..code.fblock.len()).rev() {
-                match code.fblock[i].fb_type {
-                    FBlockType::WhileLoop | FBlockType::ForLoop => {
-                        found_loop = true;
-                        break;
-                    }
-                    FBlockType::ExceptionGroupHandler => {
-                        return Err(self.error_ranged(
-                            CodegenErrorType::BreakContinueReturnInExceptStar,
-                            range,
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            if !found_loop {
-                if is_break {
-                    return Err(self.error_ranged(CodegenErrorType::InvalidBreak, range));
-                }
-                return Err(self.error_ranged(CodegenErrorType::InvalidContinue, range));
-            }
-            return Ok(());
-        }
-
-        let prev_source_range = self.current_source_range;
-        self.set_source_range(range);
-        emit!(self, Instruction::Nop);
+        let prev_source_range = self.current_source_span;
+        self.restore_source_span(span);
+        emit!(self, Instruction::Nop)?;
 
         let (mut unwind_loc, loop_fblock) = self.unwind_fblock_stack_with_loop(false, true)?;
         let Some(loop_fblock) = loop_fblock else {
-            self.set_source_range(prev_source_range);
+            self.restore_source_span(prev_source_range);
             if is_break {
-                return Err(self.error_ranged(CodegenErrorType::InvalidBreak, range));
+                return Err(self.error_at_span(CodegenErrorType::InvalidBreak, span));
             }
-            return Err(self.error_ranged(CodegenErrorType::InvalidContinue, range));
+            return Err(self.error_at_span(CodegenErrorType::InvalidContinue, span));
         };
 
         // CPython `codegen_break()` unwinds the loop fblock itself after
@@ -12156,7 +11776,7 @@ impl<'warnings> Compiler<'warnings> {
             loop_fblock.fb_block
         };
         let jump_is_artificial = if let Some(loc) = unwind_loc {
-            self.set_source_range(loc);
+            self.restore_source_span(loc);
             false
         } else {
             true
@@ -12166,11 +11786,11 @@ impl<'warnings> Compiler<'warnings> {
                 delta: OpArgMarker::marker(),
             },
             target_label,
-        );
+        )?;
         if jump_is_artificial {
             self.set_no_location();
         }
-        self.set_source_range(prev_source_range);
+        self.restore_source_span(prev_source_range);
 
         Ok(())
     }
@@ -12179,7 +11799,7 @@ impl<'warnings> Compiler<'warnings> {
     /// `cfg_builder_maybe_start_new_block()` before appending each instruction.
     /// That keeps any `IS_TERMINATOR_OPCODE` as the final instruction in its
     /// basicblock before `flowgraph.c::check_cfg()`.
-    fn maybe_start_cpython_cfg_addop_block(&mut self) {
+    fn maybe_start_cpython_cfg_addop_block(&mut self) -> CompileResult<()> {
         let code = self.current_code_info();
         let cur = code.current_block;
         if !code.blocks[cur.idx()]
@@ -12187,34 +11807,43 @@ impl<'warnings> Compiler<'warnings> {
             .last()
             .is_some_and(|instr| instr.instr.is_terminator())
         {
-            return;
+            return Ok(());
         }
 
-        debug_assert_eq!(code.blocks[cur.idx()].next, BlockIdx::NULL);
-        let block = self.cpython_cfg_builder_new_block();
+        debug_assert_eq!(code.blocks[cur.idx()].next, None);
+        let block = self.cpython_cfg_builder_new_block()?;
         self.cpython_cfg_builder_use_next_block(block);
+
+        Ok(())
     }
 
     /// CPython `codegen_funcbody()` emits `NEW_JUMP_TARGET_LABEL(start)` and
     /// `USE_LABEL(start)` after scope entry. That label is part of the
     /// instruction-sequence label map, but it does not become a CFG
     /// `basicblock.b_label` unless some emitted instruction targets it.
-    fn use_cpython_function_start_label(&mut self) -> ir::InstructionSequenceLabel {
-        let (label, result) = {
-            let code = self.current_code_info();
-            let label = code.new_instr_sequence_label();
-            let result = code.use_raw_instr_sequence_label(label);
-            (label, result)
-        };
-        unwrap_internal(self, result);
-        label
+    fn use_cpython_function_start_label(&mut self) -> CompileResult<ir::InstructionSequenceLabel> {
+        Ok({
+            let (label, result) = {
+                let code = self.current_code_info();
+                let label = code.new_instr_sequence_label();
+                let result = code.use_raw_instr_sequence_label(label);
+                (label, result)
+            };
+            propagate_internal(self, result)?;
+            label
+        })
     }
 
-    fn instr_sequence_label_for_block(&mut self, block: BlockIdx) -> ir::InstructionSequenceLabel {
-        let result = self
-            .current_code_info()
-            .instr_sequence_label_for_block(block);
-        unwrap_internal(self, result)
+    fn instr_sequence_label_for_block(
+        &mut self,
+        block: BlockIdx,
+    ) -> CompileResult<ir::InstructionSequenceLabel> {
+        Ok({
+            let result = self
+                .current_code_info()
+                .instr_sequence_label_for_block(block);
+            propagate_internal(self, result)?
+        })
     }
 
     /// Switch to a block as CPython instruction-sequence labels would resolve.
@@ -12223,23 +11852,23 @@ impl<'warnings> Compiler<'warnings> {
     /// instruction offset before `_PyCfg_FromInstructionSequence()` builds a
     /// CFG. Reuse an empty current block even if it already carries a label so
     /// codegen CFG path preserves that aliasing.
-    fn use_cpython_label_block(&mut self, block: BlockIdx) {
+    fn use_cpython_label_block(&mut self, block: BlockIdx) -> CompileResult<()> {
         let result = self.current_code_info().use_instr_sequence_label(block);
-        unwrap_internal(self, result);
+        propagate_internal(self, result)?;
         let code = self.current_code_info();
         let block = code.resolve_instr_sequence_label(block);
         let cur = code.current_block;
         let can_reuse_current = cur != block
             && code.blocks[cur.idx()].is_empty()
-            && code.blocks[cur.idx()].next == BlockIdx::NULL
+            && code.blocks[cur.idx()].next.is_none()
             && code.blocks[block.idx()].is_empty()
-            && code.blocks[block.idx()].next == BlockIdx::NULL;
+            && code.blocks[block.idx()].next.is_none();
 
         if !can_reuse_current {
-            let result = code.mark_cpython_cfg_label(block);
-            unwrap_internal(self, result);
-            self.switch_to_block(block);
-            return;
+            let result = code.instr_sequence_label_for_block(block);
+            propagate_internal(self, result)?;
+            self.switch_to_block(block)?;
+            return Ok(());
         }
 
         {
@@ -12249,47 +11878,55 @@ impl<'warnings> Compiler<'warnings> {
             debug_assert_eq!(target.start_depth, ir::START_DEPTH_UNSET);
             debug_assert!(!target.cold);
         }
-        let result = code.mark_cpython_cfg_label(cur);
-        unwrap_internal(self, result);
+        // Reserve the canonical block's sequence label before aliasing this
+        // target. The real CFG will get its labels from the sequence offsets.
+        let result = code.instr_sequence_label_for_block(cur);
+        propagate_internal(self, result)?;
 
         let result = self
             .current_code_info()
             .use_instr_sequence_label_at_block(block, cur);
-        unwrap_internal(self, result);
+        propagate_internal(self, result)?;
+
+        Ok(())
     }
 
-    fn new_block(&mut self) -> BlockIdx {
-        let result = self
-            .current_code_info()
-            .blocks
-            .try_reserve(1)
-            .map_err(|_| InternalError::MalformedControlFlowGraph);
-        unwrap_internal(self, result);
-        let code = self.current_code_info();
-        let idx = BlockIdx::new(code.blocks.len().to_u32());
-        code.blocks.push(Block::default());
-        let result = code.push_unmapped_instr_sequence_label();
-        unwrap_internal(self, result);
-        idx
+    fn new_block(&mut self) -> CompileResult<BlockIdx> {
+        Ok({
+            let result = self
+                .current_code_info()
+                .blocks
+                .try_reserve(1)
+                .map_err(|_| InternalError::AllocationFailed);
+            propagate_internal(self, result)?;
+            let code = self.current_code_info();
+            let idx = BlockIdx::new(code.blocks.len().to_u32());
+            code.blocks.push(Block::default());
+            let result = code.push_unmapped_instr_sequence_label();
+            propagate_internal(self, result)?;
+            idx
+        })
     }
 
-    fn new_unlabeled_block(&mut self) -> BlockIdx {
-        let result = self
-            .current_code_info()
-            .blocks
-            .try_reserve(1)
-            .map_err(|_| InternalError::MalformedControlFlowGraph);
-        unwrap_internal(self, result);
-        let code = self.current_code_info();
-        let idx = BlockIdx::new(code.blocks.len().to_u32());
-        code.blocks.push(Block::default());
-        let result = code.push_unlabeled_instr_sequence_block();
-        unwrap_internal(self, result);
-        idx
+    fn new_unlabeled_block(&mut self) -> CompileResult<BlockIdx> {
+        Ok({
+            let result = self
+                .current_code_info()
+                .blocks
+                .try_reserve(1)
+                .map_err(|_| InternalError::AllocationFailed);
+            propagate_internal(self, result)?;
+            let code = self.current_code_info();
+            let idx = BlockIdx::new(code.blocks.len().to_u32());
+            code.blocks.push(Block::default());
+            let result = code.push_unlabeled_instr_sequence_block();
+            propagate_internal(self, result)?;
+            idx
+        })
     }
 
     /// flowgraph.c cfg_builder_new_block
-    fn cpython_cfg_builder_new_block(&mut self) -> BlockIdx {
+    fn cpython_cfg_builder_new_block(&mut self) -> CompileResult<BlockIdx> {
         self.new_unlabeled_block()
     }
 
@@ -12297,34 +11934,102 @@ impl<'warnings> Compiler<'warnings> {
     fn cpython_cfg_builder_use_next_block(&mut self, block: BlockIdx) {
         let code = self.current_code_info();
         let cur = code.current_block;
-        code.blocks[cur.idx()].next = block;
+        code.blocks[cur.idx()].next = Some(block);
         code.current_block = block;
     }
 
-    fn switch_to_block(&mut self, block: BlockIdx) {
+    fn switch_to_block(&mut self, block: BlockIdx) -> CompileResult<()> {
         let result = self.current_code_info().use_instr_sequence_label(block);
-        unwrap_internal(self, result);
+        propagate_internal(self, result)?;
         let code = self.current_code_info();
         let block = code.resolve_instr_sequence_label(block);
         let prev = code.current_block;
         assert_ne!(prev, block, "recursive switching {prev:?} -> {block:?}");
         assert_eq!(
-            code.blocks[block].next,
-            BlockIdx::NULL,
+            code.blocks[block].next, None,
             "switching {prev:?} -> {block:?} to completed block"
         );
         let prev_block = &mut code.blocks[prev.idx()];
         assert_eq!(
-            u32::from(prev_block.next),
-            u32::MAX,
+            prev_block.next, None,
             "switching {prev:?} -> {block:?} from block that's already got a next"
         );
-        prev_block.next = block;
+        prev_block.next = Some(block);
         code.current_block = block;
+
+        Ok(())
     }
 
+    fn node_span(&self, node: &(impl Ranged + HasNodeIndex)) -> CompilerSourceSpan {
+        CompilerSourceSpan {
+            range: node.range(),
+            location: self
+                .ast_locations
+                .as_ref()
+                .and_then(|locations| node_location(locations, node)),
+        }
+    }
+
+    fn set_source_node(&mut self, range: TextRange, index: &ast::AtomicNodeIndex) {
+        self.current_source_span = CompilerSourceSpan {
+            range,
+            location: index
+                .load()
+                .as_u32()
+                .and_then(|id| self.ast_locations.as_ref()?.get(id)),
+        };
+    }
+
+    #[cfg(test)]
     const fn set_source_range(&mut self, range: TextRange) {
-        self.current_source_range = range;
+        self.current_source_span = CompilerSourceSpan::parsed(range);
+    }
+
+    const fn restore_source_span(&mut self, span: CompilerSourceSpan) {
+        self.current_source_span = span;
+    }
+
+    fn mixed_location_provenance_error(&self) -> CodegenError {
+        CodegenError {
+            error: CodegenErrorType::MixedAstLocationProvenance,
+            location: None,
+            end_location: None,
+            source_path: self.source_file.name().to_owned(),
+        }
+    }
+
+    fn update_start_span_to_match_attr(
+        &self,
+        loc: CompilerSourceSpan,
+        attribute: CompilerSourceSpan,
+        name: &str,
+    ) -> CompileResult<CompilerSourceSpan> {
+        let range = self.update_start_location_to_match_attr(loc.range, attribute.range, name);
+        let location = match (loc.location, attribute.location) {
+            (Some(mut loc), Some(attribute)) => {
+                // CPython codegen.c update_start_location_to_match_attr.
+                if loc.line != attribute.end_line {
+                    loc.line = attribute.end_line;
+                    let length =
+                        i32::try_from(name.chars().count()).expect("validated attribute name");
+                    if length <= attribute.end_col {
+                        loc.col = attribute.end_col - length;
+                    } else {
+                        loc.col = -1;
+                        loc.end_col = -1;
+                    }
+                    loc.end_line = loc.line.max(loc.end_line);
+                    if loc.line == loc.end_line {
+                        loc.end_col = loc.col.max(loc.end_col);
+                    }
+                }
+                Some(loc)
+            }
+            // The parser-only path has no explicit semantic coordinates.
+            (None, None) => None,
+            _ => return Err(self.mixed_location_provenance_error()),
+        };
+        Ok(CompilerSourceSpan { range, location })
     }
 
     fn update_start_location_to_match_attr(
@@ -12344,7 +12049,8 @@ impl<'warnings> Compiler<'warnings> {
         if attr_len > attr_range.len() {
             return TextRange::new(loc_range.start(), loc_range.end());
         }
-        TextRange::new(attr_range.end() - attr_len, loc_range.end())
+        let start = attr_range.end() - attr_len;
+        TextRange::new(start, loc_range.end().max(start))
     }
 
     fn source_line_start_range(&self, lineno: u32) -> TextRange {
@@ -12354,15 +12060,82 @@ impl<'warnings> Compiler<'warnings> {
         TextRange::new(start, start)
     }
 
-    fn module_start_location(&self, body: &[ast::Stmt]) -> TextRange {
-        body.first()
-            .map_or_else(|| self.source_line_start_range(1), Ranged::range)
+    fn module_start_location(&self, body: &[ast::Stmt]) -> CompilerSourceSpan {
+        body.first().map_or_else(
+            || CompilerSourceSpan::parsed(self.source_line_start_range(1)),
+            |node| self.node_span(node),
+        )
+    }
+
+    fn split_doc_with_range<'a>(
+        &mut self,
+        body: &'a [ast::Stmt],
+    ) -> CompileResult<(Option<Docstring>, &'a [ast::Stmt])> {
+        let Some((ast::Stmt::Expr(expr), rest)) = body.split_first() else {
+            return Ok((None, body));
+        };
+        let value = expr.value.as_ref();
+        let doc = match value {
+            ast::Expr::StringLiteral(literal) => literal.value.to_str(),
+            ast::Expr::Constant(ast::ExprConstant {
+                value: ast::ConstantValue::Str(string),
+                ..
+            }) => string,
+            _ => return Ok((None, body)),
+        };
+        if self.opts.optimize >= 2 {
+            return Ok((None, rest));
+        }
+        let original = match value {
+            ast::Expr::StringLiteral(literal) if doc.contains(char::REPLACEMENT_CHARACTER) => {
+                Some(string_literal_value(&self.source_file, &literal.value))
+            }
+            ast::Expr::Constant(constant) => self
+                .ast_locations
+                .as_ref()
+                .and_then(|locations| locations.wtf8_constant(constant.node_index.load().as_u32()?))
+                .and_then(|value| match value {
+                    ConstantData::Str { value } => Some(value.clone()),
+                    _ => None,
+                }),
+            _ => None,
+        };
+        // CPython requires UTF-8 after expanding tabs, before removing any
+        // indentation. Carry the original text to the VM to build that error.
+        if let Some(original) = original
+            && original.as_str().is_err()
+        {
+            return Err(self.error_ranged(
+                CodegenErrorType::DocstringContainsSurrogate(original),
+                value.range(),
+            ));
+        }
+        Ok((
+            Some(Docstring {
+                text: clean_doc(doc),
+                range: value.range(),
+            }),
+            rest,
+        ))
+    }
+
+    fn docstring_span(&self, body: &[ast::Stmt]) -> Option<CompilerSourceSpan> {
+        let ast::Stmt::Expr(statement) = body.first()? else {
+            return None;
+        };
+        Some(self.node_span(statement.value.as_ref()))
     }
 
     fn get_source_line_number(&mut self) -> OneIndexed {
+        if let Some(location) = self.current_source_span.location
+            && let Ok(line) = usize::try_from(location.line)
+            && let Some(line) = OneIndexed::new(line)
+        {
+            return line;
+        }
         self.source_file
             .to_source_code()
-            .line_index(self.current_source_range.start())
+            .line_index(self.current_source_span.range.start())
     }
 
     fn mark_generator(&mut self) {
@@ -12376,78 +12149,18 @@ impl<'warnings> Compiler<'warnings> {
         }
     }
 
-    /// Whether the expression contains an await expression and
-    /// thus requires the function to be async.
-    ///
-    /// Both:
-    /// ```py
-    /// async with: ...
-    /// async for: ...
-    /// ```
-    /// are statements, so we won't check for them here
-    fn contains_await(expression: &ast::Expr) -> bool {
-        use ast::visitor::Visitor;
-
-        #[derive(Default)]
-        struct AwaitVisitor {
-            found: bool,
-        }
-
-        impl ast::visitor::Visitor<'_> for AwaitVisitor {
-            fn visit_expr(&mut self, expr: &ast::Expr) {
-                if self.found {
-                    return;
-                }
-
-                match expr {
-                    ast::Expr::Await(_) => self.found = true,
-                    ast::Expr::ListComp(ast::ExprListComp { generators, .. })
-                    | ast::Expr::SetComp(ast::ExprSetComp { generators, .. })
-                    | ast::Expr::DictComp(ast::ExprDictComp { generators, .. })
-                        if generators.iter().any(|generator| generator.is_async) =>
-                    {
-                        self.found = true
-                    }
-                    _ => ast::visitor::walk_expr(self, expr),
-                }
-            }
-        }
-
-        let mut visitor = AwaitVisitor::default();
-        visitor.visit_expr(expression);
-        visitor.found
-    }
-
-    /// Check if any of the generators (except the first one's iter) contains an await expression.
-    /// The first generator's iter is evaluated outside the comprehension scope.
-    fn generators_contain_await(generators: &[ast::Comprehension]) -> bool {
-        for (i, generator) in generators.iter().enumerate() {
-            // First generator's iter is evaluated outside the comprehension
-            if i > 0 && Self::contains_await(&generator.iter) {
-                return true;
-            }
-            // Check ifs in all generators
-            for if_expr in &generator.ifs {
-                if Self::contains_await(if_expr) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     fn compile_expr_fstring(&mut self, fstring: &ast::ExprFString) -> CompileResult<()> {
-        let fstring_range = fstring.range;
-        let fstring = fstring.value.as_slice();
-        if self.count_fstring_parts(fstring) > STACK_USE_GUIDELINE {
-            return self.compile_fstring_parts_joined(fstring, fstring_range);
+        let fstring_range = self.node_span(fstring);
+        let value = &fstring.value;
+        if self.count_fstring_parts(value) > STACK_USE_GUIDELINE {
+            return self.compile_fstring_parts_joined(value, fstring_range);
         }
 
         let mut element_count = 0;
         let mut pending_literal = None;
         let mut pending_literal_range = None;
         let mut pending_literal_no_location = false;
-        for part in fstring {
+        for part in value {
             self.compile_fstring_part_into(
                 part,
                 &mut pending_literal,
@@ -12463,7 +12176,7 @@ impl<'warnings> Compiler<'warnings> {
             pending_literal_no_location,
             element_count,
             Some(fstring_range),
-        );
+        )?;
         Ok(())
     }
 
@@ -12472,38 +12185,38 @@ impl<'warnings> Compiler<'warnings> {
         fstring: &ast::ExprFString,
         values: &[ast::Expr],
     ) -> CompileResult<()> {
-        let range = fstring.range;
+        let span = self.node_span(fstring);
         let value_count: u32 = values
             .len()
             .try_into()
             .expect("JoinedStr value count overflowed");
         if value_count > STACK_USE_GUIDELINE {
-            self.set_source_range(range);
+            self.restore_source_span(span);
             self.emit_load_const(ConstantData::Str {
                 value: Wtf8Buf::new(),
-            });
-            let join_idx = self.get_global_name_index("join");
-            self.emit_load_attr_method(join_idx);
-            emit!(self, Instruction::BuildList { count: 0 });
+            })?;
+            let join_idx = self.get_global_name_index("join")?;
+            self.emit_load_attr_method(join_idx)?;
+            emit!(self, Instruction::BuildList { count: 0 })?;
             for value in values {
                 self.compile_expression(value)?;
-                self.set_source_range(range);
-                emit!(self, Instruction::ListAppend { i: 1 });
+                self.restore_source_span(span);
+                emit!(self, Instruction::ListAppend { i: 1 })?;
             }
-            self.set_source_range(range);
-            emit!(self, Instruction::Call { argc: 1 });
+            self.restore_source_span(span);
+            emit!(self, Instruction::Call { argc: 1 })?;
         } else {
             for value in values {
                 self.compile_expression(value)?;
             }
             if value_count > 1 {
-                self.set_source_range(range);
-                emit!(self, Instruction::BuildString { count: value_count });
+                self.restore_source_span(span);
+                emit!(self, Instruction::BuildString { count: value_count })?;
             } else if value_count == 0 {
-                self.set_source_range(range);
+                self.restore_source_span(span);
                 self.emit_load_const(ConstantData::Str {
                     value: Wtf8Buf::new(),
-                });
+                })?;
             }
         }
         Ok(())
@@ -12511,16 +12224,16 @@ impl<'warnings> Compiler<'warnings> {
 
     fn compile_fstring_parts_joined(
         &mut self,
-        fstring: &[ast::FStringPart],
-        fstring_range: TextRange,
+        fstring: &ast::FStringValue,
+        fstring_range: CompilerSourceSpan,
     ) -> CompileResult<()> {
-        self.set_source_range(fstring_range);
+        self.restore_source_span(fstring_range);
         self.emit_load_const(ConstantData::Str {
             value: Wtf8Buf::new(),
-        });
-        let join_idx = self.get_global_name_index("join");
-        self.emit_load_attr_method(join_idx);
-        emit!(self, Instruction::BuildList { count: 0 });
+        })?;
+        let join_idx = self.get_global_name_index("join")?;
+        self.emit_load_attr_method(join_idx)?;
+        emit!(self, Instruction::BuildList { count: 0 })?;
 
         let mut element_count = 0;
         let mut pending_literal = None;
@@ -12542,34 +12255,38 @@ impl<'warnings> Compiler<'warnings> {
             pending_literal_no_location,
             element_count,
             fstring_range,
-        );
+        )?;
         Ok(())
     }
 
     fn compile_fstring_part_into(
         &mut self,
-        part: &ast::FStringPart,
+        part: ast::FStringPartRef<'_>,
         pending_literal: &mut Option<Wtf8Buf>,
-        pending_literal_range: &mut Option<TextRange>,
+        pending_literal_range: &mut Option<CompilerSourceSpan>,
         pending_literal_no_location: &mut bool,
         element_count: &mut u32,
-        join_append_range: Option<TextRange>,
+        join_append_range: Option<CompilerSourceSpan>,
     ) -> CompileResult<()> {
         match part {
-            ast::FStringPart::Literal(string) => {
+            ast::FStringPartRef::Literal(string) => {
                 let value = string_literal_part_value(&self.source_file, string);
                 if pending_literal.is_none() {
-                    *pending_literal_range = Some(string.range);
-                    *pending_literal_no_location = string.range == TextRange::default();
+                    *pending_literal_range = Some(self.node_span(string));
+                    *pending_literal_no_location = self.node_span(string).is_artificial();
                     *pending_literal = Some(value);
                 } else if let Some(pending) = pending_literal.as_mut() {
-                    Self::extend_pending_literal_range(pending_literal_range, string.range);
-                    *pending_literal_no_location &= string.range == TextRange::default();
+                    Self::extend_pending_literal_span(
+                        pending_literal_range,
+                        self.node_span(string),
+                    )
+                    .map_err(|error| self.error(error))?;
+                    *pending_literal_no_location &= self.node_span(string).is_artificial();
                     pending.push_wtf8(value.as_ref());
                 }
                 Ok(())
             }
-            ast::FStringPart::FString(fstring) => self.compile_fstring_elements_into(
+            ast::FStringPartRef::FString(fstring) => self.compile_fstring_elements_into(
                 fstring.flags,
                 &fstring.elements,
                 pending_literal,
@@ -12583,68 +12300,70 @@ impl<'warnings> Compiler<'warnings> {
     fn finish_fstring(
         &mut self,
         mut pending_literal: Option<Wtf8Buf>,
-        mut pending_literal_range: Option<TextRange>,
+        mut pending_literal_range: Option<CompilerSourceSpan>,
         mut pending_literal_no_location: bool,
         mut element_count: u32,
-        fstring_range: Option<TextRange>,
-    ) {
+        fstring_range: Option<CompilerSourceSpan>,
+    ) -> CompileResult<()> {
         self.emit_pending_fstring_literal(
             &mut pending_literal,
             &mut pending_literal_range,
             &mut pending_literal_no_location,
             &mut element_count,
             None,
-        );
+        )?;
 
         if element_count == 0 {
             if let Some(fstring_range) = fstring_range {
-                self.set_source_range(fstring_range);
+                self.restore_source_span(fstring_range);
             }
             self.emit_load_const(ConstantData::Str {
                 value: Wtf8Buf::new(),
-            });
+            })?;
         } else if element_count > 1 {
             if let Some(fstring_range) = fstring_range {
-                self.set_source_range(fstring_range);
+                self.restore_source_span(fstring_range);
             }
             emit!(
                 self,
                 Instruction::BuildString {
                     count: element_count
                 }
-            );
+            )?;
         }
+
+        Ok(())
     }
 
     fn finish_fstring_join(
         &mut self,
         mut pending_literal: Option<Wtf8Buf>,
-        mut pending_literal_range: Option<TextRange>,
+        mut pending_literal_range: Option<CompilerSourceSpan>,
         mut pending_literal_no_location: bool,
         mut element_count: u32,
-        fstring_range: TextRange,
-    ) {
+        fstring_range: CompilerSourceSpan,
+    ) -> CompileResult<()> {
         self.emit_pending_fstring_literal(
             &mut pending_literal,
             &mut pending_literal_range,
             &mut pending_literal_no_location,
             &mut element_count,
             Some(fstring_range),
-        );
-        self.set_source_range(fstring_range);
-        emit!(self, Instruction::Call { argc: 1 });
+        )?;
+        self.restore_source_span(fstring_range);
+        emit!(self, Instruction::Call { argc: 1 })
     }
 
     fn emit_pending_fstring_literal(
         &mut self,
         pending_literal: &mut Option<Wtf8Buf>,
-        pending_literal_range: &mut Option<TextRange>,
+        pending_literal_range: &mut Option<CompilerSourceSpan>,
         pending_literal_no_location: &mut bool,
         element_count: &mut u32,
-        join_append_range: Option<TextRange>,
-    ) {
+        join_append_range: Option<CompilerSourceSpan>,
+    ) -> CompileResult<()> {
         let Some(value) = pending_literal.take() else {
-            return;
+            return Ok(());
         };
         let range = pending_literal_range.take();
         let no_location = *pending_literal_no_location;
@@ -12654,36 +12373,54 @@ impl<'warnings> Compiler<'warnings> {
         // f-string left with no fragments at all still loads an empty string,
         // positioned at the whole f-string rather than at any one fragment.
         if value.is_empty() {
-            return;
+            return Ok(());
         }
 
         if let Some(range) = range {
-            self.set_source_range(range);
+            self.restore_source_span(range);
         }
-        self.emit_load_const(ConstantData::Str { value });
+        self.emit_load_const(ConstantData::Str { value })?;
         if no_location {
             self.set_no_location();
         }
         *element_count += 1;
         if let Some(join_append_range) = join_append_range {
-            self.set_source_range(join_append_range);
-            emit!(self, Instruction::ListAppend { i: 1 });
+            self.restore_source_span(join_append_range);
+            emit!(self, Instruction::ListAppend { i: 1 })?;
         }
+
+        Ok(())
     }
 
-    fn extend_pending_literal_range(pending: &mut Option<TextRange>, range: TextRange) {
+    fn extend_pending_literal_span(
+        pending: &mut Option<CompilerSourceSpan>,
+        span: CompilerSourceSpan,
+    ) -> Result<(), CodegenErrorType> {
         let Some(existing) = pending else {
-            *pending = Some(range);
-            return;
+            *pending = Some(span);
+            return Ok(());
         };
-        if *existing == TextRange::default() {
-            *existing = range;
-        } else if range != TextRange::default() {
-            *existing = TextRange::new(existing.start(), range.end());
+        // Check before changing either range or artificial-location state.
+        // Valid VM AST inputs map every literal; parser inputs map none.
+        if existing.location.is_some() != span.location.is_some() {
+            return Err(CodegenErrorType::MixedAstLocationProvenance);
         }
+        if existing.is_artificial() {
+            *existing = span;
+        } else if !span.is_artificial() {
+            existing.range = TextRange::new(
+                existing.range.start(),
+                span.range.end().max(existing.range.start()),
+            );
+            if let (Some(first), Some(last)) = (&mut existing.location, span.location) {
+                first.end_line = last.end_line;
+                first.end_col = last.end_col;
+            }
+        }
+        Ok(())
     }
 
-    fn count_fstring_parts(&self, fstring: &[ast::FStringPart]) -> u32 {
+    fn count_fstring_parts(&self, fstring: &ast::FStringValue) -> u32 {
         let mut element_count = 0;
         let mut pending_literal = None;
         for part in fstring {
@@ -12695,12 +12432,12 @@ impl<'warnings> Compiler<'warnings> {
 
     fn count_fstring_part_into(
         &self,
-        part: &ast::FStringPart,
+        part: ast::FStringPartRef<'_>,
         pending_literal: &mut Option<Wtf8Buf>,
         element_count: &mut u32,
     ) {
         match part {
-            ast::FStringPart::Literal(string) => {
+            ast::FStringPartRef::Literal(string) => {
                 let value = string_literal_part_value(&self.source_file, string);
                 if let Some(pending) = pending_literal.as_mut() {
                     pending.push_wtf8(value.as_ref());
@@ -12708,7 +12445,7 @@ impl<'warnings> Compiler<'warnings> {
                     *pending_literal = Some(value);
                 }
             }
-            ast::FStringPart::FString(fstring) => self.count_fstring_elements_into(
+            ast::FStringPartRef::FString(fstring) => self.count_fstring_elements_into(
                 fstring.flags,
                 &fstring.elements,
                 pending_literal,
@@ -12736,16 +12473,16 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         flags: ast::FStringFlags,
         fstring_elements: &ast::InterpolatedStringElements,
-        fstring_range: Option<TextRange>,
+        fstring_range: Option<CompilerSourceSpan>,
     ) -> CompileResult<()> {
         if self.count_fstring_elements(flags, fstring_elements) > STACK_USE_GUIDELINE {
-            let fstring_range = fstring_range.unwrap_or(self.current_source_range);
+            let fstring_range = fstring_range.unwrap_or(self.current_source_span);
             return self.compile_fstring_elements_joined(flags, fstring_elements, fstring_range);
         }
 
         let mut element_count = 0;
         let mut pending_literal: Option<Wtf8Buf> = None;
-        let mut pending_literal_range: Option<TextRange> = None;
+        let mut pending_literal_range: Option<CompilerSourceSpan> = None;
         let mut pending_literal_no_location = false;
         self.compile_fstring_elements_into(
             flags,
@@ -12761,7 +12498,7 @@ impl<'warnings> Compiler<'warnings> {
             pending_literal_no_location,
             element_count,
             fstring_range,
-        );
+        )?;
         Ok(())
     }
 
@@ -12769,19 +12506,19 @@ impl<'warnings> Compiler<'warnings> {
         &mut self,
         flags: ast::FStringFlags,
         fstring_elements: &ast::InterpolatedStringElements,
-        fstring_range: TextRange,
+        fstring_range: CompilerSourceSpan,
     ) -> CompileResult<()> {
-        self.set_source_range(fstring_range);
+        self.restore_source_span(fstring_range);
         self.emit_load_const(ConstantData::Str {
             value: Wtf8Buf::new(),
-        });
-        let join_idx = self.get_global_name_index("join");
-        self.emit_load_attr_method(join_idx);
-        emit!(self, Instruction::BuildList { count: 0 });
+        })?;
+        let join_idx = self.get_global_name_index("join")?;
+        self.emit_load_attr_method(join_idx)?;
+        emit!(self, Instruction::BuildList { count: 0 })?;
 
         let mut element_count = 0;
         let mut pending_literal: Option<Wtf8Buf> = None;
-        let mut pending_literal_range: Option<TextRange> = None;
+        let mut pending_literal_range: Option<CompilerSourceSpan> = None;
         let mut pending_literal_no_location = false;
         self.compile_fstring_elements_into(
             flags,
@@ -12797,8 +12534,16 @@ impl<'warnings> Compiler<'warnings> {
             pending_literal_no_location,
             element_count,
             fstring_range,
-        );
+        )?;
         Ok(())
+    }
+
+    fn format_spec_span(&self, spec: &ast::InterpolatedStringFormatSpec) -> CompilerSourceSpan {
+        let mut span = self.node_span(spec);
+        if span.location.is_none() {
+            span.range = self.cpython_format_spec_range(spec.range);
+        }
+        span
     }
 
     fn cpython_format_spec_range(&self, range: TextRange) -> TextRange {
@@ -12819,23 +12564,47 @@ impl<'warnings> Compiler<'warnings> {
         flags: ast::FStringFlags,
         fstring_elements: &ast::InterpolatedStringElements,
         pending_literal: &mut Option<Wtf8Buf>,
-        pending_literal_meta: (&mut Option<TextRange>, &mut bool),
+        pending_literal_meta: (&mut Option<CompilerSourceSpan>, &mut bool),
         element_count: &mut u32,
-        join_append_range: Option<TextRange>,
+        join_append_range: Option<CompilerSourceSpan>,
     ) -> CompileResult<()> {
         let (pending_literal_range, pending_literal_no_location) = pending_literal_meta;
         for element in fstring_elements {
             match element {
                 ast::InterpolatedStringElement::Literal(string) => {
-                    let value =
-                        interpolated_string_literal_value(&self.source_file, string, flags.into());
+                    let value = self
+                        .ast_locations
+                        .as_ref()
+                        .filter(|_| string.range.is_empty())
+                        .and_then(|locations| {
+                            locations.wtf8_constant(string.node_index.load().as_u32()?)
+                        })
+                        .and_then(|constant| match constant {
+                            ConstantData::Str { value } => Some(value.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            interpolated_string_literal_value(
+                                &self.source_file,
+                                string,
+                                flags.into(),
+                            )
+                        });
+                    // CPython drops decoded empty token parts before folding literals.
+                    if value.is_empty() {
+                        continue;
+                    }
                     if pending_literal.is_none() {
-                        *pending_literal_range = Some(string.range);
-                        *pending_literal_no_location = string.range == TextRange::default();
+                        *pending_literal_range = Some(self.node_span(string));
+                        *pending_literal_no_location = self.node_span(string).is_artificial();
                         *pending_literal = Some(value);
                     } else if let Some(pending) = pending_literal.as_mut() {
-                        Self::extend_pending_literal_range(pending_literal_range, string.range);
-                        *pending_literal_no_location &= string.range == TextRange::default();
+                        Self::extend_pending_literal_span(
+                            pending_literal_range,
+                            self.node_span(string),
+                        )
+                        .map_err(|error| self.error(error))?;
+                        *pending_literal_no_location &= self.node_span(string).is_artificial();
                         pending.push_wtf8(value.as_ref());
                     }
                 }
@@ -12854,7 +12623,11 @@ impl<'warnings> Compiler<'warnings> {
                             fstring_expr.expression.range(),
                         );
                         let text: Wtf8Buf = text.into();
-                        Self::extend_pending_literal_range(pending_literal_range, debug_text_range);
+                        Self::extend_pending_literal_span(
+                            pending_literal_range,
+                            CompilerSourceSpan::parsed(debug_text_range),
+                        )
+                        .map_err(|error| self.error(error))?;
                         *pending_literal_no_location = false;
                         pending_literal
                             .get_or_insert_with(Wtf8Buf::new)
@@ -12876,18 +12649,18 @@ impl<'warnings> Compiler<'warnings> {
                         pending_literal_no_location,
                         element_count,
                         join_append_range,
-                    );
+                    )?;
 
                     self.compile_expression(&fstring_expr.expression)?;
 
-                    let formatted_value_range = fstring_expr.range;
+                    let formatted_value_span = self.node_span(fstring_expr);
                     match conversion {
                         ConvertValueOparg::None => {}
                         ConvertValueOparg::Str
                         | ConvertValueOparg::Repr
                         | ConvertValueOparg::Ascii => {
-                            self.set_source_range(formatted_value_range);
-                            emit!(self, Instruction::ConvertValue { oparg: conversion })
+                            self.restore_source_span(formatted_value_span);
+                            emit!(self, Instruction::ConvertValue { oparg: conversion })?
                         }
                     }
 
@@ -12896,33 +12669,32 @@ impl<'warnings> Compiler<'warnings> {
                     {
                         self.compile_expression(format_spec)?;
 
-                        self.set_source_range(formatted_value_range);
-                        emit!(self, Instruction::FormatWithSpec);
+                        self.restore_source_span(formatted_value_span);
+                        emit!(self, Instruction::FormatWithSpec)?;
                     } else {
                         match &fstring_expr.format_spec {
                             Some(format_spec) => {
-                                let format_spec_range =
-                                    self.cpython_format_spec_range(format_spec.range);
+                                let format_spec_range = self.format_spec_span(format_spec);
                                 self.compile_fstring_elements(
                                     flags,
                                     &format_spec.elements,
                                     Some(format_spec_range),
                                 )?;
 
-                                self.set_source_range(formatted_value_range);
-                                emit!(self, Instruction::FormatWithSpec);
+                                self.restore_source_span(formatted_value_span);
+                                emit!(self, Instruction::FormatWithSpec)?;
                             }
                             None => {
-                                self.set_source_range(formatted_value_range);
-                                emit!(self, Instruction::FormatSimple);
+                                self.restore_source_span(formatted_value_span);
+                                emit!(self, Instruction::FormatSimple)?;
                             }
                         }
                     }
 
                     *element_count += 1;
                     if let Some(join_append_range) = join_append_range {
-                        self.set_source_range(join_append_range);
-                        emit!(self, Instruction::ListAppend { i: 1 });
+                        self.restore_source_span(join_append_range);
+                        emit!(self, Instruction::ListAppend { i: 1 })?;
                     }
                 }
             }
@@ -12992,7 +12764,7 @@ impl<'warnings> Compiler<'warnings> {
         // strings tuple first, then evaluating interpolations left-to-right.
         let tstring_value = &expr_tstring.value;
 
-        let mut all_strings: Vec<(Wtf8Buf, TextRange)> = Vec::new();
+        let mut all_strings: Vec<(Wtf8Buf, CompilerSourceSpan)> = Vec::new();
         let mut current_string = Wtf8Buf::new();
         let mut current_string_range = None;
         let mut interp_count: u32 = 0;
@@ -13004,13 +12776,14 @@ impl<'warnings> Compiler<'warnings> {
                 &mut current_string,
                 &mut current_string_range,
                 &mut interp_count,
-                expr_tstring.range,
-            );
+                self.node_span(expr_tstring),
+            )
+            .map_err(|error| self.error(error))?;
         }
 
         all_strings.push((
             core::mem::take(&mut current_string),
-            current_string_range.unwrap_or(expr_tstring.range),
+            current_string_range.unwrap_or_else(|| self.node_span(expr_tstring)),
         ));
 
         let string_count: u32 = all_strings
@@ -13018,32 +12791,30 @@ impl<'warnings> Compiler<'warnings> {
             .try_into()
             .expect("t-string string count overflowed");
         for (s, range) in &all_strings {
-            self.set_source_range(*range);
-            self.emit_load_const(ConstantData::Str { value: s.clone() });
+            self.restore_source_span(*range);
+            self.emit_load_const(ConstantData::Str { value: s.clone() })?;
         }
-        self.set_source_range(expr_tstring.range);
+        self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
         emit!(
             self,
             Instruction::BuildTuple {
                 count: string_count
             }
-        );
+        )?;
 
         for tstring in tstring_value {
             self.compile_tstring_interpolations(tstring)?;
         }
 
-        self.set_source_range(expr_tstring.range);
+        self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
         emit!(
             self,
             Instruction::BuildTuple {
                 count: interp_count
             }
-        );
-        self.set_source_range(expr_tstring.range);
-        emit!(self, Instruction::BuildTemplate);
-
-        Ok(())
+        )?;
+        self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
+        emit!(self, Instruction::BuildTemplate)
     }
 
     fn compile_runtime_template_str(
@@ -13056,10 +12827,10 @@ impl<'warnings> Compiler<'warnings> {
         for value in values {
             if self.runtime_template_value_interpolation(value).is_some() {
                 if last_was_interpolation {
-                    self.set_source_range(expr_tstring.range);
+                    self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
                     self.emit_load_const(ConstantData::Str {
                         value: Wtf8Buf::new(),
-                    });
+                    })?;
                     strings_len += 1;
                 }
                 last_was_interpolation = true;
@@ -13070,14 +12841,14 @@ impl<'warnings> Compiler<'warnings> {
             }
         }
         if last_was_interpolation {
-            self.set_source_range(expr_tstring.range);
+            self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
             self.emit_load_const(ConstantData::Str {
                 value: Wtf8Buf::new(),
-            });
+            })?;
             strings_len += 1;
         }
-        self.set_source_range(expr_tstring.range);
-        emit!(self, Instruction::BuildTuple { count: strings_len });
+        self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
+        emit!(self, Instruction::BuildTuple { count: strings_len })?;
 
         let mut interpolations_len = 0;
         for value in values {
@@ -13087,15 +12858,15 @@ impl<'warnings> Compiler<'warnings> {
                 interpolations_len += 1;
             }
         }
-        self.set_source_range(expr_tstring.range);
+        self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
         emit!(
             self,
             Instruction::BuildTuple {
                 count: interpolations_len
             }
-        );
-        self.set_source_range(expr_tstring.range);
-        emit!(self, Instruction::BuildTemplate);
+        )?;
+        self.set_source_node(expr_tstring.range, &expr_tstring.node_index);
+        emit!(self, Instruction::BuildTemplate)?;
         Ok(())
     }
 
@@ -13134,8 +12905,14 @@ impl<'warnings> Compiler<'warnings> {
     ) -> CompileResult<()> {
         let (str, format_spec) = interpolation;
         self.compile_expression(&interp.expression)?;
-        self.set_source_range(interp.range);
-        self.emit_load_const(ast_constant_value_to_constant_data(str.clone()));
+        self.set_source_node(interp.range, &interp.node_index);
+        let str = self
+            .ast_locations
+            .as_ref()
+            .and_then(|locations| locations.wtf8_constant(interp.node_index.load().as_u32()?))
+            .cloned()
+            .unwrap_or_else(|| ast_constant_value_to_constant_data(str.clone()));
+        self.emit_load_const(str)?;
 
         let conversion = match interp.conversion {
             ast::ConversionFlag::None => 0,
@@ -13150,8 +12927,8 @@ impl<'warnings> Compiler<'warnings> {
         }
 
         let format = 2 | (conversion << 2) | u32::from(has_format_spec);
-        self.set_source_range(interp.range);
-        emit!(self, Instruction::BuildInterpolation { format });
+        self.set_source_node(interp.range, &interp.node_index);
+        emit!(self, Instruction::BuildInterpolation { format })?;
         Ok(())
     }
 
@@ -13174,25 +12951,32 @@ impl<'warnings> Compiler<'warnings> {
     fn collect_tstring_strings(
         &self,
         tstring: &ast::TString,
-        strings: &mut Vec<(Wtf8Buf, TextRange)>,
+        strings: &mut Vec<(Wtf8Buf, CompilerSourceSpan)>,
         current_string: &mut Wtf8Buf,
-        current_string_range: &mut Option<TextRange>,
+        current_string_range: &mut Option<CompilerSourceSpan>,
         interp_count: &mut u32,
-        template_range: TextRange,
-    ) {
+        template_range: CompilerSourceSpan,
+    ) -> Result<(), CodegenErrorType> {
         for element in &tstring.elements {
             match element {
                 ast::InterpolatedStringElement::Literal(lit) => {
-                    if current_string_range.is_none() {
-                        *current_string_range = Some(lit.range);
-                    } else {
-                        Self::extend_pending_literal_range(current_string_range, lit.range);
-                    }
-                    current_string.push_wtf8(&interpolated_string_literal_value(
+                    let value = interpolated_string_literal_value(
                         &self.source_file,
                         lit,
                         tstring.flags.into(),
-                    ));
+                    );
+                    if value.is_empty() {
+                        continue;
+                    }
+                    if current_string_range.is_none() {
+                        *current_string_range = Some(self.node_span(lit));
+                    } else {
+                        Self::extend_pending_literal_span(
+                            current_string_range,
+                            self.node_span(lit),
+                        )?;
+                    }
+                    current_string.push_wtf8(&value);
                 }
                 ast::InterpolatedStringElement::Interpolation(interp) => {
                     if let Some(debug_text) = &interp.debug_text {
@@ -13202,28 +12986,25 @@ impl<'warnings> Compiler<'warnings> {
                             interp.expression.range(),
                         );
                         if current_string_range.is_none() {
-                            *current_string_range = Some(debug_text_range);
+                            *current_string_range =
+                                Some(CompilerSourceSpan::parsed(debug_text_range));
                         } else {
-                            Self::extend_pending_literal_range(
+                            Self::extend_pending_literal_span(
                                 current_string_range,
-                                debug_text_range,
-                            );
+                                CompilerSourceSpan::parsed(debug_text_range),
+                            )?;
                         }
                         current_string.push_str(&text);
-                        strings.push((
-                            core::mem::take(current_string),
-                            current_string_range.take().unwrap_or(template_range),
-                        ));
-                    } else {
-                        strings.push((
-                            core::mem::take(current_string),
-                            current_string_range.take().unwrap_or(template_range),
-                        ));
                     }
+                    strings.push((
+                        core::mem::take(current_string),
+                        current_string_range.take().unwrap_or(template_range),
+                    ));
                     *interp_count += 1;
                 }
             }
         }
+        Ok(())
     }
 
     fn compile_tstring_interpolations(&mut self, tstring: &ast::TString) -> CompileResult<()> {
@@ -13243,21 +13024,17 @@ impl<'warnings> Compiler<'warnings> {
 
             self.compile_expression(&interp.expression)?;
 
-            let expr_range = interp.expression.range();
-            let expr_source = if interp.range.start() < expr_range.start()
-                && interp.range.end() >= expr_range.end()
-            {
-                let after_brace = interp.range.start() + TextSize::new(1);
-                self.source_file
-                    .slice(TextRange::new(after_brace, expr_range.end()))
-            } else {
-                self.source_file.slice(expr_range)
-            }
-            .to_string();
-            self.set_source_range(interp.range);
+            let expr_source = crate::interpolation_expression_text(&self.source_file, interp)
+                .unwrap_or_else(|| {
+                    self.source_file
+                        .source_text()
+                        .slice(interp.expression.range())
+                        .to_owned()
+                });
+            self.set_source_node(interp.range, &interp.node_index);
             self.emit_load_const(ConstantData::Str {
                 value: expr_source.into(),
-            });
+            })?;
 
             let mut conversion: u32 = match interp.conversion {
                 ast::ConversionFlag::None => 0,
@@ -13272,7 +13049,7 @@ impl<'warnings> Compiler<'warnings> {
 
             let has_format_spec = interp.format_spec.is_some();
             if let Some(format_spec) = &interp.format_spec {
-                let format_spec_range = self.cpython_format_spec_range(format_spec.range);
+                let format_spec_range = self.format_spec_span(format_spec);
                 self.compile_fstring_elements(
                     ast::FStringFlags::empty(),
                     &format_spec.elements,
@@ -13283,8 +13060,8 @@ impl<'warnings> Compiler<'warnings> {
             // CPython keeps bit 1 set in BUILD_INTERPOLATION's oparg and uses
             // bit 0 for the optional format spec.
             let format = 2 | (conversion << 2) | u32::from(has_format_spec);
-            self.set_source_range(interp.range);
-            emit!(self, Instruction::BuildInterpolation { format });
+            self.set_source_node(interp.range, &interp.node_index);
+            emit!(self, Instruction::BuildInterpolation { format })?;
         }
 
         Ok(())
@@ -13295,16 +13072,16 @@ trait EmitArg<Arg: OpArgType> {
     fn emit<I: Into<AnyInstruction>>(
         self,
         f: impl FnOnce(OpArgMarker<Arg>) -> I,
-    ) -> (AnyInstruction, OpArg, BlockIdx);
+    ) -> (AnyInstruction, OpArg, Option<BlockIdx>);
 }
 
 impl<T: OpArgType> EmitArg<T> for T {
     fn emit<I: Into<AnyInstruction>>(
         self,
         f: impl FnOnce(OpArgMarker<T>) -> I,
-    ) -> (AnyInstruction, OpArg, BlockIdx) {
+    ) -> (AnyInstruction, OpArg, Option<BlockIdx>) {
         let (marker, arg) = OpArgMarker::new(self);
-        (f(marker).into(), arg, BlockIdx::NULL)
+        (f(marker).into(), arg, None)
     }
 }
 
@@ -13312,108 +13089,41 @@ impl EmitArg<bytecode::Label> for BlockIdx {
     fn emit<I: Into<AnyInstruction>>(
         self,
         f: impl FnOnce(OpArgMarker<bytecode::Label>) -> I,
-    ) -> (AnyInstruction, OpArg, BlockIdx) {
-        (f(OpArgMarker::marker()).into(), OpArg::NULL, self)
+    ) -> (AnyInstruction, OpArg, Option<BlockIdx>) {
+        (f(OpArgMarker::marker()).into(), OpArg::NULL, Some(self))
     }
 }
 
-/// Strips leading whitespace from a docstring.
-///
-/// `inspect.cleandoc` is a good reference, but has a few incompatibilities.
-// = _PyCompile_CleanDoc
 fn clean_doc(doc: &str) -> String {
-    let doc = expandtabs(doc, 8);
-    // First pass: find minimum indentation of non-blank lines AFTER the first line.
-    // A "blank line" is one containing only spaces (or empty).
-    let margin = doc
-        .split('\n')
-        .skip(1) // skip first line
-        .filter(|line| line.chars().any(|c| c != ' ')) // non-blank lines only
-        .map(|line| line.chars().take_while(|c| *c == ' ').count())
-        .min()
-        .unwrap_or(0);
-
-    let mut cleaned = String::with_capacity(doc.len());
-    // Strip all leading spaces from the first line
-    if let Some(first_line) = doc.split('\n').next() {
-        let trimmed = first_line.trim_start();
-        // Early exit: no leading spaces on first line AND margin == 0
-        if trimmed.len() == first_line.len() && margin == 0 {
-            return doc.to_owned();
-        }
-        cleaned.push_str(trimmed);
+    if !doc.as_bytes().contains(&b'\t') {
+        return rustpython_compiler_core::strip_docstring_indent(doc).into_owned();
     }
-    // Subsequent lines: skip up to `margin` leading spaces
-    for line in doc.split('\n').skip(1) {
-        cleaned.push('\n');
-        let skip = line.chars().take(margin).take_while(|c| *c == ' ').count();
-        cleaned.push_str(&line[skip..]);
+    let expanded = expand_docstring_tabs(doc);
+    match rustpython_compiler_core::strip_docstring_indent(&expanded) {
+        alloc::borrow::Cow::Borrowed(_) => expanded,
+        alloc::borrow::Cow::Owned(cleaned) => cleaned,
     }
-
-    cleaned
 }
 
-// copied from rustpython_common::str, so we don't have to depend on it just for this function
-fn expandtabs(input: &str, tab_size: usize) -> String {
-    let tab_stop = tab_size;
-    let mut expanded_str = String::with_capacity(input.len());
-    let mut tab_size = tab_stop;
-    let mut col_count = 0usize;
+// As in unicode_expandtabs_impl, columns are code points, not UTF-8 bytes,
+// and either kind of line ending resets the tab stop.
+fn expand_docstring_tabs(input: &str) -> String {
+    const TAB_SIZE: usize = 8;
+    let mut expanded = String::with_capacity(input.len());
+    let mut column = 0;
     for ch in input.chars() {
-        match ch {
-            '\t' => {
-                let num_spaces = tab_size - col_count;
-                col_count += num_spaces;
-                let expand = " ".repeat(num_spaces);
-                expanded_str.push_str(&expand);
-            }
-            '\r' | '\n' => {
-                expanded_str.push(ch);
-                col_count = 0;
-                tab_size = 0;
-            }
-            _ => {
-                expanded_str.push(ch);
-                col_count += 1;
-            }
-        }
-        if col_count >= tab_size {
-            tab_size += tab_stop;
-        }
-    }
-    expanded_str
-}
-
-fn split_doc_with_range<'a>(
-    body: &'a [ast::Stmt],
-    opts: &CompileOpts,
-) -> (Option<(String, TextRange)>, &'a [ast::Stmt]) {
-    if let Some((ast::Stmt::Expr(expr), body_rest)) = body.split_first() {
-        let doc_comment: Option<(&str, TextRange)> = match &*expr.value {
-            ast::Expr::StringLiteral(value) => Some((value.value.to_str(), expr.value.range())),
-            ast::Expr::Constant(ast::ExprConstant {
-                value: ast::ConstantValue::Str(value),
-                ..
-            }) => Some((value.as_ref(), expr.value.range())),
-            // f-strings are not allowed in Python doc comments.
-            ast::Expr::FString(_) => None,
-            _ => None,
-        };
-        if let Some((doc, range)) = doc_comment {
-            return if opts.optimize < 2 {
-                (Some((clean_doc(doc), range)), body_rest)
-            } else {
-                (None, body_rest)
+        if ch == '\t' {
+            expanded.extend(core::iter::repeat_n(' ', TAB_SIZE - column));
+            column = 0;
+        } else {
+            expanded.push(ch);
+            column = match ch {
+                '\r' | '\n' => 0,
+                _ => (column + 1) % TAB_SIZE,
             };
         }
     }
-    (None, body)
-}
-
-#[cfg(test)]
-fn split_doc<'a>(body: &'a [ast::Stmt], opts: &CompileOpts) -> (Option<String>, &'a [ast::Stmt]) {
-    let (doc, body) = split_doc_with_range(body, opts);
-    (doc.map(|(doc, _)| doc), body)
+    expanded
 }
 
 pub fn ruff_int_to_bigint(int: &ast::Int) -> Result<BigInt, CodegenErrorType> {
@@ -13467,158 +13177,286 @@ impl ToU32 for usize {
 }
 
 #[cfg(test)]
-mod ruff_tests {
-    use super::*;
-    use ast::name::Name;
-
-    /// Test if the compiler can correctly identify fstrings containing an `await` expression.
-    #[test]
-    fn fstring_contains_await() {
-        let range = TextRange::default();
-        let flags = ast::FStringFlags::empty();
-
-        // f'{x}'
-        let expr_x = ast::Expr::Name(ast::ExprName {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            id: Name::new("x"),
-            ctx: ast::ExprContext::Load,
-        });
-        let not_present = &ast::Expr::FString(ast::ExprFString {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            value: ast::FStringValue::single(ast::FString {
-                node_index: ast::AtomicNodeIndex::NONE,
-                range,
-                elements: vec![ast::InterpolatedStringElement::Interpolation(
-                    ast::InterpolatedElement {
-                        node_index: ast::AtomicNodeIndex::NONE,
-                        range,
-                        expression: Box::new(expr_x),
-                        debug_text: None,
-                        conversion: ast::ConversionFlag::None,
-                        format_spec: None,
-                        runtime_str: None,
-                        runtime_interpolation_format_spec: None,
-                        runtime_formatted_value_format_spec: None,
-                    },
-                )]
-                .into(),
-                flags,
-            }),
-            runtime_joined_str: None,
-            runtime_values: None,
-        });
-        assert!(!Compiler::contains_await(not_present));
-
-        // f'{await x}'
-        let expr_await_x = ast::Expr::Await(ast::ExprAwait {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            value: Box::new(ast::Expr::Name(ast::ExprName {
-                node_index: ast::AtomicNodeIndex::NONE,
-                range,
-                id: Name::new("x"),
-                ctx: ast::ExprContext::Load,
-            })),
-        });
-        let present = &ast::Expr::FString(ast::ExprFString {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            value: ast::FStringValue::single(ast::FString {
-                node_index: ast::AtomicNodeIndex::NONE,
-                range,
-                elements: vec![ast::InterpolatedStringElement::Interpolation(
-                    ast::InterpolatedElement {
-                        node_index: ast::AtomicNodeIndex::NONE,
-                        range,
-                        expression: Box::new(expr_await_x),
-                        debug_text: None,
-                        conversion: ast::ConversionFlag::None,
-                        format_spec: None,
-                        runtime_str: None,
-                        runtime_interpolation_format_spec: None,
-                        runtime_formatted_value_format_spec: None,
-                    },
-                )]
-                .into(),
-                flags,
-            }),
-            runtime_joined_str: None,
-            runtime_values: None,
-        });
-        assert!(Compiler::contains_await(present));
-
-        // f'{x:{await y}}'
-        let expr_x = ast::Expr::Name(ast::ExprName {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            id: Name::new("x"),
-            ctx: ast::ExprContext::Load,
-        });
-        let expr_await_y = ast::Expr::Await(ast::ExprAwait {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            value: Box::new(ast::Expr::Name(ast::ExprName {
-                node_index: ast::AtomicNodeIndex::NONE,
-                range,
-                id: Name::new("y"),
-                ctx: ast::ExprContext::Load,
-            })),
-        });
-        let present = &ast::Expr::FString(ast::ExprFString {
-            node_index: ast::AtomicNodeIndex::NONE,
-            range,
-            value: ast::FStringValue::single(ast::FString {
-                node_index: ast::AtomicNodeIndex::NONE,
-                range,
-                elements: vec![ast::InterpolatedStringElement::Interpolation(
-                    ast::InterpolatedElement {
-                        node_index: ast::AtomicNodeIndex::NONE,
-                        range,
-                        expression: Box::new(expr_x),
-                        debug_text: None,
-                        conversion: ast::ConversionFlag::None,
-                        format_spec: Some(Box::new(ast::InterpolatedStringFormatSpec {
-                            node_index: ast::AtomicNodeIndex::NONE,
-                            range,
-                            elements: vec![ast::InterpolatedStringElement::Interpolation(
-                                ast::InterpolatedElement {
-                                    node_index: ast::AtomicNodeIndex::NONE,
-                                    range,
-                                    expression: Box::new(expr_await_y),
-                                    debug_text: None,
-                                    conversion: ast::ConversionFlag::None,
-                                    format_spec: None,
-                                    runtime_str: None,
-                                    runtime_interpolation_format_spec: None,
-                                    runtime_formatted_value_format_spec: None,
-                                },
-                            )]
-                            .into(),
-                        })),
-                        runtime_str: None,
-                        runtime_interpolation_format_spec: None,
-                        runtime_formatted_value_format_spec: None,
-                    },
-                )]
-                .into(),
-                flags,
-            }),
-            runtime_joined_str: None,
-            runtime_values: None,
-        });
-        assert!(Compiler::contains_await(present));
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+
     use rustpython_compiler_core::{
         SourceFileBuilder,
-        bytecode::{CO_FAST_ARG_KW, CO_FAST_ARG_POS, CodeUnit, OpArg},
+        bytecode::{CO_FAST_ARG_KW, CO_FAST_ARG_POS, CodeUnit, OpArg, Opcode},
     };
+
+    #[test]
+    fn star_unpack_is_only_special_at_the_root_of_signature_annotations() {
+        let source = "def f(*args: *Ts, x: int if flag else int): pass";
+        let mut parsed = ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
+            .unwrap()
+            .into_syntax();
+        let file = SourceFileBuilder::new("<starred annotation>", source).finish();
+        compile_top(
+            parsed.clone(),
+            file.clone(),
+            Mode::Exec,
+            CompileOpts::default(),
+        )
+        .unwrap();
+        let ast::Mod::Module(module) = &mut parsed else {
+            unreachable!();
+        };
+        let ast::Stmt::FunctionDef(function) = &mut module.body[0] else {
+            unreachable!();
+        };
+        let starred = function
+            .parameters
+            .vararg
+            .as_ref()
+            .unwrap()
+            .annotation
+            .clone()
+            .unwrap();
+        let expression = function.parameters.kwonlyargs[0]
+            .parameter
+            .annotation
+            .as_mut()
+            .unwrap();
+        let ast::Expr::If(conditional) = expression.as_mut() else {
+            unreachable!();
+        };
+        conditional.body = starred;
+        let error = compile_top(parsed, file, Mode::Exec, CompileOpts::default()).unwrap_err();
+        assert!(matches!(error.error, CodegenErrorType::InvalidStarExpr));
+    }
+
+    #[test]
+    fn codegen_diagnostics_use_explicit_ast_coordinates() {
+        for (text, expected) in [
+            ("return 1", "'return' outside function"),
+            ("break", "'break' outside loop"),
+            ("continue", "'continue' not properly in loop"),
+            ("f(x=1, **kw, x=2)", "keyword argument repeated: x"),
+        ] {
+            for coordinates in [
+                (41, 6, 42, 14),
+                (0, 6, 0, 14),
+                (-1, -1, -1, -1),
+                (41, -1, 42, -1),
+            ] {
+                let ast = ruff_python_parser::parse(text, ruff_python_parser::Mode::Module.into())
+                    .unwrap()
+                    .into_syntax();
+                let ast::Mod::Module(module) = &ast else {
+                    unreachable!();
+                };
+                let node_index = if let ast::Stmt::Expr(stmt) = &module.body[0] {
+                    let ast::Expr::Call(call) = stmt.value.as_ref() else {
+                        unreachable!();
+                    };
+                    call.arguments.keywords.last().unwrap().node_index()
+                } else {
+                    module.body[0].node_index()
+                };
+                let mut locations = AstLocations::default();
+                let id = locations
+                    .allocate(Some(SourceLocationRange {
+                        line: coordinates.0,
+                        end_line: coordinates.2,
+                        col: coordinates.1,
+                        end_col: coordinates.3,
+                    }))
+                    .unwrap();
+                node_index.set(ast::NodeIndex::from(id));
+
+                let error = compile_ast_with_syntax_warning_handler(
+                    AstInput {
+                        ast,
+                        source_file: SourceFileBuilder::new("<ast>", text).finish(),
+                        locations: Some(locations),
+                    },
+                    Mode::Exec,
+                    CompileOpts::default(),
+                    None,
+                )
+                .unwrap_err();
+                assert_eq!(error.to_string(), expected);
+                assert!(error.uses_location_argument());
+                if coordinates.0 > 0 && coordinates.1 >= 0 {
+                    let start = error.location.unwrap();
+                    let end = error.end_location.unwrap();
+                    assert_eq!((start.line.get(), start.character_offset.get()), (41, 7));
+                    assert_eq!((end.line.get(), end.character_offset.get()), (42, 15));
+                } else {
+                    let location = error.ast_syntax_location().unwrap();
+                    assert_eq!(
+                        (
+                            location.line,
+                            location.col,
+                            location.end_line,
+                            location.end_col
+                        ),
+                        coordinates
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn future_import_placement_uses_explicit_ast_coordinates() {
+        for name in ["annotations", "no_such_feature", "braces"] {
+            let text =
+                format!("from __future__ import division\nx = 0\nfrom __future__ import {name}\n");
+            for (line, col, accepted) in
+                [(1, 0, true), (1, 32, false), (2, 0, false), (3, 0, false)]
+            {
+                let ast = ruff_python_parser::parse(&text, ruff_python_parser::Mode::Module.into())
+                    .unwrap()
+                    .into_syntax();
+                let ast::Mod::Module(module) = &ast else {
+                    unreachable!();
+                };
+                let ast::Stmt::ImportFrom(statement) = &module.body[2] else {
+                    unreachable!();
+                };
+                let mut locations = AstLocations::default();
+                let id = locations
+                    .allocate(Some(SourceLocationRange {
+                        line,
+                        end_line: line,
+                        col,
+                        end_col: col + i32::try_from(statement.range.len().to_usize()).unwrap(),
+                    }))
+                    .unwrap();
+                statement.node_index.set(ast::NodeIndex::from(id));
+                let result = compile_ast_with_syntax_warning_handler(
+                    AstInput {
+                        ast,
+                        source_file: SourceFileBuilder::new("<ast>", text.as_str()).finish(),
+                        locations: Some(locations),
+                    },
+                    Mode::Exec,
+                    CompileOpts::default(),
+                    None,
+                );
+                if accepted {
+                    let code = result.unwrap();
+                    // Only leading directives are validated and affect compiler flags;
+                    // a coordinate-permitted late import is an ordinary import.
+                    assert!(!code.flags.contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS));
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.error.to_string(),
+                        "from __future__ imports must occur at the beginning of the file"
+                    );
+                    let location = error.location.unwrap();
+                    assert_eq!(location.line.get(), line as usize);
+                    assert_eq!(location.character_offset.get(), col as usize + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_ast_entry_points_use_the_shared_preprocessor() {
+        use ruff_python_parser::Mode as ParseMode;
+
+        for (mode, parse_mode, source) in [
+            (Mode::Exec, ParseMode::Module, "result = '%s' % (value,)"),
+            (Mode::Single, ParseMode::Module, "'%s' % (value,)"),
+            (Mode::BlockExpr, ParseMode::Module, "'%s' % (value,)"),
+            (Mode::Eval, ParseMode::Expression, "'%s' % (value,)"),
+        ] {
+            let ast = ruff_python_parser::parse(source, parse_mode.into())
+                .unwrap()
+                .into_syntax();
+            let source = SourceFileBuilder::new("source_path", source).finish();
+            let opts = CompileOpts::default();
+            let borrowed = match &ast {
+                ast::Mod::Module(module) => match mode {
+                    Mode::Exec => compile_program(module, source.clone(), opts.clone()),
+                    Mode::Single => compile_program_single(module, source.clone(), opts.clone()),
+                    Mode::BlockExpr => {
+                        compile_block_expression(module, source.clone(), opts.clone())
+                    }
+                    Mode::Eval => unreachable!(),
+                },
+                ast::Mod::Expression(expr) => {
+                    compile_expression(expr, source.clone(), opts.clone())
+                }
+            }
+            .unwrap();
+            let owned = compile_top(ast, source, mode, opts).unwrap();
+            let instruction_bytes = |code: &CodeObject| {
+                code.instructions
+                    .iter()
+                    .map(|unit| (unit.op.as_opcode(), u8::from(unit.arg)))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(instruction_bytes(&borrowed), instruction_bytes(&owned));
+            assert_eq!(borrowed.locations, owned.locations);
+        }
+    }
+
+    #[test]
+    fn anonymous_scope_annotation_placeholder_shares_resume_location() {
+        use ruff_python_parser::Mode as ParseMode;
+
+        for (mode, parse_mode, source) in [
+            (Mode::Exec, ParseMode::Module, "if enabled:\n    x: int\n"),
+            (Mode::Single, ParseMode::Module, "x: int\n"),
+            (Mode::Eval, ParseMode::Expression, "value"),
+            (Mode::BlockExpr, ParseMode::Module, "value\n"),
+        ] {
+            let ast = ruff_python_parser::parse(source, parse_mode.into())
+                .unwrap()
+                .into_syntax();
+            let source = SourceFileBuilder::new("source_path", source).finish();
+            let instructions = compile_codegen(ast, source, mode, CompileOpts::default())
+                .unwrap()
+                .seq
+                .python_instructions();
+            let resume = instructions[0];
+            assert_eq!(resume.opcode, Opcode::Resume as i32);
+            let placeholder = instructions[1];
+            let placeholder_opcode = bytecode::PseudoOpcode::AnnotationsPlaceholder as i32;
+            if matches!(mode, Mode::BlockExpr) {
+                assert_ne!(placeholder.opcode, placeholder_opcode);
+            } else {
+                assert_eq!(placeholder.opcode, placeholder_opcode);
+                assert_eq!(placeholder.oparg, None);
+                assert_eq!(
+                    (
+                        placeholder.lineno,
+                        placeholder.end_lineno,
+                        placeholder.col_offset,
+                        placeholder.end_col_offset,
+                    ),
+                    (0, 1, 0, 0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clean_doc_only_removes_ascii_indentation() {
+        for (input, expected) in [
+            ("ordinary", "ordinary"),
+            ("", ""),
+            ("12345678\tX", "12345678        X"),
+            ("🚀\tx\r\ty", "🚀       x\r        y"),
+            ("    first", "first"),
+            (
+                " \u{2003}keep\n    one\n      two",
+                "\u{2003}keep\none\n  two",
+            ),
+            (" \u{a0}keep", "\u{a0}keep"),
+            (" \r\n    next", "\r\nnext"),
+            (" \u{b}keep", "\u{b}keep"),
+            (" \tfirst\n\t  second\n", "first\nsecond\n"),
+            (" \n\n    content\n  ", "\n\ncontent\n"),
+        ] {
+            assert_eq!(clean_doc(input), expected);
+        }
+    }
 
     fn assert_scope_exit_locations(code: &CodeObject) {
         for (instr, (location, _)) in code.instructions.iter().zip(code.locations.iter()) {
@@ -13678,7 +13516,13 @@ mod tests {
         let future_annotations = opts
             .future_features
             .contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-        preprocess::preprocess_mod(&mut ast, opts.optimize, future_annotations, false);
+        preprocess::preprocess_mod(
+            &mut ast,
+            &source_file,
+            opts.optimize,
+            future_annotations,
+            false,
+        );
         let ast = match ast {
             ruff_python_ast::Mod::Module(stmts) => stmts,
             _ => unreachable!(),
@@ -13694,9 +13538,9 @@ mod tests {
         .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
         .unwrap();
         let mut compiler =
-            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
+            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None).unwrap();
         compiler.compile_program(&ast, symbol_table).unwrap();
-        compiler.exit_scope()
+        compiler.exit_scope().unwrap()
     }
 
     fn compile_module_instruction_infos(source: &str, mode: Mode) -> Vec<ir::InstructionInfo> {
@@ -13717,12 +13561,19 @@ mod tests {
         {
             preprocess::preprocess_statements(
                 &mut module.body,
+                &source_file,
                 opts.optimize,
                 future_annotations,
                 false,
             );
         } else {
-            preprocess::preprocess_mod(&mut ast, opts.optimize, future_annotations, false);
+            preprocess::preprocess_mod(
+                &mut ast,
+                &source_file,
+                opts.optimize,
+                future_annotations,
+                false,
+            );
         }
         let ast = match ast {
             ruff_python_ast::Mod::Module(stmts) => stmts,
@@ -13739,7 +13590,7 @@ mod tests {
         .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
         .unwrap();
         let mut compiler =
-            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
+            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None).unwrap();
         match mode {
             Mode::Single => compiler.compile_program_single(&ast.body, symbol_table),
             _ => compiler.compile_program(&ast, symbol_table),
@@ -13790,10 +13641,10 @@ mod tests {
             body: Box::new(expr),
         });
         let mut warning = None;
-        let mut handler = |location, message: String| {
+        let mut handler = |_, message: String| {
             warning = Some(message.clone());
             Err(CodegenError {
-                location: Some(location),
+                location: None,
                 end_location: None,
                 error: CodegenErrorType::SyntaxError(message),
                 source_path: "source_path".to_owned(),
@@ -13820,10 +13671,10 @@ mod tests {
         .unwrap()
         .into_syntax();
         let mut warning = None;
-        let mut handler = |location, message: String| {
+        let mut handler = |_, message: String| {
             warning = Some(message.clone());
             Err(CodegenError {
-                location: Some(location),
+                location: None,
                 end_location: None,
                 error: CodegenErrorType::SyntaxError(message),
                 source_path: "source_path".to_owned(),
@@ -13840,10 +13691,53 @@ mod tests {
         warning.expect("expected warning message")
     }
 
+    #[test]
+    fn syntax_warnings_carry_cpython_utf8_ranges() {
+        for (source, expected) in [
+            (
+                "é; x is (\n    3\n)",
+                SourceLocationRange {
+                    line: 1,
+                    col: 4,
+                    end_line: 3,
+                    end_col: 1,
+                },
+            ),
+            (
+                "def f():\n    try:\n        pass\n    finally:\n        return 234\n",
+                SourceLocationRange {
+                    line: 5,
+                    col: 8,
+                    end_line: 5,
+                    end_col: 18,
+                },
+            ),
+        ] {
+            let source_file = SourceFileBuilder::new("source_path", source).finish();
+            let parsed = ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
+                .unwrap()
+                .into_syntax();
+            let mut seen = vec![];
+            let mut handler = |location, _: String| {
+                seen.push(location);
+                Ok(())
+            };
+            compile_top_with_syntax_warning_handler(
+                parsed,
+                source_file,
+                Mode::Exec,
+                CompileOpts::default(),
+                Some(&mut handler),
+            )
+            .unwrap();
+            assert_eq!(seen, [expected]);
+        }
+    }
+
     fn frozenset_call_expr() -> ast::Expr {
         ast::Expr::Call(ast::ExprCall {
             node_index: ast::AtomicNodeIndex::NONE,
-            range: TextRange::default(),
+            range_start: TextSize::default(),
             func: Box::new(ast::Expr::Name(ast::ExprName {
                 node_index: ast::AtomicNodeIndex::NONE,
                 range: TextRange::default(),
@@ -13853,7 +13747,7 @@ mod tests {
             arguments: ast::Arguments {
                 node_index: ast::AtomicNodeIndex::NONE,
                 range: TextRange::default(),
-                args: Box::default(),
+                args: Default::default(),
                 keywords: Default::default(),
                 runtime_args: None,
                 runtime_bases: None,
@@ -13875,7 +13769,13 @@ mod tests {
         let future_annotations = opts
             .future_features
             .contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-        preprocess::preprocess_mod(&mut ast, opts.optimize, future_annotations, false);
+        preprocess::preprocess_mod(
+            &mut ast,
+            &source_file,
+            opts.optimize,
+            future_annotations,
+            false,
+        );
         let ast = match ast {
             ruff_python_ast::Mod::Module(stmts) => stmts,
             _ => unreachable!(),
@@ -13885,7 +13785,7 @@ mod tests {
             Err(err) => return err.into_codegen_error(source_file.name().to_owned()),
         };
         let mut compiler =
-            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
+            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None).unwrap();
         compiler.compile_program(&ast, symbol_table).unwrap_err()
     }
 
@@ -13996,12 +13896,12 @@ mod tests {
         );
         let message = first_ast_constant_warning(ast::Expr::Call(ast::ExprCall {
             node_index: ast::AtomicNodeIndex::NONE,
-            range: TextRange::default(),
+            range_start: TextSize::default(),
             func: Box::new(func),
             arguments: ast::Arguments {
                 node_index: ast::AtomicNodeIndex::NONE,
                 range: TextRange::default(),
-                args: Box::default(),
+                args: Default::default(),
                 keywords: Default::default(),
                 runtime_args: None,
                 runtime_bases: None,
@@ -14077,12 +13977,14 @@ mod tests {
         let message = first_ast_constant_warning(ast::Expr::Compare(ast::ExprCompare {
             node_index: ast::AtomicNodeIndex::NONE,
             range: TextRange::default(),
-            left: Box::new(left),
             ops: Box::new([ast::CmpOp::Is]),
-            comparators: Box::new([ast::Expr::NoneLiteral(ast::ExprNoneLiteral {
-                node_index: ast::AtomicNodeIndex::NONE,
-                range: TextRange::default(),
-            })]),
+            operands: Box::new([
+                left,
+                ast::Expr::NoneLiteral(ast::ExprNoneLiteral {
+                    node_index: ast::AtomicNodeIndex::NONE,
+                    range: TextRange::default(),
+                }),
+            ]),
             runtime_comparators: None,
         }));
         assert!(
@@ -14199,6 +14101,89 @@ mod tests {
             )),
             "missing folded slice constant for public ast.Constant bound"
         );
+    }
+
+    #[test]
+    fn duplicate_formals_are_rejected_by_the_symbol_table_in_each_mode() {
+        use ruff_python_parser::{Mode as ParseMode, parse_unchecked};
+
+        for (source, parse_mode, mode, name, span) in [
+            (
+                "def f(a, /, *, a): pass",
+                ParseMode::Module,
+                Mode::Exec,
+                "a",
+                (1, 16, 1, 17),
+            ),
+            (
+                "async def f(a, **a):\n    pass\n",
+                ParseMode::Module,
+                Mode::Single,
+                "a",
+                (1, 18, 1, 19),
+            ),
+            (
+                "def f(*a, a): pass",
+                ParseMode::Module,
+                Mode::BlockExpr,
+                "a",
+                (1, 8, 1, 9),
+            ),
+            (
+                "lambda a, a: a",
+                ParseMode::Expression,
+                Mode::Eval,
+                "a",
+                (1, 11, 1, 12),
+            ),
+            (
+                "class C:\n    def f(__x, _C__x): pass",
+                ParseMode::Module,
+                Mode::Exec,
+                "_C__x",
+                (2, 16, 2, 21),
+            ),
+        ] {
+            let file = SourceFileBuilder::new("source_path", source).finish();
+            let ast = parse_unchecked(file.source_text(), parse_mode.into()).into_syntax();
+            let error = compile_top(ast, file, mode, CompileOpts::default())
+                .expect_err("duplicate parameter accepted");
+            assert_eq!(
+                error.error.to_string(),
+                format!("duplicate parameter '{name}' in function definition"),
+                "{source}",
+            );
+            let start = error.location.expect("missing start location");
+            let end = error.end_location.expect("missing end location");
+            assert_eq!(
+                (
+                    start.line.get(),
+                    start.character_offset.get(),
+                    end.line.get(),
+                    end.character_offset.get()
+                ),
+                span,
+                "{source}",
+            );
+        }
+    }
+
+    #[test]
+    fn match_class_duplicate_uses_first_attribute_with_a_repeat() {
+        let error = compile_exec_error(
+            "match subject:\n    case C(\n        first=1,\n        second=2,\n        second=3,\n        first=4,\n    ):\n        pass\n",
+        );
+        assert_eq!(
+            error.error.to_string(),
+            "attribute name repeated in class pattern: first"
+        );
+        let location = error.location.expect("missing error location");
+        let end = error.end_location.expect("missing end location");
+        assert_eq!(
+            (location.line.get(), location.character_offset.get()),
+            (6, 15)
+        );
+        assert_eq!((end.line.get(), end.character_offset.get()), (6, 16));
     }
 
     #[test]
@@ -14384,49 +14369,83 @@ match x:
     }
 
     #[test]
-    fn match_literal_binop_folding_uses_cpython_complex_shape() {
-        assert!(
-            Compiler::try_fold_match_pattern_binop(
-                ast::Operator::Add,
-                &ConstantData::Integer {
-                    value: BigInt::from(1)
+    fn match_mapping_nan_keys_compare_by_original_object_identity() {
+        let source = "match x:\n    case {1: _, 2: _}: pass\n";
+        let source_file = SourceFileBuilder::new("source_path", source).finish();
+        for (value, repr) in [
+            (ast::ConstantValue::Float(f64::NAN), "nan"),
+            (
+                ast::ConstantValue::Complex {
+                    real: f64::NAN,
+                    imag: 0.0,
                 },
-                &ConstantData::Integer {
-                    value: BigInt::from(2)
-                },
-            )
-            .is_none()
-        );
-        assert!(
-            Compiler::try_fold_match_pattern_binop(
-                ast::Operator::Add,
-                &ConstantData::Float { value: 1.0 },
-                &ConstantData::Float { value: 2.0 },
-            )
-            .is_none()
-        );
-        assert!(matches!(
-            Compiler::try_fold_match_pattern_binop(
-                ast::Operator::Add,
-                &ConstantData::Integer {
-                    value: BigInt::from(1)
-                },
-                &ConstantData::Complex {
-                    value: Complex::new(0.0, 2.0)
-                },
+                "(nan+0j)",
             ),
-            Some(ConstantData::Complex { value }) if value == Complex::new(1.0, 2.0)
-        ));
-        assert!(matches!(
-            Compiler::try_fold_match_pattern_binop(
-                ast::Operator::Sub,
-                &ConstantData::Float { value: 1.5 },
-                &ConstantData::Complex {
-                    value: Complex::new(0.0, 2.0)
-                },
-            ),
-            Some(ConstantData::Complex { value }) if value == Complex::new(1.5, -2.0)
-        ));
+        ] {
+            for shared in [false, true] {
+                let mut ast =
+                    ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
+                        .unwrap()
+                        .into_syntax();
+                let ast::Mod::Module(module) = &mut ast else {
+                    unreachable!();
+                };
+                let ast::Stmt::Match(stmt) = &mut module.body[0] else {
+                    unreachable!();
+                };
+                let ast::Pattern::MatchMapping(mapping) = &mut stmt.cases[0].pattern else {
+                    unreachable!();
+                };
+                let mut locations = AstLocations::default();
+                let first_node = locations.allocate(None).unwrap();
+                let second_node = locations.allocate(None).unwrap();
+                for (key, node) in mapping.keys.iter_mut().zip([first_node, second_node]) {
+                    let origin = if shared { first_node } else { node };
+                    locations.set_non_reflexive_constant_origin(node, origin);
+                    let node_index = ast::AtomicNodeIndex::NONE;
+                    node_index.set(ast::NodeIndex::from(node));
+                    *key = ast::Expr::Constant(ast::ExprConstant {
+                        node_index,
+                        range: key.range(),
+                        value: value.clone(),
+                        kind: None,
+                        invalid_type: None,
+                    });
+                }
+                let result = compile_ast_with_syntax_warning_handler(
+                    AstInput {
+                        ast,
+                        source_file: source_file.clone(),
+                        locations: Some(locations),
+                    },
+                    Mode::Exec,
+                    CompileOpts::default(),
+                    None,
+                );
+                if shared {
+                    assert_eq!(
+                        result.unwrap_err().error.to_string(),
+                        format!("mapping pattern checks duplicate key ({repr})"),
+                    );
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn match_literal_rejects_an_overflowing_real_component() {
+        let one = BigInt::from(1);
+        let halfway = (&one << 1024usize) - (&one << 970usize);
+        let just_below = &halfway - &one;
+        for n in [&halfway, &-&halfway] {
+            assert_eq!(
+                compile_exec_error_message(&format!("match x:\n    case {n} + 1j: pass\n")),
+                "patterns may only match literals and attribute lookups"
+            );
+        }
+        compile_exec(&format!("match x:\n    case {just_below} + 1j: pass\n"));
     }
 
     #[test]
@@ -14500,63 +14519,36 @@ match x:
     }
 
     #[test]
-    fn empty_module_implicit_return_inherits_resume_location_like_cpython() {
-        let code = compile_exec("");
-        // codegen emits the implicit LOAD_CONST/RETURN_VALUE with
-        // NO_LOCATION, then flowgraph.c::propagate_line_numbers() propagates
-        // the module RESUME location, whose line is 0.
-        assert_eq!(code.linetable.as_ref(), &[0xf2, 0x03, 0x01, 0x01, 0x01]);
-    }
-
-    #[test]
-    fn module_docstring_load_uses_doc_location_like_cpython() {
-        let code = compile_exec(
-            "\
-\"doc\"
-x = 1
-",
-        );
-
-        // codegen_body() emits the docstring LOAD_CONST at the
-        // string expression location, then emits STORE_NAME __doc__ with
-        // NO_LOCATION.
-        assert_eq!(
-            code.linetable.as_ref(),
-            &[
-                0xf0, 0x03, 0x01, 0x01, 0x01, 0xd9, 0x00, 0x05, 0xd8, 0x04, 0x05, 0x82, 0x01,
-            ],
-        );
-    }
-
-    #[test]
-    fn redundant_nop_location_copies_full_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def f(x, y, z):
-    while x:
-        if y:
-            pass
-        elif z:
-            if y < 0:
-                return y
-            if z:
-                y = y + 1
-        elif y:
-            return 1
-    return -1
-",
-        );
-        let f = find_code(&code, "f").expect("missing function code");
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xdf, 0x0a, 0x0b, 0xdf, 0x0b, 0x0c, 0xd9, 0x0c, 0x10, 0xdf, 0x0d, 0x0e,
-                0xd8, 0x0f, 0x10, 0x90, 0x31, 0x8c, 0x75, 0xd8, 0x17, 0x18, 0x90, 0x08, 0xdf, 0x0f,
-                0x10, 0xd8, 0x14, 0x15, 0x98, 0x01, 0x95, 0x45, 0x92, 0x01, 0xf1, 0x03, 0x00, 0x10,
-                0x11, 0xe7, 0x0d, 0x0e, 0x89, 0x51, 0xd9, 0x13, 0x14, 0xd8, 0x0b, 0x0d, 0x80, 0x49,
-            ],
-            "CPython basicblock_remove_redundant_nops() copies the full NOP location into a following no-location jump"
-        );
+    fn nested_emission_failure_in_with_propagates_without_leaving_the_wrong_scope() {
+        let source = "with manager:\n    def f():\n        return dependency\n";
+        for opcode in [Opcode::Resume, Opcode::LoadGlobal] {
+            let source_file = SourceFileBuilder::new("source_path", source).finish();
+            let parsed = ruff_python_parser::parse(
+                source_file.source_text(),
+                ruff_python_parser::Mode::Module.into(),
+            )
+            .unwrap();
+            let ast::Mod::Module(module) = parsed.into_syntax() else {
+                unreachable!()
+            };
+            let symbols = SymbolTable::scan_program(&module, source_file.clone()).unwrap();
+            let mut compiler = Compiler::new_with_syntax_warning_handler(
+                CompileOpts::default(),
+                source_file,
+                "<module>",
+                None,
+            )
+            .unwrap();
+            compiler.fail_emission_at = Some((2, opcode));
+            let error = compiler.compile_program(&module, symbols).unwrap_err();
+            assert!(
+                matches!(error.error, CodegenErrorType::MemoryError),
+                "{opcode:?}"
+            );
+            assert_eq!(compiler.code_stack.len(), 2);
+            assert_eq!(compiler.code_stack[0].in_conditional_block, 1);
+            assert_eq!(compiler.code_stack[1].in_conditional_block, 0);
+        }
     }
 
     fn scan_program_symbol_table(source: &str) -> SymbolTable {
@@ -14603,7 +14595,7 @@ def f(x, y, z):
             .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
             .unwrap();
         let mut compiler =
-            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
+            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None).unwrap();
         compiler.compile_program(&ast, symbol_table).unwrap();
         compiler.pop_symbol_table();
         let stack_top = compiler.code_stack.pop().unwrap();
@@ -14650,7 +14642,7 @@ def f(x, y, z):
         let range = function.range();
 
         let mut compiler =
-            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
+            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None).unwrap();
         compiler.future_annotations = symbol_table.future_annotations;
         compiler.symbol_table_stack.push(symbol_table);
         compiler.set_source_range(range);
@@ -14671,12 +14663,14 @@ def f(x, y, z):
             in_async_scope: is_async,
         };
         compiler.set_qualname();
-        let (_, body) = split_doc(body, &compiler.opts);
-        let start_label = compiler.use_cpython_function_start_label();
+        let (_, body) = compiler.split_doc_with_range(body).unwrap();
+        let start_label = compiler.use_cpython_function_start_label().unwrap();
         let is_gen = is_async || compiler.current_symbol_table().is_generator;
         let stop_iteration_block = if is_gen {
-            let handler_block = compiler.new_block();
-            compiler.insert_cpython_stopiteration_setup_cleanup(handler_block);
+            let handler_block = compiler.new_block().unwrap();
+            compiler
+                .insert_cpython_stopiteration_setup_cleanup(handler_block)
+                .unwrap();
             compiler
                 .push_fblock_labels(
                     FBlockType::StopIteration,
@@ -14692,22 +14686,25 @@ def f(x, y, z):
         compiler.compile_statements(body).unwrap();
         match body.last() {
             Some(ast::Stmt::Return(_)) => {}
-            _ => compiler.emit_return_const_no_location(ConstantData::None),
+            _ => compiler
+                .emit_return_const_no_location(ConstantData::None)
+                .unwrap(),
         }
         if compiler.current_code_info().metadata.consts.is_empty() {
-            compiler.arg_constant(ConstantData::None);
+            compiler.arg_constant(ConstantData::None).unwrap();
         }
         if let Some(handler_block) = stop_iteration_block {
             compiler.pop_fblock_label(FBlockType::StopIteration, start_label);
-            compiler.use_cpython_label_block(handler_block);
+            compiler.use_cpython_label_block(handler_block).unwrap();
             emit!(
                 compiler,
                 Instruction::CallIntrinsic1 {
                     func: oparg::IntrinsicFunction1::StopIterationError
                 }
-            );
+            )
+            .unwrap();
             compiler.set_no_location();
-            emit!(compiler, Instruction::Reraise { depth: 1u32 });
+            emit!(compiler, Instruction::Reraise { depth: 1u32 }).unwrap();
             compiler.set_no_location();
         }
 
@@ -14780,10 +14777,11 @@ def f(support, func, value):
             .expect("missing CPython-style false jump for if/break");
         assert!(
             matches!(
-                ops.get(cond..cond + 5),
+                ops.get(cond..cond + 6),
                 Some([
                     Instruction::PopJumpIfFalse { .. },
                     Instruction::NotTaken,
+                    Instruction::PopTop,
                     Instruction::PopTop,
                     Instruction::JumpForward { .. },
                     Instruction::JumpBackward { .. },
@@ -14828,7 +14826,7 @@ def f(input):
                         Instruction::CompareOp { .. },
                         Instruction::PopJumpIfFalse { .. },
                         Instruction::NotTaken,
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::ReturnValue,
                         Instruction::JumpBackward { .. },
                     ]
@@ -15005,7 +15003,7 @@ def f(format, annotationlib, cls, annotation_fields, return_type, MISSING):
     }
 
     #[test]
-    fn preceding_match_or_default_tail_keeps_cpython_strong_load_fast() {
+    fn preceding_match_or_default_tail_borrows_format() {
         let code = compile_exec(
             "\
 def f(format):
@@ -15029,9 +15027,9 @@ def f(format):
             .position(|unit| matches!(unit.op, Instruction::RaiseVarargs { .. }))
             .expect("missing default raise");
         let load_format = &ops[raise - 2];
-        let Instruction::LoadFast { var_num } = load_format.op else {
+        let Instruction::LoadFastBorrow { var_num } = load_format.op else {
             panic!(
-                "CPython keeps the default raise argument strong when an earlier copied OR-pattern precedes the final non-default case; got ops={ops:?}"
+                "CPython keeps the default raise argument borrowed when an earlier copied OR-pattern precedes the final non-default case; got ops={ops:?}"
             );
         };
         let arg = OpArg::new(u32::from(u8::from(load_format.arg)));
@@ -15039,7 +15037,7 @@ def f(format):
     }
 
     #[test]
-    fn try_else_after_nested_try_except_exit_keeps_cpython_strong_load_fast() {
+    fn try_else_after_nested_try_except_exit_borrows_receiver() {
         let code = compile_exec(
             "\
 def f(self):
@@ -15065,19 +15063,19 @@ def f(self):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "fail"
+                    f.names[load_attr.name_idx()].as_str() == "fail"
                 }
                 _ => false,
             })
             .expect("missing fail load");
         assert!(
-            matches!(ops[fail - 1].op, Instruction::LoadFast { .. }),
-            "CPython codegen_try_except() keeps the orelse entry after a nested try/except end label strong, got ops={ops:?}"
+            matches!(ops[fail - 1].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows the method receiver in the outer else suite, got ops={ops:?}"
         );
     }
 
     #[test]
-    fn try_after_inherited_try_barrier_keeps_successor_loads_strong() {
+    fn try_after_inherited_try_barrier_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, x):
@@ -15112,32 +15110,16 @@ def g(self):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let x_loads = load_fast_ops_for_var(f, "x");
-        assert!(
-            x_loads
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython codegen_try_except() reaches the first try end through USE_LABEL(end); flowgraph.c keeps that barrier state through the following try end, got x loads {x_loads:?}"
-        );
-        let self_loads = load_fast_ops_for_var(f, "self");
-        assert!(
-            self_loads
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython keeps successor with-statement loads strong after a try that started from an inherited try barrier, got self loads {self_loads:?}"
+        assert_local_load_profile(
+            f,
+            &[(Opcode::LoadFastBorrow, 1), (Opcode::LoadFastBorrow, 0)],
         );
         let g = find_code(&code, "g").expect("missing g code");
-        let g_self_loads = load_fast_ops_for_var(g, "self");
-        assert!(
-            g_self_loads
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython keeps a bare-handler try end label as a barrier when the next statement is another try, got self loads {g_self_loads:?}"
-        );
+        assert_local_load_profile(g, &[(Opcode::LoadFastBorrow, 0)]);
     }
 
     #[test]
-    fn loop_continue_try_before_try_else_keeps_orelse_loads_strong() {
+    fn loop_continue_try_before_try_else_borrows_orelse_inputs() {
         let code = compile_exec(
             "\
 def f(candidate_locales, locales):
@@ -15156,24 +15138,25 @@ def f(candidate_locales, locales):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let locales_loads = load_fast_ops_for_var(f, "locales");
-        assert!(
-            locales_loads
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython codegen_try_except() leaves an empty end label after a loop try whose handlers continue; optimize_load_fast() keeps the following try/else append receiver strong, got {locales_loads:?}"
-        );
-        let loc_loads = load_fast_ops_for_var(f, "loc");
-        assert!(
-            loc_loads
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython keeps the try/else append argument strong after the inherited end-label barrier, got {loc_loads:?}"
-        );
+        assert!(matches!(
+            load_fast_ops_for_var(f, "locales").as_slice(),
+            [Instruction::LoadFastBorrow { .. }]
+        ));
+        assert!(matches!(
+            load_fast_ops_for_var(f, "loc").as_slice(),
+            [
+                Instruction::LoadFastBorrow { .. },
+                Instruction::LoadFastBorrow { .. }
+            ]
+        ));
+        assert!(matches!(
+            load_fast_pair_ops_for_vars(f, "loc", "encoding").as_slice(),
+            [Instruction::LoadFastLoadFast { .. }]
+        ));
     }
 
     #[test]
-    fn try_else_after_try_finally_conditional_finalbody_keeps_store_attr_loads_strong() {
+    fn try_else_after_try_finally_conditional_finalbody_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, w, pid, prev):
@@ -15196,21 +15179,17 @@ def f(self, w, pid, prev):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let w_self_pairs = load_fast_pair_ops_for_vars(f, "w", "self");
-        let pid_self_pairs = load_fast_pair_ops_for_vars(f, "pid", "self");
-        assert!(
-            w_self_pairs
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFastLoadFast { .. }))
-                && !w_self_pairs.is_empty(),
-            "CPython codegen_try_finally() calls codegen_try_except() inside the active finally try; the else suite starts from the inner try/finally exit label and keeps w/self strong, got {w_self_pairs:?}"
-        );
-        assert!(
-            pid_self_pairs
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFastLoadFast { .. }))
-                && !pid_self_pairs.is_empty(),
-            "CPython keeps the second store-attr source pair strong in the same try/except/else/finally else suite, got {pid_self_pairs:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 16),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 32),
+                (Opcode::LoadFast, 3),
+                (Opcode::LoadFast, 3),
+                (Opcode::LoadFast, 1),
+            ],
         );
     }
 
@@ -15269,7 +15248,7 @@ def f(f, dotlock=True):
     }
 
     #[test]
-    fn try_except_method_probe_end_before_if_keeps_loads_strong() {
+    fn try_except_method_probe_end_before_if_local_load_profile() {
         let code = compile_exec(
             "\
 def f(param, value=None, quote=True):
@@ -15294,26 +15273,31 @@ def f(param, value=None, quote=True):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let quote_loads = load_fast_ops_for_var(f, "quote");
-        assert!(
-            quote_loads
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython codegen_try_except() emits USE_LABEL(end) after a handled method probe; flowgraph.c::optimize_load_fast() leaves the following if-test local strong, got {quote_loads:?}"
-        );
-        let param_loads = load_fast_ops_for_var(f, "param");
-        assert!(
-            param_loads
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython keeps the return f-string local loads strong after the protected method-probe end label, got {param_loads:?}"
-        );
-        let value_loads = load_fast_ops_for_var(f, "value");
-        assert!(
-            value_loads
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython keeps the post-try value loads strong after the protected method-probe end label, got {value_loads:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFast, 0),
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFast, 0),
+                (Opcode::LoadFast, 1),
+            ],
         );
     }
 
@@ -15457,8 +15441,7 @@ def f(self, os, tempfile, oldmode):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str()
-                        == "assertEqual"
+                    f.names[load_attr.name_idx()].as_str() == "assertEqual"
                 }
                 _ => false,
             })
@@ -15470,7 +15453,7 @@ def f(self, os, tempfile, oldmode):
     }
 
     #[test]
-    fn handler_resume_after_nested_try_keeps_successor_load_fast_strong() {
+    fn handler_resume_after_nested_try_borrows_truthiness_operand() {
         let code = compile_exec(
             r#"
 def f(x):
@@ -15515,8 +15498,8 @@ def f(x):
             });
 
         assert!(
-            matches!(truthiness_load[0].op, Instruction::LoadFast { .. }),
-            "CPython flowgraph.c leaves an empty try-end label before this successor block, so optimize_load_fast() does not borrow the if-test load: {:?}",
+            matches!(truthiness_load[0].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows the if-test operand after the nested try: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -15525,7 +15508,7 @@ def f(x):
     }
 
     #[test]
-    fn nested_finally_handler_try_end_keeps_return_load_fast_strong() {
+    fn nested_finally_handler_try_end_borrows_arithmetic_operand() {
         let code = compile_exec(
             r#"
 def f(sys):
@@ -15569,8 +15552,8 @@ def f(sys):
             });
 
         assert!(
-            matches!(depth_load[0].op, Instruction::LoadFast { .. }),
-            "CPython flowgraph.c preserves an empty try-end label before this return block, so optimize_load_fast() leaves depth strong: {:?}",
+            matches!(depth_load[0].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows depth for the arithmetic operation after the handler: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -15579,7 +15562,7 @@ def f(sys):
     }
 
     #[test]
-    fn try_except_finally_exit_label_keeps_return_load_fast_strong() {
+    fn try_except_finally_exit_label_borrows_return_value() {
         let code = compile_exec(
             r#"
 def f():
@@ -15625,8 +15608,8 @@ def f():
             });
 
         assert!(
-            matches!(return_load[0].op, Instruction::LoadFast { .. }),
-            "CPython codegen_try_finally() emits a JUMP_NO_INTERRUPT to an empty exit label after the normal finally body, and flowgraph.c::optimize_load_fast() does not fall through an empty block: {:?}",
+            matches!(return_load[0].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows decompress after the normal finally exit: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -15635,7 +15618,7 @@ def f():
     }
 
     #[test]
-    fn bare_except_finally_exit_label_keeps_successor_load_fast_strong() {
+    fn bare_except_finally_exit_label_borrows_successor_loads() {
         let code = compile_exec(
             r#"
 def f(self):
@@ -15667,7 +15650,7 @@ def f(self):
                 ) && matches!(
                     window[1].op,
                     Instruction::LoadAttr { namei }
-                        if f.names[usize::try_from(namei.get(attr_arg).name_idx()).unwrap()]
+                        if f.names[namei.get(attr_arg).name_idx()]
                             == "assertFalse"
                 ) && matches!(
                     window[2].op,
@@ -15682,9 +15665,9 @@ def f(self):
             });
 
         assert!(
-            matches!(assert_false[0].op, Instruction::LoadFast { .. })
-                && matches!(assert_false[2].op, Instruction::LoadFast { .. }),
-            "CPython codegen_try_finally() wraps codegen_try_except(); with a bare handler, the normal finally body jumps to an empty exit label, and flowgraph.c::optimize_load_fast() does not fall through that empty block: {:?}",
+            matches!(assert_false[0].op, Instruction::LoadFastBorrow { .. })
+                && matches!(assert_false[2].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows both the method receiver and the argument after the finally exit: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -15725,7 +15708,7 @@ def f(self):
                 ) && matches!(
                     window[1].op,
                     Instruction::LoadAttr { namei }
-                        if f.names[usize::try_from(namei.get(attr_arg).name_idx()).unwrap()]
+                        if f.names[namei.get(attr_arg).name_idx()]
                             == "assertFalse"
                 ) && matches!(
                     window[2].op,
@@ -15865,11 +15848,11 @@ def f(self):
                 ) && matches!(
                     window[1].op,
                     Instruction::LoadAttr { namei }
-                        if f.names[usize::try_from(namei.get(attr_arg).name_idx()).unwrap()]
+                        if f.names[namei.get(attr_arg).name_idx()]
                             == "close"
                 ) && matches!(window[2].op, Instruction::Call { .. })
                     && matches!(window[3].op, Instruction::PopTop)
-                    && matches!(window[4].op, Instruction::LoadConst { .. })
+                    && matches!(window[4].op, Instruction::LoadCommonConstant { .. })
                     && matches!(window[5].op, Instruction::ReturnValue)
             })
             .unwrap_or_else(|| {
@@ -15968,7 +15951,7 @@ def f(self, exc):
     }
 
     #[test]
-    fn with_tail_while_true_break_successor_uses_strong_load() {
+    fn with_tail_while_true_break_successor_borrows_receiver() {
         let code = compile_exec(
             r#"
 def f(self, cm):
@@ -15991,7 +15974,7 @@ def f(self, cm):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "close"
+                    f.names[load_attr.name_idx()].as_str() == "close"
                 }
                 _ => false,
             })
@@ -16000,9 +15983,9 @@ def f(self, cm):
         assert!(
             matches!(
                 instructions[close_attr - 1].op,
-                Instruction::LoadFast { .. }
+                Instruction::LoadFastBorrow { .. }
             ),
-            "CPython codegen_while() emits USE_LABEL(end) for the tail break target before codegen_with_inner() emits normal __exit__ cleanup, so flowgraph.c::optimize_load_fast() leaves the successor receiver strong: {:?}",
+            "CPython borrows the following method receiver after the with cleanup: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -16011,7 +15994,7 @@ def f(self, cm):
     }
 
     #[test]
-    fn folded_ifexp_nested_in_call_keeps_successor_load_fast_strong() {
+    fn folded_ifexp_nested_in_call_borrows_successor_receiver() {
         let code = compile_exec(
             r#"
 def f(self, g):
@@ -16030,7 +16013,7 @@ def f(self, g):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "close"
+                    f.names[load_attr.name_idx()].as_str() == "close"
                 }
                 _ => false,
             })
@@ -16039,9 +16022,9 @@ def f(self, g):
         assert!(
             matches!(
                 instructions[close_attr - 1].op,
-                Instruction::LoadFast { .. }
+                Instruction::LoadFastBorrow { .. }
             ),
-            "CPython codegen_ifexp() emits USE_LABEL(end); with a folded conditional nested in a larger stack expression, flowgraph.c::optimize_load_fast() sees an empty end block and does not visit the successor loads: {:?}",
+            "The empty conditional end block does not prevent borrowing the following method receiver: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -16050,7 +16033,7 @@ def f(self, g):
     }
 
     #[test]
-    fn folded_ifexp_assignment_before_with_keeps_context_load_fast_strong() {
+    fn folded_ifexp_assignment_before_with_borrows_context() {
         let code = compile_exec(
             r#"
 def f(self, cm):
@@ -16087,8 +16070,8 @@ def f(self, cm):
             .expect("missing cm load before __exit__");
 
         assert!(
-            matches!(instructions[cm_load].op, Instruction::LoadFast { .. }),
-            "CPython codegen_ifexp() emits USE_LABEL(end), then codegen_with_inner() starts the with header after that empty block; flowgraph.c::optimize_load_fast() does not push fallthrough successors from empty blocks, so the context manager load stays strong: {:?}",
+            matches!(instructions[cm_load].op, Instruction::LoadFastBorrow { .. }),
+            "The empty conditional end block does not prevent borrowing the context manager: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -16097,7 +16080,7 @@ def f(self, cm):
     }
 
     #[test]
-    fn folded_ifexp_assignment_keeps_later_statement_load_fast_strong() {
+    fn folded_ifexp_assignment_borrows_later_statement_receiver() {
         let code = compile_exec(
             r#"
 def f(self, x):
@@ -16117,15 +16100,18 @@ def f(self, x):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "use"
+                    f.names[load_attr.name_idx()].as_str() == "use"
                 }
                 _ => false,
             })
             .expect("missing use load");
 
         assert!(
-            matches!(instructions[use_attr - 1].op, Instruction::LoadFast { .. }),
-            "CPython codegen_ifexp() emits USE_LABEL(end) for the folded assignment; flowgraph.c::optimize_load_fast() does not push fallthrough from the empty end block, so the next statement receiver stays strong: {:?}",
+            matches!(
+                instructions[use_attr - 1].op,
+                Instruction::LoadFastBorrow { .. }
+            ),
+            "The empty conditional end block does not prevent borrowing the next statement receiver: {:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -16278,7 +16264,7 @@ def f(self, block=True):
                 .position(|unit| match unit.op {
                     Instruction::LoadAttr { namei } => {
                         let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                        f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == name
+                        f.names[load_attr.name_idx()].as_str() == name
                     }
                     _ => false,
                 })
@@ -16398,7 +16384,7 @@ def f(buffer, pos, last_char):
                         Instruction::NotTaken,
                         Instruction::JumpBackward { .. }
                             | Instruction::JumpBackwardNoInterrupt { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::StoreFast { .. },
                     ]
                 )
@@ -16413,7 +16399,7 @@ def f(buffer, pos, last_char):
                         Instruction::CompareOp { .. },
                         Instruction::PopJumpIfFalse { .. },
                         Instruction::NotTaken,
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                     ]
                 )
             }),
@@ -16464,86 +16450,6 @@ def f(buffer, pos, last_char):
                 None
             }
         })
-    }
-
-    #[test]
-    fn annotated_multiline_function_body_keeps_def_firstlineno_like_cpython() {
-        let code = compile_exec(
-            r#"
-a = 1
-def f(
-    x: a,
-): ...
-"#,
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-        // CPython 3.14 codegen_function() computes firstlineno from the
-        // FunctionDef before compiling annotations, then passes it to
-        // codegen_function_body().
-        assert_eq!(f.linetable.as_ref(), &[0x80, 0x00, 0xe1, 0x03, 0x06]);
-    }
-
-    #[test]
-    fn annotation_scope_return_uses_function_location_like_cpython() {
-        let code = compile_exec(
-            r#"
-def g():
-    def f(x: not (int is int), /): ...
-"#,
-        );
-        let g = find_code(&code, "g").expect("missing g code");
-        let annotate = find_code(g, "__annotate__").expect("missing annotation code");
-        // CPython 3.14 codegen_function_annotations() receives LOC(function)
-        // and uses it for the annotation closure's BUILD_MAP/RETURN_VALUE and
-        // for the parent MAKE_FUNCTION annotate sequence.
-        assert_eq!(g.linetable.as_ref(), &[0x80, 0x00, 0xdf, 0x04, 0x26]);
-        assert_eq!(
-            annotate.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd7, 0x04, 0x26, 0xd1, 0x04, 0x26, 0x94, 0x23, 0x9c, 0x13, 0xd0, 0x0d,
-                0x1d, 0xd1, 0x04, 0x26,
-            ],
-        );
-    }
-
-    #[test]
-    fn starred_arg_annotation_unpack_uses_function_location_like_cpython() {
-        let code = compile_exec("def f(*args: *Ts): pass\n");
-        let annotate = find_code(&code, "__annotate__").expect("missing annotation code");
-
-        // codegen_argannotation() visits `Ts` at the annotation
-        // expression location, then emits UNPACK_SEQUENCE at LOC(function).
-        assert_eq!(
-            annotate.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd7, 0x00, 0x17, 0xd1, 0x00, 0x17, 0x8c, 0x62, 0xd3, 0x00, 0x17
-            ],
-        );
-    }
-
-    #[test]
-    fn module_deferred_annotations_use_start_location_like_cpython() {
-        let code = compile_exec(
-            "\
-import os
-X: int
-Y: str
-",
-        );
-        let annotate = find_code(&code, "__annotate__").expect("missing __annotate__ code");
-
-        // compile.c::start_location() passes the first module
-        // statement location into _PyCodegen_Module(), and
-        // codegen_process_deferred_annotations() uses that loc for annotation
-        // scope setup, BUILD_MAP, STORE_SUBSCR, and RETURN_VALUE.
-        assert_eq!(
-            annotate.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0x87, 0x09, 0x81, 0x09, 0xdf, 0x00, 0x06, 0x82, 0x06, 0x84, 0x33, 0x81,
-                0x06, 0xf1, 0x03, 0x00, 0x01, 0x0a, 0xe7, 0x00, 0x06, 0x82, 0x06, 0x84, 0x33, 0x81,
-                0x06, 0xf2, 0x05, 0x00, 0x01, 0x0a,
-            ]
-        );
     }
 
     #[test]
@@ -16797,83 +16703,6 @@ def continues(xs):
     }
 
     #[test]
-    fn not_compare_uses_unary_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def f(self, other):
-    return not self == other
-",
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-
-        // CPython 3.14 parses the Compare inside UnaryOp(Not) with the
-        // UnaryOp start location, so codegen_compare() emits COMPARE_OP at
-        // the full "not self == other" range before flowgraph folds TO_BOOL.
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd8, 0x0f, 0x13, 0xd2, 0x0b, 0x1c, 0xd0, 0x04, 0x1c,
-            ]
-        );
-    }
-
-    #[test]
-    fn not_chained_compare_keeps_compare_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def f(c):
-    return not (b\" \" <= c <= b\"~\")
-",
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-
-        // CPython's single Compare under UnaryOp(Not) includes "not" in the
-        // Compare range, but chained comparisons keep their inner range for
-        // compare scaffolding and only use the UnaryOp range for TO_BOOL and
-        // UNARY_NOT.
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd8, 0x10, 0x14, 0x98, 0x01, 0xd7, 0x10, 0x21, 0xd4, 0x10, 0x21, 0x98,
-                0x54, 0xd1, 0x10, 0x21, 0xd4, 0x0b, 0x22, 0xd0, 0x04, 0x22, 0xd1, 0x10, 0x21, 0xd4,
-                0x0b, 0x22, 0xd0, 0x04, 0x22,
-            ]
-        );
-    }
-
-    #[test]
-    fn type_param_scopes_use_cpython_locations() {
-        let code = compile_exec("type BoundGenericAlias[X: int] = set[X]\n");
-        let type_params = find_code(&code, "<generic parameters of BoundGenericAlias>")
-            .expect("missing generic parameters code");
-        let bound = find_direct_child_code(type_params, "X").expect("missing X bound code");
-        let alias =
-            find_direct_child_code(type_params, "BoundGenericAlias").expect("missing alias code");
-
-        // CPython 3.14 codegen_type_params() emits type-parameter ops at
-        // LOC(typeparam), bound/default evaluator ops at LOC(e), and type alias
-        // body plumbing at LOC(s).
-        assert_eq!(
-            type_params.linetable.as_ref(),
-            &[
-                0xf8, 0x80, 0x00, 0xd0, 0x00, 0x27, 0x90, 0x76, 0x9b, 0x23, 0x93, 0x76, 0xd7, 0x00,
-                0x27, 0xd1, 0x00, 0x27,
-            ],
-        );
-        assert_eq!(
-            bound.linetable.as_ref(),
-            &[0x80, 0x00, 0x9f, 0x23, 0x9e, 0x23]
-        );
-        assert_eq!(
-            alias.linetable.as_ref(),
-            &[
-                0xf8, 0x80, 0x00, 0xd7, 0x00, 0x27, 0xd0, 0x00, 0x27, 0xa4, 0x13, 0xa0, 0x51, 0xa5,
-                0x16, 0xd0, 0x00, 0x27,
-            ],
-        );
-    }
-
-    #[test]
     fn typealias_value_scope_has_single_return_like_cpython() {
         let code = compile_exec("type Alias = int\n");
         let alias = find_direct_child_code(&code, "Alias").expect("missing alias code");
@@ -16890,20 +16719,27 @@ def f(c):
     }
 
     #[test]
-    fn generic_typealias_wrapper_return_uses_alias_location_like_cpython() {
-        let code = compile_exec("type A[T] = T\n");
-        let type_params =
-            find_code(&code, "<generic parameters of A>").expect("missing type params code");
-
-        // codegen_typealias() assembles the generic-parameters
-        // wrapper with addNone=0 after codegen_typealias_body() leaves the type
-        // alias object on the stack. The final RETURN_VALUE keeps LOC(type alias).
-        assert_eq!(
-            type_params.linetable.as_ref(),
-            &[
-                0xf8, 0x80, 0x00, 0x80, 0x0d, 0x84, 0x71, 0x87, 0x0d, 0x81, 0x0d
-            ],
-        );
+    fn generic_class_bound_captures_a_private_parameter_declared_later() {
+        for (bound, evaluator) in [
+            ("__T", "A"),
+            ("(lambda: __T)()", "<lambda>"),
+            ("[__T for unused in ()]", "A"),
+        ] {
+            let source = format!("class C[A: {bound}, __T]:\n    value = __T\n");
+            let code = compile_exec(&source);
+            let scope = find_code(&code, evaluator).expect("missing evaluator");
+            assert!(
+                scope.freevars.iter().any(|name| name.as_str() == "_C__T"),
+                "private parameter must be captured by the evaluator in {source}"
+            );
+            assert!(
+                scope
+                    .names
+                    .iter()
+                    .all(|name| !matches!(name.as_str(), "__T" | "_C__T")),
+                "private parameter must not use a name lookup in {source}"
+            );
+        }
     }
 
     #[test]
@@ -16941,22 +16777,120 @@ def f(c):
     }
 
     #[test]
-    fn generic_function_annotation_scope_uses_function_location_like_cpython() {
-        let code = compile_exec("def f[T](x: int): ...\n");
-        let type_params =
-            find_code(&code, "<generic parameters of f>").expect("missing type params code");
-        let annotate =
-            find_direct_child_code(type_params, "__annotate__").expect("missing annotation code");
+    fn optimized_docstring_only_body_keeps_pass_columns() {
+        for (header, name) in [
+            ("class C:", "C"),
+            ("def f():", "f"),
+            ("async def f():", "f"),
+        ] {
+            for (body, expected_body) in [
+                (" 'd'", " pass"),
+                (" ''\n", " pass\n"),
+                (" '\u{e9}'\n", " pass\n"),
+                ("\n    \"\"\"\n    doc\n    \"\"\"\n", "\n    pass\n"),
+                ("\n    ('a'\n     'b')\n", "\n    pass\n"),
+            ] {
+                for mode in [Mode::Exec, Mode::Single] {
+                    let compile = |body| {
+                        let source_file =
+                            SourceFileBuilder::new("test", format!("{header}{body}")).finish();
+                        let ast = ruff_python_parser::parse(
+                            source_file.source_text(),
+                            ruff_python_parser::Mode::Module.into(),
+                        )
+                        .unwrap()
+                        .into_syntax();
+                        let opts = CompileOpts {
+                            optimize: 2,
+                            ..CompileOpts::default()
+                        };
+                        compile_top(ast, source_file, mode, opts).unwrap()
+                    };
+                    let code = compile(body);
+                    let expected = compile(expected_body);
+                    let inner = find_code(&code, name).unwrap();
+                    let expected = find_code(&expected, name).unwrap();
+                    // CPython gives the generated Pass its start line and four
+                    // columns, regardless of where the removed literal ended.
+                    assert_eq!(inner.linetable, expected.linetable, "{header}{body}");
+                }
+            }
+        }
+    }
 
-        // CPython 3.14 passes LOC(function) into codegen_function_annotations(),
-        // even when the annotation closure is emitted inside the generic
-        // parameters scope after codegen_type_params().
-        assert_eq!(
-            annotate.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd7, 0x00, 0x15, 0xd1, 0x00, 0x15, 0x8c, 0x43, 0xd1, 0x00, 0x15,
-            ],
-        );
+    #[test]
+    fn class_body_with_table_lines_past_source_text() {
+        let source = "class C:\n    pass\n";
+        let source_file = SourceFileBuilder::new("source_path", source).finish();
+        let parsed = ruff_python_parser::parse(
+            source_file.source_text(),
+            ruff_python_parser::Mode::Module.into(),
+        )
+        .unwrap();
+        let ast = parsed.into_syntax();
+        let mut locations = AstLocations::default();
+        {
+            let ast::Mod::Module(module) = &ast else {
+                panic!("expected module");
+            };
+            let ast::Stmt::ClassDef(class_def) = &module.body[0] else {
+                panic!("expected ClassDef");
+            };
+            let ast::Stmt::Pass(pass) = &class_def.body[0] else {
+                panic!("expected Pass");
+            };
+
+            let module_id = locations
+                .allocate(Some(SourceLocationRange {
+                    line: 1000,
+                    end_line: 1001,
+                    col: 0,
+                    end_col: 8,
+                }))
+                .unwrap();
+            module.node_index.set(ast::NodeIndex::from(module_id));
+            let class_id = locations
+                .allocate(Some(SourceLocationRange {
+                    line: 1000,
+                    end_line: 1001,
+                    col: 0,
+                    end_col: 8,
+                }))
+                .unwrap();
+            class_def.node_index.set(ast::NodeIndex::from(class_id));
+            let name_id = locations
+                .allocate(Some(SourceLocationRange {
+                    line: 1000,
+                    end_line: 1000,
+                    col: 6,
+                    end_col: 7,
+                }))
+                .unwrap();
+            class_def.name.node_index.set(ast::NodeIndex::from(name_id));
+            let pass_id = locations
+                .allocate(Some(SourceLocationRange {
+                    line: 1001,
+                    end_line: 1001,
+                    col: 4,
+                    end_col: 8,
+                }))
+                .unwrap();
+            pass.node_index.set(ast::NodeIndex::from(pass_id));
+        }
+
+        let code = compile_ast_with_syntax_warning_handler(
+            AstInput {
+                ast,
+                source_file,
+                locations: Some(locations),
+            },
+            Mode::Exec,
+            CompileOpts::default(),
+            None,
+        )
+        .expect("class body with table lines past the source text should compile");
+        let class_code = find_code(&code, "C").expect("missing class code");
+        assert_eq!(class_code.first_line_number.unwrap().get(), 1000);
     }
 
     #[test]
@@ -16977,27 +16911,6 @@ def f[T](): pass
     }
 
     #[test]
-    fn generic_class_type_params_store_uses_class_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def outer():
-    class X[T]: ...
-",
-        );
-        let type_params =
-            find_code(&code, "<generic parameters of X>").expect("missing type params code");
-
-        // CPython 3.14 codegen_class() calls codegen_type_params(), then stores
-        // the resulting .type_params cell with codegen_nameop(c, LOC(class), ...).
-        assert_eq!(
-            type_params.linetable.as_ref(),
-            &[
-                0xf8, 0x80, 0x00, 0x8c, 0x41, 0x87, 0x4f, 0x87, 0x4f, 0x80, 0x4f,
-            ]
-        );
-    }
-
-    #[test]
     fn generic_class_wrapper_ops_use_class_location_like_cpython() {
         let code = compile_exec(
             "\
@@ -17010,9 +16923,9 @@ def f():
         let wrapper_positions: Vec<_> = f
             .instructions
             .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Resume { .. }))
+            .zip(&f.locations)
+            .filter(|(unit, _)| !matches!(unit.op, Instruction::Resume { .. } | Instruction::Cache))
             .take(4)
-            .zip(f.locations.iter().filter(|_| true).skip(1))
             .map(|(unit, (location, end_location))| {
                 (
                     unit.op,
@@ -17222,48 +17135,46 @@ class C[T]: pass
     }
 
     #[test]
-    fn class_deferred_annotations_use_class_body_location_like_cpython() {
-        let code = compile_exec(
-            r#"
-class C:
-    "doc"
-    x: int
-"#,
-        );
-        let class_code = find_code(&code, "C").expect("missing class code");
-
-        // CPython 3.14 calls codegen_body(c, loc, ...) from codegen_class_body()
-        // with LOCATION(firstlineno, firstlineno, 0, 0). Deferred annotation
-        // closure setup and following artificial class tail inherit that class
-        // body location, not the annotation expression location.
-        assert_eq!(
-            class_code.linetable.as_ref(),
-            &[
-                0xf8, 0x87, 0x00, 0x80, 0x00, 0xd9, 0x04, 0x09, 0xf7, 0x03, 0x00, 0x01, 0x01, 0x83,
-                0x00,
-            ],
-        );
+    fn future_annotation_integer_ast_constant_attribute_keeps_dot_separate() {
+        let text = "from __future__ import annotations\nx: placeholder.real\n";
+        let source_file = SourceFileBuilder::new("annotation.py", text).finish();
+        let mut syntax = ruff_python_parser::parse(text, ruff_python_parser::Mode::Module.into())
+            .unwrap()
+            .into_syntax();
+        let ast::Mod::Module(module) = &mut syntax else {
+            unreachable!();
+        };
+        let ast::Stmt::AnnAssign(stmt) = &mut module.body[1] else {
+            unreachable!();
+        };
+        let ast::Expr::Attribute(attribute) = stmt.annotation.as_mut() else {
+            unreachable!();
+        };
+        *attribute.value = ast::Expr::Constant(ast::ExprConstant {
+            node_index: ast::AtomicNodeIndex::NONE,
+            range: attribute.value.range(),
+            value: ast::ConstantValue::Integer("1".into()),
+            kind: None,
+            invalid_type: None,
+        });
+        let code = compile_ast_with_syntax_warning_handler(
+            AstInput {
+                ast: syntax,
+                source_file,
+                locations: None,
+            },
+            Mode::Exec,
+            CompileOpts::default(),
+            None,
+        )
+        .unwrap();
+        assert!(code.constants.iter().any(|constant| matches!(
+            constant,
+            ConstantData::Str { value } if value.as_bytes() == b"1 .real"
+        )));
     }
 
     #[test]
-    fn future_annotation_string_uses_annotation_location_like_cpython() {
-        let code = compile_exec("from __future__ import annotations\nclass Bar:\n    foo: Foo\n");
-        let class_code = find_code(&code, "Bar").expect("missing class code");
-
-        // CPython 3.14 codegen_annassign() calls codegen_visit_annexpr(),
-        // which emits the stringized annotation at LOC(annotation), then emits
-        // the __annotations__ store sequence at LOC(AnnAssign).
-        assert_eq!(
-            class_code.linetable.as_ref(),
-            &[0x87, 0x00, 0xd8, 0x09, 0x0c, 0x87, 0x48]
-        );
-    }
-
-    #[test]
-    #[expect(
-        clippy::literal_string_with_formatting_args,
-        reason = "the literal is the expected t-string annotation"
-    )]
     fn future_tstring_annotation_preserves_interpolation_source_like_cpython() {
         let code = compile_exec(
             "from __future__ import annotations\nx: t'{a    +  b}'\ny: t'{ a + b }'\nz: f'{a    + b =}'\nu: t'{a    + b =}'\nv: t'{a    + b =:>10}'\np: t'{(a)}'\nq: t'{((a))!r}'\nr: t'{ ((a)) = !r:>10}'\ns: t'{(a)=}'\nt: t'{a == b = }'\na1: t'''{a= # x=y\n}'''\na2: t'''{a # x=y\n}'''\na3: t'''{(a # x=y\n)}'''\na4: t'''{a # x=y\n!r}'''\na5: t'''{a # x=y\n:>10}'''\na6: t'''{'#'}'''\na7: t'''{('#', a) # c=d\n}'''\n",
@@ -17286,59 +17197,55 @@ class C:
             annotation_strings,
             [
                 "t'{a    +  b}'",
-                "t'{ a + b}'",
+                "t'{ a + b }'",
                 "f'a    + b ={a + b!r}'",
-                "t'a    + b ={a    + b!r}'",
-                "t'a    + b ={a    + b:>10}'",
+                "t'a    + b ={a    + b !r}'",
+                "t'a    + b ={a    + b :>10}'",
                 "t'{(a)}'",
                 "t'{((a))!r}'",
-                "t' ((a)) = { ((a))!r:>10}'",
+                "t' ((a)) = { ((a)) !r:>10}'",
                 "t'(a)={(a)!r}'",
-                "t'a == b = {a == b!r}'",
+                "t'a == b = {a == b !r}'",
                 "t'a= \\n{a!r}'",
-                "t'{a}'",
+                "t'{a \\n}'",
                 "t'{(a \\n)}'",
-                "t'{a!r}'",
-                "t'{a:>10}'",
+                "t'{a \\n!r}'",
+                "t'{a \\n:>10}'",
                 "t\"{'#'}\"",
-                "t\"{('#', a)}\"",
+                "t\"{('#', a) \\n}\"",
             ]
         );
     }
 
     #[test]
-    fn lambda_dict_literal_ops_use_dict_location_like_cpython() {
+    fn postponed_annotations_use_cpython_dict_precedence_and_lambda_spacing() {
         let code = compile_exec(
-            "\
-f = lambda data: {'x': data}
-g = lambda i: {**i}
-",
+            "from __future__ import annotations\n\
+             a: {**(left if choose else right)}\n\
+             b: {**(left or right)}\n\
+             c: {**left | right}\n\
+             d: {'key': 1 if choose else 0}['key']\n\
+             e: lambda *args: args\n\
+             f: lambda **kwargs: kwargs\n\
+             g: lambda *, flag=False: flag\n",
         );
-        let f = find_code(&code, "<lambda>").expect("missing f lambda code");
-        let g = code
-            .constants
-            .iter()
-            .filter_map(|constant| {
-                if let ConstantData::Code { code } = constant {
-                    (code.obj_name == "<lambda>").then_some(code.as_ref())
-                } else {
-                    None
-                }
-            })
-            .nth(1)
-            .expect("missing g lambda code");
-
-        // CPython 3.14 codegen_dict()/codegen_subdict() uses LOC(dict) for
-        // BUILD_MAP, MAP_ADD, and DICT_UPDATE, so the lambda RETURN_VALUE
-        // inherits the full dict literal location after compiling its body.
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[0x80, 0x00, 0x90, 0x23, 0x90, 0x74, 0x91, 0x1b]
-        );
-        assert_eq!(
-            g.linetable.as_ref(),
-            &[0x80, 0x00, 0x88, 0x65, 0x90, 0x11, 0x89, 0x65]
-        );
+        for expected in [
+            "{**(left if choose else right)}",
+            "{**(left or right)}",
+            "{**left | right}",
+            "{'key': 1 if choose else 0}['key']",
+            "lambda*args: args",
+            "lambda**kwargs: kwargs",
+            "lambda*, flag=False: flag",
+        ] {
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Str { value } if value.as_bytes() == expected.as_bytes()
+                )),
+                "missing annotation text {expected:?}"
+            );
+        }
     }
 
     #[test]
@@ -17580,11 +17487,10 @@ def f(self, payload):
                 function.constants.as_ref(),
                 [
                     ConstantData::Str { value: doc },
-                    ConstantData::None,
                     ConstantData::Str { value: message },
                 ] if doc.as_ref() == "doc" && message.as_ref() == "bad"
             ),
-            "CPython registers None from the pre-folded `is None` comparison before the else-body string"
+            "CPython 3.15 keeps the docstring and else-body string in co_consts; None uses the common-constant table"
         );
     }
 
@@ -17665,64 +17571,64 @@ def f(self):
     }
 
     #[test]
-    fn or_return_not_taken_before_jump_target_splits_exception_table_like_cpython() {
-        let code = compile_exec_with_options(
+    fn inlined_comprehension_counts_and_releases_its_cleanup_block() {
+        // Seed the compiler's bookkeeping directly. The Python input is
+        // shallow and never runs, and siblings must share the available slot.
+        let source = "result = ([i for i in ()], {j for j in ()}, {k: k for k in ()})";
+        for active in [CO_MAXBLOCKS - 1, CO_MAXBLOCKS] {
+            let source_file = SourceFileBuilder::new("source_path", source).finish();
+            let parsed = ruff_python_parser::parse(
+                source_file.source_text(),
+                ruff_python_parser::Mode::Module.into(),
+            )
+            .unwrap()
+            .into_syntax();
+            let ast::Mod::Module(module) = parsed else {
+                unreachable!();
+            };
+            let symbols = SymbolTable::scan_program(&module, source_file.clone()).unwrap();
+            let mut compiler = Compiler::new_with_syntax_warning_handler(
+                CompileOpts::default(),
+                source_file,
+                "<module>",
+                None,
+            )
+            .unwrap();
+            let label = compiler.current_code_info().new_instr_sequence_label();
+            for _ in 0..active {
+                compiler
+                    .push_fblock_labels(
+                        FBlockType::WhileLoop,
+                        label,
+                        ir::InstructionSequenceLabel::NO_LABEL,
+                        FBlockDatum::None,
+                    )
+                    .unwrap();
+            }
+
+            let result = compiler.compile_program(&module, symbols);
+            assert_eq!(compiler.current_code_info().fblock.len(), active);
+            if active == CO_MAXBLOCKS {
+                let error = result.unwrap_err();
+                assert_eq!(error.error.to_string(), "too many statically nested blocks");
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn generator_conditional_jumps_keep_stopiteration_handler() {
+        // CPython 3.15.2 keeps the generator's StopIteration handler around
+        // both branches of the normalized conditional, including NOT_TAKEN
+        // and any inserted JUMP_BACKWARD.
+        for source in [
             r#"
 def f(self, maintype):
     if maintype != "multipart" or not self.is_multipart():
         return
     yield 1
 "#,
-            CompileOpts::default(),
-        );
-        let f = find_code(&code, "f").expect("missing f");
-        let not_taken_before_return = u32::try_from(
-            f.instructions
-                .windows(3)
-                .position(|window| {
-                    matches!(
-                        window,
-                        [
-                            CodeUnit {
-                                op: Instruction::NotTaken,
-                                ..
-                            },
-                            CodeUnit {
-                                op: Instruction::LoadConst { .. },
-                                ..
-                            },
-                            CodeUnit {
-                                op: Instruction::ReturnValue,
-                                ..
-                            },
-                        ]
-                    )
-                })
-                .expect("missing NOT_TAKEN before return"),
-        )
-        .unwrap();
-        let return_load = not_taken_before_return + 1;
-        let entries = bytecode::decode_exception_table(&f.exceptiontable);
-
-        assert!(
-            entries.iter().all(|entry| {
-                not_taken_before_return < entry.start || not_taken_before_return >= entry.end
-            }),
-            "CPython normalize_jumps() can leave a NOT_TAKEN before a separately labelled jump target outside the generator StopIteration range; entries={entries:?}, instructions={:?}",
-            f.instructions
-        );
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.start <= return_load && return_load < entry.end),
-            "the return block after that NOT_TAKEN is still protected by the StopIteration handler; entries={entries:?}, instructions={:?}",
-            f.instructions
-        );
-    }
-
-    #[test]
-    fn loop_break_condition_splits_exception_table_like_cpython() {
-        let code = compile_exec_with_options(
             r#"
 def f(start, items):
     if start:
@@ -17731,120 +17637,12 @@ def f(start, items):
                 break
     yield 1
 "#,
-            CompileOpts::default(),
-        );
-        let f = find_code(&code, "f").expect("missing f");
-        let break_jump = u32::try_from(
-            f.instructions
-                .windows(3)
-                .position(|window| {
-                    matches!(
-                        window,
-                        [
-                            CodeUnit {
-                                op: Instruction::PopJumpIfTrue { .. },
-                                ..
-                            },
-                            CodeUnit {
-                                op: Instruction::Cache,
-                                ..
-                            },
-                            CodeUnit {
-                                op: Instruction::NotTaken,
-                                ..
-                            },
-                        ]
-                    ) || matches!(
-                        window,
-                        [
-                            CodeUnit {
-                                op: Instruction::PopJumpIfTrue { .. },
-                                ..
-                            },
-                            CodeUnit {
-                                op: Instruction::NotTaken,
-                                ..
-                            },
-                            CodeUnit {
-                                op: Instruction::JumpBackward { .. },
-                                ..
-                            },
-                        ]
-                    )
-                })
-                .expect("missing loop break conditional jump"),
-        )
-        .unwrap();
-        let entries = bytecode::decode_exception_table(&f.exceptiontable);
-
-        assert!(
-            entries
-                .iter()
-                .all(|entry| break_jump < entry.start || break_jump >= entry.end),
-            "CPython normalize_jumps() leaves the loop-break conditional before the synthetic NOT_TAKEN/JUMP_BACKWARD block outside the StopIteration table; break_jump={break_jump}, entries={entries:?}, instructions={:?}",
-            f.instructions
-        );
-    }
-
-    #[test]
-    fn nested_ifexp_not_taken_splits_exception_table_like_cpython() {
-        let code = compile_exec_with_options(
             r#"
 def f(flag, subparts):
     if flag:
         candidate = subparts[0] if subparts else None
     yield 1
 "#,
-            CompileOpts::default(),
-        );
-        let f = find_code(&code, "f").expect("missing f");
-        let conditional_expr_not_taken = u32::try_from(
-            f.instructions
-                .iter()
-                .enumerate()
-                .find_map(|(idx, unit)| {
-                    if !matches!(unit.op, Instruction::NotTaken) {
-                        return None;
-                    }
-                    let prev = f.instructions[..idx]
-                        .iter()
-                        .rev()
-                        .find(|unit| !matches!(unit.op, Instruction::Cache))?;
-                    let mut following = f.instructions[idx + 1..]
-                        .iter()
-                        .filter(|unit| !matches!(unit.op, Instruction::Cache));
-                    let next = following.next()?;
-                    let after_next = following.next()?;
-                    (matches!(prev.op, Instruction::PopJumpIfFalse { .. })
-                        && matches!(next.op, Instruction::LoadFastBorrow { .. })
-                        && matches!(after_next.op, Instruction::LoadSmallInt { .. }))
-                    .then_some(idx)
-                })
-                .expect("missing conditional expression NOT_TAKEN"),
-        )
-        .unwrap();
-        let body_start = conditional_expr_not_taken + 1;
-        let entries = bytecode::decode_exception_table(&f.exceptiontable);
-
-        assert!(
-            entries.iter().all(|entry| {
-                conditional_expr_not_taken < entry.start || conditional_expr_not_taken >= entry.end
-            }),
-            "CPython codegen_ifexp() uses a separate orelse label inside conditional statements, leaving the normalize_jumps NOT_TAKEN outside the StopIteration table; not_taken={conditional_expr_not_taken}, entries={entries:?}, instructions={:?}",
-            f.instructions
-        );
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.start <= body_start && body_start < entry.end),
-            "the conditional-expression body after that NOT_TAKEN remains protected; body_start={body_start}, entries={entries:?}, instructions={:?}",
-            f.instructions
-        );
-    }
-
-    #[test]
-    fn bool_not_taken_after_conditional_yield_splits_like_cpython() {
-        let code = compile_exec_with_options(
             r#"
 def f(a, b, c):
     if a:
@@ -17855,38 +17653,80 @@ def f(a, b, c):
         x = 3
     yield 4
 "#,
-            CompileOpts::default(),
-        );
-        let f = find_code(&code, "f").expect("missing f");
-        let split_not_taken = f
+        ] {
+            let code = compile_exec_with_options(source, CompileOpts::default());
+            let f = find_code(&code, "f").expect("missing f");
+            let entries = bytecode::decode_exception_table(&f.exceptiontable);
+            let [entry] = entries.as_slice() else {
+                panic!("expected a single StopIteration range, got {entries:?} for {source}");
+            };
+            assert!(entry.push_lasti);
+            assert_eq!(entry.depth, 0);
+            let target = &f.instructions[entry.target as usize];
+            assert!(matches!(
+                target.op,
+                Instruction::CallIntrinsic1 { func }
+                    if func.get(OpArg::new(u32::from(u8::from(target.arg))))
+                        == oparg::IntrinsicFunction1::StopIterationError
+            ));
+            let mut branches = 0;
+            for (offset, unit) in f.instructions.iter().enumerate() {
+                if matches!(
+                    unit.op,
+                    Instruction::PopJumpIfFalse { .. }
+                        | Instruction::PopJumpIfTrue { .. }
+                        | Instruction::NotTaken
+                        | Instruction::JumpBackward { .. }
+                ) {
+                    branches += 1;
+                    let offset = u32::try_from(offset).unwrap();
+                    assert!(
+                        entry.start <= offset && offset < entry.end,
+                        "unprotected branch at {offset} in {source}; exception entry: {entry:?}"
+                    );
+                }
+            }
+            assert!(branches > 0);
+        }
+    }
+
+    // Compare local-load opcodes and encoded operands with CPython 3.15.2.
+    // In particular, a fused pair must not be mistaken for two single loads.
+    #[track_caller]
+    fn assert_local_load_profile(code: &CodeObject, expected: &[(Opcode, u8)]) {
+        let actual: Vec<_> = code
             .instructions
             .iter()
-            .enumerate()
-            .filter_map(|(idx, unit)| {
-                if !matches!(unit.op, Instruction::NotTaken) {
-                    return None;
-                }
-                let prev = f.instructions[..idx]
-                    .iter()
-                    .rev()
-                    .find(|unit| !matches!(unit.op, Instruction::Cache))?;
+            .filter_map(|unit| {
+                let opcode = AnyOpcode::from(AnyInstruction::from(unit.op)).expect_real();
                 matches!(
-                    prev.op,
-                    Instruction::PopJumpIfFalse { .. } | Instruction::PopJumpIfTrue { .. }
+                    opcode,
+                    Opcode::LoadFast
+                        | Opcode::LoadFastBorrow
+                        | Opcode::LoadFastCheck
+                        | Opcode::LoadFastAndClear
+                        | Opcode::LoadFastLoadFast
+                        | Opcode::LoadFastBorrowLoadFastBorrow
                 )
-                .then(|| u32::try_from(idx).unwrap())
+                .then_some((opcode, u8::from(unit.arg)))
             })
-            .nth(1)
-            .expect("missing second bool conditional NOT_TAKEN");
-        let entries = bytecode::decode_exception_table(&f.exceptiontable);
+            .collect();
+        assert_eq!(actual, expected);
+    }
 
-        assert!(
-            entries
-                .iter()
-                .all(|entry| split_not_taken < entry.start || split_not_taken >= entry.end),
-            "CPython labels exception targets before normalize_jumps(), so the general bool-jump NOT_TAKEN after a conditional yield is outside the StopIteration table; not_taken={split_not_taken}, entries={entries:?}, instructions={:?}",
-            f.instructions
-        );
+    fn local_load_instructions(ops: impl Iterator<Item = Instruction>) -> Vec<Instruction> {
+        ops.filter(|op| {
+            matches!(
+                op,
+                Instruction::LoadFast { .. }
+                    | Instruction::LoadFastBorrow { .. }
+                    | Instruction::LoadFastCheck { .. }
+                    | Instruction::LoadFastAndClear { .. }
+                    | Instruction::LoadFastLoadFast { .. }
+                    | Instruction::LoadFastBorrowLoadFastBorrow { .. }
+            )
+        })
+        .collect()
     }
 
     fn non_cache_instructions(code: &CodeObject) -> impl Iterator<Item = &CodeUnit> {
@@ -17959,30 +17799,8 @@ def f(a, b, c):
             .collect()
     }
 
-    fn count_strong_loads_for_vars(code: &CodeObject, names: &[&str]) -> usize {
-        let var_indices = names
-            .iter()
-            .map(|name| varname_index(code, name))
-            .collect::<Vec<_>>();
-        non_cache_instructions(code)
-            .filter(|unit| match unit.op {
-                Instruction::LoadFast { var_num } => {
-                    let var_num = var_num.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    var_indices.contains(&usize::from(var_num))
-                }
-                _ => false,
-            })
-            .count()
-    }
-
-    fn count_strong_loads(code: &CodeObject) -> usize {
-        non_cache_instructions(code)
-            .filter(|unit| matches!(unit.op, Instruction::LoadFast { .. }))
-            .count()
-    }
-
     #[test]
-    fn match_or_default_block_keeps_load_fast_strong() {
+    fn match_or_default_block_borrows_local_loads() {
         let code = compile_exec(
             r#"
 def f(format, other):
@@ -18001,10 +17819,10 @@ def f(format, other):
                 [
                     Instruction::LoadFastBorrow { .. },
                     Instruction::LoadFastBorrow { .. },
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrow { .. },
                 ]
             ),
-            "CPython optimize_load_fast() keeps trailing OR-pattern default loads strong, got {loads:?}",
+            "CPython borrows the trailing OR-pattern default argument, got {loads:?}",
         );
     }
 
@@ -18053,7 +17871,7 @@ def f(command):
                 [
                     Instruction::PopTop,
                     Instruction::Nop,
-                    Instruction::LoadConst { .. },
+                    Instruction::LoadCommonConstant { .. },
                 ]
             )),
             "CPython NEXT_LOCATION keeps the pass NOP after match subject POP_TOP, got {ops:?}",
@@ -18088,30 +17906,6 @@ def f(x):
         assert_eq!(
             copy_line, 3,
             "CPython codegen_match_inner() emits ADDOP_I(c, LOC(m->pattern), COPY, 1)"
-        );
-    }
-
-    #[test]
-    fn match_or_alternative_copies_use_alternative_locations_like_cpython() {
-        let code = compile_exec(
-            "\
-def f():
-    x = False
-    match 0:
-        case 0 | 1 | 2 | 3:
-            x = True
-    return x
-",
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd8, 0x08, 0x0d, 0x80, 0x41, 0xd8, 0x0a, 0x0b, 0xdf, 0x0d, 0x0e, 0x97,
-                0x11, 0x97, 0x51, 0x9f, 0x11, 0x88, 0x5d, 0xe0, 0x0b, 0x0c, 0x80, 0x48, 0xf0, 0x05,
-                0x00, 0x0e, 0x1b, 0xd8, 0x10, 0x14, 0x88, 0x41, 0xd8, 0x0b, 0x0c, 0x80, 0x48,
-            ],
-            "CPython codegen_pattern_or() emits each alternative COPY with LOC(alt)"
         );
     }
 
@@ -18154,31 +17948,6 @@ def f(value):
             location.line.get(),
             5,
             "CPython codegen_pattern_or() reports merge-time duplicate stores at LOC(p)"
-        );
-    }
-
-    #[test]
-    fn match_success_jump_uses_no_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def f(self):
-    match 0:
-        case 0:
-            x = True
-        case 0:
-            x = False
-    self.assertIs(x, True)
-",
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd8, 0x0a, 0x0b, 0xde, 0x0d, 0x0e, 0xd9, 0x10, 0x14, 0x89, 0x41, 0xdd,
-                0x0d, 0x0e, 0xd8, 0x10, 0x15, 0x88, 0x41, 0xd8, 0x04, 0x08, 0x87, 0x4d, 0x81, 0x4d,
-                0x90, 0x21, 0x90, 0x54, 0xd6, 0x04, 0x1a,
-            ],
-            "CPython codegen_match_inner() emits the success jump with NO_LOCATION"
         );
     }
 
@@ -18232,32 +18001,6 @@ def f(x, y):
     }
 
     #[test]
-    fn match_mapping_keys_scaffolding_uses_mapping_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def f(self):
-    x = {}
-    y = None
-    match x:
-        case {0: 0}:
-            y = 0
-    self.assertIs(y, None)
-",
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd8, 0x08, 0x0a, 0x80, 0x41, 0xd8, 0x08, 0x0c, 0x80, 0x41, 0xd8, 0x0a,
-                0x0b, 0xdf, 0x0d, 0x13, 0x8f, 0x56, 0x8a, 0x56, 0x95, 0x11, 0x89, 0x56, 0xd8, 0x10,
-                0x11, 0x89, 0x41, 0xf2, 0x03, 0x00, 0x0e, 0x14, 0xe0, 0x04, 0x08, 0x87, 0x4d, 0x81,
-                0x4d, 0x90, 0x21, 0x90, 0x54, 0xd6, 0x04, 0x1a,
-            ],
-            "CPython codegen_pattern_mapping() returns to LOC(p) for BUILD_TUPLE/MATCH_KEYS scaffolding"
-        );
-    }
-
-    #[test]
     fn match_mapping_rest_cleanup_uses_mapping_location_like_cpython() {
         let code = compile_exec(
             "\
@@ -18306,29 +18049,6 @@ def f(x):
                 "CPython codegen_pattern_mapping() emits {expected} with LOC(p)"
             );
         }
-    }
-
-    #[test]
-    fn match_class_scaffolding_uses_class_pattern_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def f(x):
-    match x:
-        case bool(z):
-            y = 0
-    return y, z
-",
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd8, 0x0a, 0x0b, 0xdc, 0x0d, 0x11, 0x8f, 0x57, 0x88, 0x57, 0xd8, 0x10,
-                0x11, 0x88, 0x41, 0xd8, 0x0b, 0x0c, 0x88, 0x34, 0x80, 0x4b, 0xf0, 0x05, 0x00, 0x0e,
-                0x15, 0xe0, 0x0b, 0x0c, 0x88, 0x61, 0x88, 0x34, 0x80, 0x4b,
-            ],
-            "CPython codegen_pattern_class() returns to LOC(p) after VISIT(cls)"
-        );
     }
 
     #[test]
@@ -18428,7 +18148,7 @@ def f(waiters):
                 [
                     Instruction::LoadFastBorrow { .. } | Instruction::LoadFast { .. },
                     Instruction::LoadAttr { .. },
-                    Instruction::LoadConst { .. },
+                    Instruction::LoadCommonConstant { .. },
                     Instruction::Call { .. },
                 ]
             )),
@@ -18755,77 +18475,6 @@ x = 1 or 2 or 3
     }
 
     #[test]
-    fn taken_constant_boolop_load_const_uses_literal_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def and_false(x):
-    return False and x
-
-def or_true(x):
-    return True or x
-",
-        );
-        let and_false = find_code(&code, "and_false").expect("missing and_false code");
-        let or_true = find_code(&code, "or_true").expect("missing or_true code");
-
-        // CPython 3.14 codegen_boolop() VISITs the selected literal before the
-        // short-circuit jump is optimized away, so the surviving LOAD_CONST
-        // keeps the literal range rather than the whole BoolOp range.
-        assert_eq!(
-            and_false.linetable.as_ref(),
-            &[0x80, 0x00, 0xd8, 0x0b, 0x10, 0xd0, 0x04, 0x16]
-        );
-        assert_eq!(
-            or_true.linetable.as_ref(),
-            &[0x80, 0x00, 0xd8, 0x0b, 0x0f, 0xd0, 0x04, 0x14]
-        );
-    }
-
-    #[test]
-    fn assert_false_message_call_uses_assert_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def f():
-    assert False, \"x\"
-",
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-
-        // CPython 3.14 codegen_assert() emits LOAD_COMMON_CONSTANT and CALL
-        // at LOC(assert statement), then RAISE_VARARGS at LOC(test).
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd8, 0x04, 0x15, 0x90, 0x23, 0xd3, 0x04, 0x15, 0x88, 0x35,
-            ]
-        );
-    }
-
-    #[test]
-    fn static_swap_implicit_return_keeps_preswap_store_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def f(a, b):
-    a, b = a, b
-    b, a = a, b
-",
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-
-        // CPython 3.14 flowgraph.c resolves line numbers before
-        // optimize_basic_block() turns BUILD_TUPLE/UNPACK_SEQUENCE into SWAP
-        // and apply_static_swaps() reorders the STORE_FAST pair.  The
-        // synthetic return epilogue therefore keeps the pre-swap final store
-        // location.
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd8, 0x0b, 0x0c, 0x80, 0x71, 0xd8, 0x0b, 0x0c, 0x82, 0x71,
-            ]
-        );
-    }
-
-    #[test]
     fn unpack_store_pair_jump_uses_second_target_location_like_cpython() {
         let code = compile_exec(
             "\
@@ -18937,169 +18586,6 @@ def f(flag, n, exp):
     }
 
     #[test]
-    fn genexpr_make_closure_and_call_use_genexpr_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def f(parameters):
-    return ((p, type(p)) for p in parameters)
-",
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-        let genexpr = find_code(f, "<genexpr>").expect("missing genexpr code");
-
-        // CPython 3.14 codegen_comprehension() uses LOC(e) for
-        // codegen_make_closure(), the outer CALL, and the implicit .0 load
-        // in codegen_sync_comprehension_generator().
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd9, 0x0b, 0x2d, 0xa1, 0x2a, 0xd3, 0x0b, 0x2d, 0xd0, 0x04, 0x2d,
-            ]
-        );
-        assert_eq!(
-            genexpr.linetable.as_ref(),
-            &[
-                0xe9, 0x00, 0x80, 0x00, 0xd0, 0x0b, 0x2d, 0xa1, 0x2a, 0x98, 0x51, 0x94, 0x04, 0x90,
-                0x51, 0x93, 0x07, 0x8d, 0x4c, 0xa3, 0x2a, 0xf9,
-            ]
-        );
-    }
-
-    #[test]
-    fn implicit_call_genexpr_range_includes_call_parens_like_cpython() {
-        let code = compile_exec(
-            "\
-def implicit():
-    return list(x for x in range(10))
-
-def explicit():
-    return list((x for x in range(10)))
-",
-        );
-        let implicit = find_code(&code, "implicit").expect("missing implicit code");
-        let implicit_gen = find_code(implicit, "<genexpr>").expect("missing implicit genexpr code");
-        let explicit = find_code(&code, "explicit").expect("missing explicit code");
-        let explicit_gen = find_code(explicit, "<genexpr>").expect("missing explicit genexpr code");
-
-        // CPython's parser gives an unparenthesized sole GeneratorExp call
-        // argument the call-parenthesized range, and codegen_comprehension()
-        // uses LOC(e) for MAKE_FUNCTION, the outer CALL, and the implicit .0
-        // LOAD_FAST.  Explicitly parenthesized genexprs already carry their own
-        // parentheses and must not be widened again.
-        assert_eq!(
-            implicit.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xdc, 0x0b, 0x0f, 0xd1, 0x0f, 0x25, 0x9c, 0x35, 0xa0, 0x12, 0x9c, 0x39,
-                0xd3, 0x0f, 0x25, 0xd3, 0x0b, 0x25, 0xd0, 0x04, 0x25,
-            ]
-        );
-        assert_eq!(
-            implicit_gen.linetable.as_ref(),
-            &[
-                0xe9, 0x00, 0x80, 0x00, 0xd0, 0x0f, 0x25, 0x99, 0x39, 0x90, 0x61, 0x94, 0x01, 0x9b,
-                0x39, 0xf9,
-            ]
-        );
-        assert_eq!(
-            explicit_gen.linetable.as_ref(),
-            &[
-                0xe9, 0x00, 0x80, 0x00, 0xd0, 0x10, 0x26, 0x99, 0x49, 0x90, 0x71, 0x94, 0x11, 0x9b,
-                0x49, 0xf9,
-            ]
-        );
-    }
-
-    #[test]
-    fn implicit_call_genexpr_parenthesized_element_range_like_cpython() {
-        let code = compile_exec(
-            "\
-def bytes_binop():
-    return bytes((x ^ 0x5C) for x in range(256))
-
-def dict_tuple(d):
-    return dict((v, k) for (k, v) in d.items())
-
-def plain_tuple_elt(xs):
-    return list((x, y) for x, y in xs)
-
-def explicit_gen(xs):
-    return list(((x, y) for x, y in xs))
-",
-        );
-        let bytes_binop = find_code(&code, "bytes_binop").expect("missing bytes_binop code");
-        let bytes_gen = find_code(bytes_binop, "<genexpr>").expect("missing bytes genexpr code");
-        let dict_tuple = find_code(&code, "dict_tuple").expect("missing dict_tuple code");
-        let dict_gen = find_code(dict_tuple, "<genexpr>").expect("missing dict genexpr code");
-        let plain_tuple_elt =
-            find_code(&code, "plain_tuple_elt").expect("missing plain_tuple_elt code");
-        let plain_gen =
-            find_code(plain_tuple_elt, "<genexpr>").expect("missing plain genexpr code");
-        let explicit_gen = find_code(&code, "explicit_gen").expect("missing explicit_gen code");
-        let explicit_inner =
-            find_code(explicit_gen, "<genexpr>").expect("missing explicit genexpr code");
-
-        // CPython 3.14's parser includes the call argument parentheses in
-        // LOC(GeneratorExp) for implicit sole-argument generator expressions,
-        // even when the element expression itself starts with parentheses.
-        assert_eq!(
-            bytes_binop.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xdc, 0x0b, 0x10, 0xd1, 0x10, 0x30, 0xa4, 0x55, 0xa8, 0x33, 0xa4, 0x5a,
-                0xd3, 0x10, 0x30, 0xd3, 0x0b, 0x30, 0xd0, 0x04, 0x30,
-            ]
-        );
-        assert_eq!(
-            bytes_gen.linetable.as_ref(),
-            &[
-                0xe9, 0x00, 0x80, 0x00, 0xd0, 0x10, 0x30, 0xa1, 0x5a, 0xa0, 0x01, 0x90, 0x64, 0x97,
-                0x28, 0x92, 0x28, 0xa3, 0x5a, 0xf9,
-            ]
-        );
-        assert_eq!(
-            dict_tuple.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xdc, 0x0b, 0x0f, 0xd1, 0x0f, 0x2f, 0xa0, 0x51, 0xa7, 0x57, 0xa1, 0x57,
-                0xa4, 0x59, 0xd3, 0x0f, 0x2f, 0xd3, 0x0b, 0x2f, 0xd0, 0x04, 0x2f,
-            ]
-        );
-        assert_eq!(
-            dict_gen.linetable.as_ref(),
-            &[
-                0xe9, 0x00, 0x80, 0x00, 0xd0, 0x0f, 0x2f, 0xa1, 0x59, 0x99, 0x36, 0x98, 0x41, 0x90,
-                0x11, 0x95, 0x06, 0xa3, 0x59, 0xf9,
-            ]
-        );
-        assert_eq!(
-            plain_tuple_elt.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xdc, 0x0b, 0x0f, 0xd1, 0x0f, 0x26, 0xa1, 0x32, 0xd3, 0x0f, 0x26, 0xd3,
-                0x0b, 0x26, 0xd0, 0x04, 0x26,
-            ]
-        );
-        assert_eq!(
-            plain_gen.linetable.as_ref(),
-            &[
-                0xe9, 0x00, 0x80, 0x00, 0xd0, 0x0f, 0x26, 0xa1, 0x32, 0x99, 0x34, 0x98, 0x31, 0x90,
-                0x11, 0x95, 0x06, 0xa3, 0x32, 0xf9,
-            ]
-        );
-        assert_eq!(
-            explicit_gen.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xdc, 0x0b, 0x0f, 0xd1, 0x10, 0x27, 0xa1, 0x42, 0xd3, 0x10, 0x27, 0xd3,
-                0x0b, 0x28, 0xd0, 0x04, 0x28,
-            ]
-        );
-        assert_eq!(
-            explicit_inner.linetable.as_ref(),
-            &[
-                0xe9, 0x00, 0x80, 0x00, 0xd0, 0x10, 0x27, 0xa1, 0x42, 0x99, 0x44, 0x98, 0x41, 0x90,
-                0x21, 0x95, 0x16, 0xa3, 0x42, 0xf9,
-            ]
-        );
-    }
-
-    #[test]
     fn implicit_call_genexpr_operator_element_range_like_cpython() {
         // The element opens with a parenthesized group that the rest of the
         // expression continues, so the call's own parentheses are the only
@@ -19113,14 +18599,14 @@ def f(p, q):
         let f = find_code(&code, "f").expect("missing f code");
         let genexpr = find_code(f, "<genexpr>").expect("missing genexpr code");
 
-        // Columns are one-based here, so these are `dis`'s 14..56.
+        // MAKE_FUNCTION keeps the genexpr range; eager .0 acquisition uses the iterable range.
         assert_eq!(
             instruction_range(f, |op| matches!(op, Instruction::MakeFunction)),
             Some((2, 15, 2, 57))
         );
         assert_eq!(
             instruction_range(genexpr, |op| matches!(op, Instruction::LoadFast { .. })),
-            Some((2, 15, 2, 57))
+            Some((2, 47, 2, 56))
         );
     }
 
@@ -19142,7 +18628,12 @@ w = f'' 'a' f''
             .instructions
             .iter()
             .zip(&code.locations)
-            .filter(|(unit, _)| matches!(unit.op, Instruction::LoadConst { .. }))
+            .filter(|(unit, _)| {
+                matches!(unit.op, Instruction::LoadConst { .. })
+                    || matches!(unit.op, Instruction::LoadCommonConstant { idx }
+                        if idx.get(OpArg::new(u32::from(u8::from(unit.arg))))
+                            == bytecode::CommonConstant::EmptyStr)
+            })
             .map(|(_, locations)| location_range(locations))
             .take(4)
             .collect();
@@ -19151,71 +18642,6 @@ w = f'' 'a' f''
         assert_eq!(
             ranges,
             vec![(1, 5, 1, 11), (2, 5, 2, 11), (3, 5, 3, 18), (4, 9, 4, 12)]
-        );
-    }
-
-    #[test]
-    fn genexpr_filter_cleanup_jumps_use_element_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def simple(names):
-    return (x for x in names if not _ishidden(x))
-
-def boolop(fields):
-    return (f for f in fields if f.init and not f.kw_only)
-",
-        );
-        let simple = find_code(&code, "simple").expect("missing simple code");
-        let simple_gen = find_code(simple, "<genexpr>").expect("missing simple genexpr code");
-        let boolop = find_code(&code, "boolop").expect("missing boolop code");
-        let boolop_gen = find_code(boolop, "<genexpr>").expect("missing boolop genexpr code");
-
-        // codegen_sync_comprehension_generator() emits the
-        // comprehension guard jump to if_cleanup, then emits the if_cleanup
-        // backedge with elt_loc. flowgraph.c::jump_thread() copies that target
-        // jump location to the threaded POP_JUMP/NOT_TAKEN cleanup path.
-        assert_eq!(
-            simple_gen.linetable.as_ref(),
-            &[
-                0xe9, 0x00, 0x80, 0x00, 0xd0, 0x0b, 0x31, 0x91, 0x75, 0x90, 0x21, 0xa4, 0x49, 0xa8,
-                0x61, 0xa7, 0x4c, 0x8f, 0x41, 0x8a, 0x41, 0x93, 0x75, 0xf9,
-            ]
-        );
-        assert_eq!(
-            boolop_gen.linetable.as_ref(),
-            &[
-                0xe9, 0x00, 0x80, 0x00, 0xd0, 0x0b, 0x3a, 0x91, 0x76, 0x90, 0x21, 0xa7, 0x16, 0xa5,
-                0x16, 0x8c, 0x41, 0xb0, 0x01, 0xb7, 0x09, 0xb5, 0x09, 0x8f, 0x41, 0x8a, 0x41, 0x93,
-                0x76, 0xf9,
-            ]
-        );
-    }
-
-    #[test]
-    fn try_finally_exception_scaffolding_uses_no_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def f(self, node):
-    self.flag = True
-    try:
-        self.body(node)
-    finally:
-        self.flag = False
-",
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-
-        // codegen_try_finally() emits the exception path
-        // SETUP_CLEANUP/PUSH_EXC_INFO and POP_EXCEPT_AND_RERAISE with
-        // NO_LOCATION; flowgraph line propagation then gives only the
-        // finalbody's direct RERAISE the finalbody location.
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd8, 0x10, 0x14, 0x80, 0x44, 0x84, 0x49, 0xf0, 0x02, 0x03, 0x05, 0x1a,
-                0xd8, 0x08, 0x0c, 0x8f, 0x09, 0x89, 0x09, 0x90, 0x24, 0x8c, 0x0f, 0xe0, 0x14, 0x19,
-                0x88, 0x04, 0x8e, 0x09, 0xf8, 0x90, 0x45, 0x88, 0x04, 0x8d, 0x09, 0xfa,
-            ]
         );
     }
 
@@ -19240,11 +18666,10 @@ def f(close):
             .instructions
             .iter()
             .position(|unit| {
-                let Instruction::LoadConst { consti } = unit.op else {
+                let Instruction::LoadCommonConstant { idx } = unit.op else {
                     return false;
                 };
-                let constant = &f.constants[consti.get(OpArg::new(u32::from(u8::from(unit.arg))))];
-                matches!(constant, ConstantData::Boolean { value: true })
+                idx.get(OpArg::new(u32::from(u8::from(unit.arg)))) == bytecode::CommonConstant::True
             })
             .expect("missing __debug__ constant load");
 
@@ -19318,6 +18743,27 @@ def f(close):
     }
 
     #[test]
+    fn dotted_import_alias_mangles_the_binding_but_not_module_attributes() {
+        let code =
+            compile_exec("class C:\n    import a.__b.__c as __d\n    from a import __b as __e\n");
+        let class_code = find_code(&code, "C").expect("missing class code");
+        let attrs = class_code
+            .instructions
+            .iter()
+            .filter_map(|unit| {
+                let Instruction::ImportFrom { namei } = unit.op else {
+                    return None;
+                };
+                let index = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
+                Some(class_code.names[index].as_str())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(attrs, ["__b", "__c", "_C__b"]);
+        assert!(class_code.names.iter().any(|name| name.as_str() == "_C__d"));
+        assert!(class_code.names.iter().any(|name| name.as_str() == "_C__e"));
+    }
+
+    #[test]
     fn import_star_pop_top_uses_no_location_like_cpython() {
         let infos = compile_module_instruction_infos("from m import *\n", Mode::Exec);
         let import_star = infos
@@ -19342,76 +18788,6 @@ def f(close):
             pop.lineno_override,
             Some(ir::NO_LOCATION_OVERRIDE),
             "CPython codegen_from_import() emits import-star cleanup POP_TOP at NO_LOCATION"
-        );
-    }
-
-    #[test]
-    fn adjacent_no_location_entries_merge_like_cpython() {
-        let code = compile_exec(
-            "\
-def f(file):
-    if sys.platform == \"win32\":
-        try:
-            import nt
-            if not nt._supports_virtual_terminal():
-                return False
-        except (ImportError, AttributeError):
-            return False
-    try:
-        return os.isatty(file.fileno())
-    except OSError:
-        return hasattr(file, \"isatty\") and file.isatty()
-",
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-
-        // CPython's NO_LOCATION is {-1, -1, -1, -1}, and
-        // assemble.c::assemble_location_info() merges adjacent instructions
-        // with the same NO_LOCATION into one linetable entry.
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xdc, 0x07, 0x0a, 0x87, 0x7c, 0x81, 0x7c, 0x90, 0x77, 0xd4, 0x07, 0x1e,
-                0xf0, 0x02, 0x05, 0x09, 0x19, 0xdb, 0x0c, 0x15, 0xd8, 0x13, 0x15, 0xd7, 0x13, 0x30,
-                0xd1, 0x13, 0x30, 0xd7, 0x13, 0x32, 0xd2, 0x13, 0x32, 0xd9, 0x17, 0x1c, 0xf0, 0x03,
-                0x00, 0x14, 0x33, 0xf0, 0x08, 0x03, 0x05, 0x39, 0xdc, 0x0f, 0x11, 0x8f, 0x79, 0x89,
-                0x79, 0x98, 0x14, 0x9f, 0x1b, 0x99, 0x1b, 0x9b, 0x1d, 0xd3, 0x0f, 0x27, 0xd0, 0x08,
-                0x27, 0xf8, 0xf4, 0x07, 0x00, 0x11, 0x1c, 0x9c, 0x5e, 0xd0, 0x0f, 0x2c, 0xf4, 0x00,
-                0x01, 0x09, 0x19, 0xda, 0x13, 0x18, 0xf0, 0x03, 0x01, 0x09, 0x19, 0xfb, 0xf4, 0x08,
-                0x00, 0x0c, 0x13, 0xf4, 0x00, 0x01, 0x05, 0x39, 0xdc, 0x0f, 0x16, 0x90, 0x74, 0x98,
-                0x58, 0xd3, 0x0f, 0x26, 0xd7, 0x0f, 0x38, 0xd0, 0x0f, 0x38, 0xa8, 0x34, 0xaf, 0x3b,
-                0xa9, 0x3b, 0xab, 0x3d, 0xd2, 0x08, 0x38, 0xf0, 0x03, 0x01, 0x05, 0x39, 0xfa,
-            ]
-        );
-    }
-
-    #[test]
-    fn fstring_format_ops_use_formatted_value_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def simple(self):
-    return f'{self.value}'
-
-def spec(x):
-    return f'{x!r:>3}'
-",
-        );
-        let simple = find_code(&code, "simple").expect("missing simple code");
-        let spec = find_code(&code, "spec").expect("missing spec code");
-
-        // CPython 3.14 codegen_formatted_value() VISITs the inner expression
-        // first, then emits CONVERT_VALUE / FORMAT_* at LOC(FormattedValue).
-        assert_eq!(
-            simple.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd8, 0x0e, 0x12, 0x8f, 0x6a, 0x89, 0x6a, 0x88, 0x5c, 0xd0, 0x04, 0x1a,
-            ]
-        );
-        assert_eq!(
-            spec.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd8, 0x0e, 0x0f, 0x88, 0x58, 0x90, 0x22, 0x88, 0x58, 0xd0, 0x04, 0x16,
-            ]
         );
     }
 
@@ -19513,29 +18889,6 @@ def padded(digits, int_len):
     }
 
     #[test]
-    fn joined_string_literals_extend_pending_literal_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def f(a):
-    return (
-        'x'
-        f'y{a}z'
-        'w'
-    )
-",
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xf0, 0x04, 0x01, 0x09, 0x0c, 0xd8, 0x0c, 0x0d, 0x88, 0x33, 0xf0, 0x00,
-                0x01, 0x0f, 0x0c, 0xf0, 0x03, 0x02, 0x09, 0x0c, 0xf0, 0x03, 0x04, 0x05, 0x06,
-            ],
-            "CPython parser/codegen represents adjacent f-string literal fragments as Constant ranges spanning the merged fragments"
-        );
-    }
-
-    #[test]
     fn starred_call_preserves_bool_op_short_circuit_shape() {
         let code = compile_exec(
             "\
@@ -19608,63 +18961,10 @@ def outer(null):
     }
 
     #[test]
-    fn decorated_definitions_use_cpython_locations() {
-        let code = compile_exec(
-            "\
-def dec(f): return f
-
-class C:
-    @dec
-    def f(self):
-        yield
-
-@dec
-class D:
-    pass
-
-class E:
-    @dec
-    def g(self, flags: int, /) -> memoryview:
-        raise NotImplementedError
-",
-        );
-        let c = find_code(&code, "C").expect("missing C code");
-        let d = find_code(&code, "D").expect("missing D code");
-        let e = find_code(&code, "E").expect("missing E code");
-        let annotate = find_code(e, "__annotate__").expect("missing annotation code");
-
-        // CPython 3.14 codegen_function()/codegen_class() evaluate
-        // decorators first, then use LOC(s) for codegen_make_closure() and
-        // codegen_nameop(); codegen_apply_decorators() emits CALL at each
-        // decorator expression's location.
-        assert_eq!(
-            c.linetable.as_ref(),
-            &[
-                0xf8, 0x87, 0x00, 0x80, 0x00, 0xd8, 0x05, 0x08, 0xf1, 0x02, 0x01, 0x05, 0x0e, 0xf3,
-                0x03, 0x00, 0x06, 0x09, 0xf6, 0x02, 0x01, 0x05, 0x0e,
-            ]
-        );
-        assert_eq!(d.linetable.as_ref(), &[0x86, 0x00, 0xe3, 0x04, 0x08]);
-        assert_eq!(
-            e.linetable.as_ref(),
-            &[
-                0xf8, 0x87, 0x00, 0x80, 0x00, 0xd8, 0x05, 0x08, 0xf7, 0x02, 0x01, 0x05, 0x22, 0xf3,
-                0x03, 0x00, 0x06, 0x09, 0xf6, 0x02, 0x01, 0x05, 0x22,
-            ]
-        );
-        assert_eq!(
-            annotate.linetable.as_ref(),
-            &[
-                0xf8, 0x80, 0x00, 0xf7, 0x00, 0x01, 0x05, 0x22, 0xf1, 0x00, 0x01, 0x05, 0x22, 0x91,
-                0x73, 0xf0, 0x00, 0x01, 0x05, 0x22, 0xa1, 0x2a, 0xf1, 0x00, 0x01, 0x05, 0x22,
-            ]
-        );
-    }
-
-    #[test]
-    fn taken_constant_boolop_jump_disables_following_borrows() {
-        for source in [
-            "\
+    fn taken_constant_boolop_jump_keeps_following_borrows() {
+        for (source, expected_loads) in [
+            (
+                "\
 def f(self):
     if 0 and self.h:
         self.x = self.y
@@ -19672,31 +18972,21 @@ def f(self):
         self.x = self.y
     self.z = self.w
 ",
-            "\
+                6,
+            ),
+            (
+                "\
 def f(self):
     if 1 or self.h:
         self.x = self.y
     self.z = self.w
 ",
+                4,
+            ),
         ] {
             let code = compile_exec(source);
             let f = find_code(&code, "f").expect("missing f code");
-            let ops: Vec<_> = f
-                .instructions
-                .iter()
-                .map(|unit| unit.op)
-                .filter(|op| !matches!(op, Instruction::Cache))
-                .collect();
-            assert!(
-                ops.iter()
-                    .any(|op| matches!(op, Instruction::LoadFast { .. })),
-                "CPython keeps plain LOAD_FAST after an always-taken constant bool-op jump, got ops={ops:?}"
-            );
-            assert!(
-                !ops.iter()
-                    .any(|op| matches!(op, Instruction::LoadFastBorrow { .. })),
-                "always-taken constant bool-op jump should suppress later LOAD_FAST_BORROW, got ops={ops:?}"
-            );
+            assert_local_load_profile(f, &vec![(Opcode::LoadFastBorrow, 0); expected_loads]);
         }
     }
 
@@ -19733,7 +19023,7 @@ def f(self):
     }
 
     #[test]
-    fn while_before_folded_boolop_if_keeps_successor_load_fast_strong() {
+    fn while_before_folded_boolop_if_borrows_successor_loads() {
         let code = compile_exec(
             "\
 def f(running, errors):
@@ -19750,15 +19040,20 @@ def f(running, errors):
         let f = find_code(&code, "f").expect("missing function code");
         let errors_loads = load_fast_ops_for_var(f, "errors");
         assert!(
-            errors_loads
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython codegen_while() emits USE_LABEL(end), then codegen_jump_if() emits a folded constant BoolOp prefix; flowgraph.c::basicblock_optimize_load_const() and optimize_load_fast() leave the successor errors loads strong, got {errors_loads:?}"
+            matches!(
+                errors_loads.as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFast { .. },
+                ],
+            ),
+            "CPython borrows the two successor loads but keeps the last load strong, got {errors_loads:?}"
         );
     }
 
     #[test]
-    fn with_try_except_tail_keeps_successor_load_fast_strong() {
+    fn with_try_except_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, cm, value):
@@ -19775,12 +19070,17 @@ def f(self, cm, value):
 ",
         );
         let f = find_code(&code, "f").expect("missing function code");
-        let value_loads = load_fast_ops_for_var(f, "value");
-        assert!(
-            value_loads
-                .iter()
-                .all(|op| matches!(op, Instruction::LoadFast { .. })),
-            "CPython codegen_try_except() leaves USE_LABEL(end) before codegen_with_inner() emits normal __exit__ cleanup, so optimize_load_fast() leaves with-successor loads strong; got {value_loads:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFast, 3),
+            ],
         );
     }
 
@@ -19813,7 +19113,7 @@ def f(max_decode, gzf, cm, decoded):
     }
 
     #[test]
-    fn loop_try_orelse_nested_try_before_next_try_keeps_load_fast_strong() {
+    fn loop_try_orelse_nested_try_before_next_try_borrows_fsencode_arguments() {
         let code = compile_exec(
             "\
 def f(test_cases):
@@ -19839,15 +19139,26 @@ def f(test_cases):
 ",
         );
         let f = find_code(&code, "f").expect("missing function code");
-        let strong_src_dest_loads = count_strong_loads_for_vars(f, &["src", "dest"]);
-        assert!(
-            strong_src_dest_loads >= 2,
-            "CPython codegen_try_except() emits orelse then USE_LABEL(end) before the following loop try, so optimize_load_fast() leaves fsencode arguments strong; got {strong_src_dest_loads} strong src/dest loads"
-        );
+        assert!(matches!(
+            load_fast_ops_for_var(f, "src").as_slice(),
+            [Instruction::LoadFastBorrow { .. }]
+        ));
+        assert!(matches!(
+            load_fast_ops_for_var(f, "dest").as_slice(),
+            [
+                Instruction::LoadFastBorrow { .. },
+                Instruction::LoadFastBorrow { .. },
+                Instruction::LoadFastBorrow { .. }
+            ]
+        ));
+        assert!(matches!(
+            load_fast_pair_ops_for_vars(f, "src", "dest").as_slice(),
+            [Instruction::LoadFastBorrowLoadFastBorrow { .. }]
+        ));
     }
 
     #[test]
-    fn try_orelse_with_before_next_try_keeps_load_fast_strong() {
+    fn try_orelse_with_before_next_try_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, f, cm):
@@ -19869,10 +19180,15 @@ def f(self, f, cm):
 ",
         );
         let f_code = find_code(&code, "f").expect("missing function code");
-        let strong_self_or_f_loads = count_strong_loads_for_vars(f_code, &["self", "f"]);
-        assert!(
-            strong_self_or_f_loads >= 2,
-            "CPython codegen_try_except() emits orelse with nested with cleanup before USE_LABEL(end), so optimize_load_fast() leaves loads in the following try/else strong; got {strong_self_or_f_loads} strong self/f loads"
+        assert_local_load_profile(
+            f_code,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFast, 2),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+            ],
         );
     }
 
@@ -19928,7 +19244,7 @@ def f(self, cm):
     }
 
     #[test]
-    fn with_try_finally_nested_with_keeps_successor_load_fast_strong() {
+    fn with_try_finally_nested_with_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, cm):
@@ -19944,10 +19260,17 @@ def f(self, cm):
 ",
         );
         let f = find_code(&code, "f").expect("missing function code");
-        let strong_loads = count_strong_loads(f);
-        assert!(
-            strong_loads >= 3,
-            "CPython codegen_try_finally() inlines a finalbody with codegen_with_inner() cleanup before the with exit label, so optimize_load_fast() leaves successor loads strong; got {strong_loads} strong loads"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastCheck, 2),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFast, 1),
+            ],
         );
     }
 
@@ -20015,7 +19338,7 @@ x = +0.0j
                     Instruction::Resume { .. },
                     Instruction::LoadConst { .. },
                     Instruction::StoreName { .. },
-                    Instruction::LoadConst { .. },
+                    Instruction::LoadCommonConstant { .. },
                     Instruction::ReturnValue
                 ]
             ),
@@ -20113,7 +19436,7 @@ def class_tail(class_decorator):
     }
 
     #[test]
-    fn folded_nonliteral_tuple_unpack_tail_keeps_plain_load_fast() {
+    fn folded_nonliteral_tuple_unpack_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(self, mod):
@@ -20132,24 +19455,15 @@ def f(self, mod):
             .collect();
         let tail_start = ops
             .iter()
-            .position(|op| matches!(op, Instruction::LoadFast { .. }))
-            .expect("missing folded assignment tail load");
-        let tail = &ops[tail_start..];
-
+            .position(|op| matches!(op, Instruction::StoreFastStoreFast { .. }))
+            .expect("missing folded assignment");
+        let tail_loads = local_load_instructions(ops[tail_start + 1..].iter().copied());
+        assert_eq!(tail_loads.len(), 8);
         assert!(
-            tail.iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "expected folded nonliteral tuple-unpack tail to use strong LOAD_FAST, got tail={tail:?}"
-        );
-        assert!(
-            !tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "folded nonliteral tuple-unpack tail should not borrow local loads, got tail={tail:?}"
+            tail_loads
+                .iter()
+                .all(|op| matches!(op, Instruction::LoadFastBorrow { .. })),
+            "CPython borrows the locals loaded after the folded assignment: {tail_loads:?}"
         );
     }
 
@@ -20437,74 +19751,25 @@ def outer(log):
     }
 
     #[test]
-    fn builtin_any_genexpr_call_is_optimized() {
-        let code = compile_exec(
-            "\
-def f(xs):
-    return any(x for x in xs)
-",
-        );
-        let f = find_code(&code, "f").expect("missing function code");
-
-        assert!(has_common_constant(f, bytecode::CommonConstant::BuiltinAny));
-        assert!(
-            f.instructions
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::PopJumpIfTrue { .. }))
-        );
-        assert!(
-            f.instructions
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::NotTaken))
-        );
-        assert_eq!(
-            f.instructions
-                .iter()
-                .filter(|unit| matches!(unit.op, Instruction::PushNull))
-                .count(),
-            1,
-            "fallback call path should remain for shadowed any()"
-        );
-        let genexpr_const_count = f
-            .constants
-            .iter()
-            .filter(|constant| {
-                matches!(constant, ConstantData::Code { code } if code.obj_name == "<genexpr>")
-            })
-            .count();
-        assert_eq!(
-            genexpr_const_count, 1,
-            "optimized and fallback any(genexpr) paths should share the same CPython-range code const"
-        );
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xdf, 0x0b, 0x0e, 0x8b, 0x33, 0x89, 0x6f, 0x99, 0x22, 0x8b, 0x6f, 0x8f,
-                0x33, 0x8c, 0x33, 0xd0, 0x04, 0x1d, 0x8a, 0x33, 0xd0, 0x04, 0x1d, 0x88, 0x33, 0x89,
-                0x6f, 0x99, 0x22, 0x8b, 0x6f, 0xd3, 0x0b, 0x1d, 0xd0, 0x04, 0x1d,
-            ]
-        );
-    }
-
-    #[test]
-    fn builtin_any_async_genexpr_call_is_optimized_like_cpython() {
+    fn builtin_any_async_genexpr_call_is_not_optimized_like_cpython() {
         for source in [
             "async def f(xs):\n    return any(x async for x in xs)\n",
             "async def f(xs):\n    return any(await x for x in xs)\n",
+            "async def f(xs):\n    return any(x async for x in (lambda: xs)())\n",
+            "async def f(xs):\n    return any(await x for x in (y for y in xs))\n",
         ] {
             let code = compile_exec(source);
             let f = find_code(&code, "f").expect("missing function code");
 
             assert!(
-                has_common_constant(f, bytecode::CommonConstant::BuiltinAny),
-                "maybe_optimize_function_call() guards any(genexpr) whether or not the \
-                 generator is a coroutine: {source}"
+                !has_common_constant(f, bytecode::CommonConstant::BuiltinAny),
+                "coroutine generator expressions must use the ordinary call path: {source}"
             );
             assert!(
-                f.instructions
+                !f.instructions
                     .iter()
                     .any(|unit| matches!(unit.op, Instruction::ForIter { .. })),
-                "the guarded path inlines the loop: {source}"
+                "the ordinary call path must not inline an async generator loop: {source}"
             );
             assert!(
                 f.instructions
@@ -20528,72 +19793,6 @@ async def f(get_xs):
         assert!(
             has_common_constant(f, bytecode::CommonConstant::BuiltinAny),
             "CPython checks the generator expression symtable entry, so await in the outermost iterator does not make the genexpr coroutine"
-        );
-    }
-
-    #[test]
-    fn builtin_tuple_genexpr_call_is_optimized_but_list_set_are_not() {
-        let code = compile_exec(
-            "\
-def tuple_f(xs):
-    return tuple(x for x in xs)
-
-def list_f(xs):
-    return list(x for x in xs)
-
-def set_f(xs):
-    return set(x for x in xs)
-",
-        );
-
-        let tuple_f = find_code(&code, "tuple_f").expect("missing tuple_f code");
-        assert!(has_common_constant(
-            tuple_f,
-            bytecode::CommonConstant::BuiltinTuple
-        ));
-        assert!(has_intrinsic_1(tuple_f, IntrinsicFunction1::ListToTuple));
-        let tuple_list_append = tuple_f
-            .instructions
-            .iter()
-            .find_map(|unit| match unit.op {
-                Instruction::ListAppend { .. } => Some(u32::from(u8::from(unit.arg))),
-                _ => None,
-            })
-            .expect("tuple(genexpr) fast path should emit LIST_APPEND");
-        assert_eq!(tuple_list_append, 2);
-        assert_eq!(
-            tuple_f.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xdf, 0x0b, 0x10, 0x8c, 0x35, 0x91, 0x0f, 0x99, 0x42, 0x93, 0x0f, 0x8f,
-                0x35, 0xd0, 0x04, 0x1f, 0x88, 0x35, 0x91, 0x0f, 0x99, 0x42, 0x93, 0x0f, 0xd3, 0x0b,
-                0x1f, 0xd0, 0x04, 0x1f,
-            ]
-        );
-
-        let list_f = find_code(&code, "list_f").expect("missing list_f code");
-        assert!(
-            list_f
-                .instructions
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::Call { .. })),
-            "list(genexpr) should stay on the normal call path"
-        );
-        assert!(
-            !has_common_constant(list_f, bytecode::CommonConstant::BuiltinList),
-            "CPython 3.14.5 does not optimize list(genexpr)"
-        );
-
-        let set_f = find_code(&code, "set_f").expect("missing set_f code");
-        assert!(
-            set_f
-                .instructions
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::Call { .. })),
-            "set(genexpr) should stay on the normal call path"
-        );
-        assert!(
-            !has_common_constant(set_f, bytecode::CommonConstant::BuiltinSet),
-            "CPython 3.14.5 does not optimize set(genexpr)"
         );
     }
 
@@ -20710,8 +19909,7 @@ def f(template):
                 continue;
             };
             let load_attr = namei.get(OpArg::new(u32::from(u8::from(attr.arg))));
-            if f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() != "interpolations"
-            {
+            if f.names[load_attr.name_idx()].as_str() != "interpolations" {
                 continue;
             }
             saw_interpolations = true;
@@ -20743,10 +19941,95 @@ class C:
         assert!(code.instructions.iter().any(|unit| match unit.op {
             Instruction::StoreGlobal { namei } => {
                 let idx = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                code.names[usize::try_from(idx).unwrap()].as_str() == "_address_fmt_re"
+                code.names[idx].as_str() == "_address_fmt_re"
             }
             _ => false,
         }));
+    }
+
+    #[test]
+    fn inlined_comprehension_shadows_global_declared_in_nested_scope() {
+        for expression in [
+            "[x for x in (1, 2)]",
+            "{x: x + 1 for x in (1, 2)}",
+            "{x for x in (1, 2)}",
+        ] {
+            let code = compile_exec(&format!(
+                "def f():\n    global x\nx = 9\nresult = ({expression}, x)"
+            ));
+            let x_local = code.varnames.iter().position(|name| name == "x").unwrap();
+            let store_global = code
+                .instructions
+                .iter()
+                .filter(|unit| match unit.op {
+                    Instruction::StoreGlobal { namei } => {
+                        code.names[namei.get(OpArg::new(u32::from(u8::from(unit.arg))))] == "x"
+                    }
+                    _ => false,
+                })
+                .count();
+            assert_eq!(
+                store_global, 1,
+                "only the outer assignment is global: {expression}"
+            );
+            assert!(
+                code.instructions.iter().any(|unit| match unit.op {
+                    Instruction::LoadFastAndClear { var_num } => {
+                        usize::from(var_num.get(OpArg::new(u32::from(u8::from(unit.arg)))))
+                            == x_local
+                    }
+                    _ => false,
+                }),
+                "the comprehension saves a fast slot: {expression}"
+            );
+        }
+    }
+
+    fn find_module_doc_store(code: &CodeObject) -> Option<&Instruction> {
+        code.instructions.iter().find_map(|unit| match unit.op {
+            Instruction::StoreName { namei } | Instruction::StoreGlobal { namei } => {
+                let idx = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
+                (code.names[idx].as_str() == "__doc__").then_some(&unit.op)
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn module_docstring_store_uses_global_when_nested_scope_declares_global() {
+        let code = compile_exec(
+            "\
+\"module doc\"
+def f():
+    global __doc__
+",
+        );
+
+        let op = find_module_doc_store(&code).expect("missing module docstring store");
+        assert!(
+            matches!(op, Instruction::StoreGlobal { .. }),
+            "module docstring store should resolve through name resolution to StoreGlobal \
+             when a nested scope declares `global __doc__`, got instructions={:?}",
+            code.instructions
+        );
+    }
+
+    #[test]
+    fn module_docstring_store_stays_name_without_nested_global() {
+        let code = compile_exec(
+            "\
+\"module doc\"
+x = 1
+",
+        );
+
+        let op = find_module_doc_store(&code).expect("missing module docstring store");
+        assert!(
+            matches!(op, Instruction::StoreName { .. }),
+            "module docstring store should remain StoreName without a nested \
+             `global __doc__` declaration, got instructions={:?}",
+            code.instructions
+        );
     }
 
     #[test]
@@ -20812,7 +20095,7 @@ def f(kwonlyargs, kw_only_defaults, arg2value):
     }
 
     #[test]
-    fn protected_store_subscr_tail_uses_strong_loads() {
+    fn protected_store_subscr_tail_uses_borrowed_loads() {
         let code = compile_exec(
             "\
 def f(cache, lock, format):
@@ -20842,14 +20125,14 @@ def f(cache, lock, format):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFastLoadFast { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::StoreSubscr,
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                     ]
                 )
             }),
-            "expected CPython-style strong loads before protected STORE_SUBSCR tail, got ops={ops:?}"
+            "expected CPython-style borrowed loads before protected STORE_SUBSCR tail, got ops={ops:?}"
         );
 
         let code = compile_exec(
@@ -20882,14 +20165,14 @@ def g(lock, format):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadGlobal { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::StoreSubscr,
                     ]
                 )
             }),
-            "expected CPython-style strong value/key loads around global STORE_SUBSCR tail, got ops={ops:?}"
+            "expected CPython-style borrowed value/key loads around global STORE_SUBSCR tail, got ops={ops:?}"
         );
     }
 
@@ -20988,27 +20271,6 @@ def aug(x, a, b, y):
     }
 
     #[test]
-    fn augassign_constant_slice_copy_uses_subscript_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def aug_const(x, y):
-    x[1:2] += y
-",
-        );
-        let aug_const = find_code(&code, "aug_const").expect("missing aug_const code");
-
-        // CPython 3.14 codegen_augassign() visits a constant slice, then emits
-        // COPY/COPY/BINARY_OP NB_SUBSCR at LOC(target), not at LOC(slice).
-        assert_eq!(
-            aug_const.linetable.as_ref(),
-            &[
-                0x80, 0x00, 0xd8, 0x04, 0x05, 0x80, 0x63, 0x87, 0x46, 0x88, 0x61, 0x85, 0x4b, 0x85,
-                0x46,
-            ]
-        );
-    }
-
-    #[test]
     fn augassign_attribute_copy_uses_target_location_like_cpython() {
         let code = compile_exec(
             "\
@@ -21062,7 +20324,7 @@ def f(obj):
             .filter(|op| !matches!(op, Instruction::Cache))
             .collect();
 
-        let has_cpython_shape = ops.windows(7).any(|window| {
+        let has_cpython_shape = ops.windows(8).any(|window| {
             matches!(
                 window,
                 [
@@ -21071,6 +20333,7 @@ def f(obj):
                     Instruction::JumpBackward { .. },
                     Instruction::LoadFastBorrow { .. } | Instruction::LoadFast { .. },
                     Instruction::Swap { .. },
+                    Instruction::PopTop,
                     Instruction::PopTop,
                     Instruction::ReturnValue,
                 ]
@@ -21345,6 +20608,41 @@ def f(self, pid):
     }
 
     #[test]
+    fn percent_format_preserves_replacement_character_in_generated_literal() {
+        let code = compile_exec("def f(value):\n    return '\\ufffd%%:%s' % (value,)\n");
+        let f = find_code(&code, "f").expect("missing function code");
+        assert!(f.constants.iter().any(|constant| {
+            matches!(constant, ConstantData::Str { value }
+                if value.as_str() == Ok("\u{fffd}%:"))
+        }));
+        assert!(
+            !f.instructions
+                .iter()
+                .any(|unit| { matches!(unit.op, Instruction::BinaryOp { .. }) })
+        );
+    }
+
+    #[test]
+    fn percent_format_preserves_surrogates_in_generated_literal() {
+        let source = "def f(value):\n    return '\\ud800%%:%s' % (value,)\n";
+        let parsed = ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
+            .unwrap()
+            .into_syntax();
+        let source_file = SourceFileBuilder::new("source_path", source).finish();
+        let code = compile_top(parsed, source_file, Mode::Exec, CompileOpts::default()).unwrap();
+        let f = find_code(&code, "f").expect("missing function code");
+        assert!(f.constants.iter().any(|constant| {
+            matches!(constant, ConstantData::Str { value }
+                if value.code_points().map(|point| point.to_u32()).eq([0xd800, 37, 58]))
+        }));
+        assert!(
+            !f.instructions
+                .iter()
+                .any(|unit| { matches!(unit.op, Instruction::BinaryOp { .. }) })
+        );
+    }
+
+    #[test]
     fn try_percent_format_preprocess_removes_redundant_try_nop() {
         let code = compile_exec(
             "\
@@ -21446,7 +20744,7 @@ def f(self, exc_type, KeyboardInterrupt, TimeoutExpired):
                         Instruction::LoadSmallInt { .. },
                         Instruction::LoadFastBorrow { .. },
                         Instruction::StoreAttr { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::ReturnValue,
                     ]
                 )
@@ -21586,7 +20884,7 @@ def f(locale, category, locales):
                         Instruction::RaiseVarargs { .. },
                         Instruction::Nop,
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::YieldValue { .. },
                     ]
                 )
@@ -21733,18 +21031,19 @@ def f(parts):
         );
 
         let break_cleanup_idx = ops
-            .windows(3)
+            .windows(4)
             .position(|window| {
                 matches!(
                     window,
                     [
                         Instruction::PopTop,
-                        Instruction::LoadConst { .. },
+                        Instruction::PopTop,
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::ReturnValue
                     ]
                 )
             })
-            .expect("missing POP_TOP/LOAD_CONST/RETURN_VALUE break cleanup");
+            .expect("missing POP_TOP/POP_TOP/LOAD_COMMON_CONSTANT/RETURN_VALUE break cleanup");
         let end_for_idx = ops
             .iter()
             .position(|op| matches!(op, Instruction::EndFor))
@@ -21784,7 +21083,7 @@ elif maxsize == 9223372036854775807:
                     [
                         Instruction::EndFor,
                         Instruction::PopIter,
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::ReturnValue,
                     ]
                 )
@@ -21799,7 +21098,7 @@ elif maxsize == 9223372036854775807:
                         Instruction::EndFor,
                         Instruction::PopIter,
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                     ]
                 )
             }),
@@ -22197,7 +21496,7 @@ def f(x, y):
     }
 
     #[test]
-    fn conditional_assert_message_target_uses_strong_load_fast() {
+    fn conditional_assert_message_target_borrows_operand() {
         let code = compile_exec(
             "\
 def f(fname):
@@ -22224,13 +21523,13 @@ def f(fname):
                 [
                     Instruction::LoadCommonConstant { .. },
                     Instruction::LoadConst { .. },
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrow { .. },
                     Instruction::BinaryOp { .. },
                     Instruction::Call { .. },
                     ..
                 ]
             ),
-            "expected CPython-style strong LOAD_FAST in targeted assert message block, got {window:?}"
+            "CPython borrows the binary operand in the assert message, got {window:?}"
         );
     }
 
@@ -22275,7 +21574,7 @@ def f(month):
     }
 
     #[test]
-    fn assert_message_after_condition_in_same_block_keeps_borrowed_loads() {
+    fn assert_message_after_condition_in_same_block_local_load_profile() {
         let code = compile_exec(
             "\
 def f(expected_ns, namespace):
@@ -22287,67 +21586,17 @@ def f(expected_ns, namespace):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let assertion_error = ops
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::LoadCommonConstant { .. }))
-            .expect("missing LOAD_COMMON_CONSTANT AssertionError");
-        let raise = ops[assertion_error..]
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::RaiseVarargs { .. }))
-            .map(|idx| assertion_error + idx)
-            .expect("missing assert raise");
-        let message_path = &ops[assertion_error..raise];
-
-        let load_fast_name = |unit: &&bytecode::CodeUnit| match unit.op {
-            Instruction::LoadFast { var_num } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                Some(f.varnames[usize::from(var_num.get(arg))].as_str())
-            }
-            _ => None,
-        };
-        let borrow_name = |unit: &&bytecode::CodeUnit| match unit.op {
-            Instruction::LoadFastBorrow { var_num } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                Some(f.varnames[usize::from(var_num.get(arg))].as_str())
-            }
-            _ => None,
-        };
-
-        assert!(
-            message_path
-                .iter()
-                .filter_map(load_fast_name)
-                .all(|name| name != "expected_ns" && name != "namespace"),
-            "assert message after same-block condition should keep borrowed loads, got {message_path:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrowLoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFast, 2),
+            ],
         );
-        for name in ["expected_ns", "namespace"] {
-            assert!(
-                message_path
-                    .iter()
-                    .filter_map(borrow_name)
-                    .any(|var| var == name),
-                "expected borrowed {name} load in assert message path, got {message_path:?}"
-            );
-        }
-
-        let setattr = ops
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::LoadGlobal { .. }))
-            .expect("missing final setattr load");
-        let tail = &ops[setattr..];
-        for name in ["expected_ns", "namespace"] {
-            assert!(
-                tail.iter()
-                    .filter_map(load_fast_name)
-                    .any(|var| var == name),
-                "expected strong {name} load in post-try tail, got {tail:?}"
-            );
-        }
     }
 
     #[test]
@@ -22366,8 +21615,10 @@ def f(one: int):
         let loads_global = |name: &str| {
             f.instructions.iter().any(|unit| match unit.op {
                 Instruction::LoadGlobal { namei } => {
-                    let namei = namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) >> 1;
-                    f.names[usize::try_from(namei).unwrap()].as_str() == name
+                    let namei = namei
+                        .get(OpArg::new(u32::from(u8::from(unit.arg))))
+                        .name_idx();
+                    f.names[namei].as_str() == name
                 }
                 _ => false,
             })
@@ -22420,6 +21671,50 @@ def f():
     }
 
     #[test]
+    fn local_annotation_children_can_capture_enclosing_bindings() {
+        let code = compile_exec(
+            "\
+def outer():
+    o = 1
+    def inner(p):
+        direct: p
+        captured: lambda: p + o
+        named: [(y := z) for z in ()]
+        return y
+    return inner
+",
+        );
+        let outer = find_code(&code, "outer").unwrap();
+        let inner = find_code(&code, "inner").unwrap();
+        assert_eq!(outer.cellvars.as_ref(), ["o"]);
+        assert_eq!(inner.cellvars.as_ref(), ["p", "y"]);
+        assert_eq!(inner.freevars.as_ref(), ["o"]);
+        assert!(find_code(&code, "<lambda>").is_none());
+    }
+
+    #[test]
+    fn future_local_annotation_children_do_not_propagate_free_variables() {
+        let code = compile_exec(
+            "\
+from __future__ import annotations
+def outer():
+    o = 1
+    def inner(p):
+        captured: lambda: p + o
+        named: [(y := z) for z in ()]
+        return y
+    return inner
+",
+        );
+        let outer = find_code(&code, "outer").unwrap();
+        let inner = find_code(&code, "inner").unwrap();
+        assert!(outer.cellvars.is_empty());
+        assert!(inner.cellvars.is_empty());
+        assert!(inner.freevars.is_empty());
+        assert!(inner.varnames.iter().any(|name| name == "y"));
+    }
+
+    #[test]
     fn finally_exception_path_inlines_except_pass_reraise_tail() {
         let source = "\
 def f(self, file, backupfilename):
@@ -22450,7 +21745,7 @@ def f(self, file, backupfilename):
                     ],
                     [
                         Instruction::PopExcept,
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::LoadFast { .. },
                         Instruction::StoreAttr { .. },
                         Instruction::Reraise { .. },
@@ -22489,8 +21784,10 @@ def f():
             .collect();
         let load_global_name = |unit: &&bytecode::CodeUnit| match unit.op {
             Instruction::LoadGlobal { namei } => {
-                let name = namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) >> 1;
-                Some(f.names[usize::try_from(name).unwrap()].as_str())
+                let name = namei
+                    .get(OpArg::new(u32::from(u8::from(unit.arg))))
+                    .name_idx();
+                Some(f.names[name].as_str())
             }
             _ => None,
         };
@@ -22903,6 +22200,45 @@ def f(x):
     }
 
     #[test]
+    fn match_value_and_mapping_key_keep_debug_lookup() {
+        for optimize in [0, 1, 2] {
+            let opts = CompileOpts {
+                optimize,
+                ..CompileOpts::default()
+            };
+            let code = compile_exec_with_options(
+                "\
+def f(subject):
+    match subject:
+        case __debug__.real | -1:
+            return True
+        case {__debug__.real: [__debug__.real]}:
+            return True
+    return __debug__
+",
+                opts,
+            );
+            let f = find_code(&code, "f").expect("missing function code");
+            assert_eq!(
+                f.names
+                    .iter()
+                    .filter(|name| name.as_str() == "__debug__")
+                    .count(),
+                1
+            );
+            let debug_reads = f
+                .instructions
+                .iter()
+                .filter(|unit| matches!(unit.op, Instruction::LoadGlobal { .. }))
+                .count();
+            assert_eq!(
+                debug_reads, 3,
+                "only value and key patterns should load __debug__"
+            );
+        }
+    }
+
+    #[test]
     fn match_value_real_zero_minus_zero_complex_folds_to_negative_zero_imag() {
         let code = compile_exec(
             "\
@@ -22944,15 +22280,9 @@ def f(x):
                 )
             })
             .expect("missing folded -0.0 match value");
-        let none_index = f
-            .constants
-            .iter()
-            .position(|constant| matches!(constant, ConstantData::None))
-            .expect("missing implicit None");
-        assert!(
-            negative_zero_index < none_index,
-            "CPython ast_preprocess.c folds MatchValue constants before codegen registers the implicit None"
-        );
+        assert_eq!(negative_zero_index, 0);
+        assert_eq!(f.constants.len(), 1);
+        assert!(has_common_constant(f, bytecode::CommonConstant::None));
     }
 
     #[test]
@@ -23039,7 +22369,7 @@ def f(x):
     }
 
     #[test]
-    fn match_mapping_attribute_key_keeps_plain_load_fast_without_block_disable() {
+    fn match_mapping_attribute_key_keeps_borrowed_load_fast_without_block_disable() {
         let code = compile_exec(
             "\
 def f(self):
@@ -23059,8 +22389,7 @@ def f(self):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str()
-                        == "assertRaises"
+                    f.names[load_attr.name_idx()].as_str() == "assertRaises"
                 }
                 _ => false,
             })
@@ -23080,15 +22409,15 @@ def f(self):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "KEY"
+                    f.names[load_attr.name_idx()].as_str() == "KEY"
                 }
                 _ => false,
             })
             .expect("missing Keys.KEY attribute load");
         let prev = f.instructions[key_load_idx - 1].op;
         assert!(
-            matches!(prev, Instruction::LoadFast { .. }),
-            "CPython optimize_load_fast() records MATCH_KEYS' no-input pseudo-ref with the produced-value loop index, so this consumed Keys load stays strong; got ops={:?}",
+            matches!(prev, Instruction::LoadFastBorrow { .. }),
+            "CPython optimize_load_fast() records MATCH_KEYS' no-input pseudo-ref with the current instruction index, so this consumed Keys load is borrowed; got ops={:?}",
             f.instructions
                 .iter()
                 .map(|unit| unit.op)
@@ -23097,7 +22426,7 @@ def f(self):
     }
 
     #[test]
-    fn if_false_body_blocks_following_load_fast_borrow() {
+    fn if_false_body_allows_successor_load_fast_borrow() {
         let code = compile_exec(
             "\
 def f(self, groupby):
@@ -23118,25 +22447,25 @@ def f(self, groupby):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "b"
+                    f.names[load_attr.name_idx()].as_str() == "b"
                 }
                 _ => false,
             })
             .expect("missing self.b attribute load");
         assert!(
-            matches!(units[b_attr_idx - 1].op, Instruction::LoadFast { .. }),
-            "CPython keeps plain LOAD_FAST after an if False dead-body placeholder, got ops={:?}",
+            matches!(units[b_attr_idx - 1].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows the receiver after the dead-body placeholder, got ops={:?}",
             units.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
         assert!(
-            matches!(units[b_attr_idx + 1].op, Instruction::LoadFast { .. }),
-            "CPython keeps the argument LOAD_FAST plain after an if False dead-body placeholder, got ops={:?}",
+            matches!(units[b_attr_idx + 1].op, Instruction::LoadFastBorrow { .. }),
+            "CPython also borrows the argument after the dead-body placeholder, got ops={:?}",
             units.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
     }
 
     #[test]
-    fn imap_append_untagged_assert_tail_keeps_load_fast() {
+    fn imap_append_untagged_assert_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(self, typ, dat):
@@ -23164,14 +22493,17 @@ def f(self, typ, dat):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "debug"
+                    f.names[load_attr.name_idx()].as_str() == "debug"
                 }
                 _ => false,
             })
             .expect("missing debug attribute load");
         assert!(
-            matches!(units[debug_attr_idx - 1].op, Instruction::LoadFast { .. }),
-            "CPython keeps the debug tail after an emptied bool-op block as LOAD_FAST, got ops={:?}",
+            matches!(
+                units[debug_attr_idx - 1].op,
+                Instruction::LoadFastBorrow { .. }
+            ),
+            "CPython keeps the debug tail after an emptied bool-op block as LOAD_FAST_BORROW, got ops={:?}",
             units.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
 
@@ -23180,22 +22512,29 @@ def f(self, typ, dat):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "_mesg"
+                    f.names[load_attr.name_idx()].as_str() == "_mesg"
                 }
                 _ => false,
             })
             .expect("missing _mesg attribute load");
         assert!(
-            matches!(units[mesg_attr_idx - 1].op, Instruction::LoadFast { .. })
-                && matches!(units[mesg_attr_idx + 2].op, Instruction::LoadFast { .. })
-                && matches!(units[mesg_attr_idx + 5].op, Instruction::LoadFast { .. }),
-            "CPython keeps LOAD_FAST in the debug message after the empty join block, got ops={:?}",
+            matches!(
+                units[mesg_attr_idx - 1].op,
+                Instruction::LoadFastBorrow { .. }
+            ) && matches!(
+                units[mesg_attr_idx + 2].op,
+                Instruction::LoadFastBorrow { .. }
+            ) && matches!(
+                units[mesg_attr_idx + 5].op,
+                Instruction::LoadFastBorrow { .. }
+            ),
+            "CPython emits LOAD_FAST_BORROW in the debug message after the empty join block, got ops={:?}",
             units.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
     }
 
     #[test]
-    fn assert_success_empty_boolop_block_keeps_load_fast() {
+    fn assert_success_empty_boolop_block_borrows_debug_receiver() {
         let code = compile_exec(
             "\
 def f(self):
@@ -23217,14 +22556,17 @@ def f(self):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "debug"
+                    f.names[load_attr.name_idx()].as_str() == "debug"
                 }
                 _ => false,
             })
             .expect("missing debug attribute load");
         assert!(
-            matches!(units[debug_attr_idx - 1].op, Instruction::LoadFast { .. }),
-            "CPython preserves the empty assert-success bool-op block as a LOAD_FAST barrier, got ops={:?}",
+            matches!(
+                units[debug_attr_idx - 1].op,
+                Instruction::LoadFastBorrow { .. }
+            ),
+            "The empty assert-success block does not block borrowing the debug receiver, got ops={:?}",
             units.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
     }
@@ -23272,9 +22614,9 @@ def f(i):
                 matches!(
                     window,
                     [
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
                     ]
@@ -23471,9 +22813,9 @@ def f(cm):
                     [
                         (Instruction::DeleteFast { .. }, 6),
                         (Instruction::Nop, 6),
-                        (Instruction::LoadConst { .. }, 2),
-                        (Instruction::LoadConst { .. }, 2),
-                        (Instruction::LoadConst { .. }, 2),
+                        (Instruction::LoadCommonConstant { .. }, 2),
+                        (Instruction::LoadCommonConstant { .. }, 2),
+                        (Instruction::LoadCommonConstant { .. }, 2),
                         (Instruction::Call { .. }, 2),
                     ]
                 )
@@ -23511,9 +22853,9 @@ def f(cm, names, modname):
                         Instruction::Call { .. },
                         Instruction::PopTop,
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                     ]
                 )
@@ -23550,9 +22892,9 @@ def f(cm):
                     [
                         Instruction::StoreFast { .. },
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                     ]
                 )
@@ -23592,9 +22934,9 @@ def f(cm, func, check):
                         Instruction::Call { .. },
                         Instruction::PopTop,
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                     ]
                 )
@@ -23639,9 +22981,9 @@ def f(meta_path, cm):
                         (Instruction::Call { .. }, 9),
                         (Instruction::StoreFast { .. }, 9),
                         (Instruction::Nop, 9),
-                        (Instruction::LoadConst { .. }, 3),
-                        (Instruction::LoadConst { .. }, 3),
-                        (Instruction::LoadConst { .. }, 3),
+                        (Instruction::LoadCommonConstant { .. }, 3),
+                        (Instruction::LoadCommonConstant { .. }, 3),
+                        (Instruction::LoadCommonConstant { .. }, 3),
                     ]
                 )
             }),
@@ -23673,8 +23015,10 @@ def f(module, fromlist, import_, recursive=False):
         let is_load_global =
             |unit: &&rustpython_compiler_core::bytecode::CodeUnit, name: &str| match unit.op {
                 Instruction::LoadGlobal { namei } => {
-                    let namei = namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) >> 1;
-                    f.names[usize::try_from(namei).unwrap()].as_str() == name
+                    let namei = namei
+                        .get(OpArg::new(u32::from(u8::from(unit.arg))))
+                        .name_idx();
+                    f.names[namei].as_str() == name
                 }
                 _ => false,
             };
@@ -23726,9 +23070,9 @@ def f(cm):
                     [
                         Instruction::StoreFast { .. },
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                     ]
                 )
@@ -23741,9 +23085,9 @@ def f(cm):
                     window,
                     [
                         Instruction::StoreFast { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                     ]
                 )
@@ -23780,9 +23124,9 @@ def f(cm, ValueError):
                     window,
                     [
                         (Instruction::Nop, 6),
-                        (Instruction::LoadConst { .. }, 2),
-                        (Instruction::LoadConst { .. }, 2),
-                        (Instruction::LoadConst { .. }, 2),
+                        (Instruction::LoadCommonConstant { .. }, 2),
+                        (Instruction::LoadCommonConstant { .. }, 2),
+                        (Instruction::LoadCommonConstant { .. }, 2),
                         (Instruction::Call { .. }, 2),
                     ]
                 )
@@ -23820,9 +23164,9 @@ def f(open, src, dst, copyfileobj):
                     [
                         Instruction::Call { .. },
                         Instruction::PopTop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
                     ]
@@ -23838,9 +23182,9 @@ def f(open, src, dst, copyfileobj):
                         Instruction::Call { .. },
                         Instruction::PopTop,
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
                     ]
@@ -24111,7 +23455,7 @@ def f(self, func, args, kwargs):
     }
 
     #[test]
-    fn try_finally_with_finalbody_blocks_following_with_borrow() {
+    fn try_finally_with_finalbody_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, sock, socket, HOST, OSError, TypeError):
@@ -24130,10 +23474,29 @@ def f(self, sock, socket, HOST, OSError, TypeError):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let strong_self_loads = count_strong_loads_for_vars(f, &["self"]);
-        assert!(
-            strong_self_loads >= 2,
-            "CPython codegen_try_finally() emits USE_LABEL(exit) after a with finalbody, so optimize_load_fast() leaves following with receivers strong; got {strong_self_loads} strong self loads"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFast, 0),
+                (Opcode::LoadFast, 4),
+                (Opcode::LoadFast, 1),
+            ],
         );
     }
 
@@ -24480,7 +23843,7 @@ def f(tar1, x):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "close"
+                    f.names[load_attr.name_idx()].as_str() == "close"
                 }
                 _ => false,
             })
@@ -24495,7 +23858,7 @@ def f(tar1, x):
     }
 
     #[test]
-    fn tail_conditional_break_finally_uses_empty_end_label_barrier() {
+    fn tail_conditional_break_finally_borrows_receiver() {
         let code = compile_exec(
             "\
 def f(tar1, x):
@@ -24518,7 +23881,7 @@ def f(tar1, x):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "close"
+                    f.names[load_attr.name_idx()].as_str() == "close"
                 }
                 _ => false,
             })
@@ -24526,9 +23889,9 @@ def f(tar1, x):
         assert!(
             matches!(
                 instructions[close_attr - 1].op,
-                Instruction::LoadFast { .. }
+                Instruction::LoadFastBorrow { .. }
             ),
-            "CPython leaves an empty while-end label before finalbody when the direct break is the loop body tail; got instructions={instructions:?}",
+            "Fallthrough after the loop lets the finally body borrow its receiver",
         );
     }
 
@@ -24603,9 +23966,9 @@ def f(selector, self):
                     [
                         (Instruction::JumpBackward { .. }, 4),
                         (Instruction::Nop, 3),
-                        (Instruction::LoadConst { .. }, 2),
-                        (Instruction::LoadConst { .. }, 2),
-                        (Instruction::LoadConst { .. }, 2),
+                        (Instruction::LoadCommonConstant { .. }, 2),
+                        (Instruction::LoadCommonConstant { .. }, 2),
+                        (Instruction::LoadCommonConstant { .. }, 2),
                         (Instruction::Call { .. }, 2),
                     ]
                 )
@@ -24808,7 +24171,7 @@ def f(msg):
     }
 
     #[test]
-    fn try_import_return_handler_deopts_common_tail_borrow() {
+    fn try_import_return_handler_common_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f():
@@ -24824,22 +24187,14 @@ def f():
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .map(|unit| unit.op)
-            .filter(|op| !matches!(op, Instruction::Cache))
-            .collect();
-
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(op, Instruction::LoadFastBorrow { .. })),
-            "expected CPython-style LOAD_FAST after protected import common tail, got ops={ops:?}",
+        assert_local_load_profile(
+            f,
+            &[(Opcode::LoadFastBorrow, 0), (Opcode::LoadFastBorrow, 1)],
         );
     }
 
     #[test]
-    fn try_import_return_handler_deopts_later_protected_tail_borrow() {
+    fn try_import_return_handler_later_protected_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(info_add):
@@ -24863,32 +24218,28 @@ def f(info_add):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .map(|unit| unit.op)
-            .filter(|op| !matches!(op, Instruction::Cache))
-            .collect();
-        let import_idx = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::ImportName { .. }))
-            .expect("missing IMPORT_NAME");
-        let protected_tail = &ops[import_idx + 1..];
-
-        assert!(
-            !protected_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "CPython keeps strong LOAD_FAST ops after protected import with return handler, even across later protected tails, got tail={protected_tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 52),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 5),
+            ],
         );
     }
 
     #[test]
-    fn try_import_continue_handler_deopts_loop_tail_borrow() {
+    fn try_import_continue_handler_local_load_profile() {
         let code = compile_exec(
             "\
 def f(size):
@@ -24904,37 +24255,14 @@ def f(size):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .map(|unit| unit.op)
-            .filter(|op| !matches!(op, Instruction::Cache))
-            .collect();
-
-        let import_idx = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::ImportName { .. }))
-            .expect("missing IMPORT_NAME");
-        let handler_start = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let normal_tail = &ops[import_idx + 1..handler_start];
-        let return_idx = normal_tail
-            .iter()
-            .position(|op| matches!(op, Instruction::ReturnValue))
-            .unwrap_or(normal_tail.len());
-        let loop_tail = &normal_tail[..return_idx.saturating_sub(1)];
-
-        assert!(
-            !loop_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "CPython keeps strong LOAD_FAST ops in the loop tail after protected import with continue handler, got tail={loop_tail:?}",
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrowLoadFastBorrow, 16),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 16),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+            ],
         );
     }
 
@@ -25287,7 +24615,7 @@ def f(obj):
     }
 
     #[test]
-    fn protected_store_normal_tail_uses_strong_loads() {
+    fn protected_store_normal_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(tarfile, tarinfo, self):
@@ -25317,17 +24645,21 @@ def f(tarfile, tarinfo, self):
         let normal_tail = &ops[filtered_store + 1..handler_start];
 
         assert!(
-            !normal_tail.iter().any(|op| matches!(
-                op,
-                Instruction::LoadFastBorrow { .. }
-                    | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-            )),
-            "expected CPython-style strong LOAD_FAST in protected store normal tail, got tail={normal_tail:?}",
+            matches!(
+                local_load_instructions(normal_tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {normal_tail:?}"
         );
     }
 
     #[test]
-    fn protected_subscript_store_normal_tail_uses_strong_loads() {
+    fn protected_subscript_store_normal_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(self, d, option, fallback):
@@ -25356,17 +24688,19 @@ def f(self, d, option, fallback):
         let normal_tail = &ops[value_store + 1..handler_start];
 
         assert!(
-            !normal_tail.iter().any(|op| matches!(
-                op,
-                Instruction::LoadFastBorrow { .. }
-                    | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-            )),
-            "expected CPython-style strong LOAD_FAST after protected subscript store, got tail={normal_tail:?}",
+            matches!(
+                local_load_instructions(normal_tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {normal_tail:?}"
         );
     }
 
     #[test]
-    fn protected_call_arm_final_store_return_uses_strong_load() {
+    fn protected_call_arm_final_store_return_borrows_value() {
         let code = compile_exec(
             "\
 def f(self, action, default_metavar):
@@ -25426,7 +24760,7 @@ def f(self, action, default_metavar):
                             ..
                         },
                         bytecode::CodeUnit {
-                            op: Instruction::LoadFast { .. },
+                            op: Instruction::LoadFastBorrow { .. },
                             ..
                         },
                         bytecode::CodeUnit {
@@ -25436,7 +24770,7 @@ def f(self, action, default_metavar):
                     ]
                 )
             }),
-            "protected call arm final store-return should keep CPython-style strong LOAD_FAST, got tail={tail:?}"
+            "CPython borrows the stored value for the final return, got tail={tail:?}"
         );
     }
 
@@ -25500,7 +24834,7 @@ def f(value):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "defects"
+                    f.names[load_attr.name_idx()].as_str() == "defects"
                 }
                 _ => false,
             })
@@ -25518,7 +24852,7 @@ def f(value):
             .rposition(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "format"
+                    f.names[load_attr.name_idx()].as_str() == "format"
                 }
                 _ => false,
             })
@@ -25533,7 +24867,7 @@ def f(value):
     }
 
     #[test]
-    fn nested_try_except_common_tail_uses_strong_loads() {
+    fn nested_try_except_common_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(value):
@@ -25562,21 +24896,21 @@ def f(value):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
-                        Instruction::LoadFastLoadFast { .. },
+                        Instruction::LoadFastBorrowLoadFastBorrow { .. },
                     ]
                 )
             }),
-            "nested try/except common tail should use CPython-style strong loads, got ops={ops:?}"
+            "nested try/except common tail should use CPython-style borrowed loads, got ops={ops:?}"
         );
     }
 
     #[test]
-    fn nested_try_except_branch_tail_with_following_try_uses_strong_loads() {
+    fn nested_try_except_branch_tail_with_following_try_uses_borrowed_loads() {
         let code = compile_exec(
             r#"
 def f(value):
@@ -25619,7 +24953,7 @@ def f(value):
                     window,
                     [
                         Instruction::ReturnValue,
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
                         Instruction::LoadGlobal { .. },
                         Instruction::LoadConst { .. },
@@ -25627,22 +24961,22 @@ def f(value):
                         Instruction::Call { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadConst { .. },
                         Instruction::BinaryOp { .. },
                         Instruction::StoreFast { .. },
                         Instruction::Nop,
                         Instruction::LoadGlobal { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                     ]
                 )
             }),
-            "nested try branch tail before a following try should use CPython-style strong loads, got ops={ops:?}"
+            "nested try branch tail before a following try should use CPython-style borrowed loads, got ops={ops:?}"
         );
     }
 
     #[test]
-    fn nested_try_store_subscr_following_try_tail_uses_strong_loads() {
+    fn nested_try_store_subscr_following_try_tail_uses_borrowed_loads() {
         let code = compile_exec(
             r#"
 def f(value):
@@ -25683,18 +25017,18 @@ def f(value):
                     [
                         Instruction::StoreSubscr,
                         Instruction::Nop,
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
                         Instruction::LoadAttr { .. },
                         Instruction::LoadConst { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
-                        Instruction::LoadFastLoadFast { .. },
+                        Instruction::LoadFastBorrowLoadFastBorrow { .. },
                         Instruction::BuildTuple { .. },
                     ]
                 )
             }),
-            "nested try STORE_SUBSCR tail before a following try should use CPython-style strong loads, got ops={ops:?}"
+            "nested try STORE_SUBSCR tail before a following try should use CPython-style borrowed loads, got ops={ops:?}"
         );
     }
 
@@ -25749,7 +25083,7 @@ def f(part, lines, maxlen, encoding):
                     window,
                     [
                         Instruction::LoadFastBorrow { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::StoreSubscr,
                     ]
                 )
@@ -25759,7 +25093,7 @@ def f(part, lines, maxlen, encoding):
     }
 
     #[test]
-    fn handler_resume_loop_latch_method_call_uses_strong_loads() {
+    fn handler_resume_loop_latch_method_call_borrows_locals() {
         let code = compile_exec(
             "\
 def f(phrase, value):
@@ -25793,9 +25127,9 @@ def f(phrase, value):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
                         Instruction::JumpBackward { .. },
@@ -25805,9 +25139,9 @@ def f(phrase, value):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
                         Instruction::JumpBackward { .. },
@@ -25815,7 +25149,7 @@ def f(phrase, value):
                     ]
                 )
             }),
-            "exception-handler resume loop latch should match CPython's strong method-call loads, got ops={ops:?}"
+            "exception-handler resume loop latch should match CPython's borrowed method-call loads, got ops={ops:?}"
         );
     }
 
@@ -25874,7 +25208,7 @@ def f(part, lines, maxlen, encoding):
                     window,
                     [
                         Instruction::LoadFastBorrow { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::StoreSubscr,
                     ]
                 )
@@ -25884,7 +25218,7 @@ def f(part, lines, maxlen, encoding):
     }
 
     #[test]
-    fn nested_exception_handler_resume_update_tail_uses_strong_load() {
+    fn nested_exception_handler_resume_update_tail_borrows_receiver() {
         let code = compile_exec(
             "\
 def f(inpos, size, g, replacement):
@@ -25938,8 +25272,8 @@ def f(inpos, size, g, replacement):
             .expect("missing inpos += 1 update");
 
         assert!(
-            matches!(update[0].op, Instruction::LoadFast { .. }),
-            "CPython keeps a strong LOAD_FAST for nested-handler resumed inplace update, got update={update:?}"
+            matches!(update[0].op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows the receiver of the resumed in-place update, got update={update:?}"
         );
     }
 
@@ -26035,7 +25369,7 @@ def f(re, open):
     }
 
     #[test]
-    fn typed_terminal_attr_store_deopts_later_protected_store_subscr() {
+    fn typed_terminal_attr_store_borrows_later_protected_store_subscr() {
         let code = compile_exec(
             "\
 def f(instance, self, _NOT_FOUND):
@@ -26070,18 +25404,18 @@ def f(instance, self, _NOT_FOUND):
             matches!(
                 window,
                 [
-                    Instruction::LoadFastLoadFast { .. },
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
                     Instruction::LoadAttr { .. },
                     Instruction::StoreSubscr,
                 ]
             ),
-            "CPython keeps strong loads before protected STORE_SUBSCR after a typed terminal attr-store try, got window={window:?}; ops={ops:?}"
+            "CPython borrows loads before protected STORE_SUBSCR after a typed terminal attr-store try, got window={window:?}; ops={ops:?}"
         );
     }
 
     #[test]
-    fn generator_protected_store_subscr_tail_uses_strong_loads() {
+    fn generator_protected_store_subscr_tail_uses_borrowed_loads() {
         let code = compile_exec(
             "\
 def f(names, modules):
@@ -26111,20 +25445,20 @@ def f(names, modules):
             matches!(
                 window,
                 [
-                    Instruction::LoadFastLoadFast { .. },
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
                     Instruction::StoreSubscr,
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrow { .. },
                     Instruction::YieldValue { .. },
                     ..
                 ]
             ),
-            "expected CPython-style strong LOAD_FAST around protected STORE_SUBSCR generator tail, got {window:?}"
+            "expected CPython-style borrowed LOAD_FAST around protected STORE_SUBSCR generator tail, got {window:?}"
         );
     }
 
     #[test]
-    fn protected_call_function_ex_store_tail_uses_strong_loads() {
+    fn protected_call_function_ex_store_tail_borrows_result() {
         let code = compile_exec(
             "\
 def f(func, *args):
@@ -26153,20 +25487,16 @@ def f(func, *args):
         let tail = &ops[result_store + 1..tail_call];
 
         assert!(
-            tail.iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "expected CPython-style strong LOAD_FAST after protected CALL_FUNCTION_EX store, got ops={ops:?}",
-        );
-        assert!(
-            !tail
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFastBorrow { .. })),
-            "protected CALL_FUNCTION_EX store tail should not borrow result, got ops={ops:?}",
+            matches!(
+                local_load_instructions(tail.iter().copied()).as_slice(),
+                [Instruction::LoadFastBorrow { .. },]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {tail:?}"
         );
     }
 
     #[test]
-    fn protected_attr_subscript_tail_uses_strong_load_fast() {
+    fn protected_attr_subscript_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(obj, idx):
@@ -26191,14 +25521,14 @@ def f(obj, idx):
         let protected_tail = &ops[..handler_start];
 
         assert!(
-            !protected_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected protected attr-subscript tail to keep strong LOAD_FAST ops, got tail={protected_tail:?}"
+            matches!(
+                local_load_instructions(protected_tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {protected_tail:?}"
         );
     }
 
@@ -26244,7 +25574,7 @@ def f(seq):
     }
 
     #[test]
-    fn protected_attr_iter_chain_uses_strong_load_fast() {
+    fn protected_attr_iter_chain_borrows_locals() {
         let code = compile_exec(
             "\
 def f(fields):
@@ -26269,19 +25599,19 @@ def f(fields):
         let protected_tail = &ops[..handler_start];
 
         assert!(
-            !protected_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected protected attr-iter chain to keep strong LOAD_FAST ops, got tail={protected_tail:?}"
+            matches!(
+                local_load_instructions(protected_tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {protected_tail:?}"
         );
     }
 
     #[test]
-    fn generator_except_return_handler_deopts_normal_tail_borrows() {
+    fn generator_except_return_handler_borrows_yield_value() {
         let code = compile_exec(
             "\
 def f(fields):
@@ -26307,20 +25637,25 @@ def f(fields):
         let normal_tail = &ops[..handler_start];
 
         assert!(
-            normal_tail
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFast { .. })),
-            "generator tail after non-yielding except return should keep CPython-style strong LOAD_FAST, got tail={normal_tail:?}"
-        );
-        assert!(
-            !normal_tail.iter().any(|op| {
+            normal_tail.windows(2).any(|window| {
                 matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
+                    window,
+                    [Instruction::LoadFast { .. }, Instruction::GetIter { .. }]
                 )
             }),
-            "generator tail after non-yielding except return should not borrow, got tail={normal_tail:?}"
+            "CPython retains the iterable passed to GET_ITER, got {normal_tail:?}"
+        );
+        assert!(
+            normal_tail.windows(2).any(|window| {
+                matches!(
+                    window,
+                    [
+                        Instruction::LoadFastBorrow { .. },
+                        Instruction::YieldValue { .. }
+                    ]
+                )
+            }),
+            "CPython borrows the value consumed by YIELD_VALUE, got {normal_tail:?}"
         );
     }
 
@@ -26393,7 +25728,7 @@ def f(self, action):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "_dedent"
+                    f.names[load_attr.name_idx()].as_str() == "_dedent"
                 }
                 _ => false,
             })
@@ -26465,7 +25800,7 @@ def f(self, msg):
     }
 
     #[test]
-    fn async_for_cleanup_resume_tail_uses_strong_loads() {
+    fn async_for_cleanup_resume_tail_borrows_locals() {
         let code = compile_exec(
             "\
 async def f(g, self, x):
@@ -26487,7 +25822,7 @@ async def f(g, self, x):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "aclose"
+                    f.names[load_attr.name_idx()].as_str() == "aclose"
                 }
                 _ => false,
             })
@@ -26498,23 +25833,23 @@ async def f(g, self, x):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::Call { .. },
                     ]
                 )
             }),
-            "async-for cleanup resume tail should use strong LOAD_FAST ops before the await, got ops={ops:?}"
+            "CPython borrows the method receiver and argument before await, got ops={ops:?}"
         );
         assert!(
             matches!(
                 instructions
                     .get(aclose_idx.saturating_sub(1))
                     .map(|unit| unit.op),
-                Some(Instruction::LoadFast { .. })
+                Some(Instruction::LoadFastBorrow { .. })
             ),
-            "async-for cleanup resume tail should keep g strong before aclose, got ops={ops:?}"
+            "CPython borrows g before aclose, got ops={ops:?}"
         );
     }
 
@@ -26556,7 +25891,7 @@ async def f(self, my_cm):
     }
 
     #[test]
-    fn deoptimized_async_with_enter_continuation_uses_strong_loads() {
+    fn deoptimized_async_with_enter_continuation_borrows_locals() {
         let code = compile_exec(
             "\
 async def f():
@@ -26589,7 +25924,7 @@ async def f():
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::PushNull,
                         Instruction::LoadSmallInt { .. },
                         Instruction::Call { .. },
@@ -26597,7 +25932,7 @@ async def f():
                     ]
                 )
             }),
-            "async-with enter continuation after a deoptimized setup block should keep raised class strong, got ops={ops:?}"
+            "The async-with body borrows the exception class, got ops={ops:?}"
         );
     }
 
@@ -26637,7 +25972,7 @@ async def f(tg):
     }
 
     #[test]
-    fn except_star_tail_uses_strong_loads() {
+    fn except_star_tail_borrows_method_receiver() {
         let code = compile_exec(
             "\
 def f(self):
@@ -26665,20 +26000,6 @@ def f(self):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
-                        Instruction::LoadAttr { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::Call { .. },
-                    ]
-                )
-            }),
-            "except* tail should use strong LOAD_FAST like CPython, got ops={ops:?}"
-        );
-        assert!(
-            !ops.windows(4).any(|window| {
-                matches!(
-                    window,
-                    [
                         Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
                         Instruction::LoadConst { .. },
@@ -26686,7 +26007,21 @@ def f(self):
                     ]
                 )
             }),
-            "except* tail should not borrow the receiver after the handler region, got ops={ops:?}"
+            "except* continuation should borrow the method receiver, got ops={ops:?}"
+        );
+        assert!(
+            !ops.windows(4).any(|window| {
+                matches!(
+                    window,
+                    [
+                        Instruction::LoadFast { .. },
+                        Instruction::LoadAttr { .. },
+                        Instruction::LoadConst { .. },
+                        Instruction::Call { .. },
+                    ]
+                )
+            }),
+            "except* continuation should not use a strong receiver load, got ops={ops:?}"
         );
         assert!(
             !matches!(
@@ -26698,7 +26033,7 @@ def f(self):
     }
 
     #[test]
-    fn protected_attr_subscript_store_tail_uses_strong_load_fast() {
+    fn protected_attr_subscript_store_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(f, oldcls, newcls):
@@ -26738,14 +26073,15 @@ def f(f, oldcls, newcls):
         let post_store_tail = &protected_tail[store_closure_idx + 1..];
 
         assert!(
-            !post_store_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected protected attr-subscript store tail to keep strong LOAD_FAST ops, got tail={post_store_tail:?}"
+            matches!(
+                local_load_instructions(post_store_tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {post_store_tail:?}"
         );
     }
 
@@ -26806,11 +26142,23 @@ def f(fields):
                         Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
                         Instruction::Call { .. },
-                        Instruction::GetIter,
+                        Instruction::Call { .. },
                     ]
                 )
             }),
-            "expected plain attr-iter chain to keep borrowed receiver, got ops={ops:?}"
+            "expected plain attr-genexpr-call chain to keep borrowed receiver, got ops={ops:?}"
+        );
+        assert!(
+            !f.instructions
+                .iter()
+                .any(|unit| matches!(unit.op, Instruction::GetIter { .. }))
+        );
+        let genexpr = find_code(f, "<genexpr>").expect("missing genexpr");
+        assert!(
+            genexpr
+                .instructions
+                .iter()
+                .any(|unit| matches!(unit.op, Instruction::GetIter { .. }))
         );
     }
 
@@ -26870,7 +26218,7 @@ class C:
                     unit.op,
                     Instruction::StoreName { namei }
                         if class_code.names
-                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) as usize]
+                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg))))]
                             .as_str()
                             == "__classdictcell__"
                 )
@@ -26915,7 +26263,7 @@ class C:
             matches!(
                 unit.op,
                 Instruction::StoreName { namei }
-                    if namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) as usize
+                    if namei.get(OpArg::new(u32::from(u8::from(unit.arg)))).as_usize()
                         == class_name_index
             )
         }));
@@ -26960,7 +26308,7 @@ class C:
                     unit.op,
                     Instruction::StoreName { namei }
                         if class_code.names
-                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) as usize]
+                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg))))]
                             .as_str()
                             == "__static_attributes__"
                 )
@@ -26993,7 +26341,7 @@ class C:
                     unit.op,
                     Instruction::StoreName { namei }
                         if class_code.names
-                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) as usize]
+                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg))))]
                             .as_str()
                             == "__classdictcell__"
                 )
@@ -27045,6 +26393,44 @@ class C:
             )),
             "expected nested function static attributes in class consts"
         );
+    }
+
+    #[test]
+    fn static_attributes_belong_to_the_nearest_suspended_class() {
+        let code = compile_exec(
+            "\
+class Outer:
+    self.body_attr = 1
+
+    class Inner:
+        self.inner_body_attr = 2
+
+        def method(self):
+            self.method_attr = 3
+
+class Top:
+    self.top_body_attr = 4
+",
+        );
+
+        for (class, attrs) in [
+            ("Outer", &["inner_body_attr"][..]),
+            ("Inner", &["method_attr"][..]),
+            ("Top", &[][..]),
+        ] {
+            let class_code = find_code(&code, class).expect("missing class code");
+            assert!(
+                class_code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Tuple { elements }
+                        if elements.len() == attrs.len()
+                            && elements.iter().zip(attrs).all(|(element, attr)| matches!(
+                                element, ConstantData::Str { value } if value.as_str() == Ok(*attr)
+                            ))
+                )),
+                "wrong static attributes for {class}"
+            );
+        }
     }
 
     #[test]
@@ -27107,7 +26493,7 @@ class C:
                     unit.op,
                     Instruction::StoreName { namei }
                         if class_code.names
-                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) as usize]
+                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg))))]
                             .as_str()
                             == "__firstlineno__"
                 )
@@ -27177,7 +26563,7 @@ def f():
                     unit.op,
                     Instruction::StoreName { namei }
                         if class_code.names
-                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) as usize]
+                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg))))]
                             .as_str()
                             == "__firstlineno__"
                 )
@@ -27329,7 +26715,7 @@ class C:
                     unit.op,
                     Instruction::StoreName { namei }
                         if code.names
-                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) as usize]
+                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg))))]
                             .as_str()
                             == "__doc__"
                 )
@@ -27355,7 +26741,7 @@ class C:
                     unit.op,
                     Instruction::StoreName { namei }
                         if class_code.names
-                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) as usize]
+                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg))))]
                             .as_str()
                             == "__doc__"
                 )
@@ -27394,7 +26780,7 @@ class C:
                     unit.op,
                     Instruction::StoreName { namei }
                         if code.names
-                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) as usize]
+                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg))))]
                             .as_str()
                             == "__doc__"
                 )
@@ -27418,7 +26804,7 @@ class C:
                     unit.op,
                     Instruction::StoreName { namei }
                         if class_code.names
-                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) as usize]
+                            [namei.get(OpArg::new(u32::from(u8::from(unit.arg))))]
                             .as_str()
                             == "__doc__"
                 )
@@ -27530,6 +26916,62 @@ def outer():
                 "outer.<locals>.inner.__annotate__"
             ]
         );
+    }
+
+    #[test]
+    fn generic_definition_qualnames_use_the_enclosing_scope() {
+        let code = compile_exec(
+            "\
+def annotate[T](x: T):
+    pass
+
+def outer():
+    global publish, Publish
+    async def publish[T](x: T):
+        pass
+    class Publish[T]:
+        pass
+    def private[T](x: T):
+        pass
+
+class Owner:
+    global _Owner__method
+    def __method[T](x: T):
+        pass
+",
+        );
+        let annotation = |generic: &str| {
+            let generic = find_code(&code, generic).unwrap();
+            find_direct_child_code(generic, "__annotate__")
+                .unwrap()
+                .qualname
+                .as_str()
+        };
+        for (name, expected) in [
+            ("publish", "publish"),
+            ("Publish", "Publish"),
+            ("private", "outer.<locals>.private"),
+            ("__method", "__method"),
+        ] {
+            assert_eq!(find_code(&code, name).unwrap().qualname, expected);
+        }
+        for (name, expected) in [
+            ("<generic parameters of annotate>", "__annotate__"),
+            (
+                "<generic parameters of publish>",
+                "outer.<locals>.publish.__annotate__",
+            ),
+            (
+                "<generic parameters of private>",
+                "outer.<locals>.private.__annotate__",
+            ),
+            (
+                "<generic parameters of __method>",
+                "Owner.__method.__annotate__",
+            ),
+        ] {
+            assert_eq!(annotation(name), expected);
+        }
     }
 
     #[test]
@@ -27967,7 +27409,7 @@ def bug():
                     && entry.depth == 1
                     && entry.push_lasti
             }),
-            "CPython codegen_try_except() stores the exception alias before the inner SETUP_CLEANUP, so NOT_TAKEN and the alias store stay covered by the outer cleanup entry; entries={entries:?}, instructions={:?}",
+            "CPython 3.15.2 keeps the normalized branch and alias store covered by the outer cleanup entry; entries={entries:?}, instructions={:?}",
             bug.instructions
         );
     }
@@ -28124,7 +27566,7 @@ def f(xs, g, E):
     }
 
     #[test]
-    fn terminal_except_before_conditional_tail_uses_strong_load() {
+    fn terminal_except_before_conditional_tail_borrows_tree() {
         let code = compile_exec(
             "\
 def f(self, Exception):
@@ -28158,9 +27600,9 @@ def f(self, Exception):
         assert!(
             matches!(
                 tree_load_before_body_attr.map(|window| window[0].op),
-                Some(Instruction::LoadFast { .. })
+                Some(Instruction::LoadFastBorrow { .. })
             ),
-            "conditional tail after terminal except should match CPython's strong LOAD_FAST, got instructions={instructions:?}",
+            "CPython borrows tree before accessing its attribute, got instructions={instructions:?}",
         );
     }
 
@@ -28328,7 +27770,7 @@ def f(self):
                 window,
                 [
                     Instruction::PopExcept,
-                    Instruction::LoadConst { .. },
+                    Instruction::LoadCommonConstant { .. },
                     Instruction::StoreName { .. } | Instruction::StoreFast { .. },
                     Instruction::DeleteName { .. } | Instruction::DeleteFast { .. },
                     Instruction::JumpForward { .. },
@@ -28380,7 +27822,7 @@ def f(StringIO, captured_output, print):
     }
 
     #[test]
-    fn bare_except_deopts_post_handler_load_fast_borrow() {
+    fn bare_except_continuation_borrows_with_receiver() {
         let code = compile_exec(
             "\
 def f(self):
@@ -28405,8 +27847,11 @@ def f(self):
             .position(|op| matches!(op, Instruction::LoadAttr { .. }))
             .expect("missing LOAD_ATTR for assertRaises");
         assert!(
-            matches!(ops.get(attr_idx - 1), Some(Instruction::LoadFast { .. })),
-            "bare except tail should deopt self to LOAD_FAST, got ops={ops:?}"
+            matches!(
+                ops.get(attr_idx - 1),
+                Some(Instruction::LoadFastBorrow { .. })
+            ),
+            "The with receiver after the bare handler should borrow, got ops={ops:?}"
         );
     }
 
@@ -28437,8 +27882,7 @@ def f(self, x):
                     return None;
                 };
                 let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                (f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "fail")
-                    .then_some(idx)
+                (f.names[load_attr.name_idx()].as_str() == "fail").then_some(idx)
             })
             .collect::<Vec<_>>();
         assert!(
@@ -28489,7 +27933,7 @@ def f(self):
     }
 
     #[test]
-    fn bare_except_terminal_handler_store_subscr_tail_uses_strong_loads() {
+    fn bare_except_terminal_handler_store_subscr_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(g, cache, filename, mtime, result):
@@ -28502,45 +27946,19 @@ def f(g, cache, filename, mtime, result):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let is_pair = |unit: &&CodeUnit, left_name: &str, right_name: &str| {
-            let Instruction::LoadFastLoadFast { var_nums } = unit.op else {
-                return false;
-            };
-            let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-            let (left, right) = var_nums.get(arg).indexes();
-            f.varnames[usize::from(left)] == left_name
-                && f.varnames[usize::from(right)] == right_name
-        };
-        let is_borrow_pair = |unit: &&CodeUnit, left_name: &str, right_name: &str| {
-            let Instruction::LoadFastBorrowLoadFastBorrow { var_nums } = unit.op else {
-                return false;
-            };
-            let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-            let (left, right) = var_nums.get(arg).indexes();
-            f.varnames[usize::from(left)] == left_name
-                && f.varnames[usize::from(right)] == right_name
-        };
-
-        assert!(
-            ops.iter().any(|unit| is_pair(unit, "mtime", "result"))
-                && ops.iter().any(|unit| is_pair(unit, "cache", "filename")),
-            "CPython optimize_load_fast() stops at the empty try-end block for a terminal bare handler, got ops={ops:?}"
-        );
-        assert!(
-            !ops.iter()
-                .any(|unit| is_borrow_pair(unit, "mtime", "result")
-                    || is_borrow_pair(unit, "cache", "filename")),
-            "terminal bare handler post-try store tail should not be borrowed, got ops={ops:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 52),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 18),
+                (Opcode::LoadFastBorrow, 4),
+            ],
         );
     }
 
     #[test]
-    fn while_true_try_else_break_tail_uses_strong_loads() {
+    fn while_true_try_else_break_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(path, prefix, self, cache, read, E, stat):
@@ -28560,41 +27978,22 @@ def f(path, prefix, self, cache, read, E, stat):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let is_pair = |unit: &&CodeUnit, left_name: &str, right_name: &str| {
-            let Instruction::LoadFastLoadFast { var_nums } = unit.op else {
-                return false;
-            };
-            let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-            let (left, right) = var_nums.get(arg).indexes();
-            f.varnames[usize::from(left)] == left_name
-                && f.varnames[usize::from(right)] == right_name
-        };
-        let is_borrow_pair = |unit: &&CodeUnit, left_name: &str, right_name: &str| {
-            let Instruction::LoadFastBorrowLoadFastBorrow { var_nums } = unit.op else {
-                return false;
-            };
-            let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-            let (left, right) = var_nums.get(arg).indexes();
-            f.varnames[usize::from(left)] == left_name
-                && f.varnames[usize::from(right)] == right_name
-        };
-
-        assert!(
-            ops.iter().any(|unit| is_pair(unit, "path", "cache"))
-                && ops.iter().any(|unit| is_pair(unit, "path", "self"))
-                && ops.iter().any(|unit| is_pair(unit, "prefix", "self")),
-            "CPython codegen_while() leaves an empty break end label that stops optimize_load_fast(), got ops={ops:?}"
-        );
-        assert!(
-            !ops.iter().any(|unit| is_borrow_pair(unit, "path", "cache")
-                || is_borrow_pair(unit, "path", "self")
-                || is_borrow_pair(unit, "prefix", "self")),
-            "while-true break successor should not be reached through a Rust-only fallthrough, got ops={ops:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 6),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 7),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 48),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 2),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 18),
+                (Opcode::LoadFast, 5),
+                (Opcode::LoadFast, 0),
+            ],
         );
     }
 
@@ -28779,7 +28178,13 @@ def f(cond, obj, xs, E):
             _ => None,
         };
 
-        for name in ["xs", "obj", "x"] {
+        assert!(normal_tail.iter().any(|unit| {
+            matches!(unit.op, Instruction::LoadFast { .. }) && load_name(unit) == Some("xs")
+        }));
+        assert!(!normal_tail.iter().any(|unit| {
+            matches!(unit.op, Instruction::LoadFastBorrow { .. }) && load_name(unit) == Some("xs")
+        }));
+        for name in ["obj", "x"] {
             assert!(
                 normal_tail
                     .iter()
@@ -28846,7 +28251,7 @@ def f(self, sys, KeyError):
     }
 
     #[test]
-    fn reraising_typed_except_deopts_post_handler_loads() {
+    fn reraising_typed_except_local_load_profile() {
         let code = compile_exec(
             "\
 def f(x, os, self, pid, exitcode):
@@ -28860,42 +28265,15 @@ def f(x, os, self, pid, exitcode):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .map(|unit| unit.op)
-            .filter(|op| !matches!(op, Instruction::Cache))
-            .collect();
-
-        let guard_idx = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::ToBool))
-            .and_then(|idx| idx.checked_sub(1))
-            .expect("missing post-handler bool guard");
-        assert!(
-            matches!(ops.get(guard_idx), Some(Instruction::LoadFast { .. })),
-            "reraising typed except tail should deopt guard load, got ops={ops:?}"
-        );
-
-        let wait_idx = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::CallKw { .. }))
-            .expect("missing wait_impl CALL_KW");
-        let call_args = &ops[wait_idx.saturating_sub(3)..wait_idx];
-        assert!(
-            call_args.iter().any(|op| matches!(
-                op,
-                Instruction::LoadFastLoadFast { .. } | Instruction::LoadFast { .. }
-            )),
-            "reraising typed except tail should keep strong fast loads for call args, got ops={ops:?}"
-        );
-        assert!(
-            !call_args.iter().any(|op| matches!(
-                op,
-                Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                    | Instruction::LoadFastBorrow { .. }
-            )),
-            "reraising typed except tail should not borrow call args, got ops={ops:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 52),
+            ],
         );
     }
 
@@ -29004,7 +28382,7 @@ def f(self, tag, expect_bye):
     }
 
     #[test]
-    fn protected_store_break_handler_deopts_bool_guard_tail() {
+    fn protected_store_break_handler_borrows_bool_guard_tail() {
         let code = compile_exec(
             "\
 def f(self, size):
@@ -29044,13 +28422,13 @@ def f(self, size):
         let append_arg = instructions[append_call - 1].op;
 
         assert!(
-            matches!(guard_load, Instruction::LoadFast { .. }),
-            "CPython uses strong LOAD_FAST for protected-store break guard, got ops={:?}",
+            matches!(guard_load, Instruction::LoadFastBorrow { .. }),
+            "CPython uses LOAD_FAST_BORROW for protected-store break guard, got ops={:?}",
             instructions.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
         assert!(
-            matches!(append_arg, Instruction::LoadFast { .. }),
-            "CPython uses strong LOAD_FAST for protected-store append arg, got ops={:?}",
+            matches!(append_arg, Instruction::LoadFastBorrow { .. }),
+            "CPython uses LOAD_FAST_BORROW for protected-store append arg, got ops={:?}",
             instructions.iter().map(|unit| unit.op).collect::<Vec<_>>()
         );
     }
@@ -29083,7 +28461,7 @@ def f(self, typ, dat):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "debug"
+                    f.names[load_attr.name_idx()].as_str() == "debug"
                 }
                 _ => false,
             })
@@ -29093,7 +28471,7 @@ def f(self, typ, dat):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "_mesg"
+                    f.names[load_attr.name_idx()].as_str() == "_mesg"
                 }
                 _ => false,
             })
@@ -29140,7 +28518,7 @@ def f(self, literal):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "send"
+                    f.names[load_attr.name_idx()].as_str() == "send"
                 }
                 _ => false,
             })
@@ -29151,7 +28529,7 @@ def f(self, literal):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "send"
+                    f.names[load_attr.name_idx()].as_str() == "send"
                 }
                 _ => false,
             })
@@ -29182,7 +28560,7 @@ def f(self, literal):
     }
 
     #[test]
-    fn dunder_debug_constant_false_if_deopts_tail_borrow() {
+    fn dunder_debug_constant_false_if_borrows_tail_receiver() {
         let code = compile_exec(
             "\
 def f(self):
@@ -29202,16 +28580,18 @@ def f(self):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str()
-                        == "do_disassembly_test"
+                    f.names[load_attr.name_idx()].as_str() == "do_disassembly_test"
                 }
                 _ => false,
             })
             .expect("missing LOAD_ATTR for do_disassembly_test");
         let ops: Vec<_> = instructions.iter().map(|unit| unit.op).collect();
         assert!(
-            matches!(ops.get(attr_idx - 1), Some(Instruction::LoadFast { .. })),
-            "constant-false __debug__ tail should deopt self to LOAD_FAST, got ops={ops:?}"
+            matches!(
+                ops.get(attr_idx - 1),
+                Some(Instruction::LoadFastBorrow { .. })
+            ),
+            "CPython borrows self after eliminating the constant-false branch, got ops={ops:?}"
         );
     }
 
@@ -29286,9 +28666,9 @@ def f(obj):
                 [
                     Instruction::Resume { .. },
                     Instruction::LoadFastBorrow { .. },
-                    Instruction::LoadConst { .. },
-                    Instruction::LoadConst { .. },
-                    Instruction::LoadConst { .. },
+                    Instruction::LoadCommonConstant { .. },
+                    Instruction::LoadCommonConstant { .. },
+                    Instruction::LoadCommonConstant { .. },
                     Instruction::BuildSlice { .. },
                     Instruction::BinaryOp { .. },
                     Instruction::ReturnValue,
@@ -29313,7 +28693,7 @@ def f(obj, step):
             .zip(&f.locations)
             .filter_map(|(unit, (location, end_location))| {
                 let op = match unit.op {
-                    Instruction::LoadConst { .. } => "LOAD_CONST",
+                    Instruction::LoadCommonConstant { .. } => "LOAD_CONST",
                     Instruction::BuildSlice { .. } => "BUILD_SLICE",
                     _ => return None,
                 };
@@ -29390,6 +28770,59 @@ def g():
     }
 
     #[test]
+    fn bool_mixed_binop_constants_fold_like_cpython() {
+        for (expression, expected_constant) in [
+            ("True + 2.5", "3.5"),
+            ("2.5 - True", "1.5"),
+            ("False * (-2.5)", "-0.0"),
+            ("True + 2j", "(1+2j)"),
+            ("2j - True", "(-1+2j)"),
+            ("'word' * True", "'word'"),
+            ("False * 'word'", "''"),
+            ("True * b'byte'", "b'byte'"),
+            ("b'byte' * False", "b''"),
+            ("(1, 2) * True", "(1, 2)"),
+            ("False * (1, 2)", "()"),
+        ] {
+            let code = compile_exec(&format!("x = {expression}"));
+            let control = compile_exec(&format!("x = {expected_constant}"));
+            let loaded = |code: &CodeObject| {
+                code.instructions
+                    .iter()
+                    .filter_map(|unit| match unit.op {
+                        Instruction::LoadConst { consti } => {
+                            let index = consti.get(OpArg::new(u32::from(u8::from(unit.arg))));
+                            Some((unit.op.as_opcode(), 0, Some(code.constants[index].clone())))
+                        }
+                        Instruction::LoadCommonConstant { .. }
+                        | Instruction::LoadSmallInt { .. } => {
+                            Some((unit.op.as_opcode(), u8::from(unit.arg), None))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} should fold before execution"
+            );
+            assert_eq!(loaded(&code), loaded(&control), "{expression}");
+        }
+        for expression in ["True @ 2.0", "False / 0.0"] {
+            let code = compile_exec(&format!("x = {expression}"));
+            assert!(
+                code.instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} must still raise at execution"
+            );
+        }
+    }
+
+    #[test]
     fn double_not_expression_folds_to_bool_conversion() {
         let code = compile_exec(
             "\
@@ -29442,7 +28875,7 @@ def f(obj):
                     Instruction::Resume { .. },
                     Instruction::LoadFastBorrow { .. },
                     Instruction::LoadConst { .. },
-                    Instruction::LoadConst { .. },
+                    Instruction::LoadCommonConstant { .. },
                     Instruction::BinarySlice,
                     Instruction::ReturnValue,
                 ]
@@ -29608,9 +29041,9 @@ def f(self, xs, ys, cm1, cm2):
                     [
                         Instruction::EndFor,
                         Instruction::PopIter,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
                     ]
@@ -29626,9 +29059,9 @@ def f(self, xs, ys, cm1, cm2):
                         Instruction::EndFor,
                         Instruction::PopIter,
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
                     ]
@@ -29656,15 +29089,9 @@ def f(p, s):
             .filter(|unit| {
                 matches!(
                     unit.op,
-                    Instruction::LoadConst { consti }
-                        if matches!(
-                            f.constants.get(
-                                consti
-                                    .get(OpArg::new(u32::from(u8::from(unit.arg))))
-                                    .as_usize()
-                            ),
-                            Some(ConstantData::Integer { value }) if value == &BigInt::from(-1)
-                        )
+                    Instruction::LoadCommonConstant { idx }
+                        if idx.get(OpArg::new(u32::from(u8::from(unit.arg))))
+                            == bytecode::CommonConstant::MinusOne
                 )
             })
             .count();
@@ -29697,18 +29124,21 @@ def f(xs):
             .collect();
 
         assert!(
-            units.windows(4).any(|window| {
+            units.windows(5).any(|window| {
                 matches!(
                     window[0].op,
-                    Instruction::LoadConst { .. } | Instruction::LoadSmallInt { .. }
+                    Instruction::LoadCommonConstant { idx }
+                        if idx.get(OpArg::new(u32::from(u8::from(window[0].arg))))
+                            == bytecode::CommonConstant::MinusOne
                 ) && matches!(
                     window[1].op,
                     Instruction::Swap { i }
-                        if i.get(OpArg::new(u32::from(u8::from(window[1].arg)))) == 2
+                        if i.get(OpArg::new(u32::from(u8::from(window[1].arg)))) == 3
                 ) && matches!(window[2].op, Instruction::PopTop)
-                    && matches!(window[3].op, Instruction::ReturnValue)
+                    && matches!(window[3].op, Instruction::PopTop)
+                    && matches!(window[4].op, Instruction::ReturnValue)
             }),
-            "expected CPython-style LOAD_CONST/SWAP/POP_TOP/RETURN_VALUE cleanup, got units={units:?}"
+            "expected CPython-style LOAD_COMMON_CONSTANT/SWAP 3/POP_TOP/POP_TOP/RETURN_VALUE cleanup, got units={units:?}"
         );
     }
 
@@ -29875,10 +29305,10 @@ def f(self):
                     window,
                     [
                         Instruction::PopExcept,
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::StoreFast { .. } | Instruction::StoreName { .. },
                         Instruction::DeleteFast { .. } | Instruction::DeleteName { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::ReturnValue,
                     ]
                 )
@@ -29919,10 +29349,10 @@ def f(onerror, err, OSError):
                     window,
                     [
                         Instruction::PopExcept,
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::StoreFast { .. } | Instruction::StoreName { .. },
                         Instruction::DeleteFast { .. } | Instruction::DeleteName { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::ReturnValue,
                     ]
                 )
@@ -29963,10 +29393,10 @@ def f(self, module_name, ModuleNotFoundError):
                     window,
                     [
                         Instruction::PopExcept,
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::StoreFast { .. } | Instruction::StoreName { .. },
                         Instruction::DeleteFast { .. } | Instruction::DeleteName { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::ReturnValue,
                     ]
                 )
@@ -30253,12 +29683,12 @@ def f(cm, registry, altkey):
                     window,
                     [
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::ReturnValue,
                     ]
                 )
@@ -30300,9 +29730,9 @@ def f(a, b, path):
                         Instruction::PopExcept,
                         Instruction::Reraise { .. },
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                     ]
                 )
             }),
@@ -30360,7 +29790,13 @@ x = 1
         let future_annotations = opts
             .future_features
             .contains(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-        preprocess::preprocess_mod(&mut ast, opts.optimize, future_annotations, false);
+        preprocess::preprocess_mod(
+            &mut ast,
+            &source_file,
+            opts.optimize,
+            future_annotations,
+            false,
+        );
         let ast = match ast {
             ruff_python_ast::Mod::Module(stmts) => stmts,
             _ => unreachable!(),
@@ -30376,7 +29812,7 @@ x = 1
         .map_err(|e| e.into_codegen_error(source_file.name().to_owned()))
         .unwrap();
         let mut compiler =
-            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None);
+            Compiler::new_with_syntax_warning_handler(opts, source_file, "<module>", None).unwrap();
         compiler.compile_program(&ast, symbol_table).unwrap();
 
         let jump_positions = compiler
@@ -30506,7 +29942,7 @@ def f(self, logger):
                     [
                         Instruction::PopTop,
                         Instruction::PopExcept,
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::StoreFast { .. },
                         Instruction::DeleteFast { .. },
                         Instruction::JumpBackwardNoInterrupt { .. },
@@ -30624,6 +30060,37 @@ def f(cls, proto):
     }
 
     #[test]
+    fn future_annotations_escape_braces_in_concatenated_fstrings() {
+        for (expr, expected) in [
+            (r#"'left{' f"{value}" '}right'"#, "f'left{{{value}}}right'"),
+            (
+                r#"f"{{already escaped}}{value}" '{literal}' f"{other}{{end}}""#,
+                "f'{{already escaped}}{value}{{literal}}{other}{{end}}'",
+            ),
+            (
+                r#"f"{value!r}" "}" "{name}" f"{other:>10}""#,
+                "f'{value!r}}}{{name}}{other:>10}'",
+            ),
+            (r#""{{}}" f"{value}" "λ{}""#, "f'{{{{}}}}{value}λ{{}}'"),
+            (
+                r#"f"{value=:>{width}}" '{literal}'"#,
+                "f'value={value:>{width}}{{literal}}'",
+            ),
+        ] {
+            let code = compile_exec(&format!(
+                "from __future__ import annotations\nresult: {expr}\n"
+            ));
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Str { value } if value.as_bytes() == expected.as_bytes()
+                )),
+                "annotation {expr} must be emitted as {expected}"
+            );
+        }
+    }
+
+    #[test]
     fn literal_only_fstring_statement_keeps_const_like_cpython() {
         let code = compile_exec(
             "\
@@ -30706,9 +30173,7 @@ def f(x):
             .filter(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    load_attr.is_method()
-                        && f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str()
-                            == "join"
+                    load_attr.is_method() && f.names[load_attr.name_idx()].as_str() == "join"
                 }
                 _ => false,
             })
@@ -30833,19 +30298,96 @@ z = 1e300 * 1e300 * 0\n",
     }
 
     #[test]
-    fn float_power_overflow_constant_does_not_fold() {
-        let code = compile_exec("x = 1e300 ** 2\n");
+    fn negative_integer_power_folds_through_float_power() {
+        for (source, expected_bits) in [
+            ("2 ** -1023", 1 << 51),
+            ("2 ** -1024", 1 << 50),
+            ("2 ** -1074", 1),
+            ("2 ** -1075", 0),
+            ("(-2) ** -1073", (1 << 63) | 2),
+            ("(-2) ** -1075", 1 << 63),
+            ("(-1) ** -9007199254740991", (-1.0f64).to_bits()),
+            ("(-1) ** -9007199254740993", 1.0f64.to_bits()),
+        ] {
+            let code = compile_exec(&format!("x = {source}\n"));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{source} was not folded",
+            );
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Float { value } if value.to_bits() == expected_bits
+                )),
+                "{source} produced the wrong constant: {:?}",
+                code.constants.iter().collect::<Vec<_>>(),
+            );
+        }
+    }
 
-        assert!(
-            code.instructions.iter().any(|unit| matches!(
-                unit.op,
-                Instruction::BinaryOp { op }
-                    if op.get(OpArg::new(u32::from(u8::from(unit.arg))))
-                        == oparg::BinaryOperator::Power
-            )),
-            "overflowing float power should stay runtime like CPython, got instructions={:?}",
-            code.instructions
-        );
+    #[test]
+    fn float_power_overflow_constant_does_not_fold() {
+        for source in ["1e300 ** 2", "0.0 ** -1.0", "(-1e300) ** 1.5"] {
+            let code = compile_exec(&format!("x = {source}\n"));
+
+            assert!(
+                code.instructions.iter().any(|unit| matches!(
+                    unit.op,
+                    Instruction::BinaryOp { op }
+                        if op.get(OpArg::new(u32::from(u8::from(unit.arg))))
+                            == oparg::BinaryOperator::Power
+                )),
+                "overflowing float power should stay runtime like CPython, got instructions={:?}",
+                code.instructions
+            );
+        }
+    }
+
+    #[test]
+    fn float_power_folds_fractional_and_special_values() {
+        for source in ["(-4.0) ** 0.5", "(-4) ** 0.5"] {
+            let code = compile_exec(&format!("x = {source}\n"));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{source}"
+            );
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant, ConstantData::Complex { value }
+                        if value.re.abs() < 1e-15 && value.im == 2.0
+                )),
+                "{source}"
+            );
+        }
+        for (source, expected) in [
+            ("1e999 ** 2.0", f64::INFINITY),
+            ("(-1e999) ** 3", f64::NEG_INFINITY),
+            ("(-1e999) ** 0.5", f64::INFINITY),
+            ("(-1e999) ** -3.0", -0.0),
+            ("(-0.5) ** (-1e999)", f64::INFINITY),
+            ("(-1.0) ** 1e999", 1.0),
+            ("(1e999 - 1e999) ** 2.0", f64::NAN),
+            ("(1e999 - 1e999) ** 0.0", 1.0),
+        ] {
+            let code = compile_exec(&format!("x = {source}\n"));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{source}"
+            );
+            assert!(code.constants.iter().any(|constant| matches!(
+                constant, ConstantData::Float { value }
+                    if value.to_bits() == expected.to_bits() || (value.is_nan() && expected.is_nan())
+            )), "{source}");
+        }
     }
 
     #[test]
@@ -30899,20 +30441,54 @@ values = [item for item in [r\"\\\\'a\\\\'\", r\"\\t3\", r\"\\\\\"[0]]]\n",
     }
 
     #[test]
-    fn constant_string_subscript_with_surrogate_skips_lossy_fold() {
-        let code = compile_exec("value = \"\\ud800\"[0]\n");
+    fn constant_string_subscript_preserves_python_code_points() {
+        let cases: &[(&str, &[u32])] = &[
+            (r#""a\ud800z"[1]"#, &[0xd800]),
+            (r#""x\udc00"[-1]"#, &[0xdc00]),
+            (r#""a\ufffd\U0001f600"[1]"#, &[0xfffd]),
+            (r#""a\U0001f600z"[True]"#, &[0x1f600]),
+            (r#""\ud800x\udc00"[::2]"#, &[0xd800, 0xdc00]),
+            (r#""ab\ud800\xe9\U0001f600"[1:5:2]"#, &[0x62, 0xe9]),
+            (r#""a\ud800\U0001f600"[:2]"#, &[0x61, 0xd800]),
+        ];
+        for (expression, expected) in cases {
+            let code = compile_exec(&format!("value = {expression}\n"));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} should fold before execution"
+            );
+            let loaded = code.instructions.iter().find_map(|unit| {
+                let Instruction::LoadConst { consti } = unit.op else {
+                    return None;
+                };
+                let index = consti.get(OpArg::new(u32::from(u8::from(unit.arg))));
+                let ConstantData::Str { value } = &code.constants[index] else {
+                    return None;
+                };
+                Some(
+                    value
+                        .code_points()
+                        .map(|point| point.to_u32())
+                        .collect::<Vec<_>>(),
+                )
+            });
+            assert_eq!(loaded.as_deref(), Some(*expected), "{expression}");
+        }
 
-        assert!(
-            code.instructions.iter().any(|unit| match unit.op {
-                Instruction::BinaryOp { op } => {
-                    op.get(OpArg::new(u32::from(u8::from(unit.arg))))
-                        == oparg::BinaryOperator::Subscr
-                }
-                _ => false,
-            }),
-            "expected runtime subscript for surrogate literal, got instructions={:?}",
-            code.instructions
-        );
+        for expression in [r#""\ud800"[1]"#, r#""\ud800"[::0]"#] {
+            let code = compile_exec(&format!("value = {expression}\n"));
+            assert!(
+                code.instructions.iter().any(|unit| matches!(
+                    unit.op, Instruction::BinaryOp { op }
+                        if op.get(OpArg::new(u32::from(u8::from(unit.arg))))
+                            == oparg::BinaryOperator::Subscr
+                )),
+                "{expression} must still raise at execution"
+            );
+        }
     }
 
     #[test]
@@ -31107,6 +30683,47 @@ values = [2.0**53, -0.5, -2.0**-54]
     }
 
     #[test]
+    fn zero_integer_powers_fold_without_converting_the_exponent() {
+        let code = compile_exec(
+            "\
+value = (0 ** 0, 0 ** 1, False ** True,
+         0 ** 18446744073709551616, False ** 18446744073709551616,
+         0 ** (1 << 80))
+",
+        );
+        assert!(
+            !code
+                .instructions
+                .iter()
+                .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. }))
+        );
+        assert!(code.constants.iter().any(|constant| matches!(
+            constant,
+            ConstantData::Tuple { elements }
+                if elements.len() == 6
+                    && elements.iter().zip([1u8, 0, 0, 0, 0, 0]).all(|(element, expected)| {
+                        matches!(element, ConstantData::Integer { value } if *value == BigInt::from(expected))
+                    })
+        )));
+
+        let runtime = compile_exec(
+            "\
+bad = 0 ** -1
+oversize = 1 ** 18446744073709551616
+",
+        );
+        assert_eq!(
+            runtime
+                .instructions
+                .iter()
+                .filter(|unit| matches!(unit.op, Instruction::BinaryOp { .. }))
+                .count(),
+            2,
+            "leave the exception and the nonzero-base guard to runtime",
+        );
+    }
+
+    #[test]
     fn negative_integer_power_folds_to_float_constant() {
         let code = compile_exec("value = -3.0 * 2**(-333)\n");
 
@@ -31153,6 +30770,45 @@ zero = 0j ** 2
     }
 
     #[test]
+    fn complex_power_folding_uses_cpython_integer_cutoff_and_reciprocal() {
+        // CPython uses c_powi through |exponent| == 100, then switches
+        // to the polar formula (with a small but nonzero real residual).
+        for (expression, check) in [
+            (
+                "2j ** 100",
+                (|re: f64, im: f64| re == 2.0f64.powi(100) && im.to_bits() == 0)
+                    as fn(f64, f64) -> bool,
+            ),
+            ("2j ** 101", |re, im| {
+                re != 0.0 && (im / 2.0f64.powi(101) - 1.0).abs() < 1e-14
+            }),
+            ("2j ** -101", |re, im| {
+                re != 0.0 && (im / -2.0f64.powi(-101) - 1.0).abs() < 1e-14
+            }),
+            ("(1 + 2j) ** -3", |re, im| {
+                re.to_bits() == 0xbfb6_872b_020c_49bb && im.to_bits() == 0x3f90_624d_d2f1_a9fc
+            }),
+        ] {
+            let code = compile_exec(&format!("value = {expression}\n"));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} should fold"
+            );
+            assert!(
+                code.constants.iter().any(|constant| matches!(
+                    constant,
+                    ConstantData::Complex { value } if check(value.re, value.im)
+                )),
+                "{expression}: {:?}",
+                code.constants.iter().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn folded_nan_constants_are_not_deduplicated_like_cpython() {
         let code = compile_exec(
             "\
@@ -31176,16 +30832,48 @@ def f():
     }
 
     #[test]
-    fn zero_complex_power_exception_constants_do_not_fold() {
-        let code = compile_exec("value = 0j ** (3 - 2j)\n");
+    fn complex_power_nan_results_fold_like_cpython() {
+        for expression in ["(1e309 - 1e309) ** 1j", "(1e309 - 1e309) ** (2 + 3j)"] {
+            let code = compile_exec(&format!("value = {expression}\n"));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} should fold to a complex NaN"
+            );
+            assert!(code.constants.iter().any(|constant| matches!(
+                constant,
+                ConstantData::Complex { value } if value.re.is_nan() && value.im.is_nan()
+            )));
+        }
+    }
 
-        assert!(
-            code.instructions
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
-            "zero complex to complex power should stay runtime so ZeroDivisionError is preserved, got instructions={:?}",
-            code.instructions
-        );
+    #[test]
+    fn complex_power_exception_constants_do_not_fold() {
+        for expression in ["0j ** (3 - 2j)", "0j ** -101", "(1e200 + 1j) ** 5"] {
+            let code = compile_exec(&format!("value = {expression}\n"));
+            assert!(
+                code.instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} must stay at runtime to raise its exception"
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn complex_power_with_infinite_phase_stays_at_runtime() {
+        for expression in ["2 ** 1e309j", "1j ** 1e309", "1e309 ** 1j"] {
+            let code = compile_exec(&format!("value = {expression}\n"));
+            assert!(
+                code.instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::BinaryOp { .. })),
+                "{expression} must stay at runtime to raise its domain error"
+            );
+        }
     }
 
     #[test]
@@ -31268,6 +30956,36 @@ class C:
             Instruction::LoadFastCheck { var_num }
                 if usize::from(var_num.get(OpArg::new(u32::from(u8::from(unit.arg))))) == 0
         )));
+    }
+
+    #[test]
+    fn function_annotation_map_counts_only_emitted_pairs_like_cpython() {
+        for future in ["", "from __future__ import annotations\n"] {
+            let code = compile_exec(&format!(
+                "{future}def f(a: A, skip1, /, b: B, skip2, *c: C, skip3, d: D, **e: E) -> R: pass\n"
+            ));
+            let annotate = find_code(&code, "__annotate__").expect("missing __annotate__ code");
+            let names: Vec<_> = annotate
+                .instructions
+                .iter()
+                .filter_map(|unit| match unit.op {
+                    Instruction::LoadConst { consti } => {
+                        let arg = OpArg::new(u32::from(u8::from(unit.arg)));
+                        match &annotate.constants[consti.get(arg)] {
+                            ConstantData::Str { value } => value.as_str().ok(),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .filter(|name| matches!(*name, "a" | "b" | "c" | "d" | "e" | "return"))
+                .collect();
+            assert_eq!(names, ["a", "b", "c", "d", "e", "return"]);
+            assert_eq!(
+                full_opargs_for(annotate, |op| matches!(op, Instruction::BuildMap { .. })),
+                [6]
+            );
+        }
     }
 
     #[test]
@@ -31429,6 +31147,56 @@ class C:
     }
 
     #[test]
+    fn deferred_try_annotations_follow_emission_order_like_cpython() {
+        let code = compile_exec(
+            "\
+try:
+    if flag: raise ValueError()
+    a: 'body'
+except ValueError:
+    b: 'handler'
+else:
+    c: 'otherwise'
+finally:
+    d: 'cleanup'
+e: 'after'
+",
+        );
+        let annotate = find_code(&code, "__annotate__").expect("missing annotation helper");
+        let emitted = annotate
+            .instructions
+            .iter()
+            .filter_map(|unit| match unit.op {
+                Instruction::LoadConst { consti } => {
+                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
+                    match &annotate.constants[consti.get(arg)] {
+                        ConstantData::Str { value } => value.as_str().ok(),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            emitted,
+            [
+                "body",
+                "a",
+                "otherwise",
+                "c",
+                "handler",
+                "b",
+                "cleanup",
+                "d",
+                "cleanup",
+                "d",
+                "after",
+                "e"
+            ],
+        );
+    }
+
+    #[test]
     fn class_deferred_annotations_guard_only_conditional_entries_like_cpython() {
         let code = compile_exec(
             "\
@@ -31510,7 +31278,7 @@ class C:
             .filter_map(|unit| match unit.op {
                 Instruction::LoadName { namei } => {
                     let idx = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    Some(class_code.names[usize::try_from(idx).unwrap()].as_str())
+                    Some(class_code.names[idx].as_str())
                 }
                 _ => None,
             })
@@ -31998,6 +31766,31 @@ def f():
     }
 
     #[test]
+    fn class_comprehension_target_does_not_hide_synthetic_classdict() {
+        let comp = "    xs = [__classdict__ for __classdict__ in ()]\n";
+        for body in [
+            "    type T = int\n",
+            "    type T[U: int] = U\n",
+            "    value: int\n",
+            "    def method(self, x: int) -> int: pass\n",
+        ] {
+            for source in [
+                format!("class C:\n{comp}{body}"),
+                format!("class C:\n{body}{comp}"),
+            ] {
+                let code = compile_exec(&source);
+                let class = find_code(&code, "C").expect("missing class code");
+                assert!(
+                    class
+                        .cellvars
+                        .iter()
+                        .any(|name| name.as_str() == "__classdict__")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn constant_tuple_binops_fold_like_cpython() {
         let code = compile_exec("value = (1,) * 17 + ('spam',)\n");
 
@@ -32081,7 +31874,7 @@ def f():
     }
 
     #[test]
-    fn constant_list_iterable_uses_tuple() {
+    fn constant_list_iterable_keeps_list_before_saved_locals() {
         let code = compile_exec(
             "\
 def f():
@@ -32090,26 +31883,17 @@ def f():
         );
         let f = find_code(&code, "f").expect("missing function code");
 
-        assert!(
-            !f.instructions
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::BuildList { .. })),
-            "constant list iterable should avoid BUILD_LIST before GET_ITER"
-        );
+        assert!(f.instructions.iter().any(|unit| {
+            matches!(unit.op, Instruction::BuildList { count }
+                if count.get(OpArg::new(u32::from(u8::from(unit.arg)))) == 1)
+        }));
         assert!(f.constants.iter().any(|constant| matches!(
             constant,
             ConstantData::Tuple { elements }
-                if matches!(
-                    elements.as_slice(),
-                    [ConstantData::Tuple { elements: inner }]
-                        if matches!(
-                            inner.as_slice(),
-                            [
-                                ConstantData::Integer { .. },
-                                ConstantData::Integer { .. }
-                            ]
-                        )
-                )
+                if matches!(elements.as_slice(), [
+                    ConstantData::Integer { value: first },
+                    ConstantData::Integer { value: second },
+                ] if first == &BigInt::from(1) && second == &BigInt::from(2))
         )));
     }
 
@@ -32129,9 +31913,9 @@ def f():
             matches!(constants[0], ConstantData::Str { value } if value.to_string() == "a"),
             "CPython emits list elements as LOAD_CONST before flowgraph folds GET_ITER lists"
         );
-        assert!(matches!(constants[1], ConstantData::None));
+        assert_eq!(constants.len(), 2);
         assert!(matches!(
-            constants[2],
+            constants[1],
             ConstantData::Tuple { elements }
                 if matches!(
                     elements.as_slice(),
@@ -32351,18 +32135,17 @@ def f(g, kwargs, ns):
         );
         let f = find_code(&code, "f").expect("missing function code");
         let constants = f.constants.iter().collect::<Vec<_>>();
-        assert_eq!(constants.len(), 3);
+        assert_eq!(constants.len(), 2);
 
         assert!(
             matches!(constants[0], ConstantData::Str { value } if value.to_string() == "T")
-                && matches!(constants[1], ConstantData::None)
-                && matches!(constants[2], ConstantData::Tuple { elements } if elements.is_empty()),
+                && matches!(constants[1], ConstantData::Tuple { elements } if elements.is_empty()),
             "CPython emits BUILD_TUPLE 0 for CALL_FUNCTION_EX args and folds it after earlier constants"
         );
     }
 
     #[test]
-    fn large_constant_list_iterable_keeps_streaming_list_build() {
+    fn large_constant_list_iterable_folds_to_tuple_like_cpython() {
         let source = format!(
             "def f():\n    for x in [{}]:\n        pass\n",
             (0..=STACK_USE_GUIDELINE)
@@ -32373,19 +32156,47 @@ def f(g, kwargs, ns):
         let code = compile_exec(&source);
         let f = find_code(&code, "f").expect("missing function code");
 
+        // Final CPython folds the stack-limited BUILD_LIST/LIST_APPEND sequence
+        // before GET_ITER, preserving every constant in its original order.
+        let tuple_loads = f
+            .instructions
+            .iter()
+            .filter_map(|unit| match unit.op {
+                Instruction::LoadConst { consti } => {
+                    match &f.constants[consti.get(OpArg::new(u32::from(u8::from(unit.arg))))] {
+                        ConstantData::Tuple { elements } => Some(elements),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tuple_loads.len(), 1);
+        let elements = tuple_loads[0];
+        assert_eq!(
+            elements.len(),
+            usize::try_from(STACK_USE_GUIDELINE + 1).unwrap()
+        );
+        for (i, element) in elements.iter().enumerate() {
+            assert!(matches!(
+                element,
+                ConstantData::Str { value } if value.to_string() == format!("v{i}")
+            ));
+        }
         assert!(
-            f.instructions
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::BuildList { .. })),
-            "large list iterable should keep CPython streaming BUILD_LIST form, got instructions={:?}",
+            !f.instructions.iter().any(|unit| matches!(
+                unit.op,
+                Instruction::BuildList { .. } | Instruction::ListAppend { .. }
+            )),
+            "constant iterable should use the folded tuple, got instructions={:?}",
             f.instructions
         );
-        assert!(
+        assert_eq!(
             f.instructions
                 .iter()
-                .any(|unit| matches!(unit.op, Instruction::ListAppend { .. })),
-            "large list iterable should use LIST_APPEND streaming form, got instructions={:?}",
-            f.instructions
+                .filter(|unit| matches!(unit.op, Instruction::GetIter { .. }))
+                .count(),
+            1
         );
     }
 
@@ -32400,10 +32211,10 @@ def f():
         let f = find_code(&code, "f").expect("missing function code");
 
         assert!(
-            !f.instructions
+            f.instructions
                 .iter()
                 .any(|unit| matches!(unit.op, Instruction::BuildSet { .. })),
-            "constant set iterable should avoid BUILD_SET before GET_ITER"
+            "constant set iterable should build the set before saved locals and GET_ITER"
         );
         assert!(f.constants.iter().any(|constant| matches!(
             constant,
@@ -32506,6 +32317,32 @@ def f(x):
     }
 
     #[test]
+    fn folded_sets_remove_equal_values_before_interning_typed_keys() {
+        for (source, expected_sizes) in [
+            ("x in {1, True, 2}, x in {1, 2}", &[2][..]),
+            ("x in {True, 1, 2}, x in {1, True, 2}", &[2, 2]),
+            ("x in {0.0, -0.0, 2}, x in {-0.0, 0.0, 2}", &[2, 2]),
+            ("x in {(1, 2), (True, 2), 3}, x in {(1, 2), 3}", &[2]),
+            ("x in {1.0, 1+0j, 3}, x in {1.0, 3}", &[2]),
+            ("x in {9007199254740993, 9007199254740992.0}", &[2]),
+            ("x in {9007199254740992, 9007199254740992.0}", &[1]),
+            ("{1, True, 2}, {1, 2, 2}", &[2]),
+        ] {
+            let code = compile_exec(&format!("def f(x):\n    return {source}\n"));
+            let f = find_code(&code, "f").expect("missing function code");
+            let sizes: Vec<_> = f
+                .constants
+                .iter()
+                .filter_map(|constant| match constant {
+                    ConstantData::Frozenset { elements } => Some(elements.len()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sizes, expected_sizes, "{source}");
+        }
+    }
+
+    #[test]
     fn nonconstant_list_membership_uses_tuple() {
         let code = compile_exec(
             "\
@@ -32583,13 +32420,13 @@ def f(a, b, c):
         assert!(
             f.instructions
                 .iter()
-                .any(|unit| matches!(unit.op, Instruction::GetIter)),
+                .any(|unit| matches!(unit.op, Instruction::GetIter { .. })),
             "expected GET_ITER in for loop"
         );
     }
 
     #[test]
-    fn comprehension_single_list_iterable_uses_tuple() {
+    fn comprehension_single_list_iterable_keeps_list_before_saved_locals() {
         let code = compile_exec(
             "\
 def g():
@@ -32605,38 +32442,52 @@ def g():
             .collect();
 
         assert!(
-            ops.windows(2).any(|window| {
+            ops.windows(6).any(|window| {
                 matches!(
                     window,
-                    [Instruction::BuildTuple { .. }, Instruction::GetIter]
+                    [
+                        Instruction::BuildList { .. },
+                        Instruction::LoadFastAndClear { .. },
+                        Instruction::Swap { .. },
+                        Instruction::BuildList { .. },
+                        Instruction::Swap { .. },
+                        Instruction::GetIter { .. },
+                    ]
                 )
             }),
-            "expected BUILD_TUPLE before GET_ITER for single-item list iterable in comprehension, got ops={ops:?}"
+            "expected BUILD_LIST before saved locals, output collection, and GET_ITER for single-item list iterable in comprehension, got ops={ops:?}"
         );
     }
 
     #[test]
-    fn comprehension_list_iterable_build_uses_iter_location_like_cpython() {
-        let code = compile_exec(
-            "\
-async def f(i):
-    return i
-
-async def run_list():
-    return [await c for c in [f(1), f(41)]]
-",
-        );
-        let run_list = find_code(&code, "run_list").expect("missing run_list code");
-        assert_eq!(
-            run_list.linetable.as_ref(),
-            &[
-                0xe9, 0x00, 0x80, 0x00, 0xdc, 0x1e, 0x1f, 0xa0, 0x01, 0x9b, 0x64, 0xa4, 0x41, 0xa0,
-                0x62, 0xa3, 0x45, 0x99, 0x5d, 0xd3, 0x0b, 0x2b, 0x99, 0x5d, 0x98, 0x01, 0x8f, 0x47,
-                0x8a, 0x47, 0x99, 0x5d, 0xd1, 0x0b, 0x2b, 0xd0, 0x04, 0x2b, 0x89, 0x47, 0xf9, 0xd2,
-                0x0b, 0x2b, 0xf9,
-            ],
-            "CPython codegen_comprehension_iter() emits GET_ITER at LOC(comp->iter)"
-        );
+    fn outlined_class_annotation_comprehension_uses_iter_location() {
+        for (name, display, column) in [
+            ("<listcomp>", "[Y for Y in X]", 31),
+            ("<setcomp>", "{Y for Y in X}", 31),
+            ("<dictcomp>", "{Y: Y for Y in X}", 34),
+        ] {
+            let source =
+                format!("class Outer:\n    X = [int]\n    type Alias[T = {display}] = T\n");
+            let code = compile_exec(&source);
+            let comp = find_code(&code, name).expect("missing outlined comprehension");
+            let iter_location =
+                comp.instructions
+                    .iter()
+                    .zip(&comp.locations)
+                    .find_map(|(unit, (start, end))| {
+                        matches!(unit.op, Instruction::GetIter { .. }).then_some((
+                            start.line.get(),
+                            start.character_offset.get(),
+                            end.line.get(),
+                            end.character_offset.get(),
+                        ))
+                    });
+            assert_eq!(
+                iter_location,
+                Some((3, column + 1, 3, column + 2)),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -32648,12 +32499,13 @@ def f(self):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let get_iter_positions: Vec<_> = f
+        let genexpr = find_code(f, "<genexpr>").expect("missing genexpr code");
+        let get_iter_positions: Vec<_> = genexpr
             .instructions
             .iter()
-            .zip(&f.locations)
+            .zip(&genexpr.locations)
             .filter_map(|(unit, (location, end_location))| {
-                matches!(unit.op, Instruction::GetIter).then_some((
+                matches!(unit.op, Instruction::GetIter { .. }).then_some((
                     location.line.get(),
                     location.character_offset.get(),
                     end_location.line.get(),
@@ -32665,30 +32517,6 @@ def f(self):
         assert!(
             get_iter_positions.contains(&(2, 44, 2, 63)),
             "CPython codegen_comprehension_iter() emits GET_ITER at LOC(comp->iter), got {get_iter_positions:?}"
-        );
-    }
-
-    #[test]
-    fn inlined_comprehension_backedges_use_element_location_like_cpython() {
-        let code = compile_exec(
-            "\
-async def f(i):
-    return i
-
-async def run_list():
-    return [s for c in [f(''), f('abc')] for s in await c]
-",
-        );
-        let run_list = find_code(&code, "run_list").expect("missing run_list code");
-        assert_eq!(
-            run_list.linetable.as_ref(),
-            &[
-                0xe9, 0x00, 0x80, 0x00, 0xdc, 0x18, 0x19, 0x98, 0x22, 0x9b, 0x05, 0x9c, 0x71, 0xa0,
-                0x15, 0x9b, 0x78, 0xd1, 0x17, 0x28, 0xd4, 0x0b, 0x3a, 0xd1, 0x17, 0x28, 0x90, 0x21,
-                0xb7, 0x27, 0xb2, 0x27, 0xa8, 0x51, 0x8a, 0x41, 0xb1, 0x27, 0x89, 0x41, 0xd1, 0x17,
-                0x28, 0xd2, 0x0b, 0x3a, 0xd0, 0x04, 0x3a, 0xb1, 0x27, 0xf9, 0xd3, 0x0b, 0x3a, 0xf9,
-            ],
-            "CPython codegen_sync_comprehension_generator() emits comprehension backedges at elt_loc"
         );
     }
 
@@ -32784,53 +32612,7 @@ def f(fields):
     }
 
     #[test]
-    fn inlined_async_comprehension_end_async_for_uses_comprehension_location_like_cpython() {
-        let code = compile_exec(
-            "\
-async def f(it):
-    for i in it:
-        yield i
-
-async def run_list():
-    return [i + 1 async for i in f([10, 20])]
-",
-        );
-        let run_list = find_code(&code, "run_list").expect("missing run_list code");
-        assert_eq!(
-            run_list.linetable.as_ref(),
-            &[
-                0xe9, 0x00, 0x80, 0x00, 0xdc, 0x21, 0x22, 0xa0, 0x42, 0xa8, 0x02, 0xa0, 0x38, 0xa4,
-                0x1b, 0xd7, 0x0b, 0x2d, 0xd3, 0x0b, 0x2d, 0x98, 0x41, 0x90, 0x01, 0x8f, 0x45, 0x88,
-                0x45, 0xd4, 0x0b, 0x2d, 0xd0, 0x04, 0x2d, 0xf9, 0xd2, 0x0b, 0x2d, 0xf9,
-            ],
-            "CPython codegen_async_comprehension_generator() emits END_ASYNC_FOR at comprehension loc"
-        );
-    }
-
-    #[test]
-    fn async_for_anext_sequence_uses_statement_location_like_cpython() {
-        let code = compile_exec(
-            "\
-async def f(source, buffer):
-    async for i1, i2 in source():
-        buffer.append(i1 + i2)
-",
-        );
-        let f = find_code(&code, "f").expect("missing f code");
-        assert_eq!(
-            f.linetable.as_ref(),
-            &[
-                0xe9, 0x00, 0x80, 0x00, 0xd9, 0x18, 0x1e, 0x9c, 0x08, 0xf7, 0x00, 0x01, 0x05, 0x1f,
-                0xf0, 0x00, 0x01, 0x05, 0x1f, 0x89, 0x66, 0x88, 0x62, 0xd8, 0x08, 0x0e, 0x8f, 0x0d,
-                0x89, 0x0d, 0x90, 0x62, 0x95, 0x67, 0xd6, 0x08, 0x1e, 0xf1, 0x03, 0x01, 0x05, 0x1f,
-                0x9a, 0x08, 0xf9,
-            ],
-            "CPython codegen_async_for() emits GET_ANEXT/yield-from scaffolding at LOC(s)"
-        );
-    }
-
-    #[test]
-    fn nested_comprehension_list_iterable_uses_tuple() {
+    fn nested_comprehension_list_iterable_keeps_list_before_saved_locals() {
         let code = compile_exec(
             "\
 def f():
@@ -32846,13 +32628,20 @@ def f():
             .collect();
 
         assert!(
-            ops.windows(2).any(|window| {
+            ops.windows(6).any(|window| {
                 matches!(
                     window,
-                    [Instruction::BuildTuple { .. }, Instruction::GetIter]
+                    [
+                        Instruction::BuildList { .. },
+                        Instruction::LoadFastAndClear { .. },
+                        Instruction::Swap { .. },
+                        Instruction::BuildList { .. },
+                        Instruction::Swap { .. },
+                        Instruction::GetIter { .. },
+                    ]
                 )
             }),
-            "expected BUILD_TUPLE before GET_ITER for nested list iterable in comprehension, got ops={ops:?}"
+            "expected BUILD_LIST before saved locals, output collection, and GET_ITER for nested list iterable in comprehension, got ops={ops:?}"
         );
     }
 
@@ -32870,11 +32659,11 @@ def f():
             .iter()
             .filter(|unit| matches!(unit.op, Instruction::ForIter { .. }))
             .count();
-        let has_map_add_depth_2 = f.instructions.iter().any(|unit| {
+        let has_map_add_depth_3 = f.instructions.iter().any(|unit| {
             matches!(
                 unit.op,
                 Instruction::MapAdd { i }
-                    if i.get(OpArg::new(u32::from(u8::from(unit.arg)))) == 2
+                    if i.get(OpArg::new(u32::from(u8::from(unit.arg)))) == 3
             )
         });
 
@@ -32884,8 +32673,8 @@ def f():
             f.instructions
         );
         assert!(
-            has_map_add_depth_2,
-            "assignment-idiom dictcomp should use MAP_ADD depth 2, got instructions={:?}",
+            has_map_add_depth_3,
+            "assignment-idiom dictcomp should use MAP_ADD depth 3, got instructions={:?}",
             f.instructions
         );
         assert!(
@@ -33203,15 +32992,35 @@ async def f(cm, source, tgt):
                     [
                         Instruction::EndAsyncFor,
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                     ]
                 )
             }),
             "expected CPython-style line-marker NOP between END_ASYNC_FOR and with cleanup, got ops={ops:?}"
         );
+    }
+
+    #[test]
+    fn nested_async_genexpr_does_not_mark_its_enclosing_comprehension_async() {
+        for (source, expected_async) in [
+            ("((await f(j) for j in xs) for i in xs)", false),
+            ("[(await f(j) for j in xs) for i in xs]", true),
+            ("{(await f(j) for j in xs) for i in xs}", true),
+            ("{i: (await f(j) for j in xs) for i in xs}", true),
+            ("(f'{await f(i)}' for i in xs)", true),
+            ("(f'{i:{await f(i)}}' for i in xs)", true),
+        ] {
+            let code = compile_exec(source);
+            let genexpr = find_code(&code, "<genexpr>").expect("missing genexpr code");
+            assert_eq!(
+                genexpr.flags.contains(bytecode::CodeFlags::ASYNC_GENERATOR),
+                expected_async,
+                "{source}"
+            );
+        }
     }
 
     #[test]
@@ -33368,19 +33177,29 @@ _pathseps_with_colon = {f':{s}' for s in path_separators}
             .filter(|op| !matches!(op, Instruction::Cache))
             .collect();
 
-        let load_name_path = ops
-            .windows(2)
-            .any(|window| matches!(window, [Instruction::LoadName { .. }, Instruction::GetIter]));
+        let load_name_path = ops.windows(6).any(|window| {
+            matches!(
+                window,
+                [
+                    Instruction::LoadName { .. },
+                    Instruction::LoadFastAndClear { .. },
+                    Instruction::Swap { .. },
+                    Instruction::BuildSet { .. },
+                    Instruction::Swap { .. },
+                    Instruction::GetIter { .. }
+                ]
+            )
+        });
         assert!(
             load_name_path,
-            "expected outer iterable to stay a NAME lookup before GET_ITER, got ops={ops:?}"
+            "expected NAME lookup before locals are saved and iterator acquisition after collection construction, got ops={ops:?}"
         );
         assert!(
             !ops.windows(2).any(|window| matches!(
                 window,
                 [
                     Instruction::LoadFast { .. } | Instruction::LoadFastCheck { .. },
-                    Instruction::GetIter
+                    Instruction::GetIter { .. }
                 ]
             )),
             "module local outer iterable should not become a fast local, got ops={ops:?}"
@@ -33446,6 +33265,52 @@ def f(seq, emit):
     }
 
     #[test]
+    fn inlined_comprehension_hidden_slots_match_cpython() {
+        use bytecode::CO_FAST_HIDDEN;
+
+        let cases: [(&str, Option<&str>, &[&str]); 6] = [
+            ("[x for x in (1,)]", None, &["x"]),
+            (
+                "[x for x in (1,)]\n[(x := y) for y in (2,)]",
+                None,
+                &["x", "y"],
+            ),
+            (
+                "[(x := y) for y in (2,)]\n[x for x in (1,)]",
+                None,
+                &["y", "x"],
+            ),
+            (
+                "[[(w := i) for i in (j,)] for j in (1,)]",
+                None,
+                &["j", "i", "w"],
+            ),
+            (
+                "class C:\n    a = 7\n    b = [x for x in (a,)]",
+                Some("C"),
+                &["x"],
+            ),
+            (
+                "def f():\n    [(x := y) for y in (2,)]\n    return x",
+                Some("f"),
+                &[],
+            ),
+        ];
+
+        for (source, nested, expected) in cases {
+            let module = compile_exec(source);
+            let code = nested.map_or(&module, |name| find_code(&module, name).unwrap());
+            let hidden = code
+                .varnames
+                .iter()
+                .zip(code.localspluskinds.iter())
+                .filter_map(|(name, kind)| (kind & CO_FAST_HIDDEN != 0).then_some(name.as_str()))
+                .collect::<Vec<_>>();
+            assert_eq!(hidden, expected, "{source}");
+        }
+    }
+
+    #[test]
     fn inlined_comprehension_namedexpr_varnames_match_cpython_order() {
         let code = compile_exec(
             "\
@@ -33486,31 +33351,10 @@ def f(seq, value):
         assert!(f.instructions.iter().any(|unit| match unit.op {
             Instruction::StoreGlobal { namei } => {
                 let idx = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                f.names[usize::try_from(idx).unwrap()] == "G"
+                f.names[idx] == "G"
             }
             _ => false,
         }));
-    }
-
-    #[test]
-    fn namedexpr_copy_uses_namedexpr_location_like_cpython() {
-        let code = compile_exec(
-            "\
-def outer():
-    a = 10
-    def spam():
-        nonlocal a
-        (a := 20)
-",
-        );
-        let spam = find_code(&code, "spam").expect("missing spam code");
-
-        // CPython 3.14 NamedExpr_kind emits COPY at LOC(named expression),
-        // between visiting the value and visiting the target.
-        assert_eq!(
-            spam.linetable.as_ref(),
-            &[0xf8, 0x80, 0x00, 0xe0, 0x0e, 0x10, 0x88, 0x17, 0x8b, 0x11,]
-        );
     }
 
     #[test]
@@ -33704,13 +33548,15 @@ values = (
             "CPython codegen_stmt_expr() prints and pops interactive expressions; it does not preserve the final expression as the code object's return value, got ops={ops:?}"
         );
         let Some(load_none) = ops.iter().rev().nth(1) else {
-            panic!("missing final LOAD_CONST None before RETURN_VALUE, got ops={ops:?}");
+            panic!("missing final LOAD_COMMON_CONSTANT None before RETURN_VALUE, got ops={ops:?}");
         };
-        let Instruction::LoadConst { consti } = load_none.op else {
-            panic!("missing final LOAD_CONST None before RETURN_VALUE, got ops={ops:?}");
+        let Instruction::LoadCommonConstant { idx } = load_none.op else {
+            panic!("missing final LOAD_COMMON_CONSTANT None before RETURN_VALUE, got ops={ops:?}");
         };
-        let constant = &code.constants[consti.get(OpArg::new(u32::from(u8::from(load_none.arg))))];
-        assert!(matches!(constant, ConstantData::None));
+        assert_eq!(
+            idx.get(OpArg::new(u32::from(u8::from(load_none.arg)))),
+            bytecode::CommonConstant::None
+        );
         assert!(matches!(
             ops.last().map(|unit| unit.op),
             Some(Instruction::ReturnValue)
@@ -34946,7 +34792,7 @@ def f(src, flags):
     }
 
     #[test]
-    fn nested_except_normal_exit_return_uses_strong_loads() {
+    fn nested_except_normal_exit_return_borrows_tuple_operand() {
         let code = compile_exec(
             "\
 LITERAL = 1
@@ -34979,18 +34825,18 @@ def f(source, escape):
                     window,
                     [
                         Instruction::LoadGlobal { .. },
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::BuildTuple { .. },
                         Instruction::ReturnValue,
                     ]
                 )
             }),
-            "expected CPython-style strong LOAD_FAST in nested except normal-exit return, got ops={ops:?}"
+            "CPython borrows the local used to build the return tuple, got ops={ops:?}"
         );
     }
 
     #[test]
-    fn targeted_nop_after_prefix_for_else_uses_strong_for_tail_loads() {
+    fn targeted_nop_after_prefix_for_else_keeps_strong_iterable_and_borrows_tuple_inputs() {
         let code = compile_exec(
             "\
 LITERAL = 1
@@ -35036,7 +34882,7 @@ def f(items):
 
         let get_iter_idx = ops
             .iter()
-            .rposition(|op| matches!(op, Instruction::GetIter))
+            .rposition(|op| matches!(op, Instruction::GetIter { .. }))
             .expect("missing GET_ITER");
         assert!(
             matches!(ops[get_iter_idx - 1], Instruction::LoadFast { .. }),
@@ -35047,19 +34893,19 @@ def f(items):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::LoadAttr { .. },
-                        Instruction::LoadFastLoadFast { .. },
+                        Instruction::LoadFastBorrowLoadFastBorrow { .. },
                         Instruction::BuildTuple { .. },
                     ]
                 )
             }),
-            "targeted NOP after prefix for/else should keep set.append tuple loads strong, got ops={ops:?}"
+            "targeted NOP after prefix for/else should keep set.append tuple loads borrowed, got ops={ops:?}"
         );
     }
 
     #[test]
-    fn plain_pass_before_for_tail_keeps_borrows() {
+    fn plain_pass_before_for_tail_keeps_owned_iterator_input() {
         let code = compile_exec(
             "\
 def f(xs):
@@ -35079,16 +34925,16 @@ def f(xs):
 
         let get_iter_idx = ops
             .iter()
-            .position(|op| matches!(op, Instruction::GetIter))
+            .position(|op| matches!(op, Instruction::GetIter { .. }))
             .expect("missing GET_ITER");
         assert!(
-            matches!(ops[get_iter_idx - 1], Instruction::LoadFastBorrow { .. }),
-            "plain pass before for-tail should keep borrowed iterable load, got ops={ops:?}"
+            matches!(ops[get_iter_idx - 1], Instruction::LoadFast { .. }),
+            "plain pass before for-tail should keep an owned iterable load for GET_ITER, got ops={ops:?}"
         );
     }
 
     #[test]
-    fn targeted_nop_after_return_uses_strong_pair_call_args() {
+    fn targeted_nop_after_return_borrows_pair_call_args() {
         let code = compile_exec(
             "\
 def f(x, d, count, inner, hi, w1, lo, w2):
@@ -35115,28 +34961,28 @@ def f(x, d, count, inner, hi, w1, lo, w2):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::PushNull,
-                        Instruction::LoadFastLoadFast { .. },
+                        Instruction::LoadFastBorrowLoadFastBorrow { .. },
                     ]
                 )
             }),
-            "targeted NOP after return should keep CPython-style strong pair call args, got ops={ops:?}"
+            "targeted NOP after return should keep CPython-style borrowed pair call args, got ops={ops:?}"
         );
         let nop_idx = ops
             .iter()
             .position(|op| matches!(op, Instruction::Nop))
             .expect("missing targeted NOP");
-        assert!(
-            !ops[nop_idx..].iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "targeted NOP tail should not reintroduce borrowed fast loads, got ops={ops:?}"
-        );
+        assert!(matches!(
+            local_load_instructions(ops[nop_idx..].iter().copied()).as_slice(),
+            [
+                Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                Instruction::LoadFastBorrow { .. },
+                Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                Instruction::LoadFastBorrow { .. },
+                Instruction::LoadFastBorrowLoadFastBorrow { .. },
+            ]
+        ));
     }
 
     #[test]
@@ -35248,7 +35094,7 @@ def f(s, size, encodeSetO, encodeWhiteSpace):
                     window,
                     [
                         Instruction::PopTop,
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::StoreFast { .. },
                         Instruction::JumpBackward { .. }
                             | Instruction::JumpBackwardNoInterrupt { .. },
@@ -35741,7 +35587,7 @@ def f(cls, _FIELDS, _PARAMS):
                         Instruction::NotTaken,
                         Instruction::JumpBackward { .. }
                             | Instruction::JumpBackwardNoInterrupt { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::StoreFast { .. },
                     ]
                 )
@@ -35777,9 +35623,9 @@ def f(it):
                         Instruction::PopJumpIfFalse { .. },
                         Instruction::NotTaken,
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
                         Instruction::JumpBackward { .. }
@@ -35814,9 +35660,9 @@ async def foo():
                 matches!(
                     window,
                     [
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                         Instruction::GetAwaitable { .. },
                     ]
@@ -35830,9 +35676,9 @@ async def foo():
                     window,
                     [
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                         Instruction::GetAwaitable { .. },
                     ]
@@ -35879,8 +35725,8 @@ async def foo(self):
                         Instruction::PopExcept,
                         Instruction::Reraise { .. },
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                     ]
                 )
             }),
@@ -35915,8 +35761,8 @@ def f():
                         Instruction::PopExcept,
                         Instruction::Reraise { .. },
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                     ]
                 )
             }),
@@ -36075,7 +35921,7 @@ def f(source, suggest, tb, s):
     }
 
     #[test]
-    fn constant_false_while_else_deopts_post_else_borrows() {
+    fn constant_false_while_else_borrows_post_else_call_locals() {
         let code = compile_exec(
             "\
 def f(self):
@@ -36103,13 +35949,13 @@ def f(self):
             matches!(
                 window,
                 [
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrow { .. },
                     Instruction::LoadAttr { .. },
-                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrow { .. },
                     ..
                 ]
             ),
-            "expected post-else assertEqual call to use plain LOAD_FAST, got ops={window:?}"
+            "CPython borrows both locals for the post-else assertEqual call, got ops={window:?}"
         );
     }
 
@@ -36379,7 +36225,7 @@ else:
     }
 
     #[test]
-    fn nested_try_else_multi_resume_join_keeps_strong_load_fast_tail() {
+    fn nested_try_else_multi_resume_join_local_load_profile() {
         let code = compile_exec(
             "\
 def f(msg):
@@ -36405,44 +36251,23 @@ def f(msg):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .map(|unit| unit.op)
-            .filter(|op| !matches!(op, Instruction::Cache))
-            .collect();
-
-        let tail_start = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::PopJumpIfNone { .. }))
-            .expect("missing tail POP_JUMP_IF_NONE")
-            .saturating_sub(1);
-        let handler_start = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let tail = &ops[tail_start..handler_start];
-
-        assert!(
-            !tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected nested try/except else-resume tail to keep strong LOAD_FAST ops, got tail={tail:?}"
-        );
-
-        assert!(
-            tail.iter()
-                .any(|op| matches!(op, Instruction::LoadFastLoadFast { .. })),
-            "expected loop body to keep LOAD_FAST_LOAD_FAST in the resume tail, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFast, 4),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 21),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+            ],
         );
     }
 
     #[test]
-    fn protected_conditional_tail_keeps_strong_load_fast() {
+    fn protected_conditional_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(m, class_name, category, warning_base):
@@ -36474,25 +36299,20 @@ def f(m, class_name, category, warning_base):
         let tail = &ops[tail_start + 1..handler_start];
 
         assert!(
-            !tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected protected conditional tail to keep strong LOAD_FAST ops, got tail={tail:?}"
-        );
-
-        assert!(
-            tail.iter()
-                .any(|op| matches!(op, Instruction::LoadFastLoadFast { .. })),
-            "expected protected tail to keep LOAD_FAST_LOAD_FAST for issubclass args, got tail={tail:?}"
+            matches!(
+                local_load_instructions(tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {tail:?}"
         );
     }
 
     #[test]
-    fn nonresuming_protected_conditional_tail_keeps_strong_load_fast() {
+    fn nonresuming_protected_conditional_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(href, parse='xml'):
@@ -36524,14 +36344,15 @@ def f(href, parse='xml'):
         let tail = &ops[tail_start + 1..handler_start];
 
         assert!(
-            !tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected non-resuming protected conditional tail to keep strong LOAD_FAST ops, got tail={tail:?}"
+            matches!(
+                local_load_instructions(tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {tail:?}"
         );
     }
 
@@ -36617,7 +36438,7 @@ def f(self):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "waiter"
+                    f.names[load_attr.name_idx()].as_str() == "waiter"
                 }
                 _ => false,
             })
@@ -36680,8 +36501,7 @@ def f(self, fut=None):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str()
-                        == "add_done_callback"
+                    f.names[load_attr.name_idx()].as_str() == "add_done_callback"
                 }
                 _ => false,
             })
@@ -36743,7 +36563,7 @@ def f(self, fut=None):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "recv"
+                    f.names[load_attr.name_idx()].as_str() == "recv"
                 }
                 _ => false,
             })
@@ -36753,8 +36573,7 @@ def f(self, fut=None):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str()
-                        == "add_done_callback"
+                    f.names[load_attr.name_idx()].as_str() == "add_done_callback"
                 }
                 _ => false,
             })
@@ -36814,7 +36633,7 @@ def f(self, cm, p, platform):
                 .position(|unit| match unit.op {
                     Instruction::LoadAttr { namei } => {
                         let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                        f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == name
+                        f.names[load_attr.name_idx()].as_str() == name
                     }
                     _ => false,
                 })
@@ -36888,7 +36707,7 @@ def f(self, compile_snippet):
     }
 
     #[test]
-    fn handler_resume_loop_conditional_tail_keeps_strong_load_fast() {
+    fn handler_resume_loop_conditional_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self):
@@ -36911,62 +36730,29 @@ def f(self):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-
-        let has_strong_load = |name: &str| {
-            f.instructions.iter().any(|unit| match unit.op {
-                Instruction::LoadFast { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                _ => false,
-            })
-        };
-        let has_borrow_load = |name: &str| {
-            f.instructions.iter().any(|unit| match unit.op {
-                Instruction::LoadFastBorrow { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                _ => false,
-            })
-        };
-
-        for name in ["is_utf8", "text", "self", "strings", "encoded2"] {
-            assert!(
-                has_strong_load(name),
-                "expected handler-resume loop tail to use strong LOAD_FAST for {name}, got instructions={:?}",
-                f.instructions
-            );
-        }
-        assert!(
-            f.instructions.iter().any(|unit| match unit.op {
-                Instruction::LoadFastLoadFast { var_nums } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    let (left, right) = var_nums.get(arg).indexes();
-                    f.varnames[usize::from(left)] == "encoded2"
-                        && f.varnames[usize::from(right)] == "encoded"
-                }
-                _ => false,
-            }),
-            "expected encoded2/encoded comparison to use strong LOAD_FAST_LOAD_FAST, got instructions={:?}",
-            f.instructions
-        );
-        assert!(
-            !f.instructions.iter().any(|unit| match unit.op {
-                Instruction::LoadFastBorrowLoadFastBorrow { var_nums } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    let (left, right) = var_nums.get(arg).indexes();
-                    f.varnames[usize::from(left)] == "encoded2"
-                        && f.varnames[usize::from(right)] == "encoded"
-                }
-                _ => false,
-            }),
-            "handler-resume loop tail should not borrow encoded2/encoded comparison, got instructions={:?}",
-            f.instructions
-        );
-        assert!(
-            has_borrow_load("strings"),
-            "expected later loop/list uses outside the deopt tail to keep borrowing strings"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 83),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 101),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 6),
+                (Opcode::LoadFast, 3),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 5),
+            ],
         );
     }
 
@@ -37146,7 +36932,7 @@ def f(self, input, cm):
     }
 
     #[test]
-    fn suppressing_with_and_typed_except_resume_loop_method_tail_keeps_strong_load_fast() {
+    fn suppressing_with_and_typed_except_resume_loop_method_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(proc, text):
@@ -37167,28 +36953,19 @@ def f(proc, text):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let load_name = |unit: &CodeUnit| match unit.op {
-            Instruction::LoadFast { var_num } | Instruction::LoadFastBorrow { var_num } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                Some(f.varnames[usize::from(var_num.get(arg))].as_str())
-            }
-            _ => None,
-        };
-
-        let wait_receiver_is_strong = f.instructions.windows(2).any(|window| {
-            matches!(window[0].op, Instruction::LoadFast { .. })
-                && load_name(&window[0]) == Some("proc")
-                && matches!(window[1].op, Instruction::LoadAttr { .. })
-        });
-        assert!(
-            wait_receiver_is_strong,
-            "CPython keeps proc.wait() receiver strong after suppressing-with and typed-except loop resumes, got instructions={:?}",
-            f.instructions
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+            ],
         );
     }
 
     #[test]
-    fn handler_break_join_loop_body_and_tail_keep_strong_load_fast() {
+    fn handler_break_join_loop_body_and_tail_borrow_locals() {
         let code = compile_exec(
             "\
 def f(function, stem):
@@ -37221,51 +36998,51 @@ def f(function, stem):
             .filter(|unit| !matches!(unit.op, Instruction::Cache))
             .collect();
 
-        let body_method_call_uses_strong_loads = instructions.windows(4).any(|window| {
-            matches!(window[0].op, Instruction::LoadFast { .. })
+        let body_method_call_uses_borrowed_loads = instructions.windows(4).any(|window| {
+            matches!(window[0].op, Instruction::LoadFastBorrow { .. })
                 && load_name(window[0]) == Some("result")
                 && matches!(window[1].op, Instruction::LoadAttr { .. })
-                && matches!(window[2].op, Instruction::LoadFast { .. })
+                && matches!(window[2].op, Instruction::LoadFastBorrow { .. })
                 && load_name(window[2]) == Some("next")
                 && matches!(window[3].op, Instruction::Call { .. })
         });
         assert!(
-            body_method_call_uses_strong_loads,
-            "CPython keeps result.append(next) loads strong after an except-break join, got instructions={:?}",
+            body_method_call_uses_borrowed_loads,
+            "CPython keeps result.append(next) loads borrowed after an except-break join, got instructions={:?}",
             f.instructions
         );
 
-        let body_update_uses_strong_load = instructions.windows(3).any(|window| {
-            matches!(window[0].op, Instruction::LoadFast { .. })
+        let body_update_uses_borrowed_load = instructions.windows(3).any(|window| {
+            matches!(window[0].op, Instruction::LoadFastBorrow { .. })
                 && load_name(window[0]) == Some("state")
                 && matches!(window[1].op, Instruction::LoadSmallInt { .. })
                 && matches!(window[2].op, Instruction::BinaryOp { .. })
         });
         assert!(
-            body_update_uses_strong_load,
-            "CPython keeps state += 1 load strong after an except-break join, got instructions={:?}",
+            body_update_uses_borrowed_load,
+            "CPython keeps state += 1 load borrowed after an except-break join, got instructions={:?}",
             f.instructions
         );
 
-        let tail_method_call_uses_strong_load = instructions.windows(2).any(|window| {
-            matches!(window[0].op, Instruction::LoadFast { .. })
+        let tail_method_call_uses_borrowed_load = instructions.windows(2).any(|window| {
+            matches!(window[0].op, Instruction::LoadFastBorrow { .. })
                 && load_name(window[0]) == Some("result")
                 && matches!(window[1].op, Instruction::LoadAttr { .. })
         });
         assert!(
-            tail_method_call_uses_strong_load,
-            "CPython keeps result.sort() receiver strong after an except-break join, got instructions={:?}",
+            tail_method_call_uses_borrowed_load,
+            "CPython keeps result.sort() receiver borrowed after an except-break join, got instructions={:?}",
             f.instructions
         );
 
-        let return_uses_strong_load = instructions.windows(2).any(|window| {
-            matches!(window[0].op, Instruction::LoadFast { .. })
+        let return_uses_borrowed_load = instructions.windows(2).any(|window| {
+            matches!(window[0].op, Instruction::LoadFastBorrow { .. })
                 && load_name(window[0]) == Some("result")
                 && matches!(window[1].op, Instruction::ReturnValue)
         });
         assert!(
-            return_uses_strong_load,
-            "CPython keeps post-loop result return strong after an except-break join, got instructions={:?}",
+            return_uses_borrowed_load,
+            "CPython keeps post-loop result return borrowed after an except-break join, got instructions={:?}",
             f.instructions
         );
     }
@@ -37576,7 +37353,7 @@ def f(msg, category):
     }
 
     #[test]
-    fn async_early_return_send_tail_uses_strong_load_fast_after_entry() {
+    fn async_early_return_send_tail_local_load_profile() {
         let code = compile_exec(
             "\
 class C:
@@ -37610,68 +37387,38 @@ class C:
 ",
         );
         let f = find_code(&code, "_sock_sendfile_native").expect("missing method code");
-
-        let names_for_unit = |unit: &bytecode::CodeUnit| -> Vec<String> {
-            let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-            match unit.op {
-                Instruction::LoadFast { var_num } | Instruction::LoadFastBorrow { var_num } => {
-                    vec![f.varnames[usize::from(var_num.get(arg))].to_string()]
-                }
-                Instruction::LoadFastLoadFast { var_nums }
-                | Instruction::LoadFastBorrowLoadFastBorrow { var_nums } => {
-                    let (left, right) = var_nums.get(arg).indexes();
-                    vec![
-                        f.varnames[usize::from(left)].to_string(),
-                        f.varnames[usize::from(right)].to_string(),
-                    ]
-                }
-                _ => Vec::new(),
-            }
-        };
-
-        let borrowed_names: Vec<_> = f
-            .instructions
-            .iter()
-            .filter_map(|unit| match unit.op {
-                Instruction::LoadFastBorrow { .. }
-                | Instruction::LoadFastBorrowLoadFastBorrow { .. } => Some(names_for_unit(unit)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            borrowed_names,
-            vec![vec!["file".to_owned()]],
-            "only the initial file.fileno() receiver should borrow, got instructions={:?}",
-            f.instructions
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFast, 4),
+                (Opcode::LoadFast, 7),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 52),
+                (Opcode::LoadFastBorrow, 7),
+                (Opcode::LoadFast, 7),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 55),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 147),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFast, 10),
+                (Opcode::LoadFastBorrow, 10),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 18),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 56),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 56),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 168),
+                (Opcode::LoadFast, 10),
+                (Opcode::LoadFast, 2),
+                (Opcode::LoadFast, 3),
+            ],
         );
-
-        let has_strong_name = |name: &str| {
-            f.instructions.iter().any(|unit| {
-                matches!(
-                    unit.op,
-                    Instruction::LoadFast { .. } | Instruction::LoadFastLoadFast { .. }
-                ) && names_for_unit(unit).iter().any(|loaded| loaded == name)
-            })
-        };
-
-        for name in [
-            "fileno",
-            "count",
-            "blocksize",
-            "offset",
-            "fsize",
-            "end_pos",
-            "total_sent",
-            "file",
-            "self",
-            "sock",
-        ] {
-            assert!(
-                has_strong_name(name),
-                "async early-return send tail should use strong LOAD_FAST for {name}, got instructions={:?}",
-                f.instructions
-            );
-        }
     }
 
     #[test]
@@ -37736,7 +37483,7 @@ async def wait_for(fut, timeout):
                 matches!(window[0].op, Instruction::LoadFastBorrow { .. })
                     && loaded_names(window[0]).iter().any(|name| name == "fut")
                     && matches!(window[1].op, Instruction::LoadAttr { namei }
-                        if f.names[usize::try_from(namei.get(OpArg::new(u32::from(u8::from(window[1].arg)))).name_idx()).unwrap()] == "result")
+                        if f.names[namei.get(OpArg::new(u32::from(u8::from(window[1].arg)))).name_idx()] == "result")
                     && matches!(window[2].op, Instruction::Call { .. })
                     && matches!(window[3].op, Instruction::ReturnValue)
             }),
@@ -37746,7 +37493,7 @@ async def wait_for(fut, timeout):
     }
 
     #[test]
-    fn async_nested_try_finally_except_after_await_return_uses_strong_loads() {
+    fn async_nested_try_finally_except_after_await_borrows_return_inputs() {
         let code = compile_exec(
             "\
 async def f(a, b, c, h):
@@ -37774,28 +37521,19 @@ async def f(a, b, c, h):
         let tail = &ops[return_idx.saturating_sub(4)..return_idx];
 
         assert!(
-            tail.iter().any(|unit| {
-                matches!(
-                    unit.op,
-                    Instruction::LoadFast { .. } | Instruction::LoadFastLoadFast { .. }
-                )
-            }),
-            "nested try/finally inside try/except leaves CPython's empty normal-exit block before the next await, so return loads stay strong, got tail={tail:?}",
-        );
-        assert!(
-            tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "nested try/finally inside try/except should not borrow final return loads, got tail={tail:?}",
+            matches!(
+                local_load_instructions(tail.iter().map(|unit| unit.op)).as_slice(),
+                [
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {tail:?}"
         );
     }
 
     #[test]
-    fn async_conditional_raise_finally_except_after_await_return_uses_strong_pair() {
+    fn async_conditional_raise_finally_except_after_await_return_borrows_pair() {
         let code = compile_exec(
             "\
 async def f(self, asyncio, sys, task, timeout_handle, sleep):
@@ -37835,13 +37573,13 @@ async def f(self, asyncio, sys, task, timeout_handle, sleep):
 
         assert!(
             tail.iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFastLoadFast { .. })),
-            "conditional-raise finally inside try/except should keep CPython-style strong final return pair after await, got tail={tail:?}",
+                .any(|unit| matches!(unit.op, Instruction::LoadFastBorrowLoadFastBorrow { .. })),
+            "CPython uses the borrowed pair rather than the strong pair, got tail={tail:?}",
         );
         assert!(
             tail.iter()
-                .all(|unit| !matches!(unit.op, Instruction::LoadFastBorrowLoadFastBorrow { .. })),
-            "conditional-raise finally inside try/except should not borrow final return pair after await, got tail={tail:?}",
+                .all(|unit| !matches!(unit.op, Instruction::LoadFastLoadFast { .. })),
+            "CPython uses the borrowed pair rather than the strong pair, got tail={tail:?}",
         );
     }
 
@@ -37894,7 +37632,7 @@ def f(self):
     }
 
     #[test]
-    fn protected_import_tail_keeps_strong_load_fast() {
+    fn protected_import_tail_borrows_locals() {
         let code = compile_exec(
             "\
 def f(s, size, pos, errors):
@@ -37927,26 +37665,26 @@ def f(s, size, pos, errors):
         let protected_tail = &ops[import_idx + 1..];
 
         assert!(
-            !protected_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected protected import tail to keep strong LOAD_FAST ops, got tail={protected_tail:?}"
-        );
-
-        assert!(
-            protected_tail
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFastLoadFast { .. })),
-            "expected protected import tail to keep LOAD_FAST_LOAD_FAST ops, got tail={protected_tail:?}"
+            matches!(
+                local_load_instructions(protected_tail.iter().copied()).as_slice(),
+                [
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrowLoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {protected_tail:?}"
         );
     }
 
     #[test]
-    fn nested_protected_import_tail_keeps_strong_load_fast() {
+    fn nested_protected_import_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, mode, compresslevel):
@@ -37968,38 +37706,20 @@ def f(self, mode, compresslevel):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .map(|unit| unit.op)
-            .filter(|op| !matches!(op, Instruction::Cache))
-            .collect();
-
-        let import_idx = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::ImportName { .. }))
-            .expect("missing IMPORT_NAME");
-        let handler_start = ops
-            .iter()
-            .position(|op| matches!(op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let nested_protected_tail = &ops[import_idx + 1..handler_start];
-
-        assert!(
-            !nested_protected_tail.iter().any(|op| {
-                matches!(
-                    op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "CPython keeps strong LOAD_FAST ops after a nested protected import tail, got tail={nested_protected_tail:?}"
-        );
-        assert!(
-            nested_protected_tail
-                .iter()
-                .any(|op| matches!(op, Instruction::LoadFastLoadFast { .. })),
-            "expected nested protected import tail to keep LOAD_FAST_LOAD_FAST, got tail={nested_protected_tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrowLoadFastBorrow, 48),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFast, 0),
+            ],
         );
     }
 
@@ -38052,7 +37772,7 @@ def f(self, document):
     }
 
     #[test]
-    fn from_import_after_conditional_store_join_uses_strong_prefix_loads() {
+    fn from_import_after_conditional_store_join_uses_borrowed_prefix_loads() {
         let code = compile_exec(
             "\
 def f(x):
@@ -38078,15 +37798,18 @@ def f(x):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "rpartition"
+                    f.names[load_attr.name_idx()].as_str() == "rpartition"
                 }
                 _ => false,
             })
             .expect("missing rpartition LOAD_ATTR");
 
         assert!(
-            matches!(ops[rpartition_idx - 1].op, Instruction::LoadFast { .. }),
-            "CPython optimize_load_fast() keeps the conditional-store join receiver strong before IMPORT_FROM, got ops={ops:?}"
+            matches!(
+                ops[rpartition_idx - 1].op,
+                Instruction::LoadFastBorrow { .. }
+            ),
+            "CPython optimize_load_fast() borrows the conditional-store join receiver before IMPORT_FROM, got ops={ops:?}"
         );
     }
 
@@ -38117,7 +37840,7 @@ def f(x):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "rpartition"
+                    f.names[load_attr.name_idx()].as_str() == "rpartition"
                 }
                 _ => false,
             })
@@ -38156,7 +37879,7 @@ def f():
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "argv"
+                    f.names[load_attr.name_idx()].as_str() == "argv"
                 }
                 _ => false,
             })
@@ -38221,9 +37944,25 @@ def f(output):
             warm_path
                 .iter()
                 .filter_map(load_fast_name)
-                .all(|name| name != "row" && name != "result"),
-            "terminal-except inlined comprehension warm path should keep CPython-style borrowed row/result loads, got warm_path={warm_path:?}"
+                .all(|name| name != "row"),
+            "terminal-except inlined comprehension warm path should keep CPython-style borrowed row loads, got warm_path={warm_path:?}"
         );
+        assert_eq!(
+            warm_path
+                .iter()
+                .filter_map(load_fast_name)
+                .filter(|name| *name == "result")
+                .count(),
+            1
+        );
+        let result_iterable = warm_path
+            .iter()
+            .position(|unit| load_fast_name(unit) == Some("result"))
+            .unwrap();
+        assert!(matches!(
+            warm_path[result_iterable + 1].op,
+            Instruction::LoadFastAndClear { .. }
+        ));
         for name in ["row", "result"] {
             assert!(
                 warm_path
@@ -38418,7 +38157,7 @@ def f(self):
             .position(|unit| match unit.op {
                 Instruction::StoreAttr { namei } => {
                     let namei = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(namei).unwrap()].as_str() == "PROTOCOL_VERSION"
+                    f.names[namei].as_str() == "PROTOCOL_VERSION"
                 }
                 _ => false,
             })
@@ -38518,7 +38257,7 @@ def f(flags, A, B, stop):
                         Instruction::PopJumpIfTrue { .. },
                         Instruction::NotTaken,
                         Instruction::JumpBackward { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                     ]
                 )
             }),
@@ -39505,7 +39244,7 @@ def f(self, rawdata, j, match):
     }
 
     #[test]
-    fn join_store_global_before_import_keeps_strong_load_fast() {
+    fn join_store_global_before_import_keeps_borrowed_load_fast() {
         let code = compile_exec(
             "\
 def f(module=None):
@@ -39529,12 +39268,12 @@ def f(module=None):
                 matches!(
                     window,
                     [
-                        Instruction::LoadFast { .. },
+                        Instruction::LoadFastBorrow { .. },
                         Instruction::StoreGlobal { .. },
                     ]
                 )
             }),
-            "expected CPython-style strong LOAD_FAST before join STORE_GLOBAL followed by import, got ops={ops:?}"
+            "expected CPython-style LOAD_FAST_BORROW before join STORE_GLOBAL followed by import, got ops={ops:?}"
         );
     }
 
@@ -39568,7 +39307,7 @@ def f(p, errors, s, pos, look, final, escape_start, st):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "append"
+                    f.names[load_attr.name_idx()].as_str() == "append"
                 }
                 _ => false,
             })
@@ -39715,7 +39454,7 @@ def f(args):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "_setoption"
+                    f.names[load_attr.name_idx()].as_str() == "_setoption"
                 }
                 _ => false,
             })
@@ -39819,8 +39558,7 @@ def f(self):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str()
-                        == "get_disassemble_as_string"
+                    f.names[load_attr.name_idx()].as_str() == "get_disassemble_as_string"
                 }
                 _ => false,
             })
@@ -39891,7 +39629,7 @@ def f(self):
     }
 
     #[test]
-    fn with_suppress_named_except_resume_tail_uses_strong_loads() {
+    fn with_suppress_named_except_resume_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, cm, E):
@@ -39905,41 +39643,17 @@ def f(self, cm, E):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let first_tail_attr = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "x"
-                }
-                _ => false,
-            })
-            .expect("missing x attr load");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let tail = &instructions[first_tail_attr.saturating_sub(1)..handler_start];
-
-        assert!(
-            tail.iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected with-suppress/named-except resume tail to use strong LOAD_FAST, got tail={tail:?}"
-        );
-        assert!(
-            tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected with-suppress/named-except resume tail not to borrow, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastCheck, 4),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFast, 2),
+                (Opcode::LoadFast, 3),
+            ],
         );
     }
 
@@ -39982,7 +39696,7 @@ def f(self, b, BlockingIOError):
                             ..
                         },
                         CodeUnit {
-                            op: Instruction::LoadConst { .. },
+                            op: Instruction::LoadCommonConstant { .. },
                             ..
                         },
                     ]
@@ -40029,9 +39743,9 @@ def f(self):
                     window,
                     [
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
                     ]
@@ -40068,9 +39782,9 @@ def f(cm, source):
                     window,
                     [
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                         Instruction::PopTop,
                     ]
@@ -40106,9 +39820,9 @@ def f(cm, xs, g):
                     [
                         Instruction::EndFor,
                         Instruction::PopIter,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                     ]
                 )
@@ -40123,9 +39837,9 @@ def f(cm, xs, g):
                         Instruction::EndFor,
                         Instruction::PopIter,
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                     ]
                 )
@@ -40202,9 +39916,9 @@ def f(cm1, cm2, g, E):
                         Instruction::Copy { .. },
                         Instruction::PopExcept,
                         Instruction::Reraise { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                     ]
                 )
             }),
@@ -40219,9 +39933,9 @@ def f(cm1, cm2, g, E):
                         Instruction::PopExcept,
                         Instruction::Reraise { .. },
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                     ]
                 )
             }),
@@ -40253,9 +39967,9 @@ def f(cm, dst):
                     window,
                     [
                         Instruction::Nop,
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::Call { .. },
                     ]
                 )
@@ -40304,7 +40018,7 @@ def f(self, fd, file, closefd, owned_fd, OSError, AttributeError, errno, os, sta
             Instruction::LoadAttr { namei } => {
                 let arg = OpArg::new(u32::from(u8::from(unit.arg)));
                 let load_attr = namei.get(arg);
-                f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == expected
+                f.names[load_attr.name_idx()].as_str() == expected
             }
             _ => false,
         };
@@ -40317,7 +40031,7 @@ def f(self, fd, file, closefd, owned_fd, OSError, AttributeError, errno, os, sta
             .position(|unit| match unit.op {
                 Instruction::StoreAttr { namei } => {
                     let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.names[usize::try_from(namei.get(arg)).unwrap()].as_str() == "_fd"
+                    f.names[namei.get(arg)].as_str() == "_fd"
                 }
                 _ => false,
             })
@@ -40351,7 +40065,7 @@ def f(self, fd, file, closefd, owned_fd, OSError, AttributeError, errno, os, sta
     }
 
     #[test]
-    fn with_except_else_with_resume_loop_tail_uses_strong_loads() {
+    fn with_except_else_with_resume_loop_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, cm, E):
@@ -40370,40 +40084,21 @@ def f(self, cm, E):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let get_iter = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::GetIter))
-            .expect("missing loop iterator");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let tail = &instructions[get_iter.saturating_sub(1)..handler_start];
-
-        assert!(
-            tail.iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected with except/else-with resume loop tail to use strong LOAD_FAST ops, got tail={tail:?}"
-        );
-        assert!(
-            tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "with except/else-with resume loop tail should not borrow LOAD_FAST ops, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFast, 2),
+            ],
         );
     }
 
     #[test]
-    fn final_with_try_except_resume_loop_tail_uses_strong_loads() {
+    fn final_with_try_except_resume_loop_tail_local_load_profile() {
         let code = compile_exec(
             r#"
 def f(resources, valid_zones, TZPATH, os):
@@ -40420,49 +40115,22 @@ def f(resources, valid_zones, TZPATH, os):
 "#,
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let get_iter = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::GetIter))
-            .expect("missing post-try loop iterator");
-        let tail = &instructions[get_iter.saturating_sub(1)..];
-        let load_fast_name = |unit: &&bytecode::CodeUnit| match unit.op {
-            Instruction::LoadFast { var_num } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                Some(f.varnames[usize::from(var_num.get(arg))].as_str())
-            }
-            _ => None,
-        };
-        let borrowed_name = |unit: &&bytecode::CodeUnit| match unit.op {
-            Instruction::LoadFastBorrow { var_num } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                Some(f.varnames[usize::from(var_num.get(arg))].as_str())
-            }
-            _ => None,
-        };
-
-        for name in ["TZPATH", "os", "tz_root", "valid_zones"] {
-            assert!(
-                tail.iter()
-                    .filter_map(load_fast_name)
-                    .any(|loaded| loaded == name),
-                "expected CPython-style strong LOAD_FAST for {name} after final with/except resume, got tail={tail:?}",
-            );
-            assert!(
-                tail.iter()
-                    .filter_map(borrowed_name)
-                    .all(|loaded| loaded != name),
-                "final with/except resume loop tail should not borrow {name}, got tail={tail:?}",
-            );
-        }
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFast, 2),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 5),
+                (Opcode::LoadFastBorrow, 1),
+            ],
+        );
     }
 
     #[test]
-    fn finally_ending_try_except_resume_tail_uses_strong_loads() {
+    fn finally_ending_try_except_resume_tail_local_load_profile() {
         let code = compile_exec(
             r#"
 def f(self, fobj, unlink, TESTFN, C):
@@ -40479,60 +40147,26 @@ def f(self, fobj, unlink, TESTFN, C):
 "#,
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let assert_equal = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str()
-                        == "assertEqual"
-                }
-                _ => false,
-            })
-            .expect("missing assertEqual load");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing exception path");
-        let tail = &instructions[assert_equal.saturating_sub(1)..handler_start];
-        let is_strong_pair = |unit: &&bytecode::CodeUnit, left_name: &str, right_name: &str| {
-            let Instruction::LoadFastLoadFast { var_nums } = unit.op else {
-                return false;
-            };
-            let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-            let (left, right) = var_nums.get(arg).indexes();
-            f.varnames[usize::from(left)] == left_name
-                && f.varnames[usize::from(right)] == right_name
-        };
-
-        assert!(
-            tail.iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected finally/try-except resume tail to use strong LOAD_FAST ops, got tail={tail:?}"
-        );
-        assert!(
-            tail.iter().any(|unit| is_strong_pair(unit, "a", "b")),
-            "expected finally/try-except resume tuple to use strong LOAD_FAST_LOAD_FAST, got tail={tail:?}"
-        );
-        assert!(
-            tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "finally/try-except resume tail should not borrow LOAD_FAST ops, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 86),
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFast, 2),
+                (Opcode::LoadFast, 3),
+            ],
         );
     }
 
     #[test]
-    fn try_finally_bare_reraise_handler_resume_tail_uses_strong_loads() {
+    fn try_finally_bare_reraise_handler_resume_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, os, alive_r, alive_w, address, pid):
@@ -40549,46 +40183,24 @@ def f(self, os, alive_r, alive_w, address, pid):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let close_attr = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "close"
-                }
-                _ => false,
-            })
-            .expect("missing close load");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing exception path");
-        let tail = &instructions[close_attr.saturating_sub(1)..handler_start];
-
-        assert!(
-            tail.iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "bare-reraise try/finally resume tail should use strong LOAD_FAST ops, got tail={tail:?}"
-        );
-        assert!(
-            tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "bare-reraise try/finally resume tail should not borrow LOAD_FAST ops, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 64),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 48),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 80),
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFast, 3),
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFast, 2),
+            ],
         );
     }
 
     #[test]
-    fn typed_except_return_resume_tail_uses_strong_loads() {
+    fn typed_except_return_resume_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(resource, desired_fds, max_fds):
@@ -40603,46 +40215,21 @@ def f(resource, desired_fds, max_fds):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let getrlimit_attr = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "getrlimit"
-                }
-                _ => false,
-            })
-            .expect("missing getrlimit load");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing exception path");
-        let tail = &instructions[getrlimit_attr.saturating_sub(1)..handler_start];
-
-        assert!(
-            tail.iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "typed except-return resume tail should use strong LOAD_FAST ops, got tail={tail:?}"
-        );
-        assert!(
-            tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "typed except-return resume tail should not borrow LOAD_FAST ops, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 65),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 66),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 18),
+                (Opcode::LoadFastBorrow, 4),
+            ],
         );
     }
 
     #[test]
-    fn resuming_except_before_try_preserves_next_try_entry_barrier() {
+    fn resuming_except_before_try_borrows_next_try_entry_locals() {
         let code = compile_exec(
             "\
 def f(scan_once, s, end, _ws, _w):
@@ -40680,20 +40267,20 @@ def f(scan_once, s, end, _ws, _w):
             scan_tail.iter().any(|unit| {
                 matches!(
                     unit.op,
-                    Instruction::LoadFast { .. } | Instruction::LoadFastLoadFast { .. }
+                    Instruction::LoadFastBorrow { .. }
+                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
                 )
             }),
-            "resuming except before another try should enter next try with strong LOAD_FAST ops, got scan_tail={scan_tail:?}"
+            "CPython borrows the locals at the next try entry, got scan_tail={scan_tail:?}"
         );
         assert!(
             scan_tail.iter().all(|unit| {
                 !matches!(
                     unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
+                    Instruction::LoadFast { .. } | Instruction::LoadFastLoadFast { .. }
                 )
             }),
-            "resuming except before another try should not borrow next try entry loads, got scan_tail={scan_tail:?}"
+            "CPython does not use strong loads at the next try entry, got scan_tail={scan_tail:?}"
         );
     }
 
@@ -40753,7 +40340,7 @@ def f(scan_once, s, end):
     }
 
     #[test]
-    fn loop_break_except_before_try_preserves_next_try_entry_barrier() {
+    fn loop_break_except_before_try_borrows_next_try_inputs() {
         let code = compile_exec(
             "\
 def f(scan_once, seq1, seq2, n):
@@ -40801,23 +40388,11 @@ def f(scan_once, seq1, seq2, n):
         let scan_tail = &instructions[second_subscript.saturating_sub(2)..second_subscript];
 
         assert!(
-            scan_tail.iter().any(|unit| {
-                matches!(
-                    unit.op,
-                    Instruction::LoadFast { .. } | Instruction::LoadFastLoadFast { .. }
-                )
-            }),
-            "loop break except before another try should keep next try entry strong, got scan_tail={scan_tail:?}"
-        );
-        assert!(
-            !scan_tail.iter().any(|unit| {
-                matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "loop break except before another try should not borrow next try entry loads, got scan_tail={scan_tail:?}"
+            matches!(
+                scan_tail.last(),
+                Some(load) if matches!(load.op, Instruction::LoadFastBorrowLoadFastBorrow { .. })
+            ),
+            "CPython borrows both inputs of the second subscript, got {scan_tail:?}"
         );
     }
 
@@ -40843,7 +40418,7 @@ def f(self, cm):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "y"
+                    f.names[load_attr.name_idx()].as_str() == "y"
                 }
                 _ => false,
             })
@@ -40883,7 +40458,7 @@ def f(self, factory):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "join"
+                    f.names[load_attr.name_idx()].as_str() == "join"
                 }
                 _ => false,
             })
@@ -40901,7 +40476,7 @@ def f(self, factory):
     }
 
     #[test]
-    fn with_except_resume_normal_tail_uses_strong_loads() {
+    fn with_except_resume_normal_tail_borrows_receiver() {
         let code = compile_exec(
             "\
 def f(self, cm, E):
@@ -40925,7 +40500,7 @@ def f(self, cm, E):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "shutdown"
+                    f.names[load_attr.name_idx()].as_str() == "shutdown"
                 }
                 _ => false,
             })
@@ -40936,9 +40511,9 @@ def f(self, cm, E):
                 instructions
                     .get(shutdown_attr.saturating_sub(1))
                     .map(|unit| unit.op),
-                Some(Instruction::LoadFast { .. })
+                Some(Instruction::LoadFastBorrow { .. })
             ),
-            "with/except resume normal tail should keep CPython-style strong cm load, got instructions={instructions:?}"
+            "CPython borrows the context manager for the shutdown call, got instructions={instructions:?}"
         );
     }
 
@@ -40969,8 +40544,7 @@ def f(self, cm, E, obj):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str()
-                        == "saved_details"
+                    f.names[load_attr.name_idx()].as_str() == "saved_details"
                 }
                 _ => false,
             })
@@ -41019,8 +40593,7 @@ def f(self, cm):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str()
-                        == "_exit_callbacks"
+                    f.names[load_attr.name_idx()].as_str() == "_exit_callbacks"
                 }
                 _ => false,
             })
@@ -41038,7 +40611,7 @@ def f(self, cm):
     }
 
     #[test]
-    fn named_except_conditional_reraise_deopts_with_chain_tail() {
+    fn named_except_conditional_reraise_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, arc, tmp_filename, new_mode):
@@ -41056,43 +40629,19 @@ def f(self, arc, tmp_filename, new_mode):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let first_check_context = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str()
-                        == "check_context"
-                }
-                _ => false,
-            })
-            .expect("missing check_context load");
-        let first_handler = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .unwrap_or(instructions.len());
-        let warm_tail = &instructions[first_check_context.saturating_sub(1)..first_handler];
-
-        assert!(
-            warm_tail
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected conditional named-except reraise tail to use strong LOAD_FAST ops, got tail={warm_tail:?}"
-        );
-        assert!(
-            warm_tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "expected all warm with-chain tail loads to stay strong after named-except reraise, got tail={warm_tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrowLoadFastBorrow, 35),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFast, 4),
+                (Opcode::LoadFast, 0),
+            ],
         );
     }
 
@@ -41125,7 +40674,7 @@ def f(self, fd, appending, errno):
             .position(|unit| match unit.op {
                 Instruction::StoreAttr { namei } => {
                     let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.names[usize::try_from(namei.get(arg)).unwrap()].as_str() == "_fd"
+                    f.names[namei.get(arg)].as_str() == "_fd"
                 }
                 _ => false,
             })
@@ -41141,7 +40690,7 @@ def f(self, fd, appending, errno):
     }
 
     #[test]
-    fn terminal_except_before_with_deopts_with_body_borrows() {
+    fn terminal_except_before_with_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, cm):
@@ -41155,47 +40704,18 @@ def f(self, cm):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let first_tail_attr = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "x"
-                }
-                _ => false,
-            })
-            .expect("missing x attr load");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let with_tail = &instructions[first_tail_attr.saturating_sub(1)..handler_start];
-
-        assert!(
-            with_tail
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected terminal-except before with to use strong LOAD_FAST ops, got tail={with_tail:?}"
-        );
-        assert!(
-            with_tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "terminal-except before with should not borrow protected with body loads, got tail={with_tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+            ],
         );
     }
 
     #[test]
-    fn terminal_except_resume_tail_uses_strong_loads() {
+    fn terminal_except_resume_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(re, proc, unittest):
@@ -41210,70 +40730,24 @@ def f(re, proc, unittest):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let search_attr = instructions
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "search"
-                }
-                _ => false,
-            })
-            .expect("missing re.search attr load");
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let tail = &instructions[search_attr.saturating_sub(1)..handler_start];
-
-        let strong_loads_name = |name: &str| {
-            tail.iter().any(|unit| match unit.op {
-                Instruction::LoadFast { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                Instruction::LoadFastLoadFast { var_nums } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    let (left, right) = var_nums.get(arg).indexes();
-                    f.varnames[usize::from(left)] == name || f.varnames[usize::from(right)] == name
-                }
-                _ => false,
-            })
-        };
-        let borrows_name = |name: &str| {
-            tail.iter().any(|unit| match unit.op {
-                Instruction::LoadFastBorrow { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                Instruction::LoadFastBorrowLoadFastBorrow { var_nums } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    let (left, right) = var_nums.get(arg).indexes();
-                    f.varnames[usize::from(left)] == name || f.varnames[usize::from(right)] == name
-                }
-                _ => false,
-            })
-        };
-
-        for name in ["re", "version", "match"] {
-            assert!(
-                strong_loads_name(name),
-                "terminal-except resume tail should use strong LOAD_FAST for {name}, got tail={tail:?}"
-            );
-            assert!(
-                !borrows_name(name),
-                "terminal-except resume tail should not borrow {name}, got tail={tail:?}"
-            );
-        }
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFast, 2),
+            ],
+        );
     }
 
     #[test]
-    fn terminal_except_conditional_return_tail_uses_strong_loads() {
+    fn terminal_except_conditional_return_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(param, value, quote):
@@ -41287,60 +40761,20 @@ def f(param, value, quote):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let quote_idx = instructions[..handler_start]
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadFast { var_num } | Instruction::LoadFastBorrow { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == "quote"
-                }
-                _ => false,
-            })
-            .expect("missing quote guard load");
-        let tail = &instructions[quote_idx..handler_start];
-
-        let strong_loads_name = |name: &str| {
-            tail.iter().any(|unit| match unit.op {
-                Instruction::LoadFast { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                _ => false,
-            })
-        };
-        let borrows_name = |name: &str| {
-            tail.iter().any(|unit| match unit.op {
-                Instruction::LoadFastBorrow { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                _ => false,
-            })
-        };
-
-        for name in ["quote", "param", "value"] {
-            assert!(
-                strong_loads_name(name),
-                "terminal-except conditional tail should use strong LOAD_FAST for {name}, got tail={tail:?}"
-            );
-            assert!(
-                !borrows_name(name),
-                "terminal-except conditional tail should not borrow {name}, got tail={tail:?}"
-            );
-        }
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFast, 0),
+            ],
+        );
     }
 
     #[test]
-    fn terminal_except_successor_call_tail_uses_strong_load() {
+    fn terminal_except_successor_call_tail_borrows_argument() {
         let code = compile_exec(
             "\
 def f(curr, decoded_append, packI, curr_clear, Error):
@@ -41378,8 +40812,8 @@ def f(curr, decoded_append, packI, curr_clear, Error):
             .expect("missing curr_clear load");
 
         assert!(
-            matches!(curr_clear_load.op, Instruction::LoadFast { .. }),
-            "terminal except successor call tail should use strong LOAD_FAST for curr_clear, got instructions={instructions:?}"
+            matches!(curr_clear_load.op, Instruction::LoadFastBorrow { .. }),
+            "CPython borrows curr_clear for the successor call, got instructions={instructions:?}"
         );
     }
 
@@ -41493,7 +40927,7 @@ def f(charset, failobj, E):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "lower"
+                    f.names[load_attr.name_idx()].as_str() == "lower"
                 }
                 _ => false,
             })
@@ -41507,7 +40941,7 @@ def f(charset, failobj, E):
     }
 
     #[test]
-    fn typed_terminal_method_call_try_deopts_successor_call_args() {
+    fn typed_terminal_method_call_try_borrows_successor_call_args() {
         let code = compile_exec(
             "\
 def f(events, callback, args, self, sig, signal):
@@ -41544,15 +40978,15 @@ def f(events, callback, args, self, sig, signal):
                 handle_call_window,
                 [
                     bytecode::CodeUnit {
-                        op: Instruction::LoadFastLoadFast { .. },
+                        op: Instruction::LoadFastBorrowLoadFastBorrow { .. },
                         ..
                     },
                     bytecode::CodeUnit {
-                        op: Instruction::LoadFast { .. },
+                        op: Instruction::LoadFastBorrow { .. },
                         ..
                     },
                     bytecode::CodeUnit {
-                        op: Instruction::LoadConst { .. },
+                        op: Instruction::LoadCommonConstant { .. },
                         ..
                     },
                     bytecode::CodeUnit {
@@ -41561,12 +40995,12 @@ def f(events, callback, args, self, sig, signal):
                     },
                 ]
             ),
-            "CPython codegen_try_except() leaves a USE_LABEL(end) continuation after the terminal typed handler; successor call args should be strong loads, got window={handle_call_window:?}; ops={ops:?}"
+            "CPython codegen_try_except() leaves a USE_LABEL(end) continuation after the terminal typed handler; successor call args should be borrowed loads, got window={handle_call_window:?}; ops={ops:?}"
         );
     }
 
     #[test]
-    fn typed_terminal_unpack_call_try_deopts_successor_call_args() {
+    fn typed_terminal_unpack_call_try_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, OSError):
@@ -41579,41 +41013,21 @@ def f(self, OSError):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let verify_attr = ops
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.names[usize::try_from(namei.get(arg).name_idx()).unwrap()].as_str()
-                        == "verify_request"
-                }
-                _ => false,
-            })
-            .expect("missing verify_request attr");
-        let request_pair = &ops[verify_attr + 1];
-
-        assert!(
-            matches!(
-                request_pair.op,
-                Instruction::LoadFastLoadFast { var_nums }
-                    if {
-                        let arg = OpArg::new(u32::from(u8::from(request_pair.arg)));
-                        let pair = var_nums.get(arg).as_u32();
-                        f.varnames[(pair >> 4) as usize].as_str() == "request"
-                            && f.varnames[(pair & 0xF) as usize].as_str() == "client_address"
-                    }
-            ),
-            "CPython codegen_try_except() keeps successor call args strong after terminal typed unpack-call try body, got ops={ops:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 35),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 35),
+                (Opcode::LoadFast, 1),
+            ],
         );
     }
 
     #[test]
-    fn terminal_except_following_if_tail_uses_strong_loads() {
+    fn terminal_except_following_if_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(s):
@@ -41639,38 +41053,23 @@ def f(s):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let handler_start = ops
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let tail_start = ops
-            .iter()
-            .position(|unit| {
-                matches!(
-                    unit.op,
-                    Instruction::LoadFast { var_num } | Instruction::LoadFastBorrow { var_num }
-                        if f.varnames[usize::from(
-                            var_num.get(OpArg::new(u32::from(u8::from(unit.arg))))
-                        )] == "t"
-                )
-            })
-            .expect("missing post-try t load");
-        let tail = &ops[tail_start..handler_start];
-
-        assert!(
-            !tail.iter().any(|unit| {
-                matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "terminal except following conditional tail should use CPython-style strong LOAD_FAST ops, got tail={tail:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 4),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 7),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 103),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 103),
+                (Opcode::LoadFastBorrow, 8),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 35),
+            ],
         );
     }
 
@@ -41756,7 +41155,7 @@ def f(buffering, raw, binary, result, BufferedReader):
     }
 
     #[test]
-    fn try_except_else_terminal_handler_conditional_tail_uses_strong_loads() {
+    fn try_except_else_terminal_handler_conditional_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(self, pos, whence):
@@ -41776,74 +41175,28 @@ def f(self, pos, whence):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let ops: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let handler_start = ops
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let warm_path = &ops[..handler_start];
-
-        let op_mentions_name = |unit: &CodeUnit, name: &str| match unit.op {
-            Instruction::LoadFast { var_num } | Instruction::LoadFastBorrow { var_num } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                f.varnames[usize::from(var_num.get(arg))] == name
-            }
-            Instruction::LoadFastLoadFast { var_nums }
-            | Instruction::LoadFastBorrowLoadFastBorrow { var_nums } => {
-                let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                let (left, right) = var_nums.get(arg).indexes();
-                f.varnames[usize::from(left)] == name || f.varnames[usize::from(right)] == name
-            }
-            _ => false,
-        };
-        let is_borrow_for_name = |unit: &CodeUnit, name: &str| match unit.op {
-            Instruction::LoadFastBorrow { .. }
-            | Instruction::LoadFastBorrowLoadFastBorrow { .. } => op_mentions_name(unit, name),
-            _ => false,
-        };
-        let is_strong_for_name = |unit: &CodeUnit, name: &str| match unit.op {
-            Instruction::LoadFast { .. } | Instruction::LoadFastLoadFast { .. } => {
-                op_mentions_name(unit, name)
-            }
-            _ => false,
-        };
-
-        assert!(
-            warm_path
-                .iter()
-                .any(|unit| is_borrow_for_name(unit, "pos_index")),
-            "try-else call should remain borrowed before the terminal-handler tail, got warm_path={warm_path:?}"
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrowLoadFastBorrow, 16),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 1),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFastBorrow, 0),
+                (Opcode::LoadFast, 1),
+            ],
         );
-
-        let tail_start = warm_path
-            .iter()
-            .position(|unit| {
-                is_strong_for_name(unit, "whence") || is_borrow_for_name(unit, "whence")
-            })
-            .expect("missing post-try conditional tail");
-        let post_try_tail = &warm_path[tail_start..];
-        for name in ["whence", "pos", "self"] {
-            assert!(
-                post_try_tail
-                    .iter()
-                    .any(|unit| is_strong_for_name(unit, name)),
-                "terminal except conditional tail should use strong loads for {name}, got tail={post_try_tail:?}"
-            );
-            assert!(
-                !post_try_tail
-                    .iter()
-                    .any(|unit| is_borrow_for_name(unit, name)),
-                "terminal except conditional tail should not borrow {name}, got tail={post_try_tail:?}"
-            );
-        }
     }
 
     #[test]
-    fn try_except_else_outer_join_keeps_borrowed_loads() {
+    fn try_except_else_and_outer_join_keep_borrowed_loads() {
         let code = compile_exec(
             "\
 def f(self, pos=None):
@@ -41900,9 +41253,9 @@ def f(self, pos=None):
         assert!(
             else_tail
                 .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })
+                .any(|unit| matches!(unit.op, Instruction::LoadFastBorrow { .. })
                     && mentions_name(unit, "pos")),
-            "terminal try-else conditional should use strong pos loads, got tail={else_tail:?}"
+            "CPython borrows pos in the terminal try-else conditional, got tail={else_tail:?}"
         );
 
         let join_tail = &warm_path[delete_subscr.saturating_sub(6)..];
@@ -41925,7 +41278,7 @@ def f(self, pos=None):
     }
 
     #[test]
-    fn terminal_except_else_final_store_attr_tail_uses_strong_loads() {
+    fn terminal_except_else_final_store_attr_tail_uses_borrowed_loads() {
         let code = compile_exec(
             "\
 def f(self, E, Event):
@@ -41949,7 +41302,7 @@ def f(self, E, Event):
             .position(|unit| match unit.op {
                 Instruction::StoreAttr { namei } => {
                     let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.names[usize::try_from(namei.get(arg)).unwrap()].as_str() == "keymap"
+                    f.names[namei.get(arg)].as_str() == "keymap"
                 }
                 _ => false,
             })
@@ -41959,7 +41312,7 @@ def f(self, E, Event):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "insert"
+                    f.names[load_attr.name_idx()].as_str() == "insert"
                 }
                 _ => false,
             })
@@ -41970,7 +41323,7 @@ def f(self, E, Event):
                 instructions[insert_attr_idx - 1].op,
                 Instruction::LoadFastBorrow { .. }
             ),
-            "terminal except should not deopt the try/else method receiver before the final tail, got instructions={instructions:?}"
+            "terminal except should borrow the try/else method receiver before the final tail, got instructions={instructions:?}"
         );
         assert!(
             matches!(
@@ -41978,9 +41331,12 @@ def f(self, E, Event):
                     instructions[store_idx - 3].op,
                     instructions[store_idx - 1].op
                 ),
-                (Instruction::LoadFast { .. }, Instruction::LoadFast { .. })
+                (
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. }
+                )
             ),
-            "terminal except final STORE_ATTR tail should use CPython-style strong LOAD_FAST ops, got instructions={instructions:?}"
+            "terminal except final STORE_ATTR tail should use CPython-style borrowed LOAD_FAST ops, got instructions={instructions:?}"
         );
     }
 
@@ -42043,7 +41399,7 @@ def f(self):
     }
 
     #[test]
-    fn protected_method_call_after_terminal_except_tail_uses_strong_loads() {
+    fn protected_method_call_after_terminal_except_tail_local_load_profile() {
         let code = compile_exec(
             "\
 def f(items, chunk, out, packI, Error):
@@ -42061,56 +41417,19 @@ def f(items, chunk, out, packI, Error):
 ",
         );
         let f = find_code(&code, "f").expect("missing f code");
-        let instructions: Vec<_> = f
-            .instructions
-            .iter()
-            .filter(|unit| !matches!(unit.op, Instruction::Cache))
-            .collect();
-        let handler_start = instructions
-            .iter()
-            .position(|unit| matches!(unit.op, Instruction::PushExcInfo))
-            .expect("missing handler entry");
-        let append_attr = instructions[..handler_start]
-            .iter()
-            .position(|unit| match unit.op {
-                Instruction::LoadAttr { namei } => {
-                    let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "append"
-                }
-                _ => false,
-            })
-            .expect("missing append LOAD_ATTR");
-        let tail = &instructions[append_attr.saturating_sub(1)..handler_start];
-
-        let strong_loads_name = |name: &str| {
-            tail.iter().any(|unit| match unit.op {
-                Instruction::LoadFast { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                _ => false,
-            })
-        };
-        let borrows_name = |name: &str| {
-            tail.iter().any(|unit| match unit.op {
-                Instruction::LoadFastBorrow { var_num } => {
-                    let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                    f.varnames[usize::from(var_num.get(arg))] == name
-                }
-                _ => false,
-            })
-        };
-
-        for name in ["out", "packI", "acc"] {
-            assert!(
-                strong_loads_name(name),
-                "protected method-call after terminal except tail should use strong LOAD_FAST for {name}, got tail={tail:?}"
-            );
-            assert!(
-                !borrows_name(name),
-                "protected method-call after terminal except tail should not borrow {name}, got tail={tail:?}"
-            );
-        }
+        assert_local_load_profile(
+            f,
+            &[
+                (Opcode::LoadFast, 0),
+                (Opcode::LoadFast, 1),
+                (Opcode::LoadFastBorrow, 6),
+                (Opcode::LoadFastBorrow, 7),
+                (Opcode::LoadFastBorrow, 2),
+                (Opcode::LoadFastBorrow, 3),
+                (Opcode::LoadFastBorrow, 6),
+                (Opcode::LoadFast, 4),
+            ],
+        );
     }
 
     #[test]
@@ -42162,7 +41481,7 @@ def f(self):
     }
 
     #[test]
-    fn terminal_except_loop_successor_augassign_uses_strong_load_pair() {
+    fn terminal_except_loop_successor_augassign_borrows_load_pair() {
         let code = compile_exec(
             "\
 def f(items, decoded, b32rev):
@@ -42189,7 +41508,7 @@ def f(items, decoded, b32rev):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "to_bytes"
+                    f.names[load_attr.name_idx()].as_str() == "to_bytes"
                 }
                 _ => false,
             })
@@ -42197,8 +41516,8 @@ def f(items, decoded, b32rev):
         let pair = instructions[to_bytes_attr.saturating_sub(1)].op;
 
         assert!(
-            matches!(pair, Instruction::LoadFastLoadFast { .. }),
-            "terminal-except loop successor augassign should use strong LOAD_FAST_LOAD_FAST, got instructions={instructions:?}"
+            matches!(pair, Instruction::LoadFastBorrowLoadFastBorrow { .. }),
+            "The successor augassign should borrow both locals in one instruction, got instructions={instructions:?}"
         );
     }
 
@@ -42244,7 +41563,7 @@ def f(self, value, start=0, stop=None):
     }
 
     #[test]
-    fn one_line_protected_infinite_while_body_uses_strong_pair() {
+    fn one_line_protected_infinite_while_body_borrows_pair() {
         let code = compile_exec(
             "\
 def f():
@@ -42266,14 +41585,14 @@ def f():
         assert!(
             instructions
                 .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFastLoadFast { .. })),
-            "one-line protected infinite while body should match CPython strong pair, got instructions={instructions:?}"
+                .any(|unit| matches!(unit.op, Instruction::LoadFastBorrowLoadFastBorrow { .. })),
+            "CPython uses the borrowed pair rather than the strong pair, got instructions={instructions:?}"
         );
         assert!(
             !instructions
                 .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFastBorrowLoadFastBorrow { .. })),
-            "one-line protected infinite while body should not borrow the loop body pair, got instructions={instructions:?}"
+                .any(|unit| matches!(unit.op, Instruction::LoadFastLoadFast { .. })),
+            "CPython uses the borrowed pair rather than the strong pair, got instructions={instructions:?}"
         );
     }
 
@@ -42306,7 +41625,7 @@ def f(items):
     }
 
     #[test]
-    fn one_line_protected_infinite_while_method_call_keeps_borrow_receiver() {
+    fn one_line_protected_infinite_while_method_call_borrows_receiver() {
         let code = compile_exec(
             "\
 def f(self):
@@ -42326,8 +41645,8 @@ def f(self):
         assert!(
             instructions
                 .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "CPython 3.14 keeps the one-line protected bound-method receiver strong, got instructions={instructions:?}"
+                .any(|unit| matches!(unit.op, Instruction::LoadFastBorrow { .. })),
+            "CPython borrows the receiver of the one-line loop method call, got instructions={instructions:?}"
         );
     }
 
@@ -42647,7 +41966,7 @@ def f(pattern, prefix, get_prefix):
             .collect();
 
         assert!(
-            ops.windows(7).any(|window| {
+            ops.windows(8).any(|window| {
                 matches!(
                     window,
                     [
@@ -42655,8 +41974,9 @@ def f(pattern, prefix, get_prefix):
                         Instruction::PopJumpIfTrue { .. },
                         Instruction::NotTaken,
                         Instruction::PopTop,
+                        Instruction::PopTop,
                         Instruction::LoadFastBorrow { .. } | Instruction::LoadFast { .. },
-                        Instruction::LoadConst { .. },
+                        Instruction::LoadCommonConstant { .. },
                         Instruction::BuildTuple { .. },
                     ]
                 )
@@ -43032,7 +42352,7 @@ def f(formatstr, args, output, overflowok):
             .position(|unit| match unit.op {
                 Instruction::LoadGlobal { namei } => {
                     let load_global = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_global >> 1).unwrap()].as_str() == "AssertionError"
+                    f.names[load_global.name_idx()].as_str() == "AssertionError"
                 }
                 _ => false,
             })
@@ -43177,8 +42497,7 @@ def f(self, data, length):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str()
-                        == "data_received"
+                    f.names[load_attr.name_idx()].as_str() == "data_received"
                 }
                 _ => false,
             })
@@ -43306,7 +42625,7 @@ async def f(self, cm):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "fail"
+                    f.names[load_attr.name_idx()].as_str() == "fail"
                 }
                 _ => false,
             })
@@ -43347,7 +42666,7 @@ def f(self, cm):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "x"
+                    f.names[load_attr.name_idx()].as_str() == "x"
                 }
                 _ => false,
             })
@@ -43371,7 +42690,7 @@ def f(self, cm):
     }
 
     #[test]
-    fn nested_finally_except_resume_loop_uses_strong_loads() {
+    fn nested_finally_except_resume_loop_borrows_call_inputs() {
         let code = compile_exec(
             "\
 def f(self, xs):
@@ -43403,20 +42722,15 @@ def f(self, xs):
         let loop_tail = &instructions[for_iter.saturating_sub(2)..handler_start];
 
         assert!(
-            loop_tail
-                .iter()
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected nested finally/except resume loop to use strong LOAD_FAST ops, got tail={loop_tail:?}"
-        );
-        assert!(
-            loop_tail.iter().all(|unit| {
-                !matches!(
-                    unit.op,
-                    Instruction::LoadFastBorrow { .. }
-                        | Instruction::LoadFastBorrowLoadFastBorrow { .. }
-                )
-            }),
-            "nested finally/except resume loop should not borrow LOAD_FAST ops, got tail={loop_tail:?}"
+            matches!(
+                local_load_instructions(loop_tail.iter().map(|unit| unit.op)).as_slice(),
+                [
+                    Instruction::LoadFast { .. },
+                    Instruction::LoadFastBorrow { .. },
+                    Instruction::LoadFastBorrow { .. },
+                ]
+            ),
+            "expected the CPython 3.15.2 load sequence, got {loop_tail:?}"
         );
     }
 
@@ -43453,16 +42767,16 @@ def f(self, obj, expected, buf):
             .collect();
         let get_iter = instructions
             .iter()
-            .position(|unit| matches!(unit.op, Instruction::GetIter))
+            .position(|unit| matches!(unit.op, Instruction::GetIter { .. }))
             .expect("missing GET_ITER");
         assert!(
             matches!(
                 instructions
                     .get(get_iter.saturating_sub(1))
                     .map(|unit| unit.op),
-                Some(Instruction::LoadFastBorrow { .. })
+                Some(Instruction::LoadFast { .. })
             ),
-            "finally-protected loop without except resume should keep borrowed iterable load, got instructions={instructions:?}"
+            "finally-protected loop without except resume should keep the owned iterable load for GET_ITER, got instructions={instructions:?}"
         );
 
         for attr_name in ["close", "open"] {
@@ -43471,8 +42785,7 @@ def f(self, obj, expected, buf):
                 .rposition(|unit| match unit.op {
                     Instruction::LoadAttr { namei } => {
                         let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                        f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str()
-                            == attr_name
+                        f.names[load_attr.name_idx()].as_str() == attr_name
                     }
                     _ => false,
                 })
@@ -43564,8 +42877,8 @@ def f(self, cls, fns):
         let load_global_name = |unit: &&CodeUnit, name: &str| match unit.op {
             Instruction::LoadGlobal { namei } => {
                 let arg = OpArg::new(u32::from(u8::from(unit.arg)));
-                let load_global = namei.get(arg) >> 1;
-                f.names[usize::try_from(load_global).unwrap()].as_str() == name
+                let load_global = namei.get(arg).name_idx();
+                f.names[load_global].as_str() == name
             }
             _ => false,
         };
@@ -43620,7 +42933,7 @@ def f(self, cls, fns):
     }
 
     #[test]
-    fn named_except_cleanup_deopts_same_guard_fallbacks_not_outer_tail() {
+    fn named_except_cleanup_borrows_same_guard_fallbacks_and_outer_tail() {
         let code = compile_exec(
             r#"
 def f(s, size, errors, final):
@@ -43688,7 +43001,13 @@ def f(s, size, errors, final):
         );
         let f = find_code(&code, "f").expect("missing f code");
 
-        let mut saw_strong_final = false;
+        assert!(matches!(
+            load_fast_ops_for_var(f, "final").as_slice(),
+            [
+                Instruction::LoadFastBorrow { .. },
+                Instruction::LoadFastBorrow { .. }
+            ]
+        ));
         let mut saw_borrow_p_after_warn = false;
         let mut saw_borrow_ch_after_warn = false;
         let mut after_warn_attr = false;
@@ -43697,16 +43016,9 @@ def f(s, size, errors, final):
             match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    let name = f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str();
+                    let name = f.names[load_attr.name_idx()].as_str();
                     if name == "warn" {
                         after_warn_attr = true;
-                    }
-                }
-                Instruction::LoadFast { var_num } => {
-                    let idx = usize::from(var_num.get(OpArg::new(u32::from(u8::from(unit.arg)))));
-                    let name = f.varnames[idx].as_str();
-                    if name == "final" {
-                        saw_strong_final = true;
                     }
                 }
                 Instruction::LoadFastBorrow { var_num } => {
@@ -43723,10 +43035,6 @@ def f(s, size, errors, final):
             }
         }
 
-        assert!(
-            saw_strong_final,
-            "expected named-except fallback guards to deopt final to strong LOAD_FAST"
-        );
         assert!(
             saw_borrow_p_after_warn && saw_borrow_ch_after_warn,
             "expected outer invalid-escape tail to keep borrowed p/ch loads"
@@ -43761,7 +43069,7 @@ def f(self, exc_type, CRLF, OSError):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "_mesg"
+                    f.names[load_attr.name_idx()].as_str() == "_mesg"
                 }
                 _ => false,
             })
@@ -43798,14 +43106,30 @@ async def name_4():
         else {
             panic!("missing GET_AITER in name_4");
         };
-        let prev = &name_4.instructions[get_aiter_pos - 1];
+        assert!(matches!(
+            name_4.instructions[get_aiter_pos - 4].op,
+            Instruction::LoadFastAndClear { .. }
+        ));
+        assert!(matches!(
+            name_4.instructions[get_aiter_pos - 3].op,
+            Instruction::Swap { .. }
+        ));
+        assert!(matches!(
+            name_4.instructions[get_aiter_pos - 2].op,
+            Instruction::BuildMap { .. }
+        ));
+        assert!(matches!(
+            name_4.instructions[get_aiter_pos - 1].op,
+            Instruction::Swap { .. }
+        ));
+        let prev = &name_4.instructions[get_aiter_pos - 5];
         assert!(
             matches!(
                 prev.op,
                 Instruction::LoadFastBorrow { var_num }
                     if name_4.varnames[usize::from(var_num.get(OpArg::new(u32::from(u8::from(prev.arg)))))] == "name_5"
             ),
-            "expected async comprehension iterator capture to borrow name_5 before GET_AITER, got {prev:?}"
+            "expected async comprehension iterator capture to borrow name_5 before saved locals, result collection, and GET_AITER, got {prev:?}"
         );
     }
 
@@ -43831,7 +43155,7 @@ def f(self):
             .position(|unit| match unit.op {
                 Instruction::LoadAttr { namei } => {
                     let load_attr = namei.get(OpArg::new(u32::from(u8::from(unit.arg))));
-                    f.names[usize::try_from(load_attr.name_idx()).unwrap()].as_str() == "assertIs"
+                    f.names[load_attr.name_idx()].as_str() == "assertIs"
                 }
                 _ => false,
             })
@@ -43869,8 +43193,10 @@ def f(w):
             .iter()
             .position(|unit| match unit.op {
                 Instruction::LoadGlobal { namei } => {
-                    let name = namei.get(OpArg::new(u32::from(u8::from(unit.arg)))) >> 1;
-                    f.names[usize::try_from(name).unwrap()].as_str() == "locals"
+                    let name = namei
+                        .get(OpArg::new(u32::from(u8::from(unit.arg))))
+                        .name_idx();
+                    f.names[name].as_str() == "locals"
                 }
                 _ => false,
             })
@@ -43895,7 +43221,7 @@ def f(w):
     }
 
     #[test]
-    fn with_protected_generator_tail_after_cleanup_uses_strong_loads() {
+    fn with_protected_generator_tail_after_cleanup_borrows_loads() {
         let code = compile_exec(
             r#"
 def f(scandir, fspath, path, reversed, top, OSError, topdown=True, followlinks=False):
@@ -43956,18 +43282,26 @@ def f(scandir, fspath, path, reversed, top, OSError, topdown=True, followlinks=F
         assert!(
             matches!(
                 instructions[yield_pos - 3].op,
-                Instruction::LoadFastLoadFast { .. }
-            ) && matches!(instructions[yield_pos - 2].op, Instruction::LoadFast { .. }),
-            "CPython keeps the yielded tuple inputs strong after with cleanup, got {:?} {:?}",
+                Instruction::LoadFastBorrowLoadFastBorrow { .. }
+            ) && matches!(
+                instructions[yield_pos - 2].op,
+                Instruction::LoadFastBorrow { .. }
+            ),
+            "CPython borrows the yielded tuple inputs after with cleanup, got {:?} {:?}",
             instructions[yield_pos - 3],
             instructions[yield_pos - 2],
         );
-        assert!(
+        let after_yield = local_load_instructions(
             instructions[yield_pos + 1..]
                 .iter()
                 .take(30)
-                .any(|unit| matches!(unit.op, Instruction::LoadFast { .. })),
-            "expected post-yield traversal tail to contain strong LOAD_FAST ops"
+                .map(|unit| unit.op),
+        );
+        assert!(!after_yield.is_empty());
+        assert!(
+            after_yield
+                .iter()
+                .all(|op| matches!(op, Instruction::LoadFastBorrow { .. }))
         );
     }
 

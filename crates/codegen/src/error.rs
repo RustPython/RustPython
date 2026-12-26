@@ -1,6 +1,6 @@
-use alloc::fmt;
+use alloc::{boxed::Box, fmt};
 use core::fmt::Display;
-use rustpython_compiler_core::SourceLocation;
+use rustpython_compiler_core::{SourceLocation, SourceLocationRange};
 use thiserror::Error;
 
 // pub type CodegenError = rustpython_parser_core::source_code::LocatedError<CodegenErrorType>;
@@ -14,6 +14,32 @@ pub struct CodegenError {
     pub source_path: String,
 }
 
+impl CodegenError {
+    /// Signed coordinates from an AST object when OneIndexed cannot represent them.
+    #[must_use]
+    pub fn ast_syntax_location(&self) -> Option<SourceLocationRange> {
+        if let CodegenErrorType::AstSyntaxDiagnostic { location, .. } = &self.error {
+            Some(*location)
+        } else {
+            None
+        }
+    }
+
+    /// _PyCompile_Error constructs SyntaxError with a location tuple. The
+    /// symbol table and future-feature scanner add location attributes later.
+    #[must_use]
+    pub const fn uses_location_argument(&self) -> bool {
+        self.location.is_some()
+            && self.end_location.is_some()
+            && !matches!(
+                self.error,
+                CodegenErrorType::SymbolTable(_)
+                    | CodegenErrorType::InvalidFutureFeature(_)
+                    | CodegenErrorType::InvalidFutureBraces
+            )
+    }
+}
+
 impl fmt::Display for CodegenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // TODO:
@@ -24,16 +50,19 @@ impl fmt::Display for CodegenError {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum InternalError {
+    AllocationFailed,
     StackUnderflow,
     InconsistentStackDepth,
     InvalidStackEffect,
     MalformedControlFlowGraph,
     MissingSymbol(String),
+    ConstIndexOutOfRange { index: usize, len: usize },
 }
 
 impl Display for InternalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AllocationFailed => write!(f, "compiler allocation failed"),
             Self::StackUnderflow => write!(f, "Invalid CFG, stack underflow"),
             Self::InconsistentStackDepth => write!(f, "Invalid CFG, inconsistent stackdepth"),
             Self::InvalidStackEffect => write!(f, "Invalid stack effect"),
@@ -42,6 +71,12 @@ impl Display for InternalError {
                 f,
                 "The symbol '{s}' must be present in the symbol table, even when it is undefined in python."
             ),
+            Self::ConstIndexOutOfRange { index, len } => {
+                write!(
+                    f,
+                    "LOAD_CONST index {index} is out of range for consts (len={len})"
+                )
+            }
         }
     }
 }
@@ -54,6 +89,11 @@ pub enum CodegenErrorType {
     /// Invalid delete
     Delete(&'static str),
     SyntaxError(String),
+    AstSyntaxDiagnostic {
+        error: Box<Self>,
+        location: SourceLocationRange,
+    },
+    SymbolTable(String),
     /// Multiple `*` detected
     MultipleStarArgs,
     MultipleStarredExpressionsInSequencePattern,
@@ -77,6 +117,11 @@ pub enum CodegenErrorType {
     InvalidFutureFeature(String),
     InvalidFutureBraces,
     RecursionError,
+    MemoryError,
+    DocstringContainsSurrogate(rustpython_wtf8::Wtf8Buf),
+    AstLocation(rustpython_compiler_core::AstLocationError),
+    /// A partial internal AST location map reached a span operation.
+    MixedAstLocationProvenance,
     TooManyStarUnpack,
     TooManyExpressionsInStarUnpackingSequencePattern,
     EmptyWithItems,
@@ -96,9 +141,24 @@ impl core::error::Error for CodegenErrorType {}
 impl fmt::Display for CodegenErrorType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MixedAstLocationProvenance => {
+                write!(f, "mixed AST location provenance")
+            }
+            Self::AstLocation(error) => match error {
+                rustpython_compiler_core::AstLocationError::ExhaustedNodeIdentities => {
+                    write!(f, "too many AST location identities")
+                }
+                rustpython_compiler_core::AstLocationError::ConflictingLocation => {
+                    write!(f, "conflicting AST location identity")
+                }
+                rustpython_compiler_core::AstLocationError::CoordinateOverflow => {
+                    write!(f, "AST location coordinate overflow")
+                }
+            },
             Self::Assign(target) => write!(f, "cannot assign to {target}"),
             Self::Delete(target) => write!(f, "cannot delete {target}"),
-            Self::SyntaxError(err) => write!(f, "{}", err.as_str()),
+            Self::SyntaxError(err) | Self::SymbolTable(err) => write!(f, "{}", err.as_str()),
+            Self::AstSyntaxDiagnostic { error, .. } => error.fmt(f),
             Self::MultipleStarArgs => {
                 write!(f, "multiple starred expressions in assignment")
             }
@@ -130,9 +190,15 @@ impl fmt::Display for CodegenErrorType {
                 "from __future__ imports must occur at the beginning of the file"
             ),
             Self::InvalidFutureFeature(feat) => {
+                // Match future.c's %.100s without splitting a UTF-8 code point.
+                let feat = &feat[..feat.floor_char_boundary(100)];
                 write!(f, "future feature {feat} is not defined")
             }
             Self::InvalidFutureBraces => write!(f, "not a chance"),
+            Self::DocstringContainsSurrogate(_) => {
+                write!(f, "docstring contains surrogate code points")
+            }
+            Self::MemoryError => write!(f, "compiler allocation failed"),
             Self::RecursionError => {
                 write!(f, "maximum recursion depth exceeded during compilation")
             }

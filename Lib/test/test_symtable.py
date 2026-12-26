@@ -5,6 +5,7 @@ Test the API of the symtable module.
 import re
 import textwrap
 import symtable
+import warnings
 import unittest
 
 from test import support
@@ -254,6 +255,7 @@ class SymtableTest(unittest.TestCase):
         self.assertEqual(sorted(func.get_locals()), expected)
         self.assertEqual(sorted(func.get_globals()), ["bar", "glob", "some_assigned_global_var"])
         self.assertEqual(self.internal.get_frees(), ("x",))
+        self.assertEqual(self.spam.get_cells(), ("some_var", "x",))
 
     def test_globals(self):
         self.assertTrue(self.spam.lookup("glob").is_global())
@@ -282,6 +284,9 @@ class SymtableTest(unittest.TestCase):
 
     def test_free(self):
         self.assertTrue(self.internal.lookup("x").is_free())
+
+    def test_cells(self):
+        self.assertTrue(self.spam.lookup("x").is_cell())
 
     def test_referenced(self):
         self.assertTrue(self.internal.lookup("x").is_referenced())
@@ -527,6 +532,58 @@ class SymtableTest(unittest.TestCase):
         expected = f"<symtable entry top({self.top.get_id()}), line {self.top.get_lineno()}>"
         self.assertEqual(repr(self.top._table), expected)
 
+    def test_lambda(self):
+        st = symtable.symtable("lambda x: x", "?", "exec")
+        self.assertEqual(len(st.get_children()), 1)
+        st = st.get_children()[0]
+        self.assertIs(st.get_type(), symtable.SymbolTableType.FUNCTION)
+        self.assertEqual(st.get_name(), "<lambda>")
+        self.assertFalse(st.is_nested())
+        self.assertEqual(sorted(st.get_identifiers()), ["x"])
+        self.assertEqual(st.get_children(), [])
+
+    def test_nested_lambda(self):
+        st = symtable.symtable("lambda x: lambda y=x: y", "?", "exec")
+        self.assertEqual(len(st.get_children()), 1)
+        st = st.get_children()[0]
+        self.assertIs(st.get_type(), symtable.SymbolTableType.FUNCTION)
+        self.assertEqual(st.get_name(), "<lambda>")
+        self.assertFalse(st.is_nested())
+        self.assertEqual(sorted(st.get_identifiers()), ["x"])
+        self.assertEqual(len(st.get_children()), 1)
+        st = st.get_children()[0]
+        self.assertIs(st.get_type(), symtable.SymbolTableType.FUNCTION)
+        self.assertEqual(st.get_name(), "<lambda>")
+        self.assertTrue(st.is_nested())
+        self.assertEqual(sorted(st.get_identifiers()), ["y"])
+        self.assertEqual(st.get_children(), [])
+
+    def test_genexpr(self):
+        st = symtable.symtable("(x for x in a)", "?", "exec")
+        self.assertEqual(len(st.get_children()), 1)
+        st = st.get_children()[0]
+        self.assertIs(st.get_type(), symtable.SymbolTableType.FUNCTION)
+        self.assertEqual(st.get_name(), "<genexpr>")
+        self.assertFalse(st.is_nested())
+        self.assertEqual(sorted(st.get_identifiers()), [".0", "x"])
+        self.assertEqual(st.get_children(), [])
+
+    def test_nested_genexpr(self):
+        st = symtable.symtable("((y for y in x) for x in a)", "?", "exec")
+        self.assertEqual(len(st.get_children()), 1)
+        st = st.get_children()[0]
+        self.assertIs(st.get_type(), symtable.SymbolTableType.FUNCTION)
+        self.assertEqual(st.get_name(), "<genexpr>")
+        self.assertFalse(st.is_nested())
+        self.assertEqual(sorted(st.get_identifiers()), [".0", "x"])
+        self.assertEqual(len(st.get_children()), 1)
+        st = st.get_children()[0]
+        self.assertIs(st.get_type(), symtable.SymbolTableType.FUNCTION)
+        self.assertEqual(st.get_name(), "<genexpr>")
+        self.assertTrue(st.is_nested())
+        self.assertEqual(sorted(st.get_identifiers()), [".0", "y"])
+        self.assertEqual(st.get_children(), [])
+
     def test__symtable_refleak(self):
         # Regression test for reference leak in PyUnicode_FSDecoder.
         # See https://github.com/python/cpython/issues/139748.
@@ -534,8 +591,84 @@ class SymtableTest(unittest.TestCase):
         # check error path when 'compile_type' AC conversion failed
         self.assertRaises(TypeError, symtable.symtable, '', mortal_str, 1)
 
+    def test_filter_syntax_warnings_by_module(self):
+        filename = support.findfile('test_import/data/syntax_warnings.py')
+        with open(filename, 'rb') as f:
+            source = f.read()
+        module_re = r'test\.test_import\.data\.syntax_warnings\z'
+        with warnings.catch_warnings(record=True) as wlog:
+            warnings.simplefilter('error')
+            warnings.filterwarnings('always', module=module_re)
+            symtable.symtable(source, filename, 'exec')
+        self.assertEqual(sorted(wm.lineno for wm in wlog), [4, 7, 10])
+        for wm in wlog:
+            self.assertEqual(wm.filename, filename)
+            self.assertIs(wm.category, SyntaxWarning)
+
+        with warnings.catch_warnings(record=True) as wlog:
+            warnings.simplefilter('error')
+            warnings.filterwarnings('always', module=r'package\.module\z')
+            warnings.filterwarnings('error', module=module_re)
+            symtable.symtable(source, filename, 'exec', module='package.module')
+        self.assertEqual(sorted(wm.lineno for wm in wlog), [4, 7, 10])
+        for wm in wlog:
+            self.assertEqual(wm.filename, filename)
+            self.assertIs(wm.category, SyntaxWarning)
+
 
 class ComprehensionTests(unittest.TestCase):
+    def test_referenced_in_comprehension(self):
+        comps = [
+            "[x + k + local for x in xs]",
+            "{x + k + local for x in xs}",
+            "{x: k + local for x in xs}",
+            "[[x + k + local for x in xs] for _ in xs]",
+        ]
+        for comp in comps:
+            with self.subTest(comp=comp):
+                st = symtable.symtable(
+                    "def f(xs, k):\n"
+                    "    local = 1\n"
+                    f"    return {comp}\n", "?", "exec")
+                f = find_block(st, "f")
+                self.assertTrue(f.lookup("k").is_referenced())
+                self.assertTrue(f.lookup("local").is_referenced())
+                self.assertEqual(f.get_children(), [])
+
+    def test_nonlocal_referenced_in_comprehension(self):
+        st = symtable.symtable(
+            "def outer(k):\n"
+            "    def f(xs):\n"
+            "        nonlocal k\n"
+            "        return [x + k for x in xs]\n", "?", "exec")
+        f = find_block(find_block(st, "outer"), "f")
+        self.assertTrue(f.lookup("k").is_referenced())
+        self.assertTrue(f.lookup("k").is_nonlocal())
+
+    def test_not_referenced_in_comprehension(self):
+        comps = [
+            "[k for k in xs]",  # The iteration variable shadows the parameter.
+            "[[k for _ in ()] for k in xs]",  # Shadowing in a nested comprehension.
+            "[(lambda: k) for x in xs]",  # The load is in a nested function.
+            "(x + k for x in xs)",  # Generator expressions are not inlined.
+        ]
+        for comp in comps:
+            with self.subTest(comp=comp):
+                st = symtable.symtable(
+                    "def f(xs, k):\n"
+                    f"    return {comp}\n", "?", "exec")
+                self.assertFalse(find_block(st, "f").lookup("k").is_referenced())
+
+    def test_class_local_not_referenced_in_comprehension(self):
+        st = symtable.symtable(
+            "def outer(k):\n"
+            "    class C:\n"
+            "        k = 1\n"
+            "        values = [k for _ in ()]\n", "?", "exec")
+        cls = find_block(find_block(st, "outer"), "C")
+        # The comprehension refers to outer's k, not the class attribute.
+        self.assertFalse(cls.lookup("k").is_referenced())
+
     def get_identifiers_recursive(self, st, res):
         res.extend(st.get_identifiers())
         for ch in st.get_children():

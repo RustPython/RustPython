@@ -7,22 +7,18 @@ use crate::{
     atomic_func,
     class::{PyClassDef, PyClassImpl},
     common::lock::LazyLock,
-    function::{FuncArgs, PyComparisonValue},
+    function::FuncArgs,
     protocol::{PyIterReturn, PySequenceMethods},
-    types::{
-        AsSequence, Comparable, Constructor, IterNext, Iterable, PyComparisonOp, Representable,
-        SelfIter,
-    },
+    types::{AsSequence, Constructor, IterNext, Iterable, SelfIter},
 };
 use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 
-/// Template object for t-strings (PEP 750).
-///
-/// Represents a template string with interpolated expressions.
 #[pyclass(module = "string.templatelib", name = "Template")]
 #[derive(Debug, Clone)]
 pub struct PyTemplate {
+    #[pymember(type = "object_ex")]
     pub strings: PyTupleRef,
+    #[pymember(type = "object_ex")]
     pub interpolations: PyTupleRef,
 }
 
@@ -77,9 +73,9 @@ impl Constructor for PyTemplate {
                 interpolations.push(item.clone());
                 last_was_str = false;
             } else {
-                return Err(vm.new_type_error(format!(
-                    "Template.__new__ *args need to be of type 'str' or 'Interpolation', got {}",
-                    item.class().name()
+                return Err(vm.new_type_error(wtf8_concat!(
+                    "Template.__new__ *args need to be of type 'str' or 'Interpolation', got ",
+                    item.class().fully_qualified_name(vm)?,
                 )));
             }
         }
@@ -96,53 +92,31 @@ impl Constructor for PyTemplate {
     }
 }
 
-#[pyclass(with(Constructor, Comparable, Iterable, Representable, AsSequence))]
 impl PyTemplate {
-    #[pygetset]
-    fn strings(&self) -> PyTupleRef {
-        self.strings.clone()
-    }
-
-    #[pygetset]
-    fn interpolations(&self) -> PyTupleRef {
-        self.interpolations.clone()
-    }
-
-    #[pygetset]
-    fn values(&self, vm: &VirtualMachine) -> PyTupleRef {
-        let values: Vec<PyObjectRef> = self
-            .interpolations
-            .iter()
-            .map(|interp| {
-                interp
-                    .downcast_ref::<PyInterpolation>()
-                    .map_or_else(|| interp.clone(), |i| i.value.clone())
-            })
-            .collect();
-        vm.ctx.new_tuple(values)
-    }
-
     fn concat(&self, other: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
-        let other = other.downcast_ref::<Self>().ok_or_else(|| {
-            vm.new_type_error(format!(
-                r#"can only concatenate {name} (not "{}") to {name}"#,
-                other.class().slot_name(),
-                name = Self::TP_NAME,
-            ))
-        })?;
+        let Some(other) = other.downcast_ref::<Self>() else {
+            return Err(vm.new_type_error(wtf8_concat!(
+                "can only concatenate ",
+                Self::TP_NAME,
+                " (not \"",
+                other.class().fully_qualified_name(vm)?,
+                "\") to ",
+                Self::TP_NAME,
+            )));
+        };
 
         // Concatenate the two templates
         let mut new_strings: Vec<PyObjectRef> = Vec::new();
         let mut new_interps: Vec<PyObjectRef> = Vec::new();
 
         // Add all strings from self except the last one
-        let self_strings_len = self.strings.len();
+        let self_strings_len = self.strings.as_slice().len();
         for i in 0..self_strings_len.saturating_sub(1) {
-            new_strings.push(self.strings.get(i).unwrap().clone());
+            new_strings.push(self.strings.as_slice().get(i).unwrap().clone());
         }
 
         // Add all interpolations from self
-        for interp in self.interpolations.iter() {
+        for interp in self.interpolations.as_slice() {
             new_interps.push(interp.clone());
         }
 
@@ -150,6 +124,7 @@ impl PyTemplate {
         let mut buf = Wtf8Buf::new();
         if let Some(s) = self
             .strings
+            .as_slice()
             .get(self_strings_len.saturating_sub(1))
             .and_then(|s| s.downcast_ref::<PyStr>())
         {
@@ -157,6 +132,7 @@ impl PyTemplate {
         }
         if let Some(s) = other
             .strings
+            .as_slice()
             .first()
             .and_then(|s| s.downcast_ref::<PyStr>())
         {
@@ -165,12 +141,12 @@ impl PyTemplate {
         new_strings.push(vm.ctx.new_str(buf).into());
 
         // Add remaining strings from other (skip first)
-        for i in 1..other.strings.len() {
-            new_strings.push(other.strings.get(i).unwrap().clone());
+        for i in 1..other.strings.as_slice().len() {
+            new_strings.push(other.strings.as_slice().get(i).unwrap().clone());
         }
 
         // Add all interpolations from other
-        for interp in other.interpolations.iter() {
+        for interp in other.interpolations.as_slice() {
             new_interps.push(interp.clone());
         }
 
@@ -182,17 +158,47 @@ impl PyTemplate {
         Ok(template.into_ref(&vm.ctx))
     }
 
-    fn __add__(&self, other: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
-        self.concat(&other, vm)
+    fn __add__(&self, other: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
+        self.concat(other, vm)
+    }
+}
+
+#[pyclass(with(Constructor, Iterable, AsSequence))]
+impl Py<PyTemplate> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyTemplate>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyTemplate::repr_wtf8(zelf, vm)?))
+    }
+
+    #[pygetset]
+    fn values(&self, vm: &VirtualMachine) -> PyTupleRef {
+        let values: Vec<PyObjectRef> = self
+            .interpolations
+            .as_slice()
+            .iter()
+            .map(|interp| {
+                interp
+                    .downcast_ref::<PyInterpolation>()
+                    .map_or_else(|| interp.clone(), |i| i.value.clone())
+            })
+            .collect();
+        vm.ctx.new_tuple(values)
     }
 
     #[pyclassmethod]
     fn __class_getitem__(
         cls: PyTypeRef,
-        args: PyObjectRef,
+        object: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<PyGenericAlias> {
-        PyGenericAlias::from_args(cls, args, vm)
+        PyGenericAlias::from_args(cls, object, vm)
     }
 
     #[pymethod]
@@ -226,34 +232,13 @@ impl AsSequence for PyTemplate {
     }
 }
 
-impl Comparable for PyTemplate {
-    fn cmp(
-        zelf: &Py<Self>,
-        other: &PyObject,
-        op: PyComparisonOp,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyComparisonValue> {
-        op.eq_only(|| {
-            let other = class_or_notimplemented!(Self, other);
-
-            let eq = vm.bool_eq(zelf.strings.as_object(), other.strings.as_object())?
-                && vm.bool_eq(
-                    zelf.interpolations.as_object(),
-                    other.interpolations.as_object(),
-                )?;
-
-            Ok(eq.into())
-        })
-    }
-}
-
 impl Iterable for PyTemplate {
     fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
         Ok(PyTemplateIter::new(zelf).into_pyobject(vm))
     }
 }
 
-impl Representable for PyTemplate {
+impl PyTemplate {
     #[inline]
     fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let strings_repr = zelf.strings.as_object().repr(vm)?;
@@ -268,7 +253,6 @@ impl Representable for PyTemplate {
     }
 }
 
-/// Iterator for Template objects
 #[pyclass(module = "string.templatelib", name = "TemplateIter")]
 #[derive(Debug)]
 pub struct PyTemplateIter {
@@ -308,8 +292,8 @@ impl IterNext for PyTemplateIter {
             let index = zelf.index.load(Ordering::SeqCst);
 
             if from_strings {
-                if index < zelf.template.strings.len() {
-                    let item = zelf.template.strings.get(index).unwrap();
+                if index < zelf.template.strings.as_slice().len() {
+                    let item = zelf.template.strings.as_slice().get(index).unwrap();
                     zelf.from_strings.store(false, Ordering::SeqCst);
 
                     // Skip empty strings
@@ -321,8 +305,8 @@ impl IterNext for PyTemplateIter {
                     return Ok(PyIterReturn::Return(item.clone()));
                 }
                 return Ok(PyIterReturn::StopIteration(None));
-            } else if index < zelf.template.interpolations.len() {
-                let item = zelf.template.interpolations.get(index).unwrap();
+            } else if index < zelf.template.interpolations.as_slice().len() {
+                let item = zelf.template.interpolations.as_slice().get(index).unwrap();
                 zelf.index.fetch_add(1, Ordering::SeqCst);
                 zelf.from_strings.store(true, Ordering::SeqCst);
                 return Ok(PyIterReturn::Return(item.clone()));

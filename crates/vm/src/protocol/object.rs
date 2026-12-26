@@ -3,17 +3,52 @@
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyRef, PyResult, TryFromObject, VirtualMachine,
     builtins::{
-        PyBaseObject, PyBytes, PyDict, PyDictRef, PyGenericAlias, PyInt, PyList, PyStr, PyTuple,
-        PyTupleRef, PyType, PyTypeRef, PyUtf8Str, int::check_int_to_str_digits, pystr::AsPyStr,
+        PyBaseExceptionRef, PyBaseObject, PyBytes, PyDict, PyDictRef, PyGenericAlias, PyInt,
+        PyListRef, PyStr, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str,
+        int::check_int_to_str_digits, pystr::AsPyStr,
     },
     common::{hash::PyHash, str::to_ascii},
     convert::ToPyObject,
     dict_inner::DictKey,
     function::{Either, FuncArgs, PyArithmeticValue, PySetterValue},
-    object::PyPayload,
     protocol::PyIter,
-    types::{Constructor, PyComparisonOp},
+    types::{Constructor, HashFunc, PyComparisonOp, PyTypeFlags},
 };
+
+/// Converts an index key the way a sequence does before it refuses the
+/// operation, so an error from `__index__` or the size check wins.
+pub(crate) fn sequence_index_key(key: &PyObject, vm: &VirtualMachine) -> PyResult<Option<isize>> {
+    let Some(index) = key.try_index_opt(vm) else {
+        return Ok(None);
+    };
+    index?.try_to_primitive(vm).map(Some).map_err(|_| {
+        vm.new_index_error(format!(
+            "cannot fit '{}' into an index-sized integer",
+            key.class().name()
+        ))
+    })
+}
+
+// CPython reports the native slot being entered, not the container that
+// happened to invoke it. Resolve the slot only when the stack check fails.
+#[cold]
+fn hash_recursion_context(vm: &VirtualMachine, hash: HashFunc) -> &'static str {
+    let types = &vm.ctx.types;
+    let uses_slot = |class: &Py<PyType>| {
+        class
+            .slots()
+            .hash
+            .load()
+            .is_some_and(|slot| core::ptr::fn_addr_eq(slot, hash))
+    };
+    if uses_slot(types.tuple_type) {
+        " while hashing a tuple"
+    } else if uses_slot(types.frozendict_type) {
+        " while hashing a frozendict"
+    } else {
+        " while hashing"
+    }
+}
 
 // RustPython doesn't need these items
 // PyObject *Py_NotImplemented
@@ -56,26 +91,20 @@ impl PyObjectRef {
     }
 
     // PyObject *PyObject_Dir(PyObject *o)
-    pub fn dir(self, vm: &VirtualMachine) -> PyResult<PyList> {
-        let attributes = self.class().get_attributes(&vm.ctx);
-
-        let dict = PyDict::from_attributes(attributes, vm)?.into_ref(&vm.ctx);
-
-        if let Some(object_dict) = self.dict() {
-            vm.call_method(
-                dict.as_object(),
-                identifier!(vm, update).as_str(),
-                (object_dict,),
-            )?;
-        }
-
-        let attributes = dict.into_iter().map(|(k, _v)| k).collect::<Vec<_>>();
-
-        Ok(PyList::from(attributes))
+    pub fn dir(self, vm: &VirtualMachine) -> PyResult<PyListRef> {
+        vm.dir(Some(self))
     }
 }
 
 impl PyObject {
+    /// Return the truth value of an optional abstract-method marker.
+    pub(crate) fn is_abstract(&self, vm: &VirtualMachine) -> PyResult<bool> {
+        match vm.get_attribute_opt(self, "__isabstractmethod__")? {
+            Some(marker) => marker.try_to_bool(vm),
+            None => Ok(false),
+        }
+    }
+
     /// Takes an object and returns an iterator for it.
     /// This is typically a new iterator but if the argument is an iterator, this
     /// returns itself.
@@ -117,8 +146,9 @@ impl PyObject {
         Ok(iterator)
     }
 
+    /// `hasattr()` lookup. Missing attributes are `false`; other errors propagate.
     pub fn has_attr<'a>(&self, attr_name: impl AsPyStr<'a>, vm: &VirtualMachine) -> PyResult<bool> {
-        self.get_attr(attr_name, vm).map(|o| !vm.is_none(&o))
+        Ok(vm.get_attribute_opt(self, attr_name)?.is_some())
     }
 
     /// Get an attribute by name.
@@ -133,7 +163,7 @@ impl PyObject {
     #[inline]
     pub(crate) fn get_attr_inner(&self, attr_name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
         vm_trace!("object.__getattribute__: {:?} {:?}", self, attr_name);
-        let getattro = self.class().slots.getattro.load().unwrap();
+        let getattro = self.class().slots().getattro.load().unwrap();
         getattro(self, attr_name, vm).inspect_err(|exc| {
             vm.set_attribute_error_context(exc, self.to_owned(), attr_name.to_owned());
         })
@@ -190,7 +220,7 @@ impl PyObject {
             .interned_str(attr_name)
             .and_then(|attr_name| self.get_class_attr(attr_name));
         if let Some(attr) = &descr
-            && let Some(descriptor) = attr.class().slots.descr_set.load()
+            && let Some(descriptor) = attr.class().slots().descr_set.load()
         {
             return descriptor(attr, self.to_owned(), value, vm);
         }
@@ -204,7 +234,7 @@ impl PyObject {
             }
             // Only a type that left __setattr__ alone can be told about the
             // missing __dict__, since overriding it is what hides the slot.
-            let generic_setattro = self.class().slots.setattro.load().is_some_and(|f| {
+            let generic_setattro = self.class().slots().setattro.load().is_some_and(|f| {
                 crate::types::fn_addr(f)
                     == crate::types::fn_addr(
                         PyBaseObject::slot_setattro as crate::types::SetattroFunc,
@@ -223,18 +253,33 @@ impl PyObject {
             return Err(exc);
         };
 
+        // Only the object key runs a `str` subclass's `__hash__`.
+        let exact_str = attr_name.class().is(vm.ctx.types.str_type);
+        // A `KeyError` raised by that `__hash__` reads as a missing attribute
+        // too, on assignment as well as on deletion.
+        let key_error_to_attribute_error = |e: PyBaseExceptionRef| {
+            if e.fast_isinstance(vm.ctx.exceptions.key_error) {
+                vm.new_no_attribute_error(self.to_owned(), attr_name.to_owned())
+            } else {
+                e
+            }
+        };
         if let PySetterValue::Assign(value) = value {
-            instance_dict
-                .get_or_insert(vm)
-                .set_item(attr_name, value, vm)?;
+            let dict = instance_dict.get_or_insert(vm);
+            if exact_str {
+                dict.set_item(attr_name, value, vm)
+            } else {
+                dict.set_item(attr_name.as_object(), value, vm)
+            }
+            .map_err(key_error_to_attribute_error)?;
+            instance_dict.maybe_materialize_inline_values();
         } else if let Some(dict) = instance_dict.get() {
-            dict.del_item(attr_name, vm).map_err(|e| {
-                if e.fast_isinstance(vm.ctx.exceptions.key_error) {
-                    vm.new_no_attribute_error(self.to_owned(), attr_name.to_owned())
-                } else {
-                    e
-                }
-            })?;
+            if exact_str {
+                dict.del_item(attr_name, vm)
+            } else {
+                dict.del_item(attr_name.as_object(), vm)
+            }
+            .map_err(key_error_to_attribute_error)?;
         } else {
             return Err(vm.new_no_attribute_error(self.to_owned(), attr_name.to_owned()));
         }
@@ -262,8 +307,8 @@ impl PyObject {
                 if let Some(descr_get) = descr_get
                     && descr_cls.slots.descr_set.load().is_some()
                 {
-                    let cls = obj_cls.to_owned().into();
-                    return descr_get(descr, Some(self.to_owned()), Some(cls), vm).map(Some);
+                    return descr_get(descr.as_object(), Some(self), Some(obj_cls.as_object()), vm)
+                        .map(Some);
                 }
                 Some((descr, descr_get))
             }
@@ -275,7 +320,19 @@ impl PyObject {
         let attr = if let Some(dict) = dict {
             // `Py<PyStr>` rather than its `&Wtf8`: the key type carries the
             // cached hash and compares interned keys by pointer.
-            dict.get_item_opt(name_str, vm)?
+            if name_str.class().is(vm.ctx.types.str_type) {
+                dict.get_item_opt(name_str, vm)?
+            } else if dict.is_empty()
+                && !(obj_cls.slots.flags.has_feature(PyTypeFlags::MANAGED_DICT)
+                    && obj_cls.slots.itemsize == 0)
+            {
+                // An empty dict that is not a managed one stands for a dict
+                // not created yet: skip the lookup.
+                None
+            } else {
+                // Only the object key runs a subclass's `__hash__`.
+                dict.get_item_opt(name_str.as_object(), vm)?
+            }
         } else {
             None
         };
@@ -285,8 +342,7 @@ impl PyObject {
         } else if let Some((attr, descr_get)) = cls_attr {
             match descr_get {
                 Some(descr_get) => {
-                    let cls = obj_cls.to_owned().into();
-                    descr_get(attr, Some(self.to_owned()), Some(cls), vm).map(Some)
+                    descr_get(attr.as_object(), Some(self), Some(obj_cls.as_object()), vm).map(Some)
                 }
                 None => Ok(Some(attr)),
             }
@@ -298,6 +354,20 @@ impl PyObject {
     pub fn del_attr<'a>(&self, attr_name: impl AsPyStr<'a>, vm: &VirtualMachine) -> PyResult<()> {
         let attr_name = attr_name.as_pystr(&vm.ctx);
         self.call_set_attr(vm, attr_name, PySetterValue::Delete)
+    }
+
+    /// `PyObject_RichCompare` over two references the caller does not own.
+    ///
+    /// The eval loop reaches this through borrowed stack entries, so taking
+    /// `&self` here is what keeps `COMPARE_OP` free of reference counting.
+    #[inline(always)]
+    pub fn rich_compare(
+        &self,
+        other: &Self,
+        op_id: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult {
+        self._cmp(other, op_id, vm).map(|res| res.to_pyobject(vm))
     }
 
     // Perform a comparison, raising TypeError when the requested comparison
@@ -312,7 +382,7 @@ impl PyObject {
     ) -> PyResult<Either<PyObjectRef, bool>> {
         // Single recursion guard for the entire comparison
         // (do_richcompare in Objects/object.c).
-        vm.with_recursion("in comparison", || self._cmp_inner(other, op, vm))
+        vm.with_recursion(" in comparison", || self._cmp_inner(other, op, vm))
     }
 
     fn _cmp_inner(
@@ -323,7 +393,7 @@ impl PyObject {
     ) -> PyResult<Either<PyObjectRef, bool>> {
         let swapped = op.swapped();
         let call_cmp = |obj: &Self, other: &Self, op| {
-            let Some(cmp) = obj.class().slots.richcompare.load() else {
+            let Some(cmp) = obj.class().slots().richcompare.load() else {
                 return Ok(PyArithmeticValue::NotImplemented);
             };
             let r = match cmp(obj, other, op, vm)? {
@@ -404,8 +474,8 @@ impl PyObject {
     }
 
     pub fn repr(&self, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
-        vm.with_recursion("while getting the repr of an object", || {
-            self.class().slots.repr.load().map_or_else(
+        vm.with_recursion(" while getting the repr of an object", || {
+            self.class().slots().repr.load().map_or_else(
                 || {
                     Err(vm.new_runtime_error(format!(
                     "BUG: object of type '{}' has no __repr__ method. This is a bug in RustPython.",
@@ -445,7 +515,7 @@ impl PyObject {
             Err(obj) => obj,
         };
 
-        // TODO: replace to obj.class().slots.str
+        // TODO: replace to obj.class().slots().str
         let Some(str_method) = vm.get_special_method(&obj, identifier!(vm, __str__))? else {
             return obj.repr(vm);
         };
@@ -482,7 +552,7 @@ impl PyObject {
     /// Other exceptions are propagated.
     fn abstract_get_bases(&self, vm: &VirtualMachine) -> PyResult<Option<PyTupleRef>> {
         Ok(vm
-            .get_attribute_opt(self.to_owned(), identifier!(vm, __bases__))?
+            .get_attribute_opt(self, identifier!(vm, __bases__))?
             // If we get `None` then AttributeError was masked.
             .and_then(|bases| {
                 // Check if it's a tuple
@@ -505,7 +575,7 @@ impl PyObject {
                 return Ok(false);
             };
 
-            let n = derived_bases.len();
+            let n = derived_bases.as_slice().len();
             match n {
                 0 => return Ok(false),
                 1 => {
@@ -522,12 +592,12 @@ impl PyObject {
             }
         };
 
-        let n = bases.len();
+        let n = bases.as_slice().len();
         // At this point we know n >= 2
         debug_assert!(n >= 2);
 
         for i in 0..n {
-            let result = vm.with_recursion("in __issubclass__", || {
+            let result = vm.with_recursion(" in __issubclass__", || {
                 bases.as_slice()[i].abstract_issubclass(cls, vm)
             })?;
 
@@ -596,16 +666,16 @@ impl PyObject {
         // Check if cls is a tuple
         if let Some(tuple) = cls.downcast_ref::<PyTuple>() {
             for item in tuple {
-                if vm.with_recursion("in __subclasscheck__", || derived.is_subclass(item, vm))? {
+                if vm.with_recursion(" in __subclasscheck__", || derived.is_subclass(item, vm))? {
                     return Ok(true);
                 }
             }
             return Ok(false);
         }
 
-        // Check for __subclasscheck__ method using lookup_special (matches CPython)
-        if let Some(checker) = cls.lookup_special(identifier!(vm, __subclasscheck__), vm) {
-            let res = vm.with_recursion("in __subclasscheck__", || {
+        // Check for __subclasscheck__ method using lookup_special
+        if let Some(checker) = cls.lookup_special(identifier!(vm, __subclasscheck__), vm)? {
+            let res = vm.with_recursion(" in __subclasscheck__", || {
                 checker.call((derived.to_owned(),), vm)
             })?;
             return res.try_to_bool(vm);
@@ -626,8 +696,7 @@ impl PyObject {
             // PyType_Check(cls) - cls is a type object
             let mut retval = self.class().is_subtype(cls);
             if !retval
-                && let Some(i_cls) =
-                    vm.get_attribute_opt(self.to_owned(), identifier!(vm, __class__))?
+                && let Some(i_cls) = vm.get_attribute_opt(self, identifier!(vm, __class__))?
                 && let Ok(i_cls_type) = PyTypeRef::try_from_object(vm, i_cls)
                 && !i_cls_type.is(self.class())
             {
@@ -641,9 +710,7 @@ impl PyObject {
                 "isinstance() arg 2 must be a type, a tuple of types, or a union",
             )?;
 
-            if let Some(i_cls) =
-                vm.get_attribute_opt(self.to_owned(), identifier!(vm, __class__))?
-            {
+            if let Some(i_cls) = vm.get_attribute_opt(self, identifier!(vm, __class__))? {
                 i_cls.abstract_issubclass(cls, vm)
             } else {
                 Ok(false)
@@ -686,7 +753,7 @@ impl PyObject {
         // Check if cls is a tuple
         if let Some(tuple) = cls.downcast_ref::<PyTuple>() {
             for item in tuple {
-                if vm.with_recursion("in __instancecheck__", || {
+                if vm.with_recursion(" in __instancecheck__", || {
                     self.object_recursive_isinstance(item, vm)
                 })? {
                     return Ok(true);
@@ -695,9 +762,9 @@ impl PyObject {
             return Ok(false);
         }
 
-        // Check for __instancecheck__ method using lookup_special (matches CPython)
-        if let Some(checker) = cls.lookup_special(identifier!(vm, __instancecheck__), vm) {
-            let res = vm.with_recursion("in __instancecheck__", || {
+        // Check for __instancecheck__ method using lookup_special
+        if let Some(checker) = cls.lookup_special(identifier!(vm, __instancecheck__), vm)? {
+            let res = vm.with_recursion(" in __instancecheck__", || {
                 checker.call((self.to_owned(),), vm)
             })?;
             return res.try_to_bool(vm);
@@ -708,8 +775,9 @@ impl PyObject {
     }
 
     pub fn hash(&self, vm: &VirtualMachine) -> PyResult<PyHash> {
-        if let Some(hash) = self.class().slots.hash.load() {
-            return vm.with_recursion("while hashing", || hash(self, vm));
+        if let Some(hash) = self.class().slots().hash.load() {
+            return vm
+                .with_recursion_context(|| hash_recursion_context(vm, hash), || hash(self, vm));
         }
 
         Err(vm.new_type_error(format!("unhashable type: '{}'", self.class().slot_name())))
@@ -761,7 +829,7 @@ impl PyObject {
                 }
 
                 if let Some(class_getitem) =
-                    vm.get_attribute_opt(self.to_owned(), identifier!(vm, __class_getitem__))?
+                    vm.get_attribute_opt(self, identifier!(vm, __class_getitem__))?
                     && !vm.is_none(&class_getitem)
                 {
                     return class_getitem.call((needle,), vm);
@@ -800,6 +868,10 @@ impl PyObject {
             return f(seq, i, Some(value), vm);
         }
 
+        // Every heap type carries a sequence table.
+        if seq.slots().has_any() || self.class().heaptype_ext().is_some() {
+            sequence_index_key(&needle.to_pyobject(vm), vm)?;
+        }
         Err(vm.new_type_error(format!(
             "'{}' object does not support item assignment",
             self.class().slot_name()
@@ -824,8 +896,11 @@ impl PyObject {
 
         // A type carrying a sequence table turns the deletion down in
         // PySequence_DelItem's words instead; every heap type carries one.
+        let index_key = (seq.slots().has_any() || self.class().heaptype_ext().is_some())
+            && sequence_index_key(&needle.to_pyobject(vm), vm)?.is_some();
+        // Read the name only now: the key's __index__ may have renamed the type.
         let name = self.class().slot_name();
-        let msg = if seq.slots().has_any() || self.class().heaptype_ext.is_some() {
+        let msg = if index_key {
             format!("'{name}' object doesn't support item deletion")
         } else {
             format!("'{name}' object does not support item deletion")
@@ -833,23 +908,25 @@ impl PyObject {
         Err(vm.new_type_error(msg))
     }
 
-    /// Equivalent to CPython's _PyObject_LookupSpecial
-    /// Looks up a special method in the type's MRO without checking instance dict.
-    /// Returns None if not found (masking AttributeError like CPython).
-    pub fn lookup_special(&self, attr: &Py<PyStr>, vm: &VirtualMachine) -> Option<PyObjectRef> {
+    /// _PyObject_LookupSpecial: look up a special method in the type MRO
+    /// without checking the instance dict. A miss is silent; a descr_get
+    /// error is propagated.
+    pub fn lookup_special(
+        &self,
+        attr: &Py<PyStr>,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<PyObjectRef>> {
         let obj_cls = self.class();
 
-        // Use PyType::lookup_ref (equivalent to CPython's _PyType_LookupRef)
-        let res = obj_cls.lookup_ref(attr, vm)?;
+        let Some(res) = obj_cls.lookup_ref(attr, vm) else {
+            return Ok(None);
+        };
 
-        // If it's a descriptor, call its __get__ method
-        let descr_get = res.class().slots.descr_get.load();
+        let descr_get = res.class().slots().descr_get.load();
         if let Some(descr_get) = descr_get {
-            let obj_cls = obj_cls.to_owned().into();
-            // CPython ignores exceptions in _PyObject_LookupSpecial and returns NULL
-            descr_get(res, Some(self.to_owned()), Some(obj_cls), vm).ok()
+            descr_get(res.as_object(), Some(self), Some(obj_cls.as_object()), vm).map(Some)
         } else {
-            Some(res)
+            Ok(Some(res))
         }
     }
 }

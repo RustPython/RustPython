@@ -13,13 +13,15 @@ fn main() {
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target = env::var("TARGET").unwrap_or_default();
+
+    link_wasi_emulation_libraries(&target);
 
     if target_env == "msvc" || target_arch == "wasm32" {
         return;
     }
 
     let host = env::var("HOST").unwrap_or_default();
-    let target = env::var("TARGET").unwrap_or_default();
     // cc::Build resolves CC_<target>, CC_<target_with_underscores>, TARGET_CC, then CC.
     if host != target && !has_target_c_compiler(&target) {
         return;
@@ -27,6 +29,26 @@ fn main() {
 
     if probe_altzone() {
         println!("cargo:rustc-cfg=has_altzone");
+    }
+}
+
+/// Link and bundle the same wasi-libc emulation libraries as CPython's WASI build.
+/// Neither archive ships in Rust's self-contained WASI sysroot. The `static`
+/// kind bundles them into this crate's rlib so downstream crates need no setup.
+fn link_wasi_emulation_libraries(target: &str) {
+    if !matches!(target, "wasm32-wasip1" | "wasm32-wasip2") {
+        return;
+    }
+    let manifest_dir =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let vendor_dir = manifest_dir.join("vendor").join(target);
+    println!("cargo:rustc-link-search=native={}", vendor_dir.display());
+    for library in ["wasi-emulated-signal", "wasi-emulated-process-clocks"] {
+        println!(
+            "cargo:rerun-if-changed={}",
+            vendor_dir.join(format!("lib{library}.a")).display()
+        );
+        println!("cargo:rustc-link-lib=static={library}");
     }
 }
 

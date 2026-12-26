@@ -8,23 +8,25 @@ extern crate log;
 
 extern crate alloc;
 
-use alloc::{string::String, vec::Vec};
+use alloc::string::String;
 use rustpython_compiler_core::bytecode::ConstantData;
 
 type IndexMap<K, V> = indexmap::IndexMap<K, V, rapidhash::quality::RandomState>;
 type IndexSet<T> = indexmap::IndexSet<T, rapidhash::quality::RandomState>;
 
 pub mod compile;
+mod constants;
 pub mod error;
 pub mod ir;
 pub mod preprocess;
+pub mod source_location;
 mod string_parser;
 pub mod symboltable;
 mod unparse;
 
 pub use compile::CompileOpts;
 use ruff_python_ast as ast;
-use ruff_text_size::{Ranged, TextRange, TextSize};
+use ruff_text_size::{Ranged, TextRange, TextSize, TextSlice};
 use rustpython_compiler_core::SourceFile;
 use rustpython_wtf8::Wtf8Buf;
 
@@ -97,10 +99,11 @@ pub(crate) fn ast_constant_value_to_constant_data(value: ast::ConstantValue) -> 
     }
 }
 
-/// The range a decorated definition covers from its `def`/`class` keyword on.
+/// The range a decorated definition covers from its initial keyword on.
 ///
 /// The parser hands over a statement that starts at the first decorator, while a
-/// definition is located at the keyword that introduces it.
+/// definition is located at the keyword that introduces it. Only the first word
+/// of `keyword` is used (for example, `async def ` starts with `async`).
 #[must_use]
 pub fn decorated_definition_range(
     source_file: &SourceFile,
@@ -111,16 +114,48 @@ pub fn decorated_definition_range(
     let Some(last_decorator) = decorator_list.last() else {
         return statement_range;
     };
-    let search_start = last_decorator.expression.range().end();
-    if search_start >= statement_range.end() {
+    let search_start = last_decorator.range().end();
+    if search_start < statement_range.start() || search_start >= statement_range.end() {
         return statement_range;
     }
-    let search_range = TextRange::new(search_start, statement_range.end());
-    let source = source_file.slice(search_range);
-    let Some(keyword_offset) = source.find(keyword) else {
+    let Some(keyword) = keyword.split_ascii_whitespace().next() else {
         return statement_range;
     };
-    let Ok(keyword_offset) = u32::try_from(keyword_offset) else {
+    let Some(source) = source_file
+        .source_text()
+        .get(usize::from(search_start)..usize::from(statement_range.end()))
+    else {
+        return statement_range;
+    };
+    let mut rest = source;
+    // Ruff includes decorators in the statement range, but the final
+    // Decorator range already includes any closing parentheses. Only trivia
+    // can precede this parsed definition's initial keyword from here.
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\x0c', '\n', '\r']);
+        if rest.starts_with('#') {
+            let Some(end) = rest.find(['\n', '\r']) else {
+                return statement_range;
+            };
+            rest = &rest[end..];
+        } else if let Some(after_join) = rest
+            .strip_prefix("\\\r\n")
+            .or_else(|| rest.strip_prefix("\\\n"))
+            .or_else(|| rest.strip_prefix("\\\r"))
+        {
+            rest = after_join;
+        } else {
+            break;
+        }
+    }
+    if !rest
+        .strip_prefix(keyword)
+        .is_some_and(|tail| tail.starts_with([' ', '\t', '\x0c', '\\']))
+    {
+        // An AST supplied at runtime can carry coordinates without source.
+        return statement_range;
+    }
+    let Ok(keyword_offset) = u32::try_from(source.len() - rest.len()) else {
         return statement_range;
     };
     TextRange::new(
@@ -147,11 +182,34 @@ pub fn string_literal_value(source_file: &SourceFile, string: &ast::StringLitera
     }
 }
 
+/// The prefix used for CPython's AST Constant.kind metadata.
+#[must_use]
+pub fn string_literal_ast_prefix(
+    source_file: &SourceFile,
+    string: &ast::StringLiteral,
+) -> ast::str_prefix::StringLiteralPrefix {
+    use ast::str_prefix::StringLiteralPrefix;
+    let prefix = string.flags.prefix();
+    // CPython's _PyPegen_constant_from_string checks the token's first byte
+    // for lowercase 'u'. Ruff intentionally normalizes both spellings.
+    if prefix == StringLiteralPrefix::Unicode
+        && source_file
+            .source_text()
+            .as_bytes()
+            .get(usize::from(string.range.start()))
+            != Some(&b'u')
+    {
+        StringLiteralPrefix::Empty
+    } else {
+        prefix
+    }
+}
+
 /// The value of one of the literals a string literal is written as.
 #[must_use]
 pub fn string_literal_part_value(source_file: &SourceFile, string: &ast::StringLiteral) -> Wtf8Buf {
     if string.value.contains(char::REPLACEMENT_CHARACTER) {
-        let source = source_file.slice(string.range);
+        let source = source_file.source_text().slice(string.range);
         string_parser::parse_string_literal(source, string.flags.into()).into()
     } else {
         string.value.to_string().into()
@@ -166,8 +224,10 @@ pub fn interpolated_string_literal_value(
     element: &ast::InterpolatedStringLiteralElement,
     flags: ast::AnyStringFlags,
 ) -> Wtf8Buf {
-    if element.value.contains(char::REPLACEMENT_CHARACTER) {
-        let source = source_file.slice(element.range);
+    // Source-free literals generated by AST preprocessing already carry
+    // their decoded value. There is no source text to reparse for them.
+    if !element.range.is_empty() && element.value.contains(char::REPLACEMENT_CHARACTER) {
+        let source = source_file.source_text().slice(element.range);
         string_parser::parse_fstring_literal_element(source.into(), flags).into()
     } else {
         element.value.to_string().into()
@@ -186,14 +246,16 @@ pub fn interpolation_debug_text(
     debug_text: &ast::DebugText,
     expression_range: TextRange,
 ) -> (String, TextRange) {
-    let leading = debug_text.leading.as_str();
-    let trailing = debug_text.trailing.as_str();
-    let text = [
-        strip_python_comments(leading).as_str(),
-        source_file.slice(expression_range),
-        strip_python_comments(trailing).as_str(),
-    ]
-    .concat();
+    let leading = debug_text.leading();
+    let trailing = debug_text.trailing();
+    let text = strip_python_comments(
+        &[
+            leading,
+            source_file.source_text().slice(expression_range),
+            trailing,
+        ]
+        .concat(),
+    );
     let width =
         |len: usize| TextSize::new(u32::try_from(len).expect("debug interpolation text too long"));
     let range = TextRange::new(
@@ -203,64 +265,109 @@ pub fn interpolation_debug_text(
     (text, range)
 }
 
+/// The source text stored in a template interpolation, including whitespace
+/// before its debug marker, conversion, format specifier, or closing brace.
+/// Returns `None` for a synthetic node without a source interpolation range.
+#[must_use]
+pub fn interpolation_expression_text(
+    source_file: &SourceFile,
+    interpolation: &ast::InterpolatedElement,
+) -> Option<String> {
+    if let Some(debug_text) = &interpolation.debug_text {
+        let mut text = strip_python_comments(debug_text.as_str());
+        let end = interpolation_suffix_end(&text);
+        if text[..end].ends_with('=') {
+            text.truncate(end - 1);
+        }
+        return Some(text);
+    }
+
+    let expression_range = interpolation.expression.range();
+    if interpolation.range.start() >= expression_range.start()
+        || interpolation.range.end() <= expression_range.end()
+    {
+        return None;
+    }
+    let start = interpolation.range.start() + TextSize::new(1);
+    let end = interpolation
+        .format_spec
+        .as_ref()
+        .map_or_else(
+            || interpolation.range.end(),
+            |format_spec| format_spec.range.start(),
+        )
+        .checked_sub(TextSize::new(1))?;
+    if start > expression_range.start() || end < expression_range.end() {
+        return None;
+    }
+    let mut text =
+        strip_python_comments(source_file.source_text().slice(TextRange::new(start, end)));
+    if interpolation.conversion != ast::ConversionFlag::None {
+        let end = interpolation_suffix_end(&text);
+        let conversion_start = end.checked_sub(2)?;
+        if text.as_bytes().get(conversion_start) != Some(&b'!') {
+            return None;
+        }
+        text.truncate(conversion_start);
+    }
+    Some(text)
+}
+
+fn interpolation_suffix_end(text: &str) -> usize {
+    let mut end = text.len();
+    // Debug markers and conversions can be followed by whitespace and line
+    // continuations. Whitespace preceding either marker remains significant.
+    loop {
+        let trimmed = text[..end].trim_end();
+        let has_newline = text[trimmed.len()..end].contains(['\n', '\r']);
+        end = trimmed.len();
+        if has_newline && text[..end].ends_with('\\') {
+            end -= 1;
+        } else {
+            return end;
+        }
+    }
+}
+
 fn strip_python_comments(text: &str) -> String {
-    let chars = text.chars().collect::<Vec<_>>();
+    // Tokenizer metadata uses universal newlines even when source ranges refer
+    // to the original CRLF or CR input.
+    let normalized;
+    let text = if text.contains('\r') {
+        normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        text
+    };
+    let mut chars = text.chars();
     let mut result = String::with_capacity(text.len());
     let mut quote = None;
-    let mut triple_quoted = false;
-    let mut escaped = false;
-    let mut in_comment = false;
-    let mut index = 0;
 
-    while index < chars.len() {
-        let ch = chars[index];
-        if in_comment {
-            if matches!(ch, '\n' | '\r') {
-                in_comment = false;
-                result.push(ch);
-            }
-            index += 1;
-            continue;
-        }
-
-        if let Some(delimiter) = quote {
+    while let Some(ch) = chars.next() {
+        // Match tokenizer metadata reconstruction, including escaped quotes
+        // outside literals and its per-quote handling of triple strings.
+        if ch == '\\' {
             result.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if triple_quoted
-                && ch == delimiter
-                && chars.get(index + 1) == Some(&delimiter)
-                && chars.get(index + 2) == Some(&delimiter)
-            {
-                result.push(delimiter);
-                result.push(delimiter);
-                quote = None;
-                index += 2;
-            } else if !triple_quoted && ch == delimiter {
+            if let Some(escaped) = chars.next() {
+                result.push(escaped);
+            }
+        } else if matches!(ch, '\'' | '"') {
+            if quote.is_none() {
+                quote = Some(ch);
+            } else if quote == Some(ch) {
                 quote = None;
             }
-            index += 1;
-            continue;
-        }
-
-        match ch {
-            '#' => in_comment = true,
-            '\'' | '"' => {
-                quote = Some(ch);
-                triple_quoted =
-                    chars.get(index + 1) == Some(&ch) && chars.get(index + 2) == Some(&ch);
-                result.push(ch);
-                if triple_quoted {
-                    result.push(ch);
-                    result.push(ch);
-                    index += 2;
+            result.push(ch);
+        } else if ch == '#' && quote.is_none() {
+            for comment_ch in chars.by_ref() {
+                if comment_ch == '\n' {
+                    result.push('\n');
+                    break;
                 }
             }
-            _ => result.push(ch),
+        } else {
+            result.push(ch);
         }
-        index += 1;
     }
     result
 }

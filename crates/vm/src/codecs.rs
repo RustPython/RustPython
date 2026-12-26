@@ -1,5 +1,6 @@
 use alloc::borrow::Cow;
 use core::ops::{Deref, Range};
+use core::sync::atomic::Ordering;
 use std::collections::HashMap;
 
 use rustpython_common::{
@@ -15,14 +16,16 @@ use rustpython_common::{
 };
 
 use crate::{
-    AsObject, Context, Py, PyObject, PyObjectRef, PyResult, TryFromBorrowedObject, TryFromObject,
+    AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyResult, TryFromObject,
     VirtualMachine,
     builtins::{
-        PyBaseExceptionRef, PyBytes, PyBytesRef, PyStr, PyStrRef, PyTuple, PyTupleRef, PyUtf8Str,
-        PyUtf8StrRef,
+        PyBaseExceptionRef, PyByteArray, PyBytes, PyBytesRef, PyMemoryView, PyStr, PyStrRef,
+        PyTuple, PyTupleRef, PyUtf8Str, PyUtf8StrRef,
     },
     convert::ToPyObject,
-    function::{ArgBytesLike, PyMethodDef},
+    function::{ArgBytesLike, ArgNulFreeStr, OptionalArg, PyMethodDef},
+    protocol::{BufferFlags, PyBuffer},
+    types::AsBuffer,
 };
 
 pub struct CodecsRegistry {
@@ -37,6 +40,28 @@ struct RegistryInner {
 
 pub(crate) const DEFAULT_ENCODING: &str = "utf-8";
 
+/// The two optional Clinic string arguments shared by the public codec APIs.
+/// Omitting either argument selects its default; passing None is not allowed.
+#[derive(FromArgs)]
+pub(crate) struct TextCodecArgs {
+    #[pyarg(any, optional, py_default = "'utf-8'")]
+    encoding: OptionalArg<ArgNulFreeStr>,
+    #[pyarg(any, optional, py_default = "'strict'")]
+    errors: OptionalArg<ArgNulFreeStr>,
+}
+
+impl TextCodecArgs {
+    #[inline]
+    pub(crate) fn into_parts(self) -> (Option<PyUtf8StrRef>, Option<PyUtf8StrRef>) {
+        (
+            self.encoding
+                .into_option()
+                .map(ArgNulFreeStr::into_utf8_ref),
+            self.errors.into_option().map(ArgNulFreeStr::into_utf8_ref),
+        )
+    }
+}
+
 #[derive(Clone)]
 #[repr(transparent)]
 pub struct PyCodec(PyTupleRef);
@@ -44,7 +69,7 @@ pub struct PyCodec(PyTupleRef);
 impl PyCodec {
     #[inline]
     pub fn from_tuple(tuple: PyTupleRef) -> Result<Self, PyTupleRef> {
-        if tuple.len() == 4 {
+        if tuple.as_slice().len() == 4 {
             Ok(Self(tuple))
         } else {
             Err(tuple)
@@ -63,16 +88,16 @@ impl PyCodec {
 
     #[inline]
     pub fn get_encode_func(&self) -> &PyObject {
-        &self.0[0]
+        &self.0.as_slice()[0]
     }
 
     #[inline]
     pub fn get_decode_func(&self) -> &PyObject {
-        &self.0[1]
+        &self.0.as_slice()[1]
     }
 
     pub fn is_text_codec(&self, vm: &VirtualMachine) -> PyResult<bool> {
-        let is_text = vm.get_attribute_opt(self.0.clone().into(), "_is_text_encoding")?;
+        let is_text = vm.get_attribute_opt(self.0.as_object(), "_is_text_encoding")?;
         is_text.map_or(Ok(true), |is_text| is_text.try_to_bool(vm))
     }
 
@@ -90,10 +115,10 @@ impl PyCodec {
         let res = res
             .downcast::<PyTuple>()
             .ok()
-            .filter(|tuple| tuple.len() == 2)
+            .filter(|tuple| tuple.as_slice().len() == 2)
             .ok_or_else(|| vm.new_type_error("encoder must return a tuple (object, integer)"))?;
         // we don't actually care about the integer
-        Ok(res[0].clone())
+        Ok(res.as_slice()[0].clone())
     }
 
     pub fn decode(
@@ -110,10 +135,10 @@ impl PyCodec {
         let res = res
             .downcast::<PyTuple>()
             .ok()
-            .filter(|tuple| tuple.len() == 2)
+            .filter(|tuple| tuple.as_slice().len() == 2)
             .ok_or_else(|| vm.new_type_error("decoder must return a tuple (object,integer)"))?;
         // we don't actually care about the integer
-        Ok(res[0].clone())
+        Ok(res.as_slice()[0].clone())
     }
 
     pub fn get_incremental_encoder(
@@ -162,21 +187,52 @@ impl CodecsRegistry {
         unsafe { crate::common::lock::reinit_rwlock_after_fork(&self.inner) };
     }
 
-    pub(crate) fn new(ctx: &Context) -> Self {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: PyRwLock::new(RegistryInner {
+                search_path: Vec::new(),
+                search_cache: HashMap::new(),
+                errors: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Register the builtin error handlers. Runs once the interpreter that owns
+    /// this registry is current, so that it owns the handlers too.
+    pub(crate) fn init(&self, ctx: &Context) {
         ::rustpython_vm::common::static_cell! {
             static METHODS: Box<[PyMethodDef]>;
         }
 
         let methods = METHODS.get_or_init(|| {
-            crate::define_methods![
-                "strict_errors" => strict_errors as EMPTY,
-                "ignore_errors" => ignore_errors as EMPTY,
-                "replace_errors" => replace_errors as EMPTY,
-                "xmlcharrefreplace_errors" => xmlcharrefreplace_errors as EMPTY,
-                "backslashreplace_errors" => backslashreplace_errors as EMPTY,
-                "namereplace_errors" => namereplace_errors as EMPTY,
-                "surrogatepass_errors" => surrogatepass_errors as EMPTY,
-                "surrogateescape_errors" => surrogateescape_errors as EMPTY
+            macro_rules! error_handler {
+                ($name:literal, $func:ident) => {{
+                    #[cfg(feature = "doc")]
+                    const DOC: crate::function::ItemDoc =
+                        crate::function::ItemDoc::db(concat!("codecs.", $name));
+                    crate::function::PyMethodDef {
+                        name: $name,
+                        func: crate::function::static_func($func),
+                        flags: crate::function::PyMethodFlags::O,
+                        #[cfg(feature = "doc")]
+                        doc_off: DOC.offset,
+                        #[cfg(feature = "doc")]
+                        doc_len: DOC.len,
+                        #[cfg(feature = "doc")]
+                        doc_body_pending: false,
+                        doc: Some(concat!($name, "($self, object, /)\n--\n\n")),
+                    }
+                }};
+            }
+            vec![
+                error_handler!("strict_errors", strict_errors),
+                error_handler!("ignore_errors", ignore_errors),
+                error_handler!("replace_errors", replace_errors),
+                error_handler!("xmlcharrefreplace_errors", xmlcharrefreplace_errors),
+                error_handler!("backslashreplace_errors", backslashreplace_errors),
+                error_handler!("namereplace_errors", namereplace_errors),
+                error_handler!("surrogatepass_errors", surrogatepass_errors),
+                error_handler!("surrogateescape_errors", surrogateescape_errors),
             ]
             .into_boxed_slice()
         });
@@ -195,15 +251,57 @@ impl CodecsRegistry {
         .map(|(name, f)| (name.to_owned(), f.into()))
         .collect();
 
-        let inner = RegistryInner {
-            search_path: Vec::new(),
-            search_cache: HashMap::new(),
-            errors,
-        };
+        self.inner.write().errors = errors;
+    }
 
-        Self {
-            inner: PyRwLock::new(inner),
+    /// `_PyCodec_Fini`: drop every search function, codec and error handler.
+    /// Later lookups fail as they do for an unknown name.
+    pub(crate) fn clear(&self) {
+        let old = {
+            let mut inner = self.inner.write();
+            (
+                core::mem::take(&mut inner.search_path),
+                core::mem::take(&mut inner.search_cache),
+                core::mem::take(&mut inner.errors),
+            )
+        };
+        // Finalizers may use the registry, so its lock is released by now.
+        drop(old);
+    }
+
+    fn check_text_encoding_errors(
+        &self,
+        encoding: &str,
+        errors: Option<&Py<PyUtf8Str>>,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        if !vm.state.config.settings.dev_mode {
+            return Ok(());
         }
+        let check_encoding = !matches!(encoding, "utf-8" | "utf8" | "ascii");
+        let check_errors = errors.filter(|errors| {
+            !matches!(
+                errors.as_str(),
+                "strict" | "ignore" | "replace" | "surrogateescape" | "surrogatepass"
+            )
+        });
+        // Builtin shortcuts require neither a registry lookup nor its lock.
+        if (!check_encoding && check_errors.is_none())
+            || vm.state.finalizing.load(Ordering::Acquire)
+            || !vm.state.filesystem_codec_ready.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        // Match CPython's unicode_check_encoding_errors before text fast paths.
+        // Codec lookup may call search functions, but does not encode/decode;
+        // error-handler lookup validates the name without invoking the handler.
+        if check_encoding {
+            self.lookup(encoding, vm)?;
+        }
+        if let Some(errors) = check_errors {
+            self.lookup_error(errors.as_str(), vm)?;
+        }
+        Ok(())
     }
 
     pub fn register(&self, search_function: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
@@ -215,34 +313,37 @@ impl CodecsRegistry {
         Ok(())
     }
 
-    pub fn unregister(&self, search_function: PyObjectRef) {
+    pub fn unregister(&self, search_function: &PyObject) {
         let mut inner = self.inner.write();
         // Do nothing if search_path is not created yet or was cleared.
         if inner.search_path.is_empty() {
             return;
         }
 
-        for (i, item) in inner.search_path.iter().enumerate() {
-            if item.get_id() == search_function.get_id() {
-                if !inner.search_cache.is_empty() {
-                    inner.search_cache.clear();
-                }
-                inner.search_path.remove(i);
-                return;
-            }
+        if let Some(i) = inner
+            .search_path
+            .iter()
+            .position(|item| item.get_id() == search_function.get_id())
+        {
+            let cache = core::mem::take(&mut inner.search_cache);
+            let function = inner.search_path.remove(i);
+            drop(inner);
+            drop((cache, function));
         }
     }
 
     pub(crate) fn register_manual(&self, name: &str, codec: PyCodec) {
-        let name = normalize_encoding_name(name);
-        self.inner
+        let name = normalize_registry_name(name);
+        let _previous = self
+            .inner
             .write()
             .search_cache
             .insert(name.into_owned(), codec);
     }
 
     pub fn lookup(&self, encoding: &str, vm: &VirtualMachine) -> PyResult<PyCodec> {
-        let encoding = normalize_encoding_name(encoding);
+        let original_encoding = encoding;
+        let encoding = normalize_registry_name(encoding);
         let search_path = {
             let inner = self.inner.read();
             if let Some(codec) = inner.search_cache.get(encoding.as_ref()) {
@@ -257,17 +358,21 @@ impl CodecsRegistry {
             let res = func.call((encoding.clone(),), vm)?;
             let res: Option<PyCodec> = res.try_into_value(vm)?;
             if let Some(codec) = res {
-                let mut inner = self.inner.write();
-                // someone might have raced us to this, so use theirs
-                let codec = inner
-                    .search_cache
-                    .entry(encoding.as_str().to_owned())
-                    .or_insert(codec);
-                return Ok(codec.clone());
+                let cached = {
+                    let mut inner = self.inner.write();
+                    // someone might have raced us to this, so use theirs
+                    // Keep our tuple alive until the registry lock is released.
+                    inner
+                        .search_cache
+                        .entry(encoding.as_str().to_owned())
+                        .or_insert_with(|| codec.clone())
+                        .clone()
+                };
+                return Ok(cached);
             }
         }
 
-        Err(vm.new_lookup_error(format!("unknown encoding: {encoding}")))
+        Err(vm.new_lookup_error(format!("unknown encoding: {original_encoding}")))
     }
 
     fn _lookup_text_encoding(
@@ -288,7 +393,7 @@ impl CodecsRegistry {
     }
 
     pub fn forget(&self, encoding: &str) -> Option<PyCodec> {
-        let encoding = normalize_encoding_name(encoding);
+        let encoding = normalize_registry_name(encoding);
         self.inner.write().search_cache.remove(encoding.as_ref())
     }
 
@@ -325,21 +430,93 @@ impl CodecsRegistry {
         errors: Option<PyUtf8StrRef>,
         vm: &VirtualMachine,
     ) -> PyResult<PyBytesRef> {
+        self.check_text_encoding_errors(encoding, errors.as_deref(), vm)?;
+        if let Some(b) = Self::encode_fast(&obj, encoding, errors.as_deref(), vm)? {
+            return Ok(b);
+        }
         let codec = self._lookup_text_encoding(encoding, "codecs.encode()", vm)?;
-        codec
-            .encode(obj.into(), errors, vm)
-            .inspect_err(|exc| {
-                Self::add_codec_note(exc, "encoding", encoding, vm);
-            })?
-            .downcast()
-            .map_err(|obj| {
-                vm.new_type_error(format!(
+        let encoded = codec.encode(obj.into(), errors, vm).inspect_err(|exc| {
+            Self::add_codec_note(exc, "encoding", encoding, vm);
+        })?;
+        match encoded.downcast::<PyBytes>() {
+            Ok(bytes) => Ok(bytes),
+            Err(obj) => {
+                if let Some(bytes) = obj.downcast_ref::<PyByteArray>() {
+                    crate::stdlib::_warnings::warn(
+                        vm.ctx.exceptions.runtime_warning,
+                        format!(
+                            "encoder {encoding} returned bytearray instead of bytes; use codecs.encode() to encode to arbitrary types"
+                        ),
+                        1,
+                        vm,
+                    )?;
+                    return Ok(vm.ctx.new_bytes(bytes.borrow_buf().to_vec()));
+                }
+                Err(vm.new_type_error(format!(
                     "'{}' encoder returned '{}' instead of 'bytes'; use codecs.encode() to \
                      encode to arbitrary types",
                     encoding,
                     obj.class().name(),
-                ))
-            })
+                )))
+            }
+        }
+    }
+
+    /// The text an encoded object holds. An object holding nothing decodes to
+    /// the empty string without the encoding ever being looked up.
+    /// = PyUnicode_FromEncodedObject
+    pub fn decode_text_object(
+        &self,
+        obj: PyObjectRef,
+        encoding: &str,
+        errors: Option<PyUtf8StrRef>,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyStrRef> {
+        if let Some(bytes) = obj.downcast_ref::<PyBytes>() {
+            if bytes.as_bytes().is_empty() {
+                self.check_text_encoding_errors(encoding, errors.as_deref(), vm)?;
+                return Ok(vm.ctx.empty_str.to_owned());
+            }
+            return self.decode_text(obj, encoding, errors, vm);
+        }
+        if obj.fast_isinstance(vm.ctx.types.str_type) {
+            return Err(vm.new_type_error("decoding str is not supported"));
+        }
+        // Keep input exported across codec search callbacks, as
+        // PyUnicode_FromEncodedObject does. Do not hold a data borrow here:
+        // callbacks may overwrite bytes, but must not resize the exporter.
+        let buffer = PyBuffer::from_object(vm, &obj, BufferFlags::SIMPLE).map_err(|_| {
+            vm.new_type_error(format!(
+                "decoding to str: need a bytes-like object, {} found",
+                obj.class().name()
+            ))
+        })?;
+        if buffer.desc.len == 0 {
+            // CPython releases an empty export before validating codec names.
+            drop(buffer);
+            self.check_text_encoding_errors(encoding, errors.as_deref(), vm)?;
+            return Ok(vm.ctx.empty_str.to_owned());
+        }
+        self.check_text_encoding_errors(encoding, errors.as_deref(), vm)?;
+        if obj.class().is(vm.ctx.types.bytearray_type) {
+            return self.decode_text_impl(
+                obj,
+                encoding,
+                errors,
+                FastCodec::classify_text(encoding),
+                vm,
+            );
+        }
+        // Preserve the original acquisition without re-running __buffer__ or
+        // copying before codec callbacks have had a chance to inspect it.
+        let view = PyMemoryView::from_buffer(buffer, vm)?.into_ref(&vm.ctx);
+        self.decode_text_impl(
+            view.into(),
+            encoding,
+            errors,
+            FastCodec::classify_text(encoding),
+            vm,
+        )
     }
 
     pub fn decode_text(
@@ -349,13 +526,62 @@ impl CodecsRegistry {
         errors: Option<PyUtf8StrRef>,
         vm: &VirtualMachine,
     ) -> PyResult<PyStrRef> {
+        self.check_text_encoding_errors(encoding, errors.as_deref(), vm)?;
+        self.decode_text_impl(
+            obj,
+            encoding,
+            errors,
+            FastCodec::classify_text(encoding),
+            vm,
+        )
+    }
+
+    fn decode_text_impl(
+        &self,
+        obj: PyObjectRef,
+        encoding: &str,
+        errors: Option<PyUtf8StrRef>,
+        fast: Option<FastCodec>,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyStrRef> {
+        if let Some(s) = Self::decode_fast(&obj, fast, errors.as_deref(), vm)? {
+            return Ok(s);
+        }
         let codec = self._lookup_text_encoding(encoding, "codecs.decode()", vm)?;
+        Self::decode_text_with_codec(codec, obj, encoding, errors, vm)
+    }
+
+    fn decode_text_with_codec(
+        codec: PyCodec,
+        obj: PyObjectRef,
+        encoding: &str,
+        errors: Option<PyUtf8StrRef>,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyStrRef> {
+        // PyUnicode_Decode passes an anonymous, readonly memoryview to codecs,
+        // not the input's concrete bytes/bytearray type.
+        let buffer = if let Some(bytes) = obj.downcast_ref::<PyBytes>() {
+            PyBytes::as_buffer(bytes, vm)?
+        } else {
+            PyBuffer::from_object(vm, &obj, BufferFlags::SIMPLE)?
+        };
+        let view = PyMemoryView::from_anonymous_buffer(buffer, vm)?.into_ref(&vm.ctx);
         codec
-            .decode(obj, errors, vm)
+            .decode(view.into(), errors, vm)
             .inspect_err(|exc| {
                 Self::add_codec_note(exc, "decoding", encoding, vm);
             })?
-            .downcast()
+            .downcast::<PyStr>()
+            .map(|text| {
+                // _PyUnicode_Result canonicalizes only empty/Latin-1 singletons.
+                if text.is_empty() {
+                    vm.ctx.empty_str.to_owned()
+                } else if let Some(ch) = Context::latin1_singleton_index(&text) {
+                    vm.ctx.latin1_char(ch)
+                } else {
+                    text
+                }
+            })
             .map_err(|obj| {
                 vm.new_type_error(format!(
                     "'{}' decoder returned '{}' instead of 'str'; use codecs.decode() to \
@@ -364,6 +590,134 @@ impl CodecsRegistry {
                     obj.class().name(),
                 ))
             })
+    }
+
+    /// Native Unicode, ASCII and Latin-1 decoding shortcuts, used by `bytes.decode()` /
+    /// `str(bytes, encoding)`.
+    ///
+    /// CPython's `PyUnicode_Decode` special-cases a handful of built-in
+    /// encoding names -- these among them -- and decodes them directly in C
+    /// without ever consulting the codec registry, so a `codecs.register()`
+    /// override does not affect `str(b"...", "utf-8")` there either. This
+    /// mirrors that behavior, skipping the registry lookup, the
+    /// `_is_text_encoding` attribute probe, and the round trip through the
+    /// pure-Python `encodings.*.decode` wrapper and its 2-tuple result.
+    fn decode_fast(
+        obj: &PyObject,
+        fast: Option<FastCodec>,
+        errors: Option<&Py<PyUtf8Str>>,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<PyStrRef>> {
+        let Some(fast) = fast else {
+            return Ok(None);
+        };
+        let encoding = match fast {
+            FastCodec::Utf8 => DEFAULT_ENCODING,
+            FastCodec::Utf16 => crate::common::encodings::utf16::ENCODING_NAME,
+            FastCodec::Utf32 => crate::common::encodings::utf32::ENCODING_NAME,
+            FastCodec::Ascii => crate::common::encodings::ascii::ENCODING_NAME,
+            FastCodec::Latin1 => crate::common::encodings::latin_1::ENCODING_NAME,
+        };
+        let data;
+        let ctx = if let Some(bytes) = obj.downcast_ref::<PyBytes>() {
+            // PyUnicode_FromEncodedObject uses a bytes subclass's native
+            // payload, ignoring any Python __buffer__ override.
+            PyDecodeContext {
+                vm,
+                encoding,
+                data: PyDecodeData::Original(bytes.as_bytes().into()),
+                pos: 0,
+                exception: OnceCell::new(),
+            }
+        } else {
+            let Ok(buffer) = ArgBytesLike::try_from_object(vm, obj.to_owned()) else {
+                return Ok(None);
+            };
+            data = buffer;
+            PyDecodeContext::new(encoding, &data, vm)
+        };
+        let errors_handler = ErrorsHandler::new(errors, vm);
+        let (decoded, _consumed) = match fast {
+            FastCodec::Utf8 => crate::common::encodings::utf8::decode(ctx, &errors_handler, true)?,
+            FastCodec::Utf16 => {
+                let (text, consumed, _) = crate::common::encodings::utf16::decode(
+                    ctx,
+                    &errors_handler,
+                    crate::common::encodings::utf16::ByteOrder::Native,
+                    true,
+                )?;
+                (text, consumed)
+            }
+            FastCodec::Utf32 => {
+                let (text, consumed, _) = crate::common::encodings::utf32::decode(
+                    ctx,
+                    &errors_handler,
+                    crate::common::encodings::utf32::ByteOrder::Native,
+                    true,
+                )?;
+                (text, consumed)
+            }
+            FastCodec::Ascii => crate::common::encodings::ascii::decode(ctx, &errors_handler)?,
+            FastCodec::Latin1 => crate::common::encodings::latin_1::decode(ctx, &errors_handler)?,
+        };
+        Ok(Some(vm.ctx.new_str(decoded)))
+    }
+
+    /// Native Unicode, ASCII and Latin-1 encoding shortcuts, used by `str.encode()` /
+    /// `bytes(s, encoding)`. See [`Self::decode_fast`] for the rationale.
+    fn encode_fast(
+        obj: &Py<PyStr>,
+        encoding: &str,
+        errors: Option<&Py<PyUtf8Str>>,
+        vm: &VirtualMachine,
+    ) -> PyResult<Option<PyBytesRef>> {
+        let Some(fast) = FastCodec::classify_text(encoding) else {
+            return Ok(None);
+        };
+        if fast == FastCodec::Utf8 && obj.is_utf8() {
+            // No surrogates in the string, so encoding is just its existing
+            // (already UTF-8) bytes, whatever the error handler is: it can
+            // never be reached since there's nothing to fail to encode.
+            return Ok(Some(vm.ctx.new_bytes(obj.as_bytes().to_vec())));
+        }
+        let errors_handler = ErrorsHandler::new(errors, vm);
+        let encoded = match fast {
+            FastCodec::Utf8 => {
+                let ctx = PyEncodeContext::new(DEFAULT_ENCODING, obj, vm);
+                crate::common::encodings::utf8::encode(ctx, &errors_handler)?
+            }
+            FastCodec::Utf16 => {
+                let ctx =
+                    PyEncodeContext::new(crate::common::encodings::utf16::ENCODING_NAME, obj, vm);
+                crate::common::encodings::utf16::encode(
+                    ctx,
+                    &errors_handler,
+                    crate::common::encodings::utf16::ByteOrder::Native,
+                    true,
+                )?
+            }
+            FastCodec::Utf32 => {
+                let ctx =
+                    PyEncodeContext::new(crate::common::encodings::utf32::ENCODING_NAME, obj, vm);
+                crate::common::encodings::utf32::encode(
+                    ctx,
+                    &errors_handler,
+                    crate::common::encodings::utf32::ByteOrder::Native,
+                    true,
+                )?
+            }
+            FastCodec::Ascii => {
+                let ctx =
+                    PyEncodeContext::new(crate::common::encodings::ascii::ENCODING_NAME, obj, vm);
+                crate::common::encodings::ascii::encode(ctx, &errors_handler)?
+            }
+            FastCodec::Latin1 => {
+                let ctx =
+                    PyEncodeContext::new(crate::common::encodings::latin_1::ENCODING_NAME, obj, vm);
+                crate::common::encodings::latin_1::encode(ctx, &errors_handler)?
+            }
+        };
+        Ok(Some(vm.ctx.new_bytes(encoded)))
     }
 
     fn add_codec_note(
@@ -396,7 +750,8 @@ impl CodecsRegistry {
                 "cannot un-register built-in error handler '{name}'"
             )));
         }
-        Ok(self.inner.write().errors.remove(name).is_some())
+        let handler = self.inner.write().errors.remove(name);
+        Ok(handler.is_some())
     }
 
     pub fn lookup_error_opt(&self, name: &str) -> Option<PyObjectRef> {
@@ -407,6 +762,130 @@ impl CodecsRegistry {
         self.lookup_error_opt(name)
             .ok_or_else(|| vm.new_lookup_error(format!("unknown error handler name '{name}'")))
     }
+}
+
+/// Encodings recognized by [`CodecsRegistry::decode_fast`] and
+/// [`CodecsRegistry::encode_fast`], covering the built-in encodings whose
+/// native (de)coders are cheap to call directly, bypassing the codec
+/// registry round trip. Matches the alias sets in `Lib/encodings/aliases.py`.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum FastCodec {
+    Utf8,
+    Utf16,
+    Utf32,
+    Ascii,
+    Latin1,
+}
+
+impl FastCodec {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf-8",
+            Self::Utf16 => "utf-16",
+            Self::Utf32 => "utf-32",
+            Self::Ascii => "ascii",
+            Self::Latin1 => "iso8859-1",
+        }
+    }
+
+    // PyUnicode_Decode/PyUnicode_AsEncodedString only bypass the registry for
+    // these normalized spellings, not every alias that encodings recognizes.
+    fn classify_text(encoding: &str) -> Option<Self> {
+        match encoding {
+            "utf-8" | "utf8" | "UTF-8" => return Some(Self::Utf8),
+            "ascii" => return Some(Self::Ascii),
+            "latin-1" | "latin1" | "iso-8859-1" => return Some(Self::Latin1),
+            _ => {}
+        }
+        match normalize_encoding_name(encoding).as_ref() {
+            "utf_8" | "utf8" => Some(Self::Utf8),
+            "utf_16" | "utf16" => Some(Self::Utf16),
+            "utf_32" | "utf32" => Some(Self::Utf32),
+            "ascii" | "us_ascii" => Some(Self::Ascii),
+            "latin1" | "latin_1" | "iso_8859_1" | "iso8859_1" => Some(Self::Latin1),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn classify(encoding: &str) -> Option<Self> {
+        const UTF8_ALIASES: &[&str] = &[
+            "utf_8",
+            "utf8",
+            "u8",
+            "utf",
+            "utf8_ucs2",
+            "utf8_ucs4",
+            "cp65001",
+        ];
+        const ASCII_ALIASES: &[&str] = &[
+            "ascii",
+            "646",
+            "ansi_x3.4_1968",
+            "ansi_x3_4_1968",
+            "ansi_x3.4_1986",
+            "cp367",
+            "csascii",
+            "ibm367",
+            "iso646_us",
+            "iso_646.irv_1991",
+            "iso_ir_6",
+            "us",
+            "us_ascii",
+        ];
+        const LATIN1_ALIASES: &[&str] = &[
+            "latin_1",
+            "8859",
+            "cp819",
+            "csisolatin1",
+            "ibm819",
+            "iso8859",
+            "iso8859_1",
+            "iso_8859_1",
+            "iso_8859_1_1987",
+            "iso_ir_100",
+            "l1",
+            "latin",
+            "latin1",
+        ];
+        // The spellings used most often, matched before normalizing allocates.
+        match encoding {
+            "utf-8" | "utf8" | "UTF-8" => return Some(Self::Utf8),
+            "ascii" => return Some(Self::Ascii),
+            "latin-1" | "latin1" | "iso-8859-1" => return Some(Self::Latin1),
+            _ => {}
+        }
+        let normalized = normalize_encoding_name(encoding);
+        let normalized = normalized.as_ref();
+        if UTF8_ALIASES.contains(&normalized) {
+            Some(Self::Utf8)
+        } else if ASCII_ALIASES.contains(&normalized) {
+            Some(Self::Ascii)
+        } else if LATIN1_ALIASES.contains(&normalized) {
+            Some(Self::Latin1)
+        } else {
+            None
+        }
+    }
+}
+
+fn normalize_registry_name(encoding: &str) -> Cow<'_, str> {
+    if !encoding
+        .bytes()
+        .any(|b| b.is_ascii_uppercase() || b == b' ')
+    {
+        return encoding.into();
+    }
+    encoding
+        .chars()
+        .map(|c| {
+            if c == ' ' {
+                '-'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect::<String>()
+        .into()
 }
 
 fn normalize_encoding_name(encoding: &str) -> Cow<'_, str> {
@@ -681,7 +1160,7 @@ impl EncodeContext for PyEncodeContext<'_> {
                     let reason = reason.expect(
                         "should only ever pass reason: None if an exception is already set",
                     );
-                    vm.new_unicode_encode_error_real(
+                    vm.new_unicode_encode_error(
                         vm.ctx.new_str(self.encoding),
                         self.data.to_owned(),
                         range.start.chars,
@@ -698,7 +1177,6 @@ pub(crate) struct PyDecodeContext<'a> {
     vm: &'a VirtualMachine,
     encoding: &'a str,
     data: PyDecodeData<'a>,
-    orig_bytes: Option<&'a Py<PyBytes>>,
     pos: usize,
     exception: OnceCell<PyBaseExceptionRef>,
 }
@@ -714,18 +1192,46 @@ impl Deref for PyDecodeData<'_> {
     fn deref(&self) -> &Self::Target {
         match self {
             PyDecodeData::Original(data) => data,
-            PyDecodeData::Modified(data) => data,
+            PyDecodeData::Modified(data) => data.as_bytes(),
         }
     }
 }
 
 impl<'a> PyDecodeContext<'a> {
+    // Native wide codecs choose the diagnostic byte order once, on their
+    // first error. This also gives surrogatepass the decoder's actual order.
+    fn effective_encoding(&self) -> &'a str {
+        match self.encoding {
+            "utf-16" => {
+                let big = self.data.starts_with(&[0xfe, 0xff])
+                    || (cfg!(target_endian = "big") && !self.data.starts_with(&[0xff, 0xfe]));
+                if big { "utf-16-be" } else { "utf-16-le" }
+            }
+            "utf-32" => {
+                let big = self.data.starts_with(&[0x00, 0x00, 0xfe, 0xff])
+                    || (cfg!(target_endian = "big")
+                        && !self.data.starts_with(&[0xff, 0xfe, 0x00, 0x00]));
+                if big { "utf-32-be" } else { "utf-32-le" }
+            }
+            encoding => encoding,
+        }
+    }
+
     pub(crate) fn new(encoding: &'a str, data: &'a ArgBytesLike, vm: &'a VirtualMachine) -> Self {
         Self {
             vm,
             encoding,
             data: PyDecodeData::Original(data.borrow_buf()),
-            orig_bytes: data.as_object().downcast_ref(),
+            pos: 0,
+            exception: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn new_owned(encoding: &'a str, data: PyBytesRef, vm: &'a VirtualMachine) -> Self {
+        Self {
+            vm,
+            encoding,
+            data: PyDecodeData::Modified(data),
             pos: 0,
             exception: OnceCell::new(),
         }
@@ -775,6 +1281,15 @@ impl DecodeContext for PyDecodeContext<'_> {
         Ok(())
     }
 
+    fn load_unicode_names(&self) -> Result<(), Self::Error> {
+        self.vm.load_unicode_names().map_err(|_| {
+            self.vm.new_exception_msg(
+                self.vm.ctx.exceptions.unicode_error.to_owned(),
+                "\\N escapes not supported (can't load unicodedata module)".into(),
+            )
+        })
+    }
+
     fn error_decoding(&self, byte_range: Range<usize>, reason: Option<&str>) -> Self::Error {
         let vm = self.vm;
 
@@ -797,11 +1312,9 @@ impl DecodeContext for PyDecodeContext<'_> {
                     let reason = reason.expect(
                         "should only ever pass reason: None if an exception is already set",
                     );
-                    let data = if let Some(bytes) = self.orig_bytes {
-                        bytes.to_owned()
-                    } else {
-                        vm.ctx.new_bytes(self.data.to_vec())
-                    };
+                    // PyUnicodeDecodeError_Create snapshots the input as exact
+                    // bytes, including when the input is a bytes subclass.
+                    let data = vm.ctx.new_bytes(self.data.to_vec());
                     vm.new_unicode_decode_error(
                         vm.ctx.new_str(self.encoding),
                         data,
@@ -880,6 +1393,7 @@ impl<'a> DecodeErrorHandler<PyDecodeContext<'a>> for StandardError {
 pub(crate) struct ErrorsHandler<'a> {
     errors: &'a Py<PyUtf8Str>,
     resolved: OnceCell<ResolvedError>,
+    use_registry: bool,
 }
 
 enum ResolvedError {
@@ -894,12 +1408,22 @@ impl<'a> ErrorsHandler<'a> {
             Self {
                 errors,
                 resolved: OnceCell::new(),
+                use_registry: false,
             }
         } else {
             Self {
                 errors: identifier_utf8!(vm, strict),
                 resolved: OnceCell::from(ResolvedError::Standard(StandardError::Strict)),
+                use_registry: false,
             }
+        }
+    }
+
+    pub(crate) fn new_registered(errors: Option<&'a Py<PyUtf8Str>>, vm: &VirtualMachine) -> Self {
+        Self {
+            errors: errors.unwrap_or_else(|| identifier_utf8!(vm, strict)),
+            resolved: OnceCell::new(),
+            use_registry: true,
         }
     }
 
@@ -909,7 +1433,9 @@ impl<'a> ErrorsHandler<'a> {
             return Ok(val);
         }
         let errors_str = self.errors.as_str();
-        let val = if let Ok(standard) = errors_str.parse() {
+        let val = if !self.use_registry
+            && let Ok(standard) = errors_str.parse()
+        {
             ResolvedError::Standard(standard)
         } else {
             vm.state
@@ -950,18 +1476,24 @@ impl<'a> EncodeErrorHandler<PyEncodeContext<'a>> for ErrorsHandler<'_> {
             Some([replace, restart]) => (replace.clone(), restart),
             _ => return Err(tuple_err()),
         };
+        let restart = isize::try_from(restart.try_index(vm)?.as_bigint())
+            .map_err(|_| vm.new_overflow_error("Python int too large to convert to C ssize_t"))?;
         let replace = match_class!(match replace {
             s @ PyStr => EncodeReplace::Str(s),
             b @ PyBytes => EncodeReplace::Bytes(b),
             _ => return Err(tuple_err()),
         });
-        let restart = isize::try_from_borrowed_object(vm, restart).map_err(|_| tuple_err())?;
         let restart = if restart < 0 {
-            // will still be out of bounds if it underflows ¯\_(ツ)_/¯
-            ctx.data.char_len().wrapping_sub(restart.unsigned_abs())
+            ctx.data.char_len() as isize + restart
         } else {
-            restart as usize
+            restart
         };
+        if restart < 0 || restart as usize > ctx.data.char_len() {
+            return Err(vm.new_index_error(format!(
+                "position {restart} from error handler out of bounds"
+            )));
+        }
+        let restart = restart as usize;
         let restart = if restart == range.end.chars {
             range.end
         } else {
@@ -987,6 +1519,7 @@ impl<'a> DecodeErrorHandler<PyDecodeContext<'a>> for ErrorsHandler<'_> {
         reason: Option<&str>,
     ) -> PyResult<(PyStrRef, usize)> {
         let vm = ctx.vm;
+        ctx.encoding = ctx.effective_encoding();
         let handler = match self.resolve(vm)? {
             ResolvedError::Standard(standard) => {
                 return standard.handle_decode_error(ctx, byte_range, reason);
@@ -994,35 +1527,53 @@ impl<'a> DecodeErrorHandler<PyDecodeContext<'a>> for ErrorsHandler<'_> {
             ResolvedError::Handler(handler) => handler,
         };
         let decode_exc = ctx.error_decoding(byte_range, reason);
-        let data_bytes: PyObjectRef = decode_exc.as_object().get_attr("object", vm)?;
-        let res = handler.call((decode_exc.clone(),), vm)?;
-        let new_data = decode_exc.as_object().get_attr("object", vm)?;
-        if !new_data.is(&data_bytes) {
-            let new_data: PyBytesRef = new_data
-                .downcast()
-                .map_err(|_| vm.new_type_error("object attribute must be bytes"))?;
-            ctx.data = PyDecodeData::Modified(new_data);
+        if matches!(ctx.data, PyDecodeData::Original(_)) {
+            // Release the original buffer's read guard before calling Python.
+            // A retained exception may have been changed by a mapping callback;
+            // only validate its object after the error handler can repair it.
+            let data_bytes = decode_exc
+                .as_object()
+                .get_attr("object", vm)?
+                .downcast::<PyBytes>()
+                .map_err(|_| {
+                    vm.new_type_error("UnicodeError 'object' attribute must be a bytes")
+                })?;
+            ctx.data = PyDecodeData::Modified(data_bytes);
         }
-        let data = &*ctx.data;
+        let res = handler.call((decode_exc.clone(),), vm)?;
         let tuple_err = || vm.new_type_error("decoding error handler must return (str, int) tuple");
-        match res.downcast_ref::<PyTuple>().map(|tup| tup.as_slice()) {
+        let (replace, restart) = match res.downcast_ref::<PyTuple>().map(|tup| tup.as_slice()) {
             Some([replace, restart]) => {
                 let replace = replace
                     .downcast_ref::<PyStr>()
                     .ok_or_else(tuple_err)?
                     .to_owned();
                 let restart =
-                    isize::try_from_borrowed_object(vm, restart).map_err(|_| tuple_err())?;
-                let restart = if restart < 0 {
-                    // will still be out of bounds if it underflows ¯\_(ツ)_/¯
-                    data.len().wrapping_sub(restart.unsigned_abs())
-                } else {
-                    restart as usize
-                };
-                Ok((replace, restart))
+                    isize::try_from(restart.try_index(vm)?.as_bigint()).map_err(|_| {
+                        vm.new_overflow_error("Python int too large to convert to C ssize_t")
+                    })?;
+                (replace, restart)
             }
-            _ => Err(tuple_err()),
+            _ => return Err(tuple_err()),
+        };
+        // Result validation (including __index__) precedes re-reading object.
+        let new_data = decode_exc
+            .as_object()
+            .get_attr("object", vm)?
+            .downcast::<PyBytes>()
+            .map_err(|_| vm.new_type_error("UnicodeError 'object' attribute must be a bytes"))?;
+        ctx.data = PyDecodeData::Modified(new_data);
+        let restart = if restart < 0 {
+            ctx.data.len() as isize + restart
+        } else {
+            restart
+        };
+        if restart < 0 || restart as usize > ctx.data.len() {
+            return Err(vm.new_index_error(format!(
+                "position {restart} from error handler out of bounds"
+            )));
         }
+        Ok((replace, restart as usize))
     }
 }
 
@@ -1081,7 +1632,6 @@ where
         vm,
         encoding: s_encoding.as_str(),
         data: PyDecodeData::Original(s.borrow_buf()),
-        orig_bytes: s.as_object().downcast_ref(),
         pos: 0,
         exception: OnceCell::from(err.downcast().unwrap()),
     };
@@ -1170,7 +1720,7 @@ fn is_translate_err(err: &PyObject, vm: &VirtualMachine) -> bool {
     err.fast_isinstance(vm.ctx.exceptions.unicode_translate_error)
 }
 
-fn bad_err_type(err: PyObjectRef, vm: &VirtualMachine) -> PyBaseExceptionRef {
+fn bad_err_type(err: &PyObject, vm: &VirtualMachine) -> PyBaseExceptionRef {
     vm.new_type_error(format!(
         "don't know how to handle {} in error callback",
         err.class().name()
@@ -1188,7 +1738,7 @@ fn ignore_errors(err: PyObjectRef, vm: &VirtualMachine) -> PyResult<(PyObjectRef
         let range = extract_unicode_error_range(&err, vm)?;
         Ok((vm.ctx.new_str(ascii!("")).into(), range.end))
     } else {
-        Err(bad_err_type(err, vm))
+        Err(bad_err_type(&err, vm))
     }
 }
 
@@ -1204,7 +1754,7 @@ fn replace_errors(err: PyObjectRef, vm: &VirtualMachine) -> PyResult<(PyObjectRe
         let replace = replacement_char.repeat(range.end - range.start);
         Ok((replace.to_pyobject(vm), range.end))
     } else {
-        Err(bad_err_type(err, vm))
+        Err(bad_err_type(&err, vm))
     }
 }
 
@@ -1215,7 +1765,7 @@ fn xmlcharrefreplace_errors(
     if is_encode_err(&err, vm) {
         call_native_encode_error(errors::XmlCharRefReplace, err, vm)
     } else {
-        Err(bad_err_type(err, vm))
+        Err(bad_err_type(&err, vm))
     }
 }
 
@@ -1230,15 +1780,16 @@ fn backslashreplace_errors(
     } else if is_translate_err(&err, vm) {
         call_native_translate_error(errors::BackslashReplace, err, vm)
     } else {
-        Err(bad_err_type(err, vm))
+        Err(bad_err_type(&err, vm))
     }
 }
 
 fn namereplace_errors(err: PyObjectRef, vm: &VirtualMachine) -> PyResult<(PyObjectRef, usize)> {
     if is_encode_err(&err, vm) {
+        vm.load_unicode_names()?;
         call_native_encode_error(errors::NameReplace, err, vm)
     } else {
-        Err(bad_err_type(err, vm))
+        Err(bad_err_type(&err, vm))
     }
 }
 
@@ -1248,7 +1799,7 @@ fn surrogatepass_errors(err: PyObjectRef, vm: &VirtualMachine) -> PyResult<(PyOb
     } else if is_decode_err(&err, vm) {
         call_native_decode_error(SurrogatePass, err, vm)
     } else {
-        Err(bad_err_type(err, vm))
+        Err(bad_err_type(&err, vm))
     }
 }
 
@@ -1258,6 +1809,6 @@ fn surrogateescape_errors(err: PyObjectRef, vm: &VirtualMachine) -> PyResult<(Py
     } else if is_decode_err(&err, vm) {
         call_native_decode_error(errors::SurrogateEscape, err, vm)
     } else {
-        Err(bad_err_type(err, vm))
+        Err(bad_err_type(&err, vm))
     }
 }

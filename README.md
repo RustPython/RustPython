@@ -2,7 +2,7 @@
 
 # [RustPython](https://rustpython.github.io/)
 
-A Python-3 (CPython >= 3.14.0) Interpreter written in Rust :snake: :scream:
+A Python-3 (CPython >= 3.15.0) Interpreter written in Rust :snake: :scream:
 :metal:.
 
 [![Build Status](https://github.com/RustPython/RustPython/workflows/CI/badge.svg)](https://github.com/RustPython/RustPython/actions?query=workflow%3ACI)
@@ -20,7 +20,7 @@ A Python-3 (CPython >= 3.14.0) Interpreter written in Rust :snake: :scream:
 
 **Check out our [online demo](https://rustpython.github.io/demo/) running on WebAssembly.**
 
-RustPython requires Rust latest stable version (e.g 1.67.1 at February 7th 2023). If you don't
+RustPython requires Rust latest stable version (e.g 1.92.0 as of Jan 7 2026). If you don't
 currently have Rust installed on your system you can do so by following the instructions at [rustup.rs](https://rustup.rs/).
 
 To check the version of Rust you're currently running, use `rustc --version`. If you wish to update,
@@ -108,6 +108,10 @@ Note that to use OpenSSL on Windows, you may need to install OpenSSL, or you can
 which compiles OpenSSL for you but requires a C compiler, perl, and `make`.
 OpenSSL version 3 is expected and tested in CI. Older versions may not work.
 
+### Big integer backends
+
+Library crates default to `num-bigint`; `malachite-bigint` switches to Malachite. The `rustpython` binary and `rustpython_wasm` enable Malachite by default; enabling both explicitly is an error.
+
 ### WASI
 
 You can compile RustPython to a standalone WebAssembly WASI module so it can run anywhere.
@@ -145,7 +149,7 @@ cargo build --release --target wasm32-wasip1 --features="freeze-stdlib"
 
 ### JIT (Just in time) compiler
 
-RustPython has a **very** experimental JIT compiler that compile python functions into native code.
+RustPython has a **very** experimental JIT compiler that compiles python functions into native code.
 
 #### Building
 
@@ -165,6 +169,7 @@ To compile a function, call `__jit__()` on it.
 def foo():
     a = 5
     return 10 + a
+
 
 foo.__jit__()  # this will compile foo to native code and subsequent calls will execute that native code
 assert foo() == 15
@@ -201,7 +206,7 @@ make cool projects:
 - [pyckitup](https://github.com/pickitup247/pyckitup): a game engine written in
   rust.
 - [Robot Rumble](https://github.com/robot-rumble/logic/): an arena-based AI competition platform
-- [Ruff](https://github.com/charliermarsh/ruff/): an extremely fast Python linter, written in Rust
+- [Ruff](https://github.com/astral-sh/ruff/): an extremely fast Python linter, written in Rust
 
 ## Goals
 

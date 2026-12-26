@@ -4,8 +4,8 @@ use core::any::TypeId;
 use crate::{
     PyObject, PyObjectRef,
     object::{
-        Erased, InstanceDict, MaybeTraverse, PyInner, PyObjectPayload, debug_obj, default_dealloc,
-        try_clear_obj, try_traverse_obj,
+        Erased, InstanceDict, MaybeTraverse, Py, PyObjectPayload, debug_obj, default_dealloc,
+        freelist_dealloc, try_clear_obj, try_traverse_obj,
     },
 };
 
@@ -26,7 +26,13 @@ impl PyObjVTable {
     pub(super) const fn of<T: PyObjectPayload>() -> &'static Self {
         &Self {
             typeid: T::PAYLOAD_TYPE_ID,
-            dealloc: default_dealloc::<T>,
+            dealloc: const {
+                if T::HAS_FREELIST && !T::HAS_CLEAR {
+                    freelist_dealloc::<T>
+                } else {
+                    default_dealloc::<T>
+                }
+            },
             debug: debug_obj::<T>,
             trace: const {
                 if T::HAS_TRAVERSE {
@@ -48,12 +54,12 @@ impl PyObjVTable {
 
 unsafe impl Traverse for InstanceDict {
     fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
-        self.d.traverse(tracer_fn)
+        self.dict.traverse(tracer_fn)
     }
 }
 
-unsafe impl Traverse for PyInner<Erased> {
-    /// Because PyObject hold a `PyInner<Erased>`, so we need to trace it
+unsafe impl Traverse for Py<Erased> {
+    /// Because PyObject hold a `Py<Erased>`, so we need to trace it
     fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
         // For heap type instances, traverse the type reference.
         // PyAtomicRef holds a strong reference (via PyRef::leak), so GC must
@@ -68,7 +74,9 @@ unsafe impl Traverse for PyInner<Erased> {
         // Traverse ObjExt prefix fields (dict and slots) if present
         if let Some(ext) = self.ext_ref() {
             ext.dict.traverse(tracer_fn);
-            ext.slots.traverse(tracer_fn);
+            for slot in self.slot_cells() {
+                slot.traverse(tracer_fn);
+            }
         }
 
         if let Some(f) = self.vtable.trace {
@@ -80,7 +88,10 @@ unsafe impl Traverse for PyInner<Erased> {
     }
 }
 
-unsafe impl<T: MaybeTraverse> Traverse for PyInner<T> {
+unsafe impl<T: MaybeTraverse> Traverse for Py<T> {
+    /// DO notice that call `trace` on `Py<T>` means apply `tracer_fn` on `Py<T>`'s children,
+    /// not like call `trace` on `PyRef<T>` which apply `tracer_fn` on `PyRef<T>` itself
+    ///
     /// Type is known, so we can call `try_trace` directly instead of using erased type vtable
     fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
         // For heap type instances, traverse the type reference (same as erased version)
@@ -92,7 +103,9 @@ unsafe impl<T: MaybeTraverse> Traverse for PyInner<T> {
         // Traverse ObjExt prefix fields (dict and slots) if present
         if let Some(ext) = self.ext_ref() {
             ext.dict.traverse(tracer_fn);
-            ext.slots.traverse(tracer_fn);
+            for slot in self.slot_cells() {
+                slot.traverse(tracer_fn);
+            }
         }
         T::try_traverse(&self.payload, tracer_fn);
     }

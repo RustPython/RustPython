@@ -118,6 +118,21 @@ fn validate_nonempty_seq(
     Ok(())
 }
 
+fn validate_import_names(
+    vm: &VirtualMachine,
+    names: &[ast::Alias],
+    owner: &'static str,
+) -> PyResult<()> {
+    validate_nonempty_seq(vm, names.len(), "names", owner)?;
+    for alias in names {
+        validate_name(vm, alias.name.id())?;
+        if let Some(asname) = &alias.asname {
+            validate_name(vm, asname.id())?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_assignlist(
     vm: &VirtualMachine,
     targets: &[ast::Expr],
@@ -139,12 +154,11 @@ fn validate_assignlist(
 fn validate_body(
     vm: &VirtualMachine,
     body: &[ast::Stmt],
-    metadata: Option<&Vec<Option<ast::Stmt>>>,
+    metadata: Option<&[Option<ast::Stmt>]>,
     owner: &'static str,
 ) -> PyResult<()> {
     validate_nonempty_seq(vm, body.len(), "body", owner)?;
-    validate_runtime_stmt_list_slots(vm, metadata)?;
-    validate_stmts(vm, body)
+    validate_stmts(vm, body, metadata)
 }
 
 fn validate_interpolated_elements<'a>(
@@ -176,6 +190,13 @@ fn validate_interpolated_elements<'a>(
 }
 
 fn ensure_literal_number(expr: &ast::Expr, allow_real: bool, allow_imaginary: bool) -> bool {
+    if let Some(constant) = ast_constant_value(expr) {
+        return match constant {
+            ConstantData::Integer { .. } | ConstantData::Float { .. } => allow_real,
+            ConstantData::Complex { .. } => allow_imaginary,
+            _ => false,
+        };
+    }
     let ast::Expr::NumberLiteral(number) = expr else {
         return false;
     };
@@ -185,11 +206,11 @@ fn ensure_literal_number(expr: &ast::Expr, allow_real: bool, allow_imaginary: bo
     }
 }
 
-fn ensure_literal_negative(expr: &ast::Expr, allow_real: bool, allow_imaginary: bool) -> bool {
+fn ensure_literal_signed(expr: &ast::Expr, allow_real: bool, allow_imaginary: bool) -> bool {
     let ast::Expr::UnaryOp(unary) = expr else {
         return false;
     };
-    if unary.op != ast::UnaryOp::USub {
+    if !matches!(unary.op, ast::UnaryOp::UAdd | ast::UnaryOp::USub) {
         return false;
     }
     ensure_literal_number(&unary.operand, allow_real, allow_imaginary)
@@ -203,7 +224,7 @@ fn ensure_literal_complex(expr: &ast::Expr) -> bool {
         return false;
     }
     let real_left = ensure_literal_number(&bin.left, true, false)
-        || ensure_literal_negative(&bin.left, true, false);
+        || ensure_literal_signed(&bin.left, true, false);
     real_left && ensure_literal_number(&bin.right, false, true)
 }
 
@@ -229,7 +250,7 @@ fn validate_pattern_match_value(vm: &VirtualMachine, expr: &ast::Expr) -> PyResu
             Ok(())
         }
         ast::Expr::Attribute(_) => Ok(()),
-        ast::Expr::UnaryOp(_) if ensure_literal_negative(expr, true, true) => Ok(()),
+        ast::Expr::UnaryOp(_) if ensure_literal_signed(expr, true, true) => Ok(()),
         ast::Expr::BinOp(_) if ensure_literal_complex(expr) => Ok(()),
         ast::Expr::FString(_) | ast::Expr::TString(_) => Ok(()),
         ast::Expr::BooleanLiteral(_)
@@ -275,6 +296,7 @@ fn validate_pattern(vm: &VirtualMachine, pattern: &ast::Pattern, star_ok: bool) 
                         | ast::Expr::NoneLiteral(_)
                         | ast::Expr::Constant(ast::ExprConstant {
                             value: ast::ConstantValue::Boolean(_) | ast::ConstantValue::None,
+                            invalid_type: None,
                             ..
                         })
                 ) {
@@ -392,18 +414,6 @@ fn validate_runtime_expr_list_slots(
             };
             validate_expr(vm, value, ctx)?;
         }
-    }
-    Ok(())
-}
-
-fn validate_runtime_stmt_list_slots(
-    vm: &VirtualMachine,
-    values: Option<&Vec<Option<ast::Stmt>>>,
-) -> PyResult<()> {
-    if let Some(values) = values
-        && values.iter().any(Option::is_none)
-    {
-        return Err(vm.new_value_error("None disallowed in statement list"));
     }
     Ok(())
 }
@@ -562,18 +572,19 @@ fn validate_expr(vm: &VirtualMachine, expr: &ast::Expr, ctx: ast::ExprContext) -
             validate_expr(vm, &ifexp.orelse, ast::ExprContext::Load)
         }
         ast::Expr::Dict(dict) => {
-            validate_runtime_expr_list_slots(
-                vm,
-                dict.runtime_values.as_ref(),
-                ast::ExprContext::Load,
-            )?;
-            for item in &dict.items {
-                if let Some(key) = &item.key {
-                    validate_expr(vm, key, ast::ExprContext::Load)?;
-                }
-                validate_expr(vm, &item.value, ast::ExprContext::Load)?;
+            // ast.c validates every key before considering the value list.
+            // A missing key is the marker for dictionary unpacking.
+            for key in dict.items.iter().filter_map(|item| item.key.as_ref()) {
+                validate_expr(vm, key, ast::ExprContext::Load)?;
             }
-            Ok(())
+            if let Some(values) = &dict.runtime_values {
+                validate_runtime_expr_list_slots(vm, Some(values), ast::ExprContext::Load)
+            } else {
+                for item in &dict.items {
+                    validate_expr(vm, &item.value, ast::ExprContext::Load)?;
+                }
+                Ok(())
+            }
         }
         ast::Expr::Set(set) => {
             validate_runtime_expr_list_slots(
@@ -593,7 +604,9 @@ fn validate_expr(vm: &VirtualMachine, expr: &ast::Expr, ctx: ast::ExprContext) -
         }
         ast::Expr::DictComp(dict) => {
             validate_comprehension(vm, &dict.generators)?;
-            validate_expr(vm, &dict.key, ast::ExprContext::Load)?;
+            if let Some(key) = &dict.key {
+                validate_expr(vm, key, ast::ExprContext::Load)?;
+            }
             validate_expr(vm, &dict.value, ast::ExprContext::Load)
         }
         ast::Expr::Generator(generator) => {
@@ -613,10 +626,11 @@ fn validate_expr(vm: &VirtualMachine, expr: &ast::Expr, ctx: ast::ExprContext) -
             validate_expr(vm, &await_expr.value, ast::ExprContext::Load)
         }
         ast::Expr::Compare(compare) => {
-            if compare.comparators.is_empty() {
+            let comparators = compare.operands.get(1..).unwrap_or(&[]);
+            if comparators.is_empty() {
                 return Err(vm.new_value_error("Compare with no comparators"));
             }
-            if compare.comparators.len() != compare.ops.len() {
+            if comparators.len() != compare.ops.len() {
                 return Err(vm.new_value_error(
                     "Compare has a different number of comparators and operands",
                 ));
@@ -626,8 +640,8 @@ fn validate_expr(vm: &VirtualMachine, expr: &ast::Expr, ctx: ast::ExprContext) -
                 compare.runtime_comparators.as_ref(),
                 ast::ExprContext::Load,
             )?;
-            validate_exprs(vm, &compare.comparators, ast::ExprContext::Load, false)?;
-            validate_expr(vm, &compare.left, ast::ExprContext::Load)
+            validate_exprs(vm, comparators, ast::ExprContext::Load, false)?;
+            validate_expr(vm, compare.first_operand(), ast::ExprContext::Load)
         }
         ast::Expr::Call(call) => {
             validate_expr(vm, &call.func, ast::ExprContext::Load)?;
@@ -734,7 +748,8 @@ fn validate_stmt(vm: &VirtualMachine, stmt: &ast::Stmt) -> PyResult<()> {
             } else {
                 "FunctionDef"
             };
-            validate_body(vm, &func.body, func.runtime_body.as_ref(), owner)?;
+            validate_body(vm, &func.body, func.runtime_body.as_deref(), owner)?;
+            validate_name(vm, func.name.id())?;
             validate_type_params(vm, func.type_params.as_deref())?;
             validate_parameters(vm, &func.parameters)?;
             validate_runtime_expr_list_slots(
@@ -752,9 +767,10 @@ fn validate_stmt(vm: &VirtualMachine, stmt: &ast::Stmt) -> PyResult<()> {
             validate_body(
                 vm,
                 &class_def.body,
-                class_def.runtime_body.as_ref(),
+                class_def.runtime_body.as_deref(),
                 "ClassDef",
             )?;
+            validate_name(vm, class_def.name.id())?;
             validate_type_params(vm, class_def.type_params.as_deref())?;
             if let Some(arguments) = &class_def.arguments {
                 validate_runtime_expr_list_slots(
@@ -821,30 +837,28 @@ fn validate_stmt(vm: &VirtualMachine, stmt: &ast::Stmt) -> PyResult<()> {
             let owner = if for_stmt.is_async { "AsyncFor" } else { "For" };
             validate_expr(vm, &for_stmt.target, ast::ExprContext::Store)?;
             validate_expr(vm, &for_stmt.iter, ast::ExprContext::Load)?;
-            validate_body(vm, &for_stmt.body, for_stmt.runtime_body.as_ref(), owner)?;
-            validate_runtime_stmt_list_slots(vm, for_stmt.runtime_orelse.as_ref())?;
-            validate_stmts(vm, &for_stmt.orelse)
+            validate_body(vm, &for_stmt.body, for_stmt.runtime_body.as_deref(), owner)?;
+            validate_stmts(vm, &for_stmt.orelse, for_stmt.runtime_orelse.as_deref())
         }
         ast::Stmt::While(while_stmt) => {
             validate_expr(vm, &while_stmt.test, ast::ExprContext::Load)?;
             validate_body(
                 vm,
                 &while_stmt.body,
-                while_stmt.runtime_body.as_ref(),
+                while_stmt.runtime_body.as_deref(),
                 "While",
             )?;
-            validate_runtime_stmt_list_slots(vm, while_stmt.runtime_orelse.as_ref())?;
-            validate_stmts(vm, &while_stmt.orelse)
+            validate_stmts(vm, &while_stmt.orelse, while_stmt.runtime_orelse.as_deref())
         }
         ast::Stmt::If(if_stmt) => {
             validate_expr(vm, &if_stmt.test, ast::ExprContext::Load)?;
-            validate_body(vm, &if_stmt.body, if_stmt.runtime_body.as_ref(), "If")?;
+            validate_body(vm, &if_stmt.body, if_stmt.runtime_body.as_deref(), "If")?;
             for clause in &if_stmt.elif_else_clauses {
                 if let Some(test) = &clause.test {
                     validate_expr(vm, test, ast::ExprContext::Load)?;
                 }
-                validate_body(vm, &clause.body, clause.runtime_body.as_ref(), "If")?;
-                validate_runtime_stmt_list_slots(vm, clause.runtime_orelse.as_ref())?;
+                validate_body(vm, &clause.body, clause.runtime_body.as_deref(), "If")?;
+                validate_stmts(vm, &[], clause.runtime_orelse.as_deref())?;
             }
             Ok(())
         }
@@ -861,7 +875,12 @@ fn validate_stmt(vm: &VirtualMachine, stmt: &ast::Stmt) -> PyResult<()> {
                     validate_expr(vm, optional_vars, ast::ExprContext::Store)?;
                 }
             }
-            validate_body(vm, &with_stmt.body, with_stmt.runtime_body.as_ref(), owner)
+            validate_body(
+                vm,
+                &with_stmt.body,
+                with_stmt.runtime_body.as_deref(),
+                owner,
+            )
         }
         ast::Stmt::Match(match_stmt) => {
             validate_expr(vm, &match_stmt.subject, ast::ExprContext::Load)?;
@@ -871,7 +890,7 @@ fn validate_stmt(vm: &VirtualMachine, stmt: &ast::Stmt) -> PyResult<()> {
                 if let Some(guard) = &case.guard {
                     validate_expr(vm, guard, ast::ExprContext::Load)?;
                 }
-                validate_body(vm, &case.body, case.runtime_body.as_ref(), "match_case")?;
+                validate_body(vm, &case.body, case.runtime_body.as_deref(), "match_case")?;
             }
             Ok(())
         }
@@ -888,7 +907,7 @@ fn validate_stmt(vm: &VirtualMachine, stmt: &ast::Stmt) -> PyResult<()> {
         }
         ast::Stmt::Try(try_stmt) => {
             let owner = if try_stmt.is_star { "TryStar" } else { "Try" };
-            validate_body(vm, &try_stmt.body, try_stmt.runtime_body.as_ref(), owner)?;
+            validate_body(vm, &try_stmt.body, try_stmt.runtime_body.as_deref(), owner)?;
             if try_stmt.handlers.is_empty() && try_stmt.finalbody.is_empty() {
                 return Err(vm.new_value_error(format!(
                     "{owner} has neither except handlers nor finalbody"
@@ -905,17 +924,24 @@ fn validate_stmt(vm: &VirtualMachine, stmt: &ast::Stmt) -> PyResult<()> {
                 if let Some(type_expr) = &handler.type_ {
                     validate_expr(vm, type_expr, ast::ExprContext::Load)?;
                 }
+                if !try_stmt.is_star
+                    && let Some(name) = &handler.name
+                {
+                    validate_name(vm, name.id())?;
+                }
                 validate_body(
                     vm,
                     &handler.body,
-                    handler.runtime_body.as_ref(),
+                    handler.runtime_body.as_deref(),
                     "ExceptHandler",
                 )?;
             }
-            validate_runtime_stmt_list_slots(vm, try_stmt.runtime_finalbody.as_ref())?;
-            validate_stmts(vm, &try_stmt.finalbody)?;
-            validate_runtime_stmt_list_slots(vm, try_stmt.runtime_orelse.as_ref())?;
-            validate_stmts(vm, &try_stmt.orelse)
+            validate_stmts(
+                vm,
+                &try_stmt.finalbody,
+                try_stmt.runtime_finalbody.as_deref(),
+            )?;
+            validate_stmts(vm, &try_stmt.orelse, try_stmt.runtime_orelse.as_deref())
         }
         ast::Stmt::Assert(assert_stmt) => {
             validate_expr(vm, &assert_stmt.test, ast::ExprContext::Load)?;
@@ -924,18 +950,14 @@ fn validate_stmt(vm: &VirtualMachine, stmt: &ast::Stmt) -> PyResult<()> {
             }
             Ok(())
         }
-        ast::Stmt::Import(import) => {
-            validate_nonempty_seq(vm, import.names.len(), "names", "Import")?;
-            Ok(())
-        }
+        ast::Stmt::Import(import) => validate_import_names(vm, &import.names, "Import"),
         ast::Stmt::ImportFrom(import) => {
             if let Some(level) = import.runtime_level
                 && level < 0
             {
                 return Err(vm.new_value_error("Negative ImportFrom level"));
             }
-            validate_nonempty_seq(vm, import.names.len(), "names", "ImportFrom")?;
-            Ok(())
+            validate_import_names(vm, &import.names, "ImportFrom")
         }
         ast::Stmt::Global(global) => {
             validate_nonempty_seq(vm, global.names.len(), "names", "Global")?;
@@ -951,22 +973,37 @@ fn validate_stmt(vm: &VirtualMachine, stmt: &ast::Stmt) -> PyResult<()> {
     }
 }
 
-fn validate_stmts(vm: &VirtualMachine, stmts: &[ast::Stmt]) -> PyResult<()> {
-    for stmt in stmts {
-        validate_stmt(vm, stmt)?;
+fn validate_stmts(
+    vm: &VirtualMachine,
+    stmts: &[ast::Stmt],
+    runtime_stmts: Option<&[Option<ast::Stmt>]>,
+) -> PyResult<()> {
+    // RustPython lowers null slots to placeholders for Ruff. Validate the
+    // original list in order, just as CPython validates the ASDL sequence.
+    if let Some(stmts) = runtime_stmts {
+        for stmt in stmts {
+            let Some(stmt) = stmt else {
+                return Err(vm.new_value_error("None disallowed in statement list"));
+            };
+            validate_stmt(vm, stmt)?;
+        }
+    } else {
+        for stmt in stmts {
+            validate_stmt(vm, stmt)?;
+        }
     }
     Ok(())
 }
 
 pub(super) fn validate_mod(vm: &VirtualMachine, module: &Mod) -> PyResult<()> {
     match module {
-        Mod::Module(module) => {
-            validate_runtime_stmt_list_slots(vm, module.module.runtime_body.as_ref())?;
-            validate_stmts(vm, &module.module.body)
-        }
+        Mod::Module(module) => validate_stmts(
+            vm,
+            &module.module.body,
+            module.module.runtime_body.as_deref(),
+        ),
         Mod::Interactive(module) => {
-            validate_runtime_stmt_list_slots(vm, module.runtime_body.as_ref())?;
-            validate_stmts(vm, &module.body)
+            validate_stmts(vm, &module.body, module.runtime_body.as_deref())
         }
         Mod::Expression(expr) => validate_expr(vm, &expr.body, ast::ExprContext::Load),
         Mod::FunctionType(func_type) => {

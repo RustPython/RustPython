@@ -26,6 +26,7 @@ use libffi::middle::Type;
 use libffi::{
     low,
     middle::{Arg, Cif, Closure, CodePtr, Ret},
+    raw,
 };
 #[cfg(any(unix, windows))]
 use libloading::Library;
@@ -221,6 +222,36 @@ const LONG_DOUBLE_SIZE: usize = core::mem::size_of::<c_double>();
 )))]
 const LONG_DOUBLE_SIZE: usize = core::mem::size_of::<c_double>();
 
+/// Return the loader's current shared-object names, including its empty main entry.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn dllist() -> Vec<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt;
+
+    unsafe extern "C" fn collect(
+        info: *mut libc::dl_phdr_info,
+        _size: libc::size_t,
+        data: *mut c_void,
+    ) -> c_int {
+        // dl_iterate_phdr supplies a valid record and calls synchronously while
+        // the loader keeps the object and its NUL-terminated name alive.
+        let name = unsafe { (*info).dlpi_name };
+        let names = unsafe { &mut *data.cast::<Vec<std::ffi::OsString>>() };
+        if !name.is_null() {
+            let bytes = unsafe { CStr::from_ptr(name) }.to_bytes().to_vec();
+            names.push(std::ffi::OsString::from_vec(bytes));
+        }
+        0
+    }
+
+    let mut names = Vec::new();
+    // The callback only copies loader-owned bytes into this live, exclusive
+    // vector. It never invokes Python or mutates the loader's object list.
+    unsafe {
+        libc::dl_iterate_phdr(Some(collect), core::ptr::from_mut(&mut names).cast());
+    }
+    names
+}
+
 pub fn simple_type_size(ty: &str) -> Option<usize> {
     match ty {
         "c" | "b" => Some(core::mem::size_of::<c_schar>()),
@@ -367,10 +398,26 @@ impl RawMemoryView {
     }
 }
 
-// These match the current RustPython _ctypes surface exactly.
+#[cfg(unix)]
+pub use libc::{RTLD_GLOBAL, RTLD_LOCAL};
+
+#[cfg(not(unix))]
 pub const RTLD_LOCAL: i32 = 0;
+#[cfg(not(unix))]
 pub const RTLD_GLOBAL: i32 = 0;
 pub const SIZEOF_TIME_T: usize = core::mem::size_of::<TimeT>();
+
+/// `_ctypes` call flags (`_flags_` on a function pointer).
+pub const FUNCFLAG_STDCALL: u32 = 0x0;
+pub const FUNCFLAG_CDECL: u32 = 0x1;
+pub const FUNCFLAG_HRESULT: u32 = 0x2;
+pub const FUNCFLAG_PYTHONAPI: u32 = 0x4;
+pub const FUNCFLAG_USE_ERRNO: u32 = 0x8;
+pub const FUNCFLAG_USE_LASTERROR: u32 = 0x10;
+pub const TYPEFLAG_ISPOINTER: u32 = 0x100;
+pub const TYPEFLAG_HASPOINTER: u32 = 0x200;
+pub const DICTFLAG_FINAL: u32 = 0x1000;
+pub const CTYPES_MAX_ARGCOUNT: usize = 1024;
 
 #[cfg(all(unix, not(target_os = "wasi")))]
 pub fn dlopen_mode(load_flags: Option<i32>) -> i32 {
@@ -562,6 +609,65 @@ pub enum SimpleStorageValue {
     Zero,
 }
 
+// An allocation is owned only until published into ctypes storage. Like CPython,
+// committed BSTRs are freed by replacement, not by CData destruction: callers
+// can transfer them to COM or copy their pointers into other ctypes objects.
+#[cfg(windows)]
+pub struct BStr {
+    bytes: [u8; core::mem::size_of::<usize>()],
+    committed: bool,
+}
+
+#[cfg(windows)]
+impl BStr {
+    pub fn new(units: Option<&[u16]>) -> Option<Self> {
+        let address = match units {
+            Some(units) => crate::windows::sys_alloc_string_len(units)? as usize,
+            None => 0,
+        };
+        Some(Self {
+            bytes: address.to_ne_bytes(),
+            committed: false,
+        })
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn commit(&mut self) {
+        self.committed = true;
+    }
+
+    /// # Safety
+    /// The old slot must contain NULL or a valid, live COM BSTR.
+    pub unsafe fn replace(&mut self, previous: &[u8]) {
+        let address = read_pointer_from_buffer(previous);
+        crate::windows::sys_free_string(address as *const u16);
+        self.commit();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BStr {
+    fn drop(&mut self) {
+        if !self.committed {
+            crate::windows::sys_free_string(read_pointer_from_buffer(&self.bytes) as *const u16);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn decode_bstr(address: usize) -> DecodedValue {
+    if address == 0 {
+        return DecodedValue::None;
+    }
+    let pointer = address as *const u16;
+    let len = crate::windows::sys_string_len(pointer);
+    let units = unsafe { core::slice::from_raw_parts(pointer, len) };
+    DecodedValue::WideString(Wtf8Buf::from_wide(units))
+}
+
 pub enum DecodedValue {
     Bytes(Vec<u8>),
     Signed(i64),
@@ -570,15 +676,48 @@ pub enum DecodedValue {
     Bool(bool),
     Pointer(usize),
     String(String),
+    #[cfg(windows)]
+    WideString(Wtf8Buf),
     None,
 }
 
-pub enum CallbackResultValue {
-    Signed(i64),
-    Unsigned(u64),
-    Float(f64),
-    Pointer(usize),
-    Bool(bool),
+fn callback_narrow_int_result(type_code: &str, bytes: &[u8]) -> Option<CallbackIntResult> {
+    let size = simple_type_size(type_code)?;
+    if size >= core::mem::size_of::<CallbackIntResult>() {
+        return None;
+    }
+    let signed = match type_code {
+        "b" | "h" | "i" | "l" | "q" | "v" => true,
+        "B" | "c" | "?" | "H" | "I" | "L" | "Q" | "u" => false,
+        _ => return None,
+    };
+    Some(match size {
+        1 => {
+            let value = *bytes.first()?;
+            if signed {
+                value as i8 as CallbackIntResult
+            } else {
+                value as CallbackIntResult
+            }
+        }
+        2 => {
+            let value = u16::from_ne_bytes(*bytes.first_chunk()?);
+            if signed {
+                value as i16 as CallbackIntResult
+            } else {
+                value as CallbackIntResult
+            }
+        }
+        4 => {
+            let value = u32::from_ne_bytes(*bytes.first_chunk()?);
+            if signed {
+                value as i32 as CallbackIntResult
+            } else {
+                value as CallbackIntResult
+            }
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(all(
@@ -767,8 +906,7 @@ pub fn read_array_element(
         Some("u") => {
             let value = wchar_from_bytes(rest)
                 .and_then(char::from_u32)
-                .map(|c| c.to_string())
-                .unwrap_or_default();
+                .map_or_default(|c| c.to_string());
             DecodedValue::String(value)
         }
         Some("z") => {
@@ -797,6 +935,8 @@ pub fn read_array_element(
                 }
             }
         }
+        #[cfg(windows)]
+        Some("X") => unsafe { decode_bstr(read_pointer_from_buffer(rest)) },
         Some("f") => DecodedValue::Float(
             rest.first_chunk::<4>()
                 .copied()
@@ -1067,7 +1207,7 @@ pub fn simple_storage_value_to_bytes_endian(
             }
             _ => vec![0; 2],
         },
-        "P" | "z" | "Z" => match value {
+        "P" | "z" | "Z" | "X" => match value {
             SimpleStorageValue::Pointer(value) => {
                 uint_to_sized_bytes_endian(value as u64, pointer_size(), swapped)
             }
@@ -1090,20 +1230,16 @@ pub fn utf16z_bytes(s: &Wtf8) -> Vec<u8> {
         .collect()
 }
 
-/// Return a NUL terminated copy of `bytes`.
+/// Return a copy of `bytes` with a NUL after it.
 ///
-/// The input may contain interior NULs.
+/// The input may contain NULs, also at its end.
 pub fn clone_as_null_terminated(bytes: &[u8]) -> Vec<u8> {
-    if bytes.last() == Some(&0) {
-        bytes.to_vec()
-    } else {
-        bytes.iter().copied().chain(Some(0)).collect()
-    }
+    bytes.iter().copied().chain(Some(0)).collect()
 }
 
 pub fn decode_type_code(type_code: &str, bytes: &[u8]) -> DecodedValue {
     match type_code {
-        "c" => DecodedValue::Bytes(bytes.to_vec()),
+        "c" => DecodedValue::Bytes(vec![bytes.first().copied().unwrap_or(0)]),
         "b" => DecodedValue::Signed(if !bytes.is_empty() {
             bytes[0] as i8 as i64
         } else {
@@ -1230,6 +1366,8 @@ pub fn decode_type_code(type_code: &str, bytes: &[u8]) -> DecodedValue {
                 None => DecodedValue::None,
             }
         },
+        #[cfg(windows)]
+        "X" => unsafe { decode_bstr(read_pointer_from_buffer(bytes)) },
         "P" => DecodedValue::Pointer(read_pointer_from_buffer(bytes)),
         "u" => {
             let val = if bytes.len() >= core::mem::size_of::<WChar>() {
@@ -1248,115 +1386,39 @@ pub fn decode_type_code(type_code: &str, bytes: &[u8]) -> DecodedValue {
     }
 }
 
-/// # Safety
+/// Write converted callback result bytes into libffi result storage.
 ///
-/// `ptr` must point to a valid callback argument storage for the given ctypes
-/// `type_code`.
-pub unsafe fn callback_arg_value(type_code: Option<&str>, ptr: *const c_void) -> DecodedValue {
-    match type_code {
-        Some("b") => DecodedValue::Signed(unsafe { *(ptr as *const i8) as i64 }),
-        Some("B") => DecodedValue::Unsigned(unsafe { *(ptr as *const u8) as u64 }),
-        Some("c") => DecodedValue::Bytes(vec![unsafe { *(ptr as *const u8) }]),
-        Some("h") => DecodedValue::Signed(unsafe { *(ptr as *const i16) as i64 }),
-        Some("H") => DecodedValue::Unsigned(unsafe { *(ptr as *const u16) as u64 }),
-        Some("i") => DecodedValue::Signed(unsafe { *(ptr as *const i32) as i64 }),
-        Some("I") => DecodedValue::Unsigned(unsafe { *(ptr as *const u32) as u64 }),
-        Some("l") => DecodedValue::Signed({
-            #[allow(
-                clippy::unnecessary_cast,
-                clippy::useless_conversion,
-                reason = "c_long width is platform-dependent"
-            )]
-            let val: i64 = unsafe { *(ptr as *const c_long) as i64 };
-            val
-        }),
-        Some("L") => DecodedValue::Unsigned({
-            #[allow(
-                clippy::unnecessary_cast,
-                clippy::useless_conversion,
-                reason = "c_ulong width is platform-dependent"
-            )]
-            let val: u64 = unsafe { *(ptr as *const c_ulong) as u64 };
-            val
-        }),
-        Some("q") => DecodedValue::Signed(unsafe { *(ptr as *const c_longlong) }),
-        Some("Q") => DecodedValue::Unsigned(unsafe { *(ptr as *const c_ulonglong) }),
-        Some("f") => DecodedValue::Float(unsafe { *(ptr as *const f32) as f64 }),
-        Some("d") => DecodedValue::Float(unsafe { *(ptr as *const f64) }),
-        Some("z") => {
-            let cstr_ptr = unsafe { *(ptr as *const *const c_char) };
-            if cstr_ptr.is_null() {
-                DecodedValue::None
-            } else {
-                DecodedValue::Bytes(unsafe { read_c_string_bytes(cstr_ptr) })
-            }
-        }
-        Some("Z") => {
-            let wstr_ptr = unsafe { *(ptr as *const *const WChar) };
-            if let Some(wstr_ptr) = NonNull::new(wstr_ptr.cast_mut()) {
-                DecodedValue::String(unsafe { read_wide_string(wstr_ptr) }.to_string())
-            } else {
-                DecodedValue::None
-            }
-        }
-        Some("P") => DecodedValue::Pointer(unsafe { *(ptr as *const usize) }),
-        Some("?") => DecodedValue::Bool(unsafe { *(ptr as *const u8) != 0 }),
-        _ => DecodedValue::None,
-    }
-}
-
-/// # Safety
+/// Integral results narrower than `ffi_arg` are written as a full `ffi_arg`,
+/// sign-extended when signed and zero-extended when unsigned (`?` and `c`
+/// included). Float, long double, and pointer results are copied at their
+/// natural size.
 ///
-/// `args` must point to a libffi callback argument array with a valid entry at
-/// `index`, and that entry must be valid for the given ctypes `type_code`.
-pub unsafe fn callback_arg_value_at(
-    type_code: Option<&str>,
-    args: *const *const c_void,
-    index: usize,
-) -> DecodedValue {
-    let ptr = unsafe { *args.add(index) };
-    unsafe { callback_arg_value(type_code, ptr) }
-}
-
 /// # Safety
 ///
 /// `result` must point to valid callback result storage for the given ctypes
 /// `type_code`.
-pub unsafe fn write_callback_result(
+pub unsafe fn write_callback_result_bytes(
     type_code: Option<&str>,
     result: *mut c_void,
-    value: CallbackResultValue,
+    bytes: &[u8],
 ) {
-    match (type_code, value) {
-        (Some("b"), CallbackResultValue::Signed(v)) => unsafe { *(result as *mut i8) = v as i8 },
-        (Some("B" | "c"), CallbackResultValue::Unsigned(v)) => unsafe {
-            *(result as *mut u8) = v as u8
-        },
-        (Some("h"), CallbackResultValue::Signed(v)) => unsafe { *(result as *mut i16) = v as i16 },
-        (Some("H"), CallbackResultValue::Unsigned(v)) => unsafe {
-            *(result as *mut u16) = v as u16
-        },
-        (Some("i"), CallbackResultValue::Signed(v)) => unsafe {
-            *(result as *mut CallbackIntResult) = v as i32 as CallbackIntResult
-        },
-        (Some("I"), CallbackResultValue::Unsigned(v)) => unsafe {
-            *(result as *mut u32) = v as u32
-        },
-        (Some("l"), CallbackResultValue::Signed(v)) => unsafe {
-            *(result as *mut c_long) = v as c_long
-        },
-        (Some("L"), CallbackResultValue::Unsigned(v)) => unsafe {
-            *(result as *mut c_ulong) = v as c_ulong
-        },
-        (Some("q"), CallbackResultValue::Signed(v)) => unsafe { *(result as *mut i64) = v },
-        (Some("Q"), CallbackResultValue::Unsigned(v)) => unsafe { *(result as *mut u64) = v },
-        (Some("f"), CallbackResultValue::Float(v)) => unsafe { *(result as *mut f32) = v as f32 },
-        (Some("d"), CallbackResultValue::Float(v)) => unsafe { *(result as *mut f64) = v },
-        (Some("P" | "z" | "Z"), CallbackResultValue::Pointer(v)) => unsafe {
-            *(result as *mut usize) = v
-        },
-        (Some("?"), CallbackResultValue::Bool(v)) => unsafe { *(result as *mut u8) = u8::from(v) },
-        _ => {}
+    let Some(type_code) = type_code else {
+        return;
+    };
+    if let Some(widened) = callback_narrow_int_result(type_code, bytes) {
+        unsafe {
+            *(result as *mut CallbackIntResult) = widened;
+        }
+        return;
+    }
+    let size = simple_type_size(type_code)
+        .unwrap_or(bytes.len())
+        .min(bytes.len());
+    if size == 0 {
+        return;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), result as *mut u8, size);
     }
 }
 
@@ -1403,9 +1465,16 @@ pub fn ffi_value_from_type_code(type_code: &str, buffer: &[u8]) -> FfiValue {
                 .copied()
                 .map_or(0.0, f64::from_ne_bytes),
         ),
-        "z" | "Z" | "P" | "O" => FfiValue::Pointer(read_pointer_from_buffer(buffer)),
+        "z" | "Z" | "P" | "X" | "O" => FfiValue::Pointer(read_pointer_from_buffer(buffer)),
         "?" => FfiValue::U8(u8::from(buffer.first().is_some_and(|&b| b != 0))),
-        "u" => FfiValue::U32(buffer.first_chunk().copied().map_or(0, u32::from_ne_bytes)),
+        "u" => {
+            let value = wchar_from_bytes(buffer).unwrap_or(0);
+            if WCHAR_SIZE == 2 {
+                FfiValue::U16(value as u16)
+            } else {
+                FfiValue::U32(value)
+            }
+        }
         _ => FfiValue::Pointer(0),
     }
 }
@@ -1515,10 +1584,12 @@ pub fn ffi_type_from_code(ty: &str) -> Option<Type> {
     ),
     not(any(target_env = "musl", target_env = "sgx"))
 ))]
-pub fn ffi_repeat_type(elem_type: Type, len: usize) -> Type {
-    Type::structure(core::iter::repeat_n(elem_type, len))
+fn ffi_byte_struct(size: usize) -> Type {
+    // Inside an outer type with a recorded size, libffi does not compute this one.
+    ffi_aggregate_type(core::iter::repeat_n(Type::u8(), size), size, 1)
 }
 
+/// Largest aggregate that may be passed in registers.
 #[cfg(all(
     any(
         target_os = "linux",
@@ -1528,8 +1599,47 @@ pub fn ffi_repeat_type(elem_type: Type, len: usize) -> Type {
     ),
     not(any(target_env = "musl", target_env = "sgx"))
 ))]
-pub fn ffi_byte_struct(size: usize) -> Type {
-    ffi_repeat_type(Type::u8(), size)
+const MAX_STRUCT_SIZE: usize = if cfg!(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "sparc",
+    target_arch = "sparc64"
+)) {
+    32
+} else if cfg!(target_arch = "powerpc64") {
+    64
+} else {
+    16
+};
+
+/// Build an aggregate type whose size and alignment are already known.
+///
+/// libffi derives them from the element types only while the size is zero. That
+/// derivation is wrong for unions, bit-fields, and packed or over-aligned
+/// structures.
+#[cfg(all(
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    ),
+    not(any(target_env = "musl", target_env = "sgx"))
+))]
+fn ffi_aggregate_type<I>(elements: I, size: usize, align: usize) -> Type
+where
+    I: IntoIterator<Item = Type>,
+    I::IntoIter: ExactSizeIterator<Item = Type>,
+{
+    let ty = Type::structure(elements);
+    // SAFETY: `Type::structure` allocated this `ffi_type` and `ty` is its only
+    // owner. Clones copy the size and alignment.
+    unsafe {
+        let raw = ty.as_raw_ptr();
+        (*raw).size = size;
+        (*raw).alignment = u16::try_from(align).unwrap_or(u16::MAX);
+    }
+    ty
 }
 
 #[cfg(all(
@@ -1722,7 +1832,11 @@ pub const HRESULT_S_OK: i32 = crate::windows::HRESULT_S_OK;
 
 #[cfg(windows)]
 pub fn format_error_message(code: Option<u32>) -> Option<String> {
-    crate::windows::format_error_message(code)
+    let code = code
+        .filter(|&code| code != 0)
+        .unwrap_or_else(crate::windows::get_last_error);
+    crate::windows::format_error_message_with_language(code, 1 << 10)
+        .map(|message| message.trim_end().to_owned())
 }
 
 #[cfg(windows)]
@@ -1796,22 +1910,34 @@ pub struct CallbackThunk<U: 'static> {
     not(any(target_env = "musl", target_env = "sgx"))
 ))]
 impl<U: 'static> CallbackThunk<U> {
+    /// Create the native closure, or return the `ffi_status` libffi reports for
+    /// an unsupported signature.
     pub fn new(
         ffi_arg_types: Vec<Type>,
         ffi_res_type: Type,
         userdata: Box<U>,
         callback: unsafe extern "C" fn(&low::ffi_cif, &mut c_void, *const *const c_void, &U),
-    ) -> Self {
-        let cif = Cif::new(ffi_arg_types, ffi_res_type);
+    ) -> Result<Self, raw::ffi_status> {
+        let cif = Cif::try_new(ffi_arg_types, ffi_res_type).map_err(|error| match error {
+            low::Error::Abi => raw::ffi_status_FFI_BAD_ABI,
+            low::Error::ArgType => raw::ffi_status_FFI_BAD_ARGTYPE,
+            _ => raw::ffi_status_FFI_BAD_TYPEDEF,
+        })?;
         let userdata_ptr = Box::into_raw(userdata);
         let userdata_ref: &'static U = unsafe { &*userdata_ptr };
         let closure = Closure::new(cif, callback, userdata_ref);
         let code_ptr = CodePtr(*closure.code_ptr() as *mut _);
-        Self {
+        Ok(Self {
             closure,
             userdata_ptr,
             code_ptr,
-        }
+        })
+    }
+
+    /// Borrow the userdata owned by this callback closure.
+    pub fn userdata(&self) -> &U {
+        // SAFETY: new stores Box::into_raw here; Drop owns its only reclamation.
+        unsafe { &*self.userdata_ptr }
     }
 
     pub fn code_ptr(&self) -> CodePtr {
@@ -1879,10 +2005,18 @@ pub enum CTypeLayout {
     Pointer,
     /// Struct with per-field layouts in declaration order; `size` is the total
     /// size including trailing padding.
-    Struct { fields: Vec<Self>, size: usize },
-    /// Union, lowered to a size-matched byte struct (libffi has no union kind, so
-    /// register classification of float-only unions is approximate).
-    Union { fields: Vec<Self>, size: usize },
+    Struct {
+        fields: Vec<Self>,
+        size: usize,
+        align: usize,
+    },
+    /// Union. libffi has no union kind, so it is lowered to a struct with the
+    /// size and alignment of the union. See [`Self::to_ffi_type`].
+    Union {
+        fields: Vec<Self>,
+        size: usize,
+        align: usize,
+    },
     /// Fixed-length array; only meaningful nested inside an aggregate.
     Array {
         element: Box<Self>,
@@ -1918,8 +2052,116 @@ impl CTypeLayout {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
+    fn align(&self) -> usize {
+        match self {
+            Self::Simple(code) => {
+                let mut buf = [0u8; 4];
+                simple_type_align(code.encode_utf8(&mut buf)).unwrap_or(1)
+            }
+            Self::Pointer => core::mem::align_of::<usize>(),
+            Self::Struct { align, .. } | Self::Union { align, .. } => *align,
+            Self::Array { element, .. } => element.align(),
+            Self::Opaque { .. } => 1,
+        }
+    }
+
+    /// Union type for the System V x86_64 ABI, which passes each eightbyte in an
+    /// integer register if any member has an integer there. libffi reads the
+    /// members of a struct one after another, so it would only see the first.
+    ///
+    /// `None` if the union is empty or passed in memory, which includes a long
+    /// double without an integer in both of its eightbytes.
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
+    fn merged_union_type(&self) -> Option<Type> {
+        /// Set the flag of each byte that holds something other than a float,
+        /// and move `end` past the last byte that is not padding. Set
+        /// `long_double` if there is one.
+        fn mark(
+            layout: &CTypeLayout,
+            offset: usize,
+            integer: &mut [bool],
+            end: &mut usize,
+            long_double: &mut bool,
+        ) {
+            // An array type can nest any number of empty arrays.
+            if layout.size() == 0 {
+                return;
+            }
+            if matches!(
+                layout,
+                CTypeLayout::Simple(_) | CTypeLayout::Pointer | CTypeLayout::Opaque { .. }
+            ) {
+                *end = (*end).max(offset + layout.size());
+            }
+            match layout {
+                CTypeLayout::Simple('f' | 'd') => {}
+                CTypeLayout::Simple('g') => *long_double = true,
+                CTypeLayout::Simple(_) | CTypeLayout::Pointer | CTypeLayout::Opaque { .. } => {
+                    integer
+                        .iter_mut()
+                        .skip(offset)
+                        .take(layout.size())
+                        .for_each(|byte| *byte = true);
+                }
+                CTypeLayout::Struct { fields, .. } => {
+                    let mut next = offset;
+                    for field in fields {
+                        let start = next.next_multiple_of(field.align().max(1));
+                        next = start + field.size();
+                        mark(field, start, integer, end, long_double);
+                    }
+                }
+                CTypeLayout::Union { fields, .. } => {
+                    for field in fields {
+                        mark(field, offset, integer, end, long_double);
+                    }
+                }
+                CTypeLayout::Array {
+                    element, length, ..
+                } => {
+                    let count = (*length).min(integer.len());
+                    for i in 0..count {
+                        let start = offset + i * element.size();
+                        mark(element, start, integer, end, long_double);
+                    }
+                }
+            }
+        }
+
+        let size = self.size();
+        if size > MAX_STRUCT_SIZE {
+            return None;
+        }
+        let mut integer = [false; MAX_STRUCT_SIZE];
+        let mut end = 0;
+        let mut long_double = false;
+        mark(self, 0, &mut integer, &mut end, &mut long_double);
+        if end == 0 {
+            return None;
+        }
+        // A long double makes the union pass in memory unless the other members
+        // put an integer in both of its eightbytes.
+        if long_double && !integer.chunks(8).all(|eightbyte| eightbyte.contains(&true)) {
+            return None;
+        }
+        // An eightbyte of padding takes no register, so leave it out.
+        let integer = &integer[..end.min(size)];
+        // The union can start in the middle of an eightbyte of an outer struct,
+        // so describe it in units of four bytes.
+        let mut elements = Vec::with_capacity(size);
+        for unit in integer.chunks(4) {
+            if unit.len() < 4 || unit.contains(&true) {
+                elements.extend(core::iter::repeat_n(Type::u8(), unit.len()));
+            } else {
+                elements.push(Type::f32());
+            }
+        }
+        Some(ffi_aggregate_type(elements, size, self.align()))
+    }
+
     /// Lower to a libffi type. `Err` if a simple code is unrecognized.
-    fn to_ffi_type(&self) -> Result<Type, CallError> {
+    pub fn to_ffi_type(&self) -> Result<Type, CallError> {
         match self {
             Self::Simple(code) => {
                 let mut buf = [0u8; 4];
@@ -1927,17 +2169,70 @@ impl CTypeLayout {
                 ffi_type_from_code(code).ok_or_else(|| CallError::UnknownTypeCode(code.to_string()))
             }
             Self::Pointer => Ok(ffi_pointer_type()),
-            Self::Struct { fields, .. } => {
+            Self::Struct {
+                fields,
+                size,
+                align,
+            }
+            | Self::Union {
+                fields,
+                size,
+                align,
+            } => {
+                #[cfg(all(target_arch = "x86_64", not(windows)))]
+                if matches!(self, Self::Union { .. })
+                    && let Some(merged) = self.merged_union_type()
+                {
+                    return Ok(merged);
+                }
+                // Other ABIs pass a structure of floats in floating-point
+                // registers, but not a union of them, so hide them from libffi.
+                if matches!(self, Self::Union { .. })
+                    && !cfg!(any(
+                        target_arch = "aarch64",
+                        target_arch = "arm",
+                        target_arch = "powerpc64",
+                        target_arch = "x86",
+                        target_arch = "x86_64"
+                    ))
+                {
+                    let elements = if *size > MAX_STRUCT_SIZE {
+                        vec![ffi_pointer_type()]
+                    } else {
+                        // For RISC-V and LoongArch, libffi looks for a float in
+                        // a structure of up to two fields, so do not add just
+                        // one field to an outer structure.
+                        let length = if *size == 1 { 2 } else { *size };
+                        vec![Type::u8(); length]
+                    };
+                    return Ok(ffi_aggregate_type(elements, *size, *align));
+                }
                 let mut ffi_fields = Vec::with_capacity(fields.len());
                 for field in fields {
-                    ffi_fields.push(field.to_ffi_type()?);
+                    ffi_fields.push(match field {
+                        // Only aggregates small enough for registers need the
+                        // true element types; do not unroll larger arrays.
+                        Self::Array { .. } if *size > MAX_STRUCT_SIZE => ffi_pointer_type(),
+                        _ => field.to_ffi_type()?,
+                    });
                 }
-                Ok(Type::structure(ffi_fields))
+                Ok(ffi_aggregate_type(ffi_fields, *size, *align))
             }
             Self::Array {
-                element, length, ..
-            } => Ok(ffi_repeat_type(element.to_ffi_type()?, *length)),
-            Self::Union { size, .. } | Self::Opaque { size } => Ok(ffi_byte_struct(*size)),
+                element,
+                length,
+                size,
+            } => {
+                let element = element.to_ffi_type()?;
+                // SAFETY: `element` owns a live `ffi_type`.
+                let align = unsafe { (*element.as_raw_ptr()).alignment };
+                // Each level of nested arrays copies its elements, so leave out
+                // those that take no space.
+                let length = if *size == 0 { 0 } else { *length };
+                let elements = core::iter::repeat_n(element, length);
+                Ok(ffi_aggregate_type(elements, *size, align.into()))
+            }
+            Self::Opaque { size } => Ok(ffi_byte_struct(*size)),
         }
     }
 }
@@ -1995,7 +2290,7 @@ pub enum CallRet<'a> {
     Aggregate(&'a CTypeLayout),
 }
 
-/// Per-call error-swapping options.
+/// Per-call ABI and error-swapping options.
 #[cfg(all(
     any(
         target_os = "linux",
@@ -2007,6 +2302,10 @@ pub enum CallRet<'a> {
 ))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CallOptions {
+    /// Declared argument count for a variadic call. Values must already have
+    /// their promoted C types; libffi rejects explicit narrow ctypes values.
+    /// `None` uses a fixed-arity CIF.
+    pub fixed_arg_count: Option<usize>,
     /// Swap the ctypes-local errno around the raw call (unix; ignored on windows).
     pub use_errno: bool,
     /// Swap the ctypes-local last error around the raw call (windows; ignored
@@ -2028,8 +2327,8 @@ pub struct CallOptions {
 pub enum CallValue {
     /// Void return.
     Void,
-    /// Raw return-register image, native endian (register-sized: 8 bytes on
-    /// 64-bit). Decode with [`decode_type_code`].
+    /// Bytes of the returned value, native endian, as many as its type code has
+    /// (a long double is returned as a double). Decode with [`decode_type_code`].
     Scalar(Vec<u8>),
     /// Pointer-valued return.
     Pointer(usize),
@@ -2050,12 +2349,39 @@ pub enum CallValue {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallError {
     NullFunctionPointer,
+    InvalidCallInterface {
+        variadic: bool,
+    },
     UnknownTypeCode(String),
     /// An aggregate argument's buffer was shorter than its layout size.
     BufferTooSmall {
         expected: usize,
         got: usize,
     },
+}
+
+/// Take the bytes of a returned scalar out of the storage libffi wrote it to.
+///
+/// libffi widens an integer narrower than `ffi_arg` to a whole `ffi_arg`, so on
+/// a big-endian machine its bytes are the last ones. A float is not widened.
+#[cfg(all(
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    ),
+    not(any(target_env = "musl", target_env = "sgx"))
+))]
+fn scalar_result_bytes(code: &str, storage: u64) -> Vec<u8> {
+    let bytes = storage.to_ne_bytes();
+    let size = simple_type_size(code).map_or(bytes.len(), |size| size.min(bytes.len()));
+    let start = if cfg!(target_endian = "big") && code != "f" {
+        core::mem::size_of::<low::ffi_arg>().saturating_sub(size)
+    } else {
+        0
+    };
+    bytes[start..start + size].to_vec()
 }
 
 /// Perform a foreign call: handles scalar, pointer, and by-value aggregate
@@ -2140,7 +2466,13 @@ pub fn call(
         })
         .collect();
 
-    let cif = Cif::new(ffi_arg_types, ffi_return_type);
+    let cif = match options.fixed_arg_count {
+        Some(fixed) => Cif::try_new_variadic(ffi_arg_types, fixed, ffi_return_type),
+        None => Cif::try_new(ffi_arg_types, ffi_return_type),
+    }
+    .map_err(|_| CallError::InvalidCallInterface {
+        variadic: options.fixed_arg_count.is_some(),
+    })?;
 
     // Allocate the aggregate return buffer outside the error-swap window so no
     // allocation runs between the raw call and the errno/last-error capture.
@@ -2171,8 +2503,8 @@ pub fn call(
                 // Capture a full register (`u64`), not `low::ffi_arg`: the
                 // `libffi_sys` binding types `ffi_arg` as `c_ulong`, which is
                 // 4 bytes under LLP64 (Windows x64) and would truncate 8-byte
-                // returns (`q`/`Q`/`d`). `decode_type_code` reads the leading
-                // bytes the type code needs.
+                // returns (`q`/`Q`/`d`). `scalar_result_bytes` takes the bytes of
+                // the type code out of it.
                 RawResult::Scalar(unsafe { cif.call::<u64>(code_ptr, &ffi_args) })
             }
             CallRet::Pointer => {
@@ -2204,7 +2536,13 @@ pub fn call(
     let result = match raw {
         RawResult::Void => CallValue::Void,
         RawResult::Pointer(ptr) => CallValue::Pointer(ptr),
-        RawResult::Scalar(value) => CallValue::Scalar(value.to_ne_bytes().to_vec()),
+        RawResult::Scalar(value) => {
+            let code = match ret {
+                CallRet::Code(code) => code,
+                _ => "",
+            };
+            CallValue::Scalar(scalar_result_bytes(code, value))
+        }
         RawResult::Aggregate => {
             let size = match ret {
                 CallRet::Aggregate(layout) => layout.size(),
@@ -2464,7 +2802,7 @@ pub unsafe fn read_value_at_address(
         Some("d" | "g") => {
             AddressValue::Float(unsafe { core::ptr::read_unaligned(ptr as *const f64) })
         }
-        Some("P" | "z" | "Z") => {
+        Some("P" | "z" | "Z" | "X") => {
             AddressValue::Pointer(unsafe { core::ptr::read_unaligned(ptr as *const usize) })
         }
         _ => AddressValue::Bytes(unsafe { bytes_at(ptr, size) }),
@@ -2702,7 +3040,6 @@ impl ExternalLibs {
         let new_lib = SharedLibrary::new(library_path)?;
         let key = new_lib.get_pointer();
         if self.libraries.contains_key(&key) {
-            drop(new_lib);
             return Ok(key);
         }
         self.libraries.insert(key, new_lib);
@@ -2718,7 +3055,6 @@ impl ExternalLibs {
         let new_lib = SharedLibrary::new_with_mode(library_path, mode)?;
         let key = new_lib.get_pointer();
         if self.libraries.contains_key(&key) {
-            drop(new_lib);
             return Ok(key);
         }
         self.libraries.insert(key, new_lib);
@@ -2747,6 +3083,78 @@ fn libcache() -> &'static RwLock<ExternalLibs> {
 #[cfg(windows)]
 pub fn open_library(name: impl AsRef<OsStr>) -> Result<usize, libloading::Error> {
     libcache().write().open_library(name)
+}
+
+/// `LoadLibraryExW` — the raw module handle `_ctypes.LoadLibrary` stores.
+#[cfg(windows)]
+pub fn load_library_ex_w(
+    name: &widestring::WideCStr,
+    flags: u32,
+) -> std::io::Result<windows_sys::Win32::Foundation::HMODULE> {
+    let module = unsafe {
+        windows_sys::Win32::System::LibraryLoader::LoadLibraryExW(
+            name.as_ptr(),
+            core::ptr::null_mut(),
+            flags,
+        )
+    };
+    if module.is_null() {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(module)
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn get_proc_address(
+    module: windows_sys::Win32::Foundation::HMODULE,
+    name: &CStr,
+) -> Option<usize> {
+    unsafe {
+        windows_sys::Win32::System::LibraryLoader::GetProcAddress(module, name.as_ptr().cast())
+    }
+    .map(|addr| addr as usize)
+    .filter(|&addr| addr != 0)
+}
+
+#[cfg(windows)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn free_library(module: windows_sys::Win32::Foundation::HMODULE) -> std::io::Result<()> {
+    if unsafe { windows_sys::Win32::Foundation::FreeLibrary(module) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub use crate::windows::{co_task_mem_free, sys_alloc_string_len, sys_free_string, sys_string_len};
+
+/// `GetErrorInfo(0)`. `None` when the thread has no error object (`S_FALSE`).
+#[cfg(windows)]
+pub fn get_error_info() -> Option<*mut core::ffi::c_void> {
+    let mut pei = core::ptr::null_mut();
+    if unsafe { windows_sys::Win32::System::Com::GetErrorInfo(0, &mut pei) } != 0 {
+        None
+    } else {
+        Some(pei.cast())
+    }
+}
+
+/// `ProgIDFromCLSID`. The returned pointer is `CoTaskMemFree`'d by the caller.
+#[cfg(windows)]
+pub fn prog_id_from_clsid(guid: &[u8; 16]) -> Option<*mut u16> {
+    let mut progid = core::ptr::null_mut();
+    if unsafe {
+        windows_sys::Win32::System::Com::ProgIDFromCLSID(guid.as_ptr().cast(), &mut progid)
+    } != 0
+        || progid.is_null()
+    {
+        None
+    } else {
+        Some(progid)
+    }
 }
 
 #[cfg(unix)]
@@ -2789,10 +3197,16 @@ pub fn lookup_data_symbol_addr(
     symbol_name: &[u8],
 ) -> Result<usize, LookupSymbolError> {
     let cache = libcache().read();
-    cache
-        .get_lib(handle)
-        .ok_or(LookupSymbolError::LibraryNotFound)?
-        .lookup_data_symbol_addr(symbol_name)
+    if let Some(lib) = cache.get_lib(handle) {
+        return lib.lookup_data_symbol_addr(symbol_name);
+    }
+    #[cfg(windows)]
+    {
+        drop(cache);
+        lookup_raw_windows_symbol(handle, symbol_name)
+    }
+    #[cfg(not(windows))]
+    Err(LookupSymbolError::LibraryNotFound)
 }
 
 #[cfg(any(unix, windows))]
@@ -2801,10 +3215,47 @@ pub fn lookup_function_symbol_addr(
     symbol_name: &[u8],
 ) -> Result<usize, LookupSymbolError> {
     let cache = libcache().read();
-    cache
-        .get_lib(handle)
-        .ok_or(LookupSymbolError::LibraryNotFound)?
-        .lookup_function_symbol_addr(symbol_name)
+    if let Some(lib) = cache.get_lib(handle) {
+        return lib.lookup_function_symbol_addr(symbol_name);
+    }
+    #[cfg(windows)]
+    {
+        drop(cache);
+        lookup_raw_windows_symbol(handle, symbol_name)
+    }
+    #[cfg(not(windows))]
+    Err(LookupSymbolError::LibraryNotFound)
+}
+
+#[cfg(windows)]
+fn lookup_raw_windows_symbol(
+    handle: usize,
+    symbol_name: &[u8],
+) -> Result<usize, LookupSymbolError> {
+    let owned;
+    let name = if let Ok(name) = CStr::from_bytes_with_nul(symbol_name) {
+        name
+    } else {
+        owned = alloc::ffi::CString::new(symbol_name)
+            .map_err(|err| LookupSymbolError::Load(err.to_string()))?;
+        owned.as_c_str()
+    };
+    match get_proc_address(handle as _, name) {
+        Some(addr) => Ok(addr),
+        None => {
+            // A valid LoadLibraryExW handle with no such export is a missing
+            // symbol, not a missing library. GetProcAddress sets
+            // ERROR_PROC_NOT_FOUND (127); invalid/unloaded modules typically
+            // set ERROR_INVALID_HANDLE (6) or ERROR_MOD_NOT_FOUND (126).
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(6 | 126) => Err(LookupSymbolError::LibraryNotFound),
+                _ => Err(LookupSymbolError::Load(format!(
+                    "function '{}' not found",
+                    name.to_string_lossy()
+                ))),
+            }
+        }
+    }
 }
 
 #[cfg(all(unix, not(target_os = "wasi")))]
@@ -2859,9 +3310,230 @@ pub fn dlsym_checked(_handle: usize, symbol_name: &CStr) -> Result<*mut c_void, 
     ))
 }
 
+/// Owned UTF-16 fields returned by COM's error-information interfaces.
+#[cfg(windows)]
+#[derive(Default)]
+pub struct ComErrorDetails {
+    pub description: Option<Vec<u16>>,
+    pub source: Option<Vec<u16>>,
+    pub helpfile: Option<Vec<u16>>,
+    pub help_context: u32,
+    pub progid: Option<Vec<u16>>,
+}
+
+/// Format a COM error like ctypes' FormatError (retain trailing punctuation).
+#[cfg(windows)]
+pub fn format_com_error_message(status: i32) -> Option<String> {
+    crate::windows::format_error_message_with_language(status as u32, 1 << 10)
+        .map(|message| message.trim_end().to_owned())
+}
+
+/// Obtain the error information associated with a failed COM method call.
+///
+/// The caller must detach its interpreter while this runs: COM methods can
+/// call back into Python. No borrowed Python buffers may be held here.
+///
+/// # Safety
+/// `com_ptr` must identify a live IUnknown-compatible COM interface for the
+/// duration of this call. `iid` is the native byte representation of its GUID.
+#[cfg(windows)]
+pub unsafe fn com_error_details(com_ptr: usize, iid: &[u8; 16]) -> ComErrorDetails {
+    use windows_sys::core::GUID;
+
+    type QueryInterface =
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+    type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+    type SupportsErrorInfo = unsafe extern "system" fn(*mut c_void, *const GUID) -> i32;
+    type GetGuid = unsafe extern "system" fn(*mut c_void, *mut GUID) -> i32;
+    type GetString = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32;
+    type GetContext = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+
+    struct ComRef(*mut c_void);
+    impl Drop for ComRef {
+        fn drop(&mut self) {
+            // SAFETY: ComRef owns one reference on an IUnknown-compatible
+            // interface, whose third vtable entry is Release.
+            unsafe {
+                let release: Release = core::mem::transmute(method(self.0, 2));
+                release(self.0);
+            }
+        }
+    }
+
+    unsafe fn method(interface: *mut c_void, index: usize) -> usize {
+        // SAFETY: the caller provides a live interface and a valid slot for
+        // that interface's documented COM ABI.
+        unsafe { *(*(interface as *const *const usize)).add(index) }
+    }
+
+    unsafe fn string_field(interface: *mut c_void, index: usize) -> Option<Vec<u16>> {
+        let mut value = core::ptr::null_mut();
+        // SAFETY: IErrorInfo slots 4–6 all return an owned BSTR through an
+        // initialized output pointer. Free even if the method reports failure.
+        unsafe {
+            let get: GetString = core::mem::transmute(method(interface, index));
+            get(interface, &mut value);
+            if value.is_null() {
+                return None;
+            }
+            let units = core::slice::from_raw_parts(value, sys_string_len(value));
+            // CPython builds these fields from NUL-terminated wide strings.
+            let end = units
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(units.len());
+            let result = units[..end].to_vec();
+            sys_free_string(value);
+            Some(result)
+        }
+    }
+
+    let mut details = ComErrorDetails::default();
+    if com_ptr == 0 {
+        return details;
+    }
+    // IID_ISupportErrorInfo = {DF0B3D60-548F-101B-8E65-08002B2BD119}.
+    let support_iid = GUID {
+        data1: 0xdf0b3d60,
+        data2: 0x548f,
+        data3: 0x101b,
+        data4: [0x8e, 0x65, 0x08, 0x00, 0x2b, 0x2b, 0xd1, 0x19],
+    };
+    // SAFETY: GUID is a 16-byte POD value; the input need not be aligned.
+    let iid = unsafe { core::ptr::read_unaligned(iid.as_ptr().cast::<GUID>()) };
+    let interface = com_ptr as *mut c_void;
+    let mut support = core::ptr::null_mut();
+    // SAFETY: the live input interface implements IUnknown. A successful
+    // QueryInterface returns one owned ISupportErrorInfo reference.
+    let status = unsafe {
+        let query: QueryInterface = core::mem::transmute(method(interface, 0));
+        query(interface, &support_iid, &mut support)
+    };
+    if status < 0 || support.is_null() {
+        return details;
+    }
+    let support = ComRef(support);
+    // SAFETY: ISupportErrorInfo's fourth slot accepts the requested IID.
+    let status = unsafe {
+        let supports: SupportsErrorInfo = core::mem::transmute(method(support.0, 3));
+        supports(support.0, &iid)
+    };
+    drop(support);
+    if status < 0 {
+        return details;
+    }
+    let Some(error_info) = get_error_info() else {
+        return details;
+    };
+    if error_info.is_null() {
+        return details;
+    }
+    let error_info = ComRef(error_info);
+    let mut guid = GUID {
+        data1: 0,
+        data2: 0,
+        data3: 0,
+        data4: [0; 8],
+    };
+    // SAFETY: GetErrorInfo supplied a live IErrorInfo. Its slots have the
+    // documented signatures, and all output storage is initialized.
+    let guid_status = unsafe {
+        details.description = string_field(error_info.0, 5);
+        let get_guid: GetGuid = core::mem::transmute(method(error_info.0, 3));
+        let status = get_guid(error_info.0, &mut guid);
+        let get_context: GetContext = core::mem::transmute(method(error_info.0, 7));
+        get_context(error_info.0, &mut details.help_context);
+        details.helpfile = string_field(error_info.0, 6);
+        details.source = string_field(error_info.0, 4);
+        status
+    };
+    drop(error_info);
+    if guid_status >= 0 {
+        // SAFETY: GUID is POD; copy the initialized native representation.
+        let guid_bytes =
+            unsafe { core::ptr::read_unaligned((&guid as *const GUID).cast::<[u8; 16]>()) };
+        if let Some(progid) = prog_id_from_clsid(&guid_bytes) {
+            // SAFETY: ProgIDFromCLSID returns a NUL-terminated allocation
+            // owned by this call and released with CoTaskMemFree.
+            unsafe {
+                details.progid = Some(WideCStr::from_ptr_str(progid).as_slice().to_vec());
+                co_task_mem_free(progid.cast());
+            }
+        }
+    }
+    details
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "android"
+        ),
+        not(any(target_env = "musl", target_env = "sgx"))
+    ))]
+    #[test]
+    fn bstr_foreign_argument_preserves_pointer() {
+        let address = usize::MAX;
+        assert!(matches!(
+            ffi_value_from_type_code("X", &address.to_ne_bytes()),
+            FfiValue::Pointer(value) if value == address
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bstr_roundtrip_and_replacement() {
+        // Embedded NUL, a surrogate pair, and an unpaired surrogate must survive.
+        let units = [0x61, 0, 0xd83d, 0xde00, 0xd800];
+        let mut slot = 0usize.to_ne_bytes();
+        let mut value = BStr::new(Some(&units)).expect("SysAllocStringLen");
+        unsafe {
+            value.replace(&slot);
+        }
+        slot.copy_from_slice(value.bytes());
+        drop(value);
+        match decode_type_code("X", &slot) {
+            DecodedValue::WideString(value) => {
+                assert_eq!(value.encode_wide().collect::<Vec<_>>(), units)
+            }
+            _ => panic!("expected BSTR string"),
+        }
+        let mut empty = BStr::new(Some(&[])).expect("empty BSTR");
+        unsafe {
+            empty.replace(&slot);
+        }
+        slot.copy_from_slice(empty.bytes());
+        drop(empty);
+        assert!(
+            matches!(decode_type_code("X", &slot), DecodedValue::WideString(value) if value.is_empty())
+        );
+        let mut null = BStr::new(None).unwrap();
+        unsafe {
+            null.replace(&slot);
+        }
+        slot.copy_from_slice(null.bytes());
+        assert!(matches!(decode_type_code("X", &slot), DecodedValue::None));
+    }
+
+    #[test]
+    fn bstr_storage_preserves_pointer_width() {
+        for address in [0, usize::MAX] {
+            assert_eq!(
+                simple_storage_value_to_bytes_endian(
+                    "X",
+                    SimpleStorageValue::Pointer(address),
+                    false,
+                ),
+                address.to_ne_bytes(),
+            );
+        }
+    }
 
     #[test]
     fn simple_type_is_pointer_classifies_codes() {
@@ -3057,6 +3729,61 @@ mod tests {
         }
 
         #[test]
+        fn narrow_scalar_results_are_decoded() {
+            extern "C" fn char_result() -> i8 {
+                -2
+            }
+            extern "C" fn byte_result() -> u8 {
+                0xfe
+            }
+            extern "C" fn short_result() -> i16 {
+                -300
+            }
+            extern "C" fn ushort_result() -> u16 {
+                0xfedc
+            }
+            extern "C" fn int_result() -> i32 {
+                -70000
+            }
+            extern "C" fn uint_result() -> u32 {
+                0xfedc_ba98
+            }
+            extern "C" fn longlong_result() -> i64 {
+                -5_000_000_000
+            }
+            extern "C" fn float_result() -> f32 {
+                -1.5
+            }
+            let decode = |addr: *const (), code| {
+                let result = call(
+                    addr as usize,
+                    &[],
+                    CallRet::Code(code),
+                    CallOptions::default(),
+                )
+                .unwrap();
+                let bytes = scalar_bytes(&result);
+                assert_eq!(Some(bytes.len()), simple_type_size(code), "{code}");
+                match decode_type_code(code, bytes) {
+                    DecodedValue::Signed(value) => value as f64,
+                    DecodedValue::Unsigned(value) => value as f64,
+                    DecodedValue::Float(value) => value,
+                    DecodedValue::Bool(value) => f64::from(u8::from(value)),
+                    _ => panic!("unexpected value for {code}"),
+                }
+            };
+            assert_eq!(decode(char_result as *const (), "b"), -2.0);
+            assert_eq!(decode(byte_result as *const (), "B"), 254.0);
+            assert_eq!(decode(byte_result as *const (), "?"), 1.0);
+            assert_eq!(decode(short_result as *const (), "h"), -300.0);
+            assert_eq!(decode(ushort_result as *const (), "H"), 65244.0);
+            assert_eq!(decode(int_result as *const (), "i"), -70000.0);
+            assert_eq!(decode(uint_result as *const (), "I"), 4275878552.0);
+            assert_eq!(decode(longlong_result as *const (), "q"), -5e9);
+            assert_eq!(decode(float_result as *const (), "f"), -1.5);
+        }
+
+        #[test]
         fn typed_scalar_arg_from_buffer() {
             let addr = abs_i32 as *const () as usize;
             let buffer = (-5i32).to_ne_bytes();
@@ -3162,6 +3889,7 @@ mod tests {
             let layout = CTypeLayout::Struct {
                 fields: vec![CTypeLayout::Simple('i'), CTypeLayout::Simple('i')],
                 size: core::mem::size_of::<PairI32>(),
+                align: core::mem::align_of::<PairI32>(),
             };
             let buffer = i32_bytes(&[3, 4]);
             let result = call(
@@ -3186,10 +3914,12 @@ mod tests {
             let inner = CTypeLayout::Struct {
                 fields: vec![CTypeLayout::Simple('i'), CTypeLayout::Simple('i')],
                 size: core::mem::size_of::<Inner>(),
+                align: core::mem::align_of::<Inner>(),
             };
             let layout = CTypeLayout::Struct {
                 fields: vec![inner, CTypeLayout::Simple('i')],
                 size: core::mem::size_of::<Outer>(),
+                align: core::mem::align_of::<Outer>(),
             };
             let buffer = i32_bytes(&[5, 6, 7]);
             let result = call(
@@ -3221,6 +3951,7 @@ mod tests {
                     CTypeLayout::Simple('i'),
                 ],
                 size: core::mem::size_of::<ArrStruct>(),
+                align: 4,
             };
             let buffer = i32_bytes(&[1, 2, 3, 4]);
             let result = call(
@@ -3245,6 +3976,7 @@ mod tests {
             let layout = CTypeLayout::Struct {
                 fields: vec![CTypeLayout::Simple('f'), CTypeLayout::Simple('f')],
                 size: core::mem::size_of::<PairF32>(),
+                align: core::mem::align_of::<PairF32>(),
             };
             let mut buffer = Vec::new();
             buffer.extend_from_slice(&1.5f32.to_ne_bytes());
@@ -3275,6 +4007,7 @@ mod tests {
                     CTypeLayout::Simple('q'),
                 ],
                 size: core::mem::size_of::<Big>(),
+                align: core::mem::align_of::<Big>(),
             };
             let mut buffer = Vec::new();
             for v in [11i64, 22, 33] {
@@ -3303,6 +4036,7 @@ mod tests {
             let layout = CTypeLayout::Struct {
                 fields: vec![CTypeLayout::Simple('i'), CTypeLayout::Simple('i')],
                 size: core::mem::size_of::<PairI32>(),
+                align: core::mem::align_of::<PairI32>(),
             };
             let result = call(
                 ret_pair as *const () as usize,
@@ -3323,6 +4057,7 @@ mod tests {
                     CTypeLayout::Simple('B'),
                 ],
                 size: 3,
+                align: 1,
             };
             let result = call(
                 ret_s3 as *const () as usize,
@@ -3336,6 +4071,7 @@ mod tests {
             let s5 = CTypeLayout::Struct {
                 fields: vec![CTypeLayout::Simple('B'); 5],
                 size: 5,
+                align: 1,
             };
             let result = call(
                 ret_s5 as *const () as usize,
@@ -3349,6 +4085,7 @@ mod tests {
             let s12 = CTypeLayout::Struct {
                 fields: vec![CTypeLayout::Simple('i'); 3],
                 size: 12,
+                align: 4,
             };
             let result = call(
                 ret_s12 as *const () as usize,
@@ -3368,6 +4105,7 @@ mod tests {
             let layout = CTypeLayout::Struct {
                 fields: vec![CTypeLayout::Simple('q'); 3],
                 size: core::mem::size_of::<Big>(),
+                align: core::mem::align_of::<Big>(),
             };
             let result = call(
                 ret_big as *const () as usize,
@@ -3418,6 +4156,7 @@ mod tests {
                 CTypeLayout::Struct {
                     fields: vec![CTypeLayout::Simple('i'), CTypeLayout::Simple('i')],
                     size: 8,
+                    align: 4,
                 }
                 .size(),
                 8
@@ -3439,9 +4178,203 @@ mod tests {
             let layout = CTypeLayout::Union {
                 fields: vec![CTypeLayout::Simple('i'), CTypeLayout::Simple('d')],
                 size: 8,
+                align: 8,
             };
             assert_eq!(layout.size(), 8);
             assert!(layout.to_ffi_type().is_ok());
+        }
+
+        #[test]
+        fn wide_char_argument_uses_the_native_width() {
+            extern "C" fn is_x(value: WChar) -> c_int {
+                c_int::from(value == b'x' as WChar)
+            }
+            let mut buffer = [0u8; WCHAR_SIZE];
+            wchar_to_bytes(u32::from('x'), &mut buffer);
+            let result = call(
+                is_x as *const () as usize,
+                &[CallArg::Typed {
+                    code: "u",
+                    buffer: &buffer,
+                }],
+                CallRet::Code("i"),
+                CallOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(scalar_bytes(&result)[..4], 1i32.to_ne_bytes());
+        }
+
+        #[test]
+        fn unions_use_the_register_class_of_every_member() {
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            union U<A: Copy, B: Copy> {
+                a: A,
+                b: B,
+            }
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct S<A, B>(A, B);
+
+            type Tail = (i64, f64);
+            extern "C" fn echo<T>(value: T, int: i64, float: f64, out: &mut Tail) -> T {
+                *out = (int, float);
+                value
+            }
+
+            // The bytes after the first `used` ones are padding.
+            fn check_padded<T>(layout: CTypeLayout, used: usize) {
+                assert_eq!(layout.size(), core::mem::size_of::<T>());
+                let mut buffer = [0u8; 16];
+                for (byte, value) in buffer.iter_mut().zip(1..) {
+                    *byte = value;
+                }
+                let buffer = &buffer[..layout.size()];
+                let mut tail = (0i64, 0f64);
+                let result = call(
+                    echo::<T> as *const () as usize,
+                    &[
+                        CallArg::Aggregate {
+                            layout: &layout,
+                            buffer,
+                        },
+                        CallArg::Typed {
+                            code: "q",
+                            buffer: &42i64.to_ne_bytes(),
+                        },
+                        CallArg::Double(1.5),
+                        CallArg::Pointer(&raw mut tail as usize),
+                    ],
+                    CallRet::Aggregate(&layout),
+                    CallOptions::default(),
+                )
+                .unwrap();
+                assert_eq!(
+                    (&aggregate_bytes(&result)[..used], tail),
+                    (&buffer[..used], (42, 1.5)),
+                    "{}",
+                    core::any::type_name::<T>()
+                );
+            }
+
+            fn check<T>(layout: CTypeLayout) {
+                let used = layout.size();
+                check_padded::<T>(layout, used);
+            }
+
+            fn array(element: CTypeLayout, length: usize) -> CTypeLayout {
+                let size = element.size() * length;
+                CTypeLayout::Array {
+                    element: Box::new(element),
+                    length,
+                    size,
+                }
+            }
+            fn union(fields: Vec<CTypeLayout>, size: usize, align: usize) -> CTypeLayout {
+                CTypeLayout::Union {
+                    fields,
+                    size,
+                    align,
+                }
+            }
+            fn structure(fields: Vec<CTypeLayout>, size: usize, align: usize) -> CTypeLayout {
+                CTypeLayout::Struct {
+                    fields,
+                    size,
+                    align,
+                }
+            }
+            let simple = CTypeLayout::Simple;
+
+            check::<U<f64, i64>>(union(vec![simple('d'), simple('q')], 8, 8));
+            check::<U<i64, f64>>(union(vec![simple('q'), simple('d')], 8, 8));
+            check::<U<f32, i32>>(union(vec![simple('f'), simple('i')], 4, 4));
+            check::<U<f64, [f32; 2]>>(union(vec![simple('d'), array(simple('f'), 2)], 8, 8));
+            check::<U<[u8; 5], i8>>(union(vec![array(simple('B'), 5), simple('b')], 5, 1));
+            check::<U<[f32; 3], [i32; 3]>>(union(
+                vec![array(simple('f'), 3), array(simple('i'), 3)],
+                12,
+                4,
+            ));
+            // Only one of the two registers holds a value that can be an integer.
+            check::<U<[f64; 2], i64>>(union(vec![array(simple('d'), 2), simple('q')], 16, 8));
+            check::<U<S<f32, i32>, f64>>(union(
+                vec![structure(vec![simple('f'), simple('i')], 8, 4), simple('d')],
+                8,
+                8,
+            ));
+            check::<S<f64, U<f64, i64>>>(structure(
+                vec![simple('d'), union(vec![simple('d'), simple('q')], 8, 8)],
+                16,
+                8,
+            ));
+            // The second eightbyte is padding and takes no register.
+            #[repr(C, align(16))]
+            #[derive(Clone, Copy)]
+            union Aligned {
+                a: i64,
+            }
+            check_padded::<Aligned>(union(vec![simple('q')], 16, 16), 8);
+            #[repr(C, align(16))]
+            #[derive(Clone, Copy)]
+            union AlignedFloats {
+                a: f64,
+                b: f32,
+            }
+            check_padded::<AlignedFloats>(union(vec![simple('d'), simple('f')], 16, 16), 8);
+            check::<U<f64, f32>>(union(vec![simple('d'), simple('f')], 8, 8));
+            // Some ABIs pass a structure of one float in a floating-point register,
+            // but not a union of it.
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            union Single<T: Copy> {
+                a: T,
+            }
+            check::<Single<f64>>(union(vec![simple('d')], 8, 8));
+            check::<Single<f32>>(union(vec![simple('f')], 4, 4));
+            check::<Single<[f64; 2]>>(union(vec![array(simple('d'), 2)], 16, 8));
+            check::<Single<S<f32, i32>>>(union(
+                vec![structure(vec![simple('f'), simple('i')], 8, 4)],
+                8,
+                4,
+            ));
+            // A structure with a union in it is not one of a float and an integer.
+            check_padded::<S<f64, U<u8, i8>>>(
+                structure(
+                    vec![simple('d'), union(vec![simple('B'), simple('b')], 1, 1)],
+                    16,
+                    8,
+                ),
+                9,
+            );
+            check_padded::<S<f64, Single<u8>>>(
+                structure(vec![simple('d'), union(vec![simple('B')], 1, 1)], 16, 8),
+                9,
+            );
+            // Empty arrays take no space, however deep they are nested.
+            let empty = (0..16).fold(array(simple('c'), 0), |element, _| array(element, 16));
+            check::<U<i64, [i64; 0]>>(union(vec![simple('q'), empty.clone()], 8, 8));
+            assert!(
+                union(vec![simple('g'), empty], 16, 16)
+                    .to_ffi_type()
+                    .is_ok()
+            );
+            // Integers in both eightbytes take a long double out of memory.
+            #[repr(C, align(16))]
+            #[derive(Clone, Copy)]
+            union LongDoubleBytes {
+                a: [u8; 16],
+            }
+            check::<LongDoubleBytes>(union(vec![simple('g'), array(simple('B'), 16)], 16, 16));
+            // The union starts in the middle of a register.
+            check::<S<i32, U<[f32; 2], i32>>>(structure(
+                vec![
+                    simple('i'),
+                    union(vec![array(simple('f'), 2), simple('i')], 8, 4),
+                ],
+                12,
+                4,
+            ));
         }
 
         #[test]
@@ -3484,6 +4417,7 @@ mod tests {
             let layout = CTypeLayout::Struct {
                 fields: vec![CTypeLayout::Simple('i'), CTypeLayout::Simple('i')],
                 size: 8,
+                align: 4,
             };
             let buffer = [0u8; 4];
             let result = call(
@@ -3528,6 +4462,7 @@ mod tests {
                 CallOptions {
                     use_errno: true,
                     use_last_error: false,
+                    ..CallOptions::default()
                 },
             )
             .unwrap();

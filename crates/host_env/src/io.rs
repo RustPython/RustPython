@@ -9,154 +9,42 @@ use rustix::{fs::FileType, io::Errno};
 use crate::fileutils;
 use crate::{crt_fd, os};
 
-bitflags::bitflags! {
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub struct FileMode: u8 {
-        const CREATED   = 0b0001;
-        const READABLE  = 0b0010;
-        const WRITABLE  = 0b0100;
-        const APPENDING = 0b1000;
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FileModeError {
-    Invalid,
-    BadRwa,
-}
-
-impl FileModeError {
-    pub fn error_msg(self, mode_str: &str) -> String {
-        match self {
-            Self::Invalid => format!("invalid mode: {mode_str}"),
-            Self::BadRwa => {
-                "Must have exactly one of create/read/write/append mode and at most one plus"
-                    .to_owned()
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct ParsedFileMode {
-    pub mode: FileMode,
-    pub flags: i32,
-}
-
-impl FileMode {
-    pub const fn raw_mode(self) -> &'static str {
-        if self.contains(Self::CREATED) {
-            if self.contains(Self::READABLE) {
-                "xb+"
-            } else {
-                "xb"
-            }
-        } else if self.contains(Self::APPENDING) {
-            if self.contains(Self::READABLE) {
-                "ab+"
-            } else {
-                "ab"
-            }
-        } else if self.contains(Self::READABLE) {
-            if self.contains(Self::WRITABLE) {
-                "rb+"
-            } else {
-                "rb"
-            }
-        } else {
-            "wb"
-        }
-    }
-}
-
-pub fn parse_fileio_mode(mode_str: &str) -> Result<ParsedFileMode, FileModeError> {
-    let mut flags = 0;
-    let mut plus = false;
-    let mut rwa = false;
-    let mut mode = FileMode::empty();
-    for c in mode_str.bytes() {
-        match c {
-            b'x' => {
-                if rwa {
-                    return Err(FileModeError::BadRwa);
-                }
-                rwa = true;
-                mode.insert(FileMode::WRITABLE | FileMode::CREATED);
-                flags |= libc::O_EXCL | libc::O_CREAT;
-            }
-            b'r' => {
-                if rwa {
-                    return Err(FileModeError::BadRwa);
-                }
-                rwa = true;
-                mode.insert(FileMode::READABLE);
-            }
-            b'w' => {
-                if rwa {
-                    return Err(FileModeError::BadRwa);
-                }
-                rwa = true;
-                mode.insert(FileMode::WRITABLE);
-                flags |= libc::O_CREAT | libc::O_TRUNC;
-            }
-            b'a' => {
-                if rwa {
-                    return Err(FileModeError::BadRwa);
-                }
-                rwa = true;
-                mode.insert(FileMode::WRITABLE | FileMode::APPENDING);
-                flags |= libc::O_APPEND | libc::O_CREAT;
-            }
-            b'+' => {
-                if plus {
-                    return Err(FileModeError::BadRwa);
-                }
-                plus = true;
-                mode.insert(FileMode::READABLE | FileMode::WRITABLE);
-            }
-            b'b' => {}
-            _ => return Err(FileModeError::Invalid),
-        }
-    }
-
-    if !rwa {
-        return Err(FileModeError::BadRwa);
-    }
-
-    if mode.contains(FileMode::READABLE | FileMode::WRITABLE) {
-        flags |= libc::O_RDWR;
-    } else if mode.contains(FileMode::READABLE) {
-        flags |= libc::O_RDONLY;
-    } else {
-        flags |= libc::O_WRONLY;
-    }
-
-    #[cfg(windows)]
-    {
-        flags |= libc::O_BINARY | libc::O_NOINHERIT;
-    }
-    #[cfg(unix)]
-    {
-        flags |= libc::O_CLOEXEC;
-    }
-
-    Ok(ParsedFileMode { mode, flags })
-}
+pub use crate::file_mode::{
+    FileMode, FileModeError, FileModeFlag, ParsedFileMode, parse_fileio_mode,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct FileTargetInfo {
     pub blksize: Option<i64>,
+    /// True only for a target known not to be a character device.
+    pub known_non_character_device: bool,
 }
 
 #[cfg(any(unix, target_os = "wasi"))]
 pub fn inspect_file_target(fd: crt_fd::Borrowed<'_>) -> io::Result<FileTargetInfo> {
-    let status = fileutils::fstat(fd)?;
-    if FileType::from_raw_mode(status.st_mode).is_dir() {
+    let status = match fileutils::fstat(fd) {
+        Ok(status) => status,
+        // CPython continues without cached metadata if fstat fails
+        // for a reason other than an invalid descriptor.
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() != Some(libc::EBADF) => {
+            return Ok(FileTargetInfo {
+                blksize: None,
+                known_non_character_device: false,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    let file_type = FileType::from_raw_mode(status.st_mode);
+    if file_type.is_dir() {
         return Err(io::Error::from(Errno::ISDIR));
     }
     #[allow(clippy::useless_conversion, reason = "needed for 32-bit platforms")]
     let blksize = (status.st_blksize > 1).then(|| i64::from(status.st_blksize));
-    Ok(FileTargetInfo { blksize })
+    Ok(FileTargetInfo {
+        blksize,
+        known_non_character_device: !file_type.is_char_device(),
+    })
 }
 
 #[cfg(windows)]
@@ -166,7 +54,10 @@ pub fn inspect_file_target(fd: crt_fd::Borrowed<'_>) -> io::Result<FileTargetInf
             crate::nt::ERROR_INVALID_HANDLE_I32,
         ));
     }
-    Ok(FileTargetInfo { blksize: None })
+    Ok(FileTargetInfo {
+        blksize: None,
+        known_non_character_device: false,
+    })
 }
 
 #[cfg(any(unix, target_os = "wasi"))]

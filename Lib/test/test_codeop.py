@@ -113,7 +113,6 @@ class CodeopTests(unittest.TestCase):
         av("def f():\n pass\n#foo\n")
         av("@a.b.c\ndef f():\n pass\n")
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AssertionError: <code object <module> at 0xc99532080 file "<input>", line 1> != None
     @subTests('compiler', COMPILERS)
     def test_incomplete(self, compiler):
         ai = functools.partial(self.assertIncomplete, compiler=compiler)
@@ -348,7 +347,6 @@ class CodeopTests(unittest.TestCase):
         compiler("'\\e' + (")
         self.assertEqual(w, [])
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AssertionError: 0 != 1
     @subTests('compiler', RAW_COMPILERS)
     def test_raw_raises_error(self, compiler):
         warnings_cm = warnings_helper.check_warnings(
@@ -358,7 +356,6 @@ class CodeopTests(unittest.TestCase):
             compiler("'\\e' + (", "<input>", 'single')
         self.assertEqual(len(w.warnings), 1)
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON; AssertionError: 0 != 1
     @subTests('compiler', COMPILERS)
     def test_invalid_warning(self, compiler):
         with warnings.catch_warnings(record=True) as w:
@@ -376,7 +373,7 @@ class CodeopTests(unittest.TestCase):
                 def foo(x,x):
                    pass
             """)
-        message = "duplicate argument 'x' in function definition"
+        message = "duplicate parameter 'x' in function definition"
         with self.assertRaisesRegex(SyntaxError, message):
             compiler(code, "<input>", 'exec')
 

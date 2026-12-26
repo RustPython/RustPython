@@ -1,14 +1,14 @@
 // spell-checker: disable
 use super::{JitCompileError, JitSig, JitType};
 use alloc::collections::BTreeSet;
-use cranelift::codegen::ir::FuncRef;
+use cranelift::codegen::ir::{BlockArg, FuncRef};
 use cranelift::prelude::*;
 use num_traits::cast::ToPrimitive;
 use rustpython_compiler_core::bytecode::{
     self, BinaryOperator, BorrowedConstant, CodeObject, ComparisonOperator, Instruction,
     IntrinsicFunction1, Label, OpArg, OpArgState, oparg,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 #[repr(u16)]
 enum CustomTrapCode {
@@ -22,7 +22,7 @@ struct Local {
     ty: JitType,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum JitValue {
     Int(Value),
     Float(Value),
@@ -53,12 +53,29 @@ impl JitValue {
         }
     }
 
+    /// Returns a new `JitValue` of the same type as `self`, holding `value`.
+    fn new_of_same_type(&self, value: Value) -> Self {
+        match self {
+            Self::Int(_) => Self::Int(value),
+            Self::Float(_) => Self::Float(value),
+            Self::Bool(_) => Self::Bool(value),
+            _ => unreachable!("{self:?} has no runtime value"),
+        }
+    }
+
     fn into_value(self) -> Option<Value> {
         match self {
             Self::Int(val) | Self::Float(val) | Self::Bool(val) => Some(val),
             Self::None | Self::Null | Self::Tuple(_) | Self::FuncRef(_) => None,
         }
     }
+}
+
+/// A block that starts at a label, entered by jumps or by falling through.
+struct LabeledBlock {
+    block: Block,
+    /// The full value stack at the start of `block`.
+    entry_stack: Vec<JitValue>,
 }
 
 #[derive(Clone)]
@@ -71,7 +88,7 @@ pub(crate) struct FunctionCompiler<'a, 'b> {
     builder: &'a mut FunctionBuilder<'b>,
     stack: Vec<JitValue>,
     variables: Box<[Option<Local>]>,
-    label_to_block: HashMap<Label, Block>,
+    labeled_blocks: HashMap<Label, LabeledBlock>,
     pub(crate) sig: JitSig,
 }
 
@@ -87,7 +104,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             builder,
             stack: Vec::new(),
             variables: vec![None; num_variables].into_boxed_slice(),
-            label_to_block: HashMap::new(),
+            labeled_blocks: HashMap::new(),
             sig: JitSig {
                 args: arg_types.to_vec(),
                 ret: ret_type,
@@ -150,13 +167,50 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         }
     }
 
-    fn get_or_create_block(&mut self, label: Label) -> Block {
-        #[expect(clippy::mut_mut, reason = "This seems like a false positive")]
-        let builder = &mut self.builder;
-        *self
-            .label_to_block
-            .entry(label)
-            .or_insert_with(|| builder.create_block())
+    /// Creates or gets the block for `label`, and the arguments for entering it from the
+    /// current position, which pass on the values on the stack. All ways into a
+    /// label must have the same number and types of values on the stack.
+    fn labeled_block_and_args(
+        &mut self,
+        label: Label,
+    ) -> Result<(Block, Vec<BlockArg>), JitCompileError> {
+        let labeled = match self.labeled_blocks.entry(label) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let block = self.builder.create_block();
+                let mut entry_stack = Vec::with_capacity(self.stack.len());
+                for val in &self.stack {
+                    let ty = val.to_jit_type().and_then(|ty| ty.to_cranelift());
+                    entry_stack.push(match (val, ty) {
+                        (JitValue::Tuple(_), _) => return Err(JitCompileError::NotSupported),
+                        (_, Some(ty)) => {
+                            let param = self.builder.append_block_param(block, ty);
+                            val.new_of_same_type(param)
+                        }
+                        // Known at compile time, there is nothing to pass.
+                        (_, None) => val.clone(),
+                    });
+                }
+                entry.insert(LabeledBlock { block, entry_stack })
+            }
+        };
+
+        let same_types = self.stack.len() == labeled.entry_stack.len()
+            && self
+                .stack
+                .iter()
+                .zip(&labeled.entry_stack)
+                .all(|(a, b)| core::mem::discriminant(a) == core::mem::discriminant(b));
+        if !same_types {
+            return Err(JitCompileError::NotSupported);
+        }
+
+        let args = self
+            .stack
+            .iter()
+            .filter_map(|val| val.clone().into_value().map(BlockArg::from))
+            .collect();
+        Ok((labeled.block, args))
     }
 
     fn jump_target_forward(offset: u32, caches: u32, arg: OpArg) -> Result<Label, JitCompileError> {
@@ -243,29 +297,25 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             // If this is a label that some earlier jump can target,
             // treat it as the start of a new reachable block:
             if label_targets.contains(&label) {
-                // Create or get the block for this label:
-                let target_block = self.get_or_create_block(label);
-
                 // If the current block isn't terminated, add a fallthrough jump
-                if let Some(cur) = self.builder.current_block()
-                    && cur != target_block
-                {
-                    // Check if the block needs a terminator by examining the last instruction
-                    let needs_terminator = match self.builder.func.layout.last_inst(cur) {
-                        None => true, // Empty block needs terminator
-                        Some(inst) => {
-                            // Check if the last instruction is a terminator
-                            !self.builder.func.dfg.insts[inst].opcode().is_terminator()
-                        }
-                    };
-                    if needs_terminator {
-                        self.builder.ins().jump(target_block, &[]);
-                    }
+                if !in_unreachable_code {
+                    // Cranelift requires an explicit jump to fall through to the next block.
+
+                    // Create or get the block for this label:
+                    let (target_block, args) = self.labeled_block_and_args(label)?;
+                    self.builder.ins().jump(target_block, &args);
+                } else if !self.labeled_blocks.contains_key(&label) {
+                    // Only a later backward jump can lead here, so the stack
+                    // isn't known yet.
+                    return Err(JitCompileError::NotSupported);
                 }
+
+                let labeled = &self.labeled_blocks[&label];
                 // Switch to the target block
-                if self.builder.current_block() != Some(target_block) {
-                    self.builder.switch_to_block(target_block);
-                }
+                self.builder.switch_to_block(labeled.block);
+                // Continue with the stack the block starts with, not the one left
+                // over from the code before the label
+                self.stack.clone_from(&labeled.entry_stack);
 
                 // We are definitely reachable again at this label
                 in_unreachable_code = false;
@@ -392,7 +442,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                         BinaryOperator::FloorDivide | BinaryOperator::InplaceFloorDivide,
                         JitValue::Int(a),
                         JitValue::Int(b),
-                    ) => JitValue::Int(self.builder.ins().sdiv(a, b)),
+                    ) => JitValue::Int(self.compile_floordiv(a, b)),
                     (
                         BinaryOperator::TrueDivide | BinaryOperator::InplaceTrueDivide,
                         JitValue::Int(a),
@@ -416,7 +466,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                         BinaryOperator::Remainder | BinaryOperator::InplaceRemainder,
                         JitValue::Int(a),
                         JitValue::Int(b),
-                    ) => JitValue::Int(self.builder.ins().srem(a, b)),
+                    ) => JitValue::Int(self.compile_mod(a, b)),
                     (
                         BinaryOperator::Power | BinaryOperator::InplacePower,
                         JitValue::Int(a),
@@ -429,7 +479,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                     ) => {
                         // Shifts throw an exception if we have a negative shift count
                         // Remove all bits except the sign bit, and trap if its 1 (i.e. negative).
-                        let sign = self.builder.ins().ushr_imm(b, 63);
+                        let sign = self.builder.ins().ushr_imm_u(b, 63);
                         self.builder.ins().trapnz(
                             sign,
                             TrapCode::user(CustomTrapCode::NegativeShiftCount as u8).unwrap(),
@@ -533,10 +583,24 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             Instruction::Call { argc } => {
                 let nargs = argc.get(arg);
 
-                let mut args = Vec::new();
-                for _ in 0..nargs {
-                    let arg = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
-                    args.push(arg.into_value().unwrap());
+                // The only callable function is this function itself. At the moment
+                // we support calling the same / this function only with exactly the
+                // same number and type of arguments.
+                let nargs = nargs as usize;
+                if self.stack.len() < nargs {
+                    return Err(JitCompileError::BadBytecode);
+                }
+                if nargs != self.sig.args.len() {
+                    return Err(JitCompileError::NotSupported);
+                }
+
+                // Verify given and expected argument types match.
+                let mut args = Vec::with_capacity(nargs);
+                for (arg, ty) in self.pop_multiple(nargs).into_iter().zip(&self.sig.args) {
+                    if arg.to_jit_type().as_ref() != Some(ty) {
+                        return Err(JitCompileError::NotSupported);
+                    }
+                    args.push(arg.into_value().ok_or(JitCompileError::NotSupported)?);
                 }
 
                 // Pop self_or_null (should be Null for JIT-compiled recursive calls)
@@ -653,13 +717,28 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             | Instruction::JumpForward { .. } => {
                 let target = Self::instruction_target(offset, instruction, arg)?
                     .ok_or(JitCompileError::BadBytecode)?;
-                let target_block = self.get_or_create_block(target);
-                self.builder.ins().jump(target_block, &[]);
+                let (target_block, args) = self.labeled_block_and_args(target)?;
+                self.builder.ins().jump(target_block, &args);
                 Ok(())
             }
             Instruction::LoadConst { consti } => {
                 let val =
                     self.prepare_const(bytecode.constants[consti.get(arg)].borrow_constant())?;
+                self.stack.push(val);
+                Ok(())
+            }
+            Instruction::LoadCommonConstant { idx } => {
+                let val = match idx.get(arg) {
+                    oparg::CommonConstant::None => JitValue::None,
+                    oparg::CommonConstant::True | oparg::CommonConstant::False => {
+                        let value = i64::from(idx.get(arg) == oparg::CommonConstant::True);
+                        JitValue::Bool(self.builder.ins().iconst(types::I8, value))
+                    }
+                    oparg::CommonConstant::MinusOne => {
+                        JitValue::Int(self.builder.ins().iconst(types::I64, -1))
+                    }
+                    _ => return Err(JitCompileError::NotSupported),
+                };
                 self.stack.push(val);
                 Ok(())
             }
@@ -701,13 +780,13 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             }
             Instruction::LoadGlobal { namei } => {
                 let oparg = namei.get(arg);
-                let name = &bytecode.names[(oparg >> 1) as usize];
+                let name = &bytecode.names[oparg.name_idx()];
 
                 if name.as_ref() != bytecode.obj_name.as_ref() {
                     Err(JitCompileError::NotSupported)
                 } else {
                     self.stack.push(JitValue::FuncRef(func_ref));
-                    if (oparg & 1) != 0 {
+                    if oparg.push_null() {
                         self.stack.push(JitValue::Null);
                     }
                     Ok(())
@@ -717,30 +796,32 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             Instruction::PopJumpIfFalse { .. } => {
                 let cond = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
                 let val = self.boolean_val(cond)?;
-                let then_label = Self::instruction_target(offset, instruction, arg)?
+                let jump_label = Self::instruction_target(offset, instruction, arg)?
                     .ok_or(JitCompileError::BadBytecode)?;
-                let then_block = self.get_or_create_block(then_label);
-                let else_block = self.builder.create_block();
+                let (jump_block, jump_args) = self.labeled_block_and_args(jump_label)?;
+                // Only entered from here, so it needs no parameters.
+                let fallthrough_block = self.builder.create_block();
 
                 self.builder
                     .ins()
-                    .brif(val, else_block, &[], then_block, &[]);
-                self.builder.switch_to_block(else_block);
+                    .brif(val, fallthrough_block, &[], jump_block, &jump_args);
+                self.builder.switch_to_block(fallthrough_block);
 
                 Ok(())
             }
             Instruction::PopJumpIfTrue { .. } => {
                 let cond = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
                 let val = self.boolean_val(cond)?;
-                let then_label = Self::instruction_target(offset, instruction, arg)?
+                let jump_label = Self::instruction_target(offset, instruction, arg)?
                     .ok_or(JitCompileError::BadBytecode)?;
-                let then_block = self.get_or_create_block(then_label);
-                let else_block = self.builder.create_block();
+                let (jump_block, jump_args) = self.labeled_block_and_args(jump_label)?;
+                // Only entered from here, so it needs no parameters.
+                let fallthrough_block = self.builder.create_block();
 
                 self.builder
                     .ins()
-                    .brif(val, then_block, &[], else_block, &[]);
-                self.builder.switch_to_block(else_block);
+                    .brif(val, jump_block, &jump_args, fallthrough_block, &[]);
+                self.builder.switch_to_block(fallthrough_block);
 
                 Ok(())
             }
@@ -783,9 +864,10 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                 self.store_variable(idx2, val2)
             }
             Instruction::Swap { i: index } => {
+                // Swaps the top with the n-th entry, where the top is the first.
                 let len = self.stack.len();
                 let i = len - 1;
-                let j = len - 1 - index.get(arg) as usize;
+                let j = len - index.get(arg) as usize;
                 self.stack.swap(i, j);
                 Ok(())
             }
@@ -800,7 +882,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                     JitValue::Bool(val) => val,
                     _ => return Err(JitCompileError::BadBytecode),
                 };
-                let not_boolean = self.builder.ins().bxor_imm(boolean, 1);
+                let not_boolean = self.builder.ins().bxor_imm_u(boolean, 1);
                 self.stack.push(JitValue::Bool(not_boolean));
                 Ok(())
             }
@@ -839,6 +921,56 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         let (out, carry) = self.builder.ins().ssub_overflow(a, b);
         self.builder.ins().trapnz(carry, TrapCode::INTEGER_OVERFLOW);
         out
+    }
+
+    /// Used by `compile_floordiv` and `compile_mod`: Cranelift's `sdiv` and
+    /// `srem` follow C semantics. While C rounds towards zero, Python rounds
+    /// towards negative infinity. For `a // b` or `a % b`, the C result needs
+    /// to be adjusted to match the Python result if 1) the remainder of
+    /// `a / b` is non-zero and 2) `a` and `b` differ in sign. Note that the
+    /// passed-in remainder `r` has the same sign as `a`.
+    fn needs_floor_adjust(&mut self, r: Value, b: Value) -> Value {
+        let nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, r, 0);
+
+        // `r` has the sign of `a`, so this compares the signs of `a` and `b`.
+        // (r ^ b) < 0 is a branch-free sign comparison. The top bit of an i64
+        // is its sign bit, and XOR sets a bit when the two inputs differ
+        // there. So the result's top bit is 1, which makes the value
+        // negative, exactly when r and b have different signs.
+        let signs = self.builder.ins().bxor(r, b);
+        let signs_differ = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThan, signs, 0);
+
+        // Both comparisons yield 0 or 1, so a bitwise AND acts as a logical
+        // AND, without a branch.
+        self.builder.ins().band(nonzero, signs_differ)
+    }
+
+    /// Python's `a // b`: `sdiv` rounds toward zero, so step down by one where
+    /// the remainder shows the quotient was rounded up.
+    fn compile_floordiv(&mut self, a: Value, b: Value) -> Value {
+        let q = self.builder.ins().sdiv(a, b);
+        // Derive the remainder from `q` rather than emitting `srem`, which
+        // Cranelift would lower to a second division. `q * b` can't
+        // overflow: `|q * b| <= |a|`, and `i64::MIN / -1` already trapped in
+        // `sdiv`.
+        let qb = self.builder.ins().imul(q, b);
+        let r = self.builder.ins().isub(a, qb);
+        let adjust = self.needs_floor_adjust(r, b);
+        let adjust = self.builder.ins().uextend(types::I64, adjust);
+        self.builder.ins().isub(q, adjust)
+    }
+
+    /// Python's `a % b`: the result takes the divisor's sign, where `srem`'s
+    /// takes the dividend's.
+    fn compile_mod(&mut self, a: Value, b: Value) -> Value {
+        let r = self.builder.ins().srem(a, b);
+        let adjust = self.needs_floor_adjust(r, b);
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let step = self.builder.ins().select(adjust, b, zero);
+        self.builder.ins().iadd(r, step)
     }
 
     /// Creates a double–double (DDValue) from a regular f64 constant.
@@ -1041,10 +1173,13 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         let need_nan = self.builder.ins().bor(cmp_le, cmp_nan);
 
         // (B) Reinterpret the bits of x as an integer.
-        let bits = self.builder.ins().bitcast(types::I64, MemFlags::new(), x);
+        let bits = self
+            .builder
+            .ins()
+            .bitcast(types::I64, MemFlagsData::new(), x);
 
         // (C) Extract the exponent (top 11 bits) from the bit representation.
-        let shift_52 = self.builder.ins().ushr_imm(bits, 52);
+        let shift_52 = self.builder.ins().ushr_imm_u(bits, 52);
         let exponent_mask = self.builder.ins().iconst(types::I64, 0x7FF);
         let exponent = self.builder.ins().band(shift_52, exponent_mask);
 
@@ -1058,7 +1193,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
 
         // (E) For normal numbers (exponent ≠ 0), add the implicit leading 1.
         let implicit_one = self.builder.ins().iconst(types::I64, 1 << 52);
-        let zero_exp = self.builder.ins().icmp_imm(IntCC::Equal, exponent, 0);
+        let zero_exp = self.builder.ins().icmp_imm_u(IntCC::Equal, exponent, 0);
         let frac_one_bor = self.builder.ins().bor(fraction_part, implicit_one);
         let fraction_with_leading_one = self.builder.ins().select(
             zero_exp,
@@ -1072,7 +1207,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         let m = self
             .builder
             .ins()
-            .bitcast(types::F64, MemFlags::new(), fraction_bits);
+            .bitcast(types::F64, MemFlagsData::new(), fraction_bits);
 
         // (G) Compute ln(m) using the series ln(1+f) with f = m - 1.
         let one_f64 = self.builder.ins().f64const(1.0);
@@ -1161,7 +1296,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         let two_to_k = self
             .builder
             .ins()
-            .bitcast(types::F64, MemFlags::new(), shifted);
+            .bitcast(types::F64, MemFlagsData::new(), shifted);
         let result = self.dd_scale(sum, two_to_k);
 
         // (C) If overflow was detected, return infinity; otherwise, return the computed value.
@@ -1478,14 +1613,14 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         let base_phi = params[2];
 
         // If exponent is odd, multiply result by base
-        let is_odd = self.builder.ins().band_imm(exp_phi, 1);
-        let is_odd = self.builder.ins().icmp_imm(IntCC::Equal, is_odd, 1);
+        let is_odd = self.builder.ins().band_imm_u(exp_phi, 1);
+        let is_odd = self.builder.ins().icmp_imm_u(IntCC::Equal, is_odd, 1);
         let mul_result = self.builder.ins().imul(result_phi, base_phi);
         let new_result = self.builder.ins().select(is_odd, mul_result, result_phi);
 
         // Square the base and divide exponent by 2
         let squared_base = self.builder.ins().imul(base_phi, base_phi);
-        let new_exp = self.builder.ins().sshr_imm(exp_phi, 1);
+        let new_exp = self.builder.ins().sshr_imm_u(exp_phi, 1);
         self.builder.ins().jump(
             loop_block,
             &[new_exp.into(), new_result.into(), squared_base.into()],

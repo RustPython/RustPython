@@ -1,12 +1,12 @@
 use crate::pyframe::PyFrameObject;
 use crate::pystate::with_vm;
 use crate::unicodeobject::decode_fsdefault_and_size;
+use crate::util::{CStrExt, FfiPtrExt};
 use core::ffi::{CStr, c_char, c_int};
-use core::ptr::NonNull;
-use rustpython_vm::builtins::{PyCode, PyDict};
+use rustpython_vm::builtins::{PyAnyDict, PyCode};
 use rustpython_vm::function::ArgMapping;
 use rustpython_vm::scope::Scope;
-use rustpython_vm::{AsObject, PyObject, TryFromObject};
+use rustpython_vm::{AsObject, PyObject, PyRef, TryFromObject};
 use rustpython_vm::{PyObjectRef, version};
 
 #[unsafe(no_mangle)]
@@ -31,13 +31,18 @@ pub unsafe extern "C" fn PyEval_EvalCode(
     locals: *mut PyObject,
 ) -> *mut PyObject {
     with_vm(|vm| {
-        let code = unsafe { &*co }.try_downcast_ref::<PyCode>(vm)?;
-        let globals = unsafe { &*globals }.try_downcast_ref::<PyDict>(vm)?;
-        let locals = NonNull::new(locals)
-            .map(|ptr| ArgMapping::try_from_object(vm, unsafe { ptr.as_ref() }.to_owned()))
+        let code = unsafe { co.assume_borrowed_and_cast::<PyCode>(vm) }?;
+        let globals = PyRef::<PyAnyDict>::try_from_object(
+            vm,
+            unsafe { globals.assume_borrowed() }.to_owned(),
+        )?;
+        let locals = unsafe { locals.assume_borrowed_or_opt() }
+            .map(|obj| ArgMapping::try_from_object(vm, obj.to_owned()))
             .transpose()?;
 
-        let scope = Scope::with_builtins(locals, globals.to_owned(), vm);
+        let locals = locals.or_else(|| Some(ArgMapping::from_anydict_exact(globals.clone())));
+        // Unlike Python's eval/exec, this API does not insert __builtins__.
+        let scope = Scope::new(locals, globals);
 
         vm.run_code_obj(code.to_owned(), scope)
     })
@@ -50,7 +55,7 @@ pub unsafe extern "C" fn PyEval_EvalFrame(f: *mut PyFrameObject) -> *mut PyObjec
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyEval_EvalFrameEx(f: *mut PyFrameObject, _exc: c_int) -> *mut PyObject {
-    with_vm(|vm| vm.run_frame(unsafe { &*f }.to_owned()))
+    with_vm(|vm| vm.run_frame(unsafe { f.assume_borrowed() }))
 }
 
 #[unsafe(no_mangle)]
@@ -67,8 +72,7 @@ pub extern "C" fn PyEval_GetBuiltins() -> *mut PyObject {
 pub extern "C" fn PyEval_GetFrame() -> *mut PyFrameObject {
     with_vm(|vm| -> *mut PyObject {
         vm.current_frame()
-            .map(|frame| frame.as_object().as_raw().cast_mut())
-            .unwrap_or_default()
+            .map_or_default(|frame| frame.as_object().as_raw().cast_mut())
     })
     .cast()
 }
@@ -86,17 +90,15 @@ pub extern "C" fn PyEval_GetFrameBuiltins() -> *mut PyObject {
 #[unsafe(no_mangle)]
 pub extern "C" fn PyEval_GetFrameGlobals() -> *mut PyObject {
     with_vm(|vm| {
-        vm.current_frame()
-            .map(|frame| {
-                frame
-                    .iframe()
-                    .globals()
-                    .as_object()
-                    .to_owned()
-                    .into_raw()
-                    .as_ptr()
-            })
-            .unwrap_or_default()
+        vm.current_frame().map_or_default(|frame| {
+            frame
+                .iframe()
+                .globals()
+                .as_object()
+                .to_owned()
+                .into_raw()
+                .as_ptr()
+        })
     })
 }
 
@@ -115,8 +117,7 @@ pub extern "C" fn PyEval_GetFrameLocals() -> *mut PyObject {
 pub extern "C" fn PyEval_GetGlobals() -> *mut PyObject {
     with_vm(|vm| {
         vm.current_frame()
-            .map(|frame| frame.iframe().globals().as_object().as_raw())
-            .unwrap_or_default()
+            .map_or_default(|frame| frame.iframe().globals().as_object().as_raw())
     })
 }
 
@@ -144,7 +145,7 @@ pub extern "C" fn PyEval_GetLocals() -> *mut PyObject {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyEval_GetFuncDesc(func: *mut PyObject) -> *const c_char {
     with_vm(|vm| {
-        let func = unsafe { &*func };
+        let func = unsafe { func.assume_borrowed() };
         let cls = func.class();
         if cls.is(vm.ctx.types.bound_method_type)
             || cls.is(vm.ctx.types.function_type)
@@ -157,10 +158,21 @@ pub unsafe extern "C" fn PyEval_GetFuncDesc(func: *mut PyObject) -> *const c_cha
     })
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Py_EnterRecursiveCall(where_: *const c_char) -> c_int {
+    with_vm(|vm| vm.enter_recursive_call(unsafe { where_.try_as_str(vm)? }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Py_LeaveRecursiveCall() {
+    with_vm(|vm| vm.leave_recursive_call())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{Py_EnterRecursiveCall, Py_LeaveRecursiveCall};
     use alloc::ffi::CString;
-    use pyo3::exceptions::PyException;
+    use pyo3::exceptions::{PyException, PyRecursionError};
     use pyo3::prelude::*;
 
     #[pyfunction]
@@ -266,6 +278,25 @@ assert not hidden_leaked
                 None,
             )
             .unwrap();
+        })
+    }
+
+    #[test]
+    fn recursion_error() {
+        fn recurse(py: Python<'_>) -> PyResult<()> {
+            unsafe {
+                if Py_EnterRecursiveCall(c"".as_ptr().cast()) != 0 {
+                    return Err(PyErr::fetch(py));
+                };
+                let result = recurse(py);
+                Py_LeaveRecursiveCall();
+                result
+            }
+        }
+
+        Python::attach(|py| {
+            let err = recurse(py).unwrap_err();
+            assert!(err.is_instance_of::<PyRecursionError>(py));
         })
     }
 }

@@ -1,14 +1,12 @@
 use super::PyType;
 use crate::{
-    AsObject, Context, Py, PyObject, PyPayload, PyResult, VirtualMachine,
-    class::PyClassImpl,
-    types::{Destructor, Representable},
+    AsObject, Context, Py, PyObject, PyPayload, PyResult, VirtualMachine, class::PyClassImpl,
+    types::Destructor,
 };
 use core::ffi::{CStr, c_void};
 use core::sync::atomic::AtomicPtr;
 
-/// PyCapsule - a container for C pointers.
-/// In RustPython, this is a minimal implementation for compatibility.
+// In RustPython, this is a minimal implementation for compatibility.
 #[pyclass(module = false, name = "PyCapsule")]
 #[derive(Debug)]
 pub struct PyCapsule {
@@ -25,8 +23,20 @@ impl PyPayload for PyCapsule {
     }
 }
 
-#[pyclass(with(Representable, Destructor), flags(DISALLOW_INSTANTIATION))]
+#[pyclass(with(Destructor), flags(DISALLOW_INSTANTIATION))]
 impl PyCapsule {
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<Self>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(Self::repr_str(zelf, vm)))
+    }
+
     pub fn new(
         ptr: *mut c_void,
         name: Option<&'static CStr>,
@@ -67,10 +77,10 @@ impl PyCapsule {
     }
 }
 
-impl Representable for PyCapsule {
+impl PyCapsule {
     #[inline]
-    fn repr_str(_zelf: &Py<Self>, _vm: &crate::VirtualMachine) -> PyResult<String> {
-        Ok("<capsule object>".to_string())
+    fn repr_str(_zelf: &Py<Self>, _vm: &crate::VirtualMachine) -> String {
+        "<capsule object>".to_string()
     }
 }
 

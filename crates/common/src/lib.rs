@@ -17,6 +17,8 @@ pub mod encodings;
 pub mod float_ops;
 pub mod format;
 pub mod hash;
+#[cfg(feature = "hashlib")]
+pub mod hashlib;
 #[cfg(feature = "inet")]
 pub mod inet;
 pub mod int;
@@ -29,6 +31,7 @@ pub mod rc;
 pub mod refcount;
 pub mod static_cell;
 pub mod str;
+pub mod vec;
 pub mod wtf8_index;
 
 pub use rustpython_wtf8 as wtf8;

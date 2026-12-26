@@ -2,29 +2,30 @@ pub(crate) mod monitoring;
 
 use crate::{Py, PyPayload, PyResult, VirtualMachine, builtins::PyModule, convert::ToPyObject};
 
-#[cfg(all(not(feature = "host_env"), feature = "stdio"))]
+#[cfg(all(not(feature = "host_env"), feature = "stdio", not(native_host_io)))]
 pub(crate) use sys::SandboxStdio;
+pub(crate) use sys::clear_tracing;
 pub use sys::{COPYRIGHT, PLATFORM};
 pub(crate) use sys::{DOC, MAXSIZE, RUST_MULTIARCH, UnraisableHookArgsData, module_def, multiarch};
 
 #[pymodule(name = "_jit")]
 mod sys_jit {
-    /// Return True if the current Python executable supports JIT compilation,
-    /// and False otherwise.
+    // Return True if the current Python executable supports JIT compilation,
+    // and False otherwise.
     #[pyfunction]
     const fn is_available() -> bool {
         false // RustPython has no JIT
     }
 
-    /// Return True if JIT compilation is enabled for the current Python process,
-    /// and False otherwise.
+    // Return True if JIT compilation is enabled for the current Python process,
+    // and False otherwise.
     #[pyfunction]
     const fn is_enabled() -> bool {
         false // RustPython has no JIT
     }
 
-    /// Return True if the topmost Python frame is currently executing JIT code,
-    /// and False otherwise.
+    // Return True if the topmost Python frame is currently executing JIT code,
+    // and False otherwise.
     #[pyfunction]
     const fn is_active() -> bool {
         false // RustPython has no JIT
@@ -34,7 +35,7 @@ mod sys_jit {
 #[pymodule]
 pub mod sys {
     use crate::{
-        AsObject, PyObject, PyObjectRef, PyPayload, PyRef, PyRefExact, PyResult,
+        AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyRefExact, PyResult,
         builtins::{
             PyBaseExceptionRef, PyDictRef, PyFrozenSet, PyNamespace, PyStr, PyStrRef, PyTuple,
             PyTupleRef, PyTypeRef, PyUtf8StrRef,
@@ -45,8 +46,8 @@ pub mod sys {
         },
         convert::ToPyObject,
         frame::FrameObjectRef,
-        function::{FuncArgs, KwArgs, OptionalArg, PosArgs},
-        stdlib::{_warnings::warn, builtins},
+        function::{ArgIntoFloat, FuncArgs, OptionalArg, PosArgs},
+        stdlib::_warnings::warn,
         types::PyStructSequence,
         version,
         vm::{Settings, VirtualMachine},
@@ -54,10 +55,9 @@ pub mod sys {
     use core::ffi::CStr;
     use core::sync::atomic::Ordering;
     use num_traits::ToPrimitive;
-    use std::{
-        env,
-        io::{IsTerminal, Read, Write},
-    };
+    use std::env;
+    #[cfg(not(native_host_io))]
+    use std::io::{IsTerminal, Write};
 
     // Rust target triple (e.g., "x86_64-unknown-linux-gnu")
     pub(crate) const RUST_MULTIARCH: &str = env!("RUSTPYTHON_TARGET_TRIPLE");
@@ -71,12 +71,18 @@ pub mod sys {
     #[pymodule(name = "monitoring", with(super::monitoring::sys_monitoring))]
     pub(super) mod monitoring {}
 
+    #[cfg(not(native_host_io))]
     #[pyclass(no_attr, name = "_BootstrapStderr")]
     #[derive(Debug, PyPayload)]
     pub(super) struct BootstrapStderr;
 
+    #[cfg(not(native_host_io))]
+    #[pyclass(with(Py))]
+    impl BootstrapStderr {}
+
+    #[cfg(not(native_host_io))]
     #[pyclass]
-    impl BootstrapStderr {
+    impl Py<BootstrapStderr> {
         #[pymethod]
         fn write(&self, s: PyStrRef) -> usize {
             let bytes = s.as_bytes();
@@ -90,8 +96,9 @@ pub mod sys {
         }
     }
 
-    /// Lightweight stdio wrapper for sandbox mode (no host_env).
-    /// Directly uses Rust's std::io for stdin/stdout/stderr without FileIO.
+    // Lightweight stdio wrapper for sandbox mode (no host_env).
+    // Directly uses Rust's std::io for stdin/stdout/stderr without FileIO.
+    #[cfg(not(native_host_io))]
     #[pyclass(no_attr, name = "_SandboxStdio")]
     #[derive(Debug, PyPayload)]
     pub struct SandboxStdio {
@@ -100,8 +107,13 @@ pub mod sys {
         pub mode: String,
     }
 
+    #[cfg(not(native_host_io))]
+    #[pyclass(with(Py))]
+    impl SandboxStdio {}
+
+    #[cfg(not(native_host_io))]
     #[pyclass]
-    impl SandboxStdio {
+    impl Py<SandboxStdio> {
         #[pymethod]
         fn write(&self, s: PyStrRef, vm: &VirtualMachine) -> PyResult<usize> {
             if self.fd == 0 {
@@ -202,13 +214,13 @@ pub mod sys {
             .to_owned()
         }
 
-        #[pygetset(name = "name")]
-        fn name_prop(&self) -> String {
+        #[pygetset]
+        fn name(&self) -> String {
             self.name.clone()
         }
 
-        #[pygetset(name = "mode")]
-        fn mode_prop(&self) -> String {
+        #[pygetset]
+        fn mode(&self) -> String {
             self.mode.clone()
         }
     }
@@ -218,9 +230,13 @@ pub mod sys {
 
     #[cfg(not(windows))]
     #[pyattr(name = "abiflags")]
-    const ABIFLAGS_ATTR: &str = "t"; // 't' for free-threaded (no GIL)
+    const ABIFLAGS_ATTR: &str = ABIFLAGS;
     // Internal constant used for sysconfigdata_name
     pub const ABIFLAGS: &str = "t";
+    pub(crate) const PLATLIBDIR: &str = match option_env!("RUSTPYTHON_PLATLIBDIR") {
+        Some(dir) => dir,
+        None => "lib",
+    };
     #[pyattr(name = "api_version")]
     const API_VERSION: u32 = 0x0; // what C api?
     #[pyattr(name = "copyright")]
@@ -244,21 +260,23 @@ pub mod sys {
         target_os = "ios" => c"ios",
         windows => c"win32",
         target_os = "wasi" => c"wasi",
-        _ => c"unknown"
+        _ => c"unknown",
     };
-
-    #[pyattr(name = "ps1")]
-    const PS1: &str = ">>>>> ";
-    #[pyattr(name = "ps2")]
-    const PS2: &str = "..... ";
 
     #[cfg(windows)]
     #[pyattr(name = "_vpath")]
-    const VPATH: Option<&'static str> = None; // TODO: actual VPATH value
+    fn vpath(vm: &VirtualMachine) -> String {
+        crate::getpath::source_directory(&vm.state.config.paths)
+            .and_then(|source| std::path::absolute(source).ok())
+            .map_or_default(|source| source.to_string_lossy().into_owned())
+    }
 
     #[cfg(windows)]
-    #[pyattr(name = "dllhandle")]
-    const DLLHANDLE: usize = 0;
+    #[pyattr]
+    fn dllhandle(_vm: &VirtualMachine) -> usize {
+        crate::host_env::windows::runtime_module_handle()
+            .expect("the running RustPython image must have a module handle")
+    }
 
     #[pyattr]
     fn prefix(vm: &VirtualMachine) -> String {
@@ -278,23 +296,27 @@ pub mod sys {
     }
     #[pyattr]
     fn platlibdir(_vm: &VirtualMachine) -> &'static str {
-        option_env!("RUSTPYTHON_PLATLIBDIR").unwrap_or("lib")
+        PLATLIBDIR
     }
     #[pyattr]
     fn _stdlib_dir(vm: &VirtualMachine) -> PyObjectRef {
         vm.state.config.paths.stdlib_dir.clone().to_pyobject(vm)
     }
 
+    #[pyattr]
+    fn _is_python_build(vm: &VirtualMachine) -> bool {
+        crate::getpath::source_directory(&vm.state.config.paths).is_some()
+    }
+
     // alphabetical order with segments of pyattr and others
 
-    #[pyattr]
-    fn argv(vm: &VirtualMachine) -> Vec<PyObjectRef> {
+    pub(super) fn argv(vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
         vm.state
             .config
             .settings
             .argv
             .iter()
-            .map(|arg| vm.ctx.new_str(arg.clone()).into())
+            .map(|arg| vm.fsdecode(arg.clone()).map(Into::into))
             .collect()
     }
 
@@ -309,7 +331,7 @@ pub mod sys {
         vm.ctx.new_tuple(
             module_names
                 .into_iter()
-                .map(|n| vm.ctx.new_str(n).into())
+                .map(|n| vm.ctx.new_utf8_str(n).into())
                 .collect(),
         )
     }
@@ -401,6 +423,7 @@ pub mod sys {
         "_suggestions",
         "_symtable",
         "_sysconfig",
+        "_testinternalcapi",
         "_thread",
         "_threading_local",
         "_tkinter",
@@ -552,9 +575,6 @@ pub mod sys {
         "socket",
         "socketserver",
         "sqlite3",
-        "sre_compile",
-        "sre_constants",
-        "sre_parse",
         "ssl",
         "stat",
         "statistics",
@@ -608,7 +628,7 @@ pub mod sys {
         "zoneinfo",
     ];
 
-    #[pyattr(once)]
+    #[pyattr]
     fn stdlib_module_names(vm: &VirtualMachine) -> PyObjectRef {
         let names = STDLIB_MODULE_NAMES
             .iter()
@@ -630,6 +650,16 @@ pub mod sys {
                 "unknown"
             })
             .to_owned()
+    }
+
+    #[pyattr]
+    fn abi_info(vm: &VirtualMachine) -> PyRef<PyNamespace> {
+        py_namespace!(vm, {
+            "pointer_bits" => vm.ctx.new_int(usize::BITS),
+            "free_threaded" => vm.ctx.new_bool(true),
+            "debug" => vm.ctx.new_bool(false),
+            "byteorder" => byteorder(vm),
+        })
     }
 
     #[pyattr]
@@ -660,8 +690,8 @@ pub mod sys {
     fn implementation(vm: &VirtualMachine) -> PyRef<PyNamespace> {
         const NAME: &str = "rustpython";
 
-        // cache tag uses 'cpython' because our compiler is cpython compatible
-        let cache_tag = format!("cpython-{}{}", version::MAJOR, version::MINOR);
+        // Keep implementation-specific bytecode caches separate.
+        let cache_tag = format!("{NAME}-{}{}", version::MAJOR, version::MINOR);
         let ctx = &vm.ctx;
         py_namespace!(vm, {
             "name" => ctx.new_str(NAME),
@@ -679,19 +709,19 @@ pub mod sys {
         Vec::new()
     }
 
-    #[pyattr]
-    fn orig_argv(vm: &VirtualMachine) -> Vec<PyObjectRef> {
-        env::args().map(|arg| vm.ctx.new_str(arg).into()).collect()
+    pub(super) fn orig_argv(vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+        env::args_os()
+            .map(|arg| vm.fsdecode(arg).map(Into::into))
+            .collect()
     }
 
-    #[pyattr]
-    fn path(vm: &VirtualMachine) -> Vec<PyObjectRef> {
+    pub(super) fn path(vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
         vm.state
             .config
             .paths
             .module_search_paths
             .iter()
-            .map(|path| vm.ctx.new_str(path.clone()).into())
+            .map(|path| vm.fsdecode(path.clone()).map(Into::into))
             .collect()
     }
 
@@ -705,9 +735,14 @@ pub mod sys {
         vm.ctx.new_dict()
     }
 
-    #[pyattr]
-    fn pycache_prefix(vm: &VirtualMachine) -> PyObjectRef {
-        vm.ctx.none()
+    pub(super) fn pycache_prefix(vm: &VirtualMachine) -> PyResult<Option<PyStrRef>> {
+        vm.state
+            .config
+            .settings
+            .pycache_prefix
+            .clone()
+            .map(|value| vm.fsdecode(value))
+            .transpose()
     }
 
     #[pyattr(name = "version")]
@@ -743,19 +778,13 @@ pub mod sys {
             .collect()
     }
 
-    #[cfg(feature = "rustpython-compiler")]
+    #[cfg(all(feature = "rustpython-compiler", not(native_host_io)))]
     #[pyfunction]
-    fn _baserepl(vm: &VirtualMachine) -> PyResult<()> {
-        // read stdin to end
-        let stdin = std::io::stdin();
-        let mut handle = stdin.lock();
-        let mut source = String::new();
-        handle
-            .read_to_string(&mut source)
-            .map_err(|e| vm.new_os_error(format!("Error reading from stdin: {e}")))?;
-        vm.compile(&source, crate::compiler::Mode::Single, "<stdin>")
-            .map_err(|e| e.into_pyexception(vm, Some(&source)))?;
-        Ok(())
+    fn _baserepl(vm: &VirtualMachine) {
+        // PyRun_AnyFileExFlags(stdin, "<stdin>", 0, &cf)
+        if let Err(exc) = vm.run_any_stdin() {
+            vm.print_uncaught_exception(&exc);
+        }
     }
 
     #[pyfunction]
@@ -763,15 +792,50 @@ pub mod sys {
         false // RustPython has no GIL (like free-threaded Python)
     }
 
-    /// Return True if remote debugging is enabled, False otherwise.
     #[pyfunction]
     const fn is_remote_debug_enabled() -> bool {
         false // RustPython does not support remote debugging
     }
 
+    #[derive(FromArgs)]
+    struct ExitArgs {
+        #[pyarg(positional, optional)]
+        status: Option<PyObjectRef>,
+    }
+
+    #[derive(FromArgs)]
+    struct GetFrameArgs {
+        #[pyarg(positional, default)]
+        depth: usize,
+    }
+
+    #[derive(FromArgs)]
+    struct GetFrameModuleNameArgs {
+        #[pyarg(any, default)]
+        depth: usize,
+    }
+
+    #[derive(FromArgs)]
+    struct SetMaxDigitsArgs {
+        #[pyarg(any)]
+        maxdigits: usize,
+    }
+
+    #[derive(FromArgs)]
+    struct SetDepthArgs {
+        #[pyarg(any)]
+        depth: i32,
+    }
+
+    #[derive(FromArgs)]
+    struct AuditHookArgs {
+        #[pyarg(any)]
+        hook: PyObjectRef,
+    }
+
     #[pyfunction]
-    fn exit(code: OptionalArg<PyObjectRef>, vm: &VirtualMachine) -> PyResult {
-        let status = code.unwrap_or_none(vm);
+    fn exit(args: ExitArgs, vm: &VirtualMachine) -> PyResult {
+        let status = args.status.unwrap_or_else(|| vm.ctx.none());
         let args = if let Some(status_tuple) = status.downcast_ref::<PyTuple>() {
             status_tuple.as_slice().to_vec()
         } else {
@@ -782,10 +846,7 @@ pub mod sys {
 
     #[pyfunction]
     fn call_tracing(func: PyObjectRef, args: PyTupleRef, vm: &VirtualMachine) -> PyResult {
-        // CPython temporarily enables tracing state around this call.
-        // RustPython does not currently model the full C-level tracing toggles,
-        // but call semantics (func(*args)) are matched.
-        func.call(PosArgs::new(args.as_slice().to_vec()), vm)
+        vm.with_tracing_enabled(|| func.call(PosArgs::new(args.as_slice().to_vec()), vm))
     }
 
     #[pyfunction]
@@ -793,34 +854,85 @@ pub mod sys {
         vm.topmost_exception()
     }
 
+    fn displayhook_encoding_fallback(
+        stdout: &PyObject,
+        object: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        let encoding = stdout
+            .get_attr("encoding", vm)?
+            .downcast::<PyStr>()
+            .map_err(|_| vm.new_type_error("bad argument type for built-in operation"))?;
+        let encoding = encoding.try_as_utf8(vm)?.as_str();
+        // CPython passes the validated UTF-8 encoding name as a C string.
+        let encoding = encoding.split('\0').next().unwrap();
+        let repr = object.repr(vm)?;
+        let encoded = vm.state.codec_registry.encode_text(
+            repr,
+            encoding,
+            Some(vm.ctx.new_utf8_str("backslashreplace")),
+            vm,
+        )?;
+        if let Some(buffer) = vm.get_attribute_opt(stdout, "buffer")? {
+            vm.call_method(&buffer, "write", (encoded,))?;
+        } else {
+            let escaped = vm.state.codec_registry.decode_text_object(
+                encoded.into(),
+                encoding,
+                Some(vm.ctx.new_utf8_str("strict")),
+                vm,
+            )?;
+            let write = stdout.get_attr("write", vm)?;
+            write.call((escaped.as_object().str(vm)?,), vm)?;
+        }
+        Ok(())
+    }
+
     #[pyfunction(name = "__displayhook__")]
     #[pyfunction]
-    fn displayhook(obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+    fn displayhook(object: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
         // Save non-None values as "_"
-        if vm.is_none(&obj) {
+        if vm.is_none(&object) {
             return Ok(());
         }
         // set to none to avoid recursion while printing
         vm.builtins.set_attr("_", vm.ctx.none(), vm)?;
-        // TODO: catch encoding errors
-        let repr = obj.repr(vm)?.into();
-        builtins::print(PosArgs::new(vec![repr]), Default::default(), vm)?;
-        vm.builtins.set_attr("_", obj, vm)?;
+        let stdout = vm
+            .sys_module
+            .dict()
+            .get_item_opt("stdout", vm)?
+            .filter(|stdout| !vm.is_none(stdout))
+            .ok_or_else(|| vm.new_runtime_error("lost sys.stdout"))?;
+        let result = (|| {
+            // PyFile_WriteObject obtains the writer before calling repr.
+            let write = stdout.get_attr("write", vm)?;
+            let repr = object.repr(vm)?;
+            write.call((repr,), vm)
+        })();
+        if let Err(exc) = result {
+            if !exc.fast_isinstance(vm.ctx.exceptions.unicode_encode_error) {
+                return Err(exc);
+            }
+            drop(exc);
+            displayhook_encoding_fallback(&stdout, &object, vm)?;
+        }
+        vm.call_method(&stdout, "write", (vm.ctx.new_str("\n"),))?;
+        drop(stdout);
+        vm.builtins.set_attr("_", object, vm)?;
         Ok(())
     }
 
     #[pyfunction(name = "__excepthook__")]
     #[pyfunction]
     fn excepthook(
-        exc_type: PyObjectRef,
-        exc_val: PyObjectRef,
-        exc_tb: PyObjectRef,
+        exctype: PyObjectRef,
+        value: PyObjectRef,
+        traceback: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
-        let stderr = super::get_stderr(vm)?;
         // Keep runtime SyntaxErrors on the normal traceback path.
-        let has_traceback = !vm.is_none(&exc_tb);
-        match vm.normalize_exception(exc_type, exc_val.clone(), exc_tb) {
+        let has_traceback = !vm.is_none(&traceback);
+        match vm.normalize_exception(exctype, value.clone(), traceback) {
             Ok(exc) => {
                 let native_syntax_error_display = !has_traceback
                     && exc.fast_isinstance(vm.ctx.exceptions.syntax_error)
@@ -837,26 +949,19 @@ pub mod sys {
                         .and_then(|text| text.downcast::<PyStr>().ok())
                         .is_some_and(|text| text.to_string_lossy().trim_end() == "\\");
                 if native_syntax_error_display {
+                    let stderr = super::get_stderr(vm)?;
                     return vm.write_exception(&mut crate::py_io::PyWriter(stderr, vm), &exc);
                 }
-                // PyErr_Display: try traceback._print_exception_bltin first
-                if let Ok(tb_mod) = vm.import("traceback", 0)
-                    && let Ok(print_exc_builtin) = tb_mod.get_attr("_print_exception_bltin", vm)
-                    && print_exc_builtin
-                        .call((exc.as_object().to_owned(),), vm)
-                        .is_ok()
-                {
-                    return Ok(());
-                }
-                // Fallback to Rust-level exception printing
-                vm.write_exception(&mut crate::py_io::PyWriter(stderr, vm), &exc)
+                vm.display_exception(&exc);
+                Ok(())
             }
             Err(_) => {
-                let type_name = exc_val.class().name();
+                let type_name = value.class().name();
                 let msg = format!(
                     "TypeError: print_exception(): Exception expected for value, {type_name} found\n"
                 );
                 use crate::py_io::Write;
+                let stderr = super::get_stderr(vm)?;
                 write!(&mut crate::py_io::PyWriter(stderr, vm), "{msg}")?;
                 Ok(())
             }
@@ -867,55 +972,151 @@ pub mod sys {
     #[pyfunction]
     pub fn breakpointhook(args: FuncArgs, vm: &VirtualMachine) -> PyResult {
         #[cfg(feature = "host_env")]
-        let env_var = crate::host_env::os::var("PYTHONBREAKPOINT")
-            .and_then(|env_var| {
-                if env_var.is_empty() {
-                    Err(std::env::VarError::NotPresent)
-                } else {
-                    Ok(env_var)
-                }
-            })
-            .unwrap_or_else(|_| "pdb.set_trace".to_owned());
-        #[cfg(not(feature = "host_env"))]
-        let env_var = "pdb.set_trace".to_owned();
-
-        if env_var.eq("0") {
-            return Ok(vm.ctx.none());
+        let env_var = if vm.state.config.settings.ignore_environment {
+            None
+        } else {
+            crate::host_env::os::var("PYTHONBREAKPOINT").ok()
         };
+        #[cfg(not(feature = "host_env"))]
+        let env_var: Option<String> = None;
+
+        // Own the environment value before importing: import callbacks can
+        // change the environment while the selected hook is being resolved.
+        let env_var = env_var
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "pdb.set_trace".to_owned());
+
+        if env_var == "0" {
+            return Ok(vm.ctx.none());
+        }
 
         let print_unimportable_module_warn = || {
             warn(
                 vm.ctx.exceptions.runtime_warning,
-                format!("Ignoring unimportable $PYTHONBREAKPOINT: \"{env_var}\"",),
+                format!("Ignoring unimportable $PYTHONBREAKPOINT: \"{env_var}\""),
                 0,
                 vm,
             )?;
             Ok(vm.ctx.none())
         };
 
-        let last = match env_var.rsplit_once('.') {
-            Some((_, last)) => last,
-            None if !env_var.is_empty() => env_var.as_str(),
-            _ => return print_unimportable_module_warn(),
+        let (module_path, attr_name) = match env_var.rsplit_once('.') {
+            // A leading separator has no module to import. A trailing one
+            // still imports the module and looks up the empty attribute.
+            Some(("", _)) => return print_unimportable_module_warn(),
+            Some((module_path, attr_name)) => (module_path, attr_name),
+            None => ("builtins", env_var.as_str()),
         };
 
-        let (module_path, attr_name) = if last == env_var {
-            ("builtins", env_var.as_str())
-        } else {
-            (&env_var[..(env_var.len() - last.len() - 1)], last)
-        };
-
-        let module = match vm.import(&vm.ctx.new_str(module_path), 0) {
+        let module_name = vm.ctx.new_str(module_path);
+        let module = crate::import::import_module(vm, &module_name);
+        drop(module_name);
+        let module = match module {
             Ok(module) => module,
-            Err(_) => {
+            Err(err) if err.fast_isinstance(vm.ctx.exceptions.import_error) => {
+                drop(err);
                 return print_unimportable_module_warn();
             }
+            Err(err) => return Err(err),
         };
 
-        match vm.get_attribute_opt(module, &vm.ctx.new_str(attr_name)) {
-            Ok(Some(hook)) => hook.as_ref().call(args, vm),
-            _ => print_unimportable_module_warn(),
+        // AttributeError is the only lookup failure treated as an unavailable
+        // hook. Release the module before warning or invoking the hook: its
+        // attribute callback may have removed it from sys.modules.
+        let hook = module.get_attr(&vm.ctx.new_str(attr_name), vm);
+        drop(module);
+        let hook = match hook {
+            Ok(hook) => hook,
+            Err(err) if err.fast_isinstance(vm.ctx.exceptions.attribute_error) => {
+                drop(err);
+                return print_unimportable_module_warn();
+            }
+            Err(err) => return Err(err),
+        };
+
+        // Calling consumes FuncArgs. Keep the original owners alive through
+        // release of the resolved callable, including when its call fails.
+        // Scope cleanup drops the later hook binding before the retained args.
+        let (_retained_args, hook) = (args.clone(), hook);
+        hook.call(args, vm)
+    }
+
+    #[pyfunction]
+    fn get_lazy_imports(vm: &VirtualMachine) -> &'static str {
+        if vm
+            .state
+            .lazy_imports
+            .all
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            "all"
+        } else {
+            "normal"
         }
+    }
+
+    #[derive(FromArgs)]
+    struct SetLazyImportsArgs {
+        #[pyarg(any)]
+        mode: PyObjectRef,
+    }
+
+    #[pyfunction]
+    fn set_lazy_imports(args: SetLazyImportsArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let mode = args.mode;
+        let mode = mode
+            .downcast_ref::<PyStr>()
+            .ok_or_else(|| vm.new_type_error("mode must be a string: 'normal' or 'all'"))?;
+        let all = match mode.to_str() {
+            Some("normal") => false,
+            Some("all") => true,
+            _ => return Err(vm.new_value_error("mode must be 'normal' or 'all'")),
+        };
+        vm.state
+            .lazy_imports
+            .all
+            .store(all, core::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    #[pyfunction]
+    fn get_lazy_imports_filter(vm: &VirtualMachine) -> PyObjectRef {
+        vm.state
+            .lazy_imports
+            .filter()
+            .unwrap_or_else(|| vm.ctx.none())
+    }
+
+    #[derive(FromArgs)]
+    struct SetLazyImportsFilterArgs {
+        #[pyarg(any)]
+        filter: PyObjectRef,
+    }
+
+    #[pyfunction]
+    fn set_lazy_imports_filter(
+        args: SetLazyImportsFilterArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        let filter = args.filter;
+        let filter = if vm.is_none(&filter) {
+            None
+        } else {
+            if !filter.is_callable() {
+                return Err(vm.new_value_error("filter provided but is not callable"));
+            }
+            Some(filter)
+        };
+        vm.state.lazy_imports.set_filter(filter);
+        Ok(())
+    }
+
+    #[pyattr]
+    fn lazy_modules(vm: &VirtualMachine) -> PyObjectRef {
+        vm.state
+            .lazy_imports
+            .modules()
+            .map_or_else(|| vm.ctx.none(), Into::into)
     }
 
     #[pyfunction]
@@ -931,6 +1132,36 @@ pub mod sys {
         PyFlags::from_data(FlagsData::from_settings(&vm.state.config.settings), vm)
     }
 
+    /// _PySys_SetFlagObj
+    pub(crate) fn set_flag_obj(
+        vm: &VirtualMachine,
+        name: &str,
+        value: PyObjectRef,
+    ) -> PyResult<()> {
+        use crate::{class::StaticType, types::PyStructSequenceData};
+
+        let old_flags = vm
+            .sys_module
+            .get_attr("flags", vm)
+            .map_err(|_| vm.new_runtime_error("lost sys.flags"))?;
+        let old_flags = old_flags
+            .downcast_ref::<PyTuple>()
+            .filter(|flags| {
+                flags.len()
+                    == FlagsData::REQUIRED_FIELD_NAMES.len() + FlagsData::OPTIONAL_FIELD_NAMES.len()
+            })
+            .ok_or_else(|| vm.new_type_error("sys.flags must be a sys.flags instance"))?;
+        let pos = FlagsData::REQUIRED_FIELD_NAMES
+            .iter()
+            .position(|field| *field == name)
+            .expect("unknown sys.flags field");
+        let mut values = old_flags.as_slice().to_vec();
+        values[pos] = value;
+        let new_flags = PyTuple::new_unchecked(values.into_boxed_slice())
+            .into_ref_with_type(vm, PyFlags::static_type().to_owned())?;
+        vm.sys_module.set_attr("flags", new_flags, vm)
+    }
+
     #[pyattr]
     fn float_info(vm: &VirtualMachine) -> PyTupleRef {
         PyFloatInfo::from_data(FloatInfoData::INFO, vm)
@@ -942,8 +1173,13 @@ pub mod sys {
     }
 
     #[pyfunction]
-    fn getrefcount(obj: PyObjectRef) -> usize {
-        obj.strong_count()
+    fn getrefcount(object: PyObjectRef) -> usize {
+        object.strong_count()
+    }
+
+    #[pyfunction]
+    fn _is_immortal(op: PyObjectRef) -> bool {
+        op.is_immortal()
     }
 
     #[pyfunction]
@@ -953,7 +1189,7 @@ pub mod sys {
 
     #[derive(FromArgs)]
     struct GetsizeofArgs {
-        obj: PyObjectRef,
+        object: PyObjectRef,
         #[pyarg(any, optional)]
         default: Option<PyObjectRef>,
     }
@@ -961,7 +1197,7 @@ pub mod sys {
     #[pyfunction]
     fn getsizeof(args: GetsizeofArgs, vm: &VirtualMachine) -> PyResult {
         let sizeof = || -> PyResult<usize> {
-            let res = vm.call_special_method(&args.obj, identifier!(vm, __sizeof__), ())?;
+            let res = vm.call_special_method(&args.object, identifier!(vm, __sizeof__), ())?;
             let res = res.try_index(vm)?.try_to_primitive::<usize>(vm)?;
             Ok(res + core::mem::size_of::<PyObject>())
         };
@@ -982,32 +1218,30 @@ pub mod sys {
 
     #[pyfunction]
     fn getprofile(vm: &VirtualMachine) -> PyObjectRef {
+        #[cfg(feature = "threading")]
+        if let Some(slot) = crate::vm::thread::current_thread_slot() {
+            return slot.profile_func.lock().clone();
+        }
         vm.profile_func.borrow().clone()
     }
 
     #[pyfunction]
-    fn _getframe(offset: OptionalArg<usize>, vm: &VirtualMachine) -> PyResult<FrameObjectRef> {
-        let offset = offset.into_option().unwrap_or(0);
-        let frame_ref = crate::frame::frame_at_offset(offset, vm)
+    fn _getframe(args: GetFrameArgs, vm: &VirtualMachine) -> PyResult<FrameObjectRef> {
+        let depth = args.depth;
+        let frame_ref = crate::frame::frame_at_offset(depth, vm)
             .ok_or_else(|| vm.new_value_error("call stack is not deep enough"))?;
-        frame_ref.mark_escaped();
-
-        if let Ok(audit) = vm.sys_module.get_attr("audit", vm) {
-            audit.call((vm.ctx.new_str("sys._getframe"), frame_ref.to_owned()), vm)?;
-        }
+        vm.audit("sys._getframe", || (frame_ref.to_owned(),))?;
 
         Ok(frame_ref)
     }
 
     #[pyfunction]
     fn _getframemodulename(
-        depth: OptionalArg<usize>,
+        args: GetFrameModuleNameArgs,
         vm: &VirtualMachine,
     ) -> PyResult<PyObjectRef> {
-        let depth = depth.into_option().unwrap_or(0);
-        if let Ok(audit) = vm.sys_module.get_attr("audit", vm) {
-            audit.call((vm.ctx.new_str("sys._getframemodulename"), depth), vm)?;
-        }
+        let depth = args.depth;
+        vm.audit("sys._getframemodulename", || (depth,))?;
 
         // Get the frame at the specified depth
         let func_obj = match crate::frame::frame_at_offset(depth, vm) {
@@ -1028,8 +1262,6 @@ pub mod sys {
         })
     }
 
-    /// Return a dictionary mapping each thread's identifier to the topmost stack frame
-    /// currently active in that thread at the time the function is called.
     #[cfg(feature = "threading")]
     #[pyfunction]
     fn _current_frames(vm: &VirtualMachine) -> PyResult<PyDictRef> {
@@ -1047,8 +1279,6 @@ pub mod sys {
         Ok(dict)
     }
 
-    /// Return a dictionary mapping each thread's identifier to its currently
-    /// active exception, or None if no exception is active.
     #[cfg(feature = "threading")]
     #[pyfunction]
     fn _current_exceptions(vm: &VirtualMachine) -> PyResult<PyDictRef> {
@@ -1074,7 +1304,7 @@ pub mod sys {
         Ok(dict)
     }
 
-    /// Stub for non-threading builds - returns empty dict
+    // Stub for non-threading builds - returns empty dict
     #[cfg(not(feature = "threading"))]
     #[pyfunction]
     fn _current_frames(vm: &VirtualMachine) -> PyDictRef {
@@ -1083,6 +1313,10 @@ pub mod sys {
 
     #[pyfunction]
     fn gettrace(vm: &VirtualMachine) -> PyObjectRef {
+        #[cfg(feature = "threading")]
+        if let Some(slot) = crate::vm::thread::current_thread_slot() {
+            return slot.trace_func.lock().clone();
+        }
         vm.trace_func.borrow().clone()
     }
 
@@ -1106,105 +1340,100 @@ pub mod sys {
         Ok(PyWindowsVersion::from_data(winver, vm))
     }
 
-    fn _unraisablehook(unraisable: UnraisableHookArgsData, vm: &VirtualMachine) -> PyResult<()> {
-        use super::PyStderr;
-
-        let stderr = PyStderr(vm);
-        if !vm.is_none(&unraisable.object) {
-            if !vm.is_none(&unraisable.err_msg) {
-                write!(stderr, "{}: ", unraisable.err_msg.str(vm)?);
-            } else {
-                write!(stderr, "Exception ignored in: ");
-            }
-            // exception in del will be ignored but printed
-            let repr = &unraisable.object.repr(vm);
-            let str = match repr {
-                Ok(v) => v.to_string(),
-                Err(_) => format!(
-                    "<object {} repr() failed>",
-                    unraisable.object.class().name()
-                ),
-            };
-            writeln!(stderr, "{str}");
-        } else if !vm.is_none(&unraisable.err_msg) {
-            writeln!(stderr, "{}:", unraisable.err_msg.str(vm)?);
-        }
-
-        // Print traceback (using actual exc_traceback, not current stack)
-        if !vm.is_none(&unraisable.exc_traceback) {
-            let tb_module = vm.import("traceback", 0)?;
-            let print_tb = tb_module.get_attr("print_tb", vm)?;
-            let stderr_obj = super::get_stderr(vm)?;
-            let kwargs: KwArgs = core::iter::once(("file".to_string(), stderr_obj)).collect();
-            let _ = print_tb.call(
-                FuncArgs::new(vec![unraisable.exc_traceback.clone()], kwargs),
-                vm,
-            );
-        }
-
-        // Check exc_type
-        if vm.is_none(unraisable.exc_type.as_object()) {
+    /// Shared by sys.__unraisablehook__ and the fallback when a user hook fails.
+    /// Only the outer unraisable dispatcher discards reporting failures.
+    pub(crate) fn write_unraisable(
+        unraisable: UnraisableHookArgsData,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        let Some(file) = vm.sys_module.dict().get_item_opt("stderr", vm)? else {
+            return Ok(());
+        };
+        if vm.is_none(&file) {
             return Ok(());
         }
-        assert!(
-            unraisable
-                .exc_type
-                .fast_issubclass(vm.ctx.exceptions.base_exception_type)
-        );
+        let write = |value: PyObjectRef| vm.call_method(&file, "write", (value,)).map(drop);
+        let text = |value: &str| write(vm.ctx.new_str(value).into());
 
-        // Print module name (if not builtins or __main__)
-        let module_name = unraisable.exc_type.__module__(vm);
-        if let Ok(module_str) = module_name.downcast::<PyStr>() {
+        if !vm.is_none(&unraisable.object) {
+            if !vm.is_none(&unraisable.err_msg) {
+                write(unraisable.err_msg.str(vm)?.into())?;
+                text(": ")?;
+            } else {
+                text("Exception ignored in: ")?;
+            }
+            if unraisable
+                .object
+                .repr(vm)
+                .and_then(|value| write(value.into()))
+                .is_err()
+            {
+                text("<object repr() failed>")?;
+            }
+            text("\n")?;
+        } else if !vm.is_none(&unraisable.err_msg) {
+            write(unraisable.err_msg.str(vm)?.into())?;
+            text(":\n")?;
+        }
+
+        if vm.try_display_exception_to(&file, &unraisable.exc_value) {
+            return Ok(());
+        }
+
+        // Imports can fail during teardown. Keep a native fallback, and keep
+        // printing the exception even if writing its traceback fails.
+        if let Ok(traceback) = unraisable
+            .exc_traceback
+            .downcast::<crate::builtins::PyTraceback>()
+        {
+            let mut writer = crate::py_io::PyWriter(file.clone(), vm);
+            let _ = crate::exceptions::write_traceback(&mut writer, &traceback, vm);
+        }
+
+        let module_name = unraisable
+            .exc_type
+            .as_object()
+            .get_attr("__module__", vm)
+            .ok();
+        if let Some(module_str) = module_name
+            .as_ref()
+            .and_then(|name| name.downcast_ref::<PyStr>())
+        {
             let module = module_str.as_wtf8();
             if module != "builtins" && module != "__main__" {
-                write!(stderr, "{module}.");
+                write(module_str.to_owned().into())?;
+                text(".")?;
             }
         } else {
-            write!(stderr, "<unknown>.");
+            text("<unknown>")?;
         }
 
-        // Print qualname
         let qualname = unraisable.exc_type.__qualname__(vm);
         if let Ok(qualname_str) = qualname.downcast::<PyStr>() {
-            write!(stderr, "{}", qualname_str.as_wtf8());
+            write(qualname_str.into())?;
         } else {
-            write!(stderr, "{}", unraisable.exc_type.name());
+            text("<unknown>")?;
         }
 
-        // Print exception value
         if !vm.is_none(&unraisable.exc_value) {
-            write!(stderr, ": ");
-            if let Ok(str) = unraisable.exc_value.str(vm) {
-                write!(stderr, "{}", str.as_wtf8());
-            } else {
-                write!(stderr, "<exception str() failed>");
+            text(": ")?;
+            if unraisable
+                .exc_value
+                .str(vm)
+                .and_then(|value| write(value.into()))
+                .is_err()
+            {
+                text("<exception str() failed>")?;
             }
         }
-        writeln!(stderr);
-
-        // Flush stderr
-        if let Ok(stderr_obj) = super::get_stderr(vm)
-            && let Ok(flush) = stderr_obj.get_attr("flush", vm)
-        {
-            let _ = flush.call((), vm);
-        }
-
-        Ok(())
+        text("\n")?;
+        vm.call_method(&file, "flush", ()).map(drop)
     }
 
     #[pyattr]
     #[pyfunction(name = "__unraisablehook__")]
-    fn unraisablehook(unraisable: UnraisableHookArgsData, vm: &VirtualMachine) {
-        if let Err(e) = _unraisablehook(unraisable, vm) {
-            let stderr = super::PyStderr(vm);
-            writeln!(
-                stderr,
-                "{}",
-                e.as_object()
-                    .repr(vm)
-                    .unwrap_or_else(|_| vm.ctx.empty_str.to_owned())
-            );
-        }
+    fn unraisablehook(unraisable: UnraisableHookArgsData, vm: &VirtualMachine) -> PyResult<()> {
+        write_unraisable(unraisable, vm)
     }
 
     #[pyattr]
@@ -1213,13 +1442,24 @@ pub mod sys {
     }
 
     #[pyfunction]
-    fn intern(s: PyRefExact<PyStr>, vm: &VirtualMachine) -> PyRef<PyStr> {
-        vm.ctx.intern_str(s).to_owned()
+    fn intern(string: PyRefExact<PyStr>, vm: &VirtualMachine) -> PyRef<PyStr> {
+        vm.ctx.intern_str(string).to_owned()
+    }
+
+    #[pyfunction]
+    fn _is_interned(string: PyRef<PyStr>) -> bool {
+        string.as_object().is_interned()
     }
 
     #[pyattr]
     fn int_info(vm: &VirtualMachine) -> PyTupleRef {
         PyIntInfo::from_data(IntInfoData::INFO, vm)
+    }
+
+    // Private function for getting PyConfig.cpu_count
+    #[pyfunction]
+    fn _get_cpu_count_config(vm: &VirtualMachine) -> i32 {
+        vm.state.config.settings.cpu_count.map_or(-1, |n| n.get())
     }
 
     #[pyfunction]
@@ -1228,7 +1468,10 @@ pub mod sys {
     }
 
     #[pyfunction]
-    fn set_int_max_str_digits(maxdigits: usize, vm: &VirtualMachine) -> PyResult<()> {
+    fn set_int_max_str_digits(
+        SetMaxDigitsArgs { maxdigits }: SetMaxDigitsArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         let threshold = IntInfoData::INFO.str_digits_check_threshold;
         if maxdigits == 0 || maxdigits >= threshold {
             vm.state.int_max_str_digits.store(maxdigits);
@@ -1245,51 +1488,153 @@ pub mod sys {
     }
 
     #[pyfunction]
-    fn setprofile(profilefunc: PyObjectRef, vm: &VirtualMachine) {
-        vm.profile_func.replace(profilefunc);
-        update_use_tracing(vm);
+    fn setprofile(function: PyObjectRef, vm: &VirtualMachine) {
+        #[cfg(feature = "threading")]
+        let old_slot = crate::vm::thread::current_thread_slot()
+            .map(|slot| core::mem::replace(&mut *slot.profile_func.lock(), function.clone()));
+        let _old_vm = vm.profile_func.replace(function);
+        vm.update_use_tracing();
+        #[cfg(feature = "threading")]
+        drop(old_slot);
     }
 
     #[pyfunction]
-    fn setrecursionlimit(recursion_limit: i32, vm: &VirtualMachine) -> PyResult<()> {
-        let recursion_limit = recursion_limit
-            .to_usize()
-            .filter(|&u| u >= 1)
-            .ok_or_else(|| {
-                vm.new_value_error("recursion limit must be greater than or equal to one")
-            })?;
+    fn setrecursionlimit(limit: i32, vm: &VirtualMachine) -> PyResult<()> {
+        let limit = limit.to_usize().filter(|&u| u >= 1).ok_or_else(|| {
+            vm.new_value_error("recursion limit must be greater than or equal to one")
+        })?;
         let recursion_depth = vm.current_recursion_depth();
 
-        if recursion_limit > recursion_depth {
-            vm.recursion_limit.set(recursion_limit);
+        if limit > recursion_depth {
+            vm.recursion_limit.set(limit);
+            #[cfg(feature = "threading")]
+            if let Some(factory) = &vm.thread_factory {
+                factory.recursion_limit.store(limit);
+            }
             Ok(())
         } else {
             Err(vm.new_recursion_error(format!(
-                "cannot set the recursion limit to {recursion_limit} at the recursion depth {recursion_depth}: the limit is too low"
+                "cannot set the recursion limit to {limit} at the recursion depth {recursion_depth}: the limit is too low"
             )))
         }
     }
 
     #[pyfunction]
-    fn settrace(tracefunc: PyObjectRef, vm: &VirtualMachine) {
-        vm.trace_func.replace(tracefunc);
-        update_use_tracing(vm);
+    fn settrace(function: PyObjectRef, vm: &VirtualMachine) {
+        #[cfg(feature = "threading")]
+        let old_slot = crate::vm::thread::current_thread_slot()
+            .map(|slot| core::mem::replace(&mut *slot.trace_func.lock(), function.clone()));
+        let _old_vm = vm.trace_func.replace(function);
+        vm.update_use_tracing();
+        // The rest of the current line already started before tracing was
+        // enabled; sync prev_line so leftover opcodes on this line do not
+        // emit a spurious 'line' event.
+        if let Some(frame) = vm.current_frame() {
+            frame.iframe().sync_prev_line_from_lasti();
+        }
+        #[cfg(feature = "threading")]
+        drop(old_slot);
+    }
+
+    /// Drop the calling thread's trace and profile functions.
+    pub(crate) fn clear_tracing(vm: &VirtualMachine) {
+        settrace(vm.ctx.none(), vm);
+        setprofile(vm.ctx.none(), vm);
     }
 
     #[pyfunction]
-    fn _settraceallthreads(tracefunc: PyObjectRef, vm: &VirtualMachine) {
-        let func = (!vm.is_none(&tracefunc)).then(|| tracefunc.clone());
-        *vm.state.global_trace_func.lock() = func;
-        vm.trace_func.replace(tracefunc);
-        update_use_tracing(vm);
+    #[cfg_attr(
+        not(feature = "threading"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "threading builds can fail to reserve callback storage"
+        )
+    )]
+    pub(crate) fn _settraceallthreads(function: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        let func = (!vm.is_none(&function)).then(|| function.clone());
+        // Retain replaced callbacks until every registry and slot lock has
+        // been released: their finalizers can reenter these APIs.
+        let old_global;
+        #[cfg(feature = "threading")]
+        let mut old_slots = Vec::new();
+        #[cfg(feature = "threading")]
+        {
+            let registry = vm.state.thread_frames.lock();
+            if old_slots.try_reserve(registry.len()).is_err() {
+                drop(registry);
+                return Err(vm.no_memory_error());
+            }
+            old_global = core::mem::replace(&mut *vm.state.global_trace_func.lock(), func);
+            #[expect(
+                clippy::iter_over_hash_type,
+                reason = "every thread slot, order is irrelevant"
+            )]
+            for slot in registry.values() {
+                old_slots.push(core::mem::replace(
+                    &mut *slot.trace_func.lock(),
+                    function.clone(),
+                ));
+            }
+        }
+        #[cfg(not(feature = "threading"))]
+        {
+            old_global = core::mem::replace(&mut *vm.state.global_trace_func.lock(), func);
+        }
+        let _old_vm = vm.trace_func.replace(function);
+        vm.update_use_tracing();
+        drop(old_global);
+        #[cfg(feature = "threading")]
+        drop(old_slots);
+        Ok(())
     }
 
     #[pyfunction]
-    fn _setprofileallthreads(profilefunc: PyObjectRef, vm: &VirtualMachine) {
-        let func = (!vm.is_none(&profilefunc)).then(|| profilefunc.clone());
-        *vm.state.global_profile_func.lock() = func;
-        vm.profile_func.replace(profilefunc);
-        update_use_tracing(vm);
+    #[cfg_attr(
+        not(feature = "threading"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "threading builds can fail to reserve callback storage"
+        )
+    )]
+    pub(crate) fn _setprofileallthreads(
+        function: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        let func = (!vm.is_none(&function)).then(|| function.clone());
+        // Retain replaced callbacks until every registry and slot lock has
+        // been released: their finalizers can reenter these APIs.
+        let old_global;
+        #[cfg(feature = "threading")]
+        let mut old_slots = Vec::new();
+        #[cfg(feature = "threading")]
+        {
+            let registry = vm.state.thread_frames.lock();
+            if old_slots.try_reserve(registry.len()).is_err() {
+                drop(registry);
+                return Err(vm.no_memory_error());
+            }
+            old_global = core::mem::replace(&mut *vm.state.global_profile_func.lock(), func);
+            #[expect(
+                clippy::iter_over_hash_type,
+                reason = "every thread slot, order is irrelevant"
+            )]
+            for slot in registry.values() {
+                old_slots.push(core::mem::replace(
+                    &mut *slot.profile_func.lock(),
+                    function.clone(),
+                ));
+            }
+        }
+        #[cfg(not(feature = "threading"))]
+        {
+            old_global = core::mem::replace(&mut *vm.state.global_profile_func.lock(), func);
+        }
+        let _old_vm = vm.profile_func.replace(function);
+        vm.update_use_tracing();
+        drop(old_global);
+        #[cfg(feature = "threading")]
+        drop(old_slots);
+        Ok(())
     }
 
     #[cfg(feature = "threading")]
@@ -1303,15 +1648,11 @@ pub mod sys {
         PyVersionInfo::from_data(VersionInfoData::VERSION, vm)
     }
 
-    fn update_use_tracing(vm: &VirtualMachine) {
-        let trace_is_none = vm.is_none(&vm.trace_func.borrow());
-        let profile_is_none = vm.is_none(&vm.profile_func.borrow());
-        let tracing = !(trace_is_none && profile_is_none);
-        vm.use_tracing.set(tracing);
-    }
-
     #[pyfunction]
-    fn set_coroutine_origin_tracking_depth(depth: i32, vm: &VirtualMachine) -> PyResult<()> {
+    fn set_coroutine_origin_tracking_depth(
+        SetDepthArgs { depth }: SetDepthArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         if depth < 0 {
             return Err(vm.new_value_error("depth must be >= 0"));
         }
@@ -1325,23 +1666,23 @@ pub mod sys {
     }
 
     #[pyfunction]
-    fn _clear_type_descriptors(type_obj: PyTypeRef, vm: &VirtualMachine) -> PyResult<()> {
+    fn _clear_type_descriptors(r#type: PyTypeRef, vm: &VirtualMachine) -> PyResult<()> {
         use crate::types::PyTypeFlags;
 
         // Check if type is immutable
-        if type_obj.slots.flags.has_feature(PyTypeFlags::IMMUTABLETYPE) {
+        if r#type.slots.flags.has_feature(PyTypeFlags::IMMUTABLETYPE) {
             return Err(vm.new_type_error("argument is immutable"));
         }
 
         // Remove __dict__ descriptor if present
-        type_obj.attributes.remove(identifier!(vm, __dict__));
+        r#type.namespace(vm).remove(identifier!(vm, __dict__));
 
         // Remove __weakref__ descriptor if present
-        type_obj.attributes.remove(identifier!(vm, __weakref__));
+        r#type.namespace(vm).remove(identifier!(vm, __weakref__));
 
         // Update slots to notify subclasses and recalculate cached values
-        type_obj.update_slot::<true>(identifier!(vm, __dict__), &vm.ctx);
-        type_obj.update_slot::<true>(identifier!(vm, __weakref__), &vm.ctx);
+        r#type.update_slot::<true>(identifier!(vm, __dict__), vm);
+        r#type.update_slot::<true>(identifier!(vm, __weakref__), vm);
 
         Ok(())
     }
@@ -1354,7 +1695,8 @@ pub mod sys {
 
     // TODO: vm.state.switch_interval is currently not used anywhere in the VM
     #[pyfunction]
-    fn setswitchinterval(interval: f64, vm: &VirtualMachine) -> PyResult<()> {
+    fn setswitchinterval(interval: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<()> {
+        let interval = interval.into_float();
         // Validate the interval parameter like CPython does
         if interval <= 0.0 {
             return Err(vm.new_value_error("switch interval must be strictly positive"));
@@ -1413,7 +1755,7 @@ pub mod sys {
     #[pystruct_sequence(name = "asyncgen_hooks", data = "AsyncgenHooksData")]
     pub(super) struct PyAsyncgenHooks;
 
-    #[pyclass(with(PyStructSequence))]
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
     impl PyAsyncgenHooks {}
 
     #[pyfunction]
@@ -1460,12 +1802,12 @@ pub mod sys {
         dev_mode: bool,
         /// -X utf8
         utf8_mode: u8,
-        /// -X int_max_str_digits=number
-        int_max_str_digits: i64,
-        /// -P, `PYTHONSAFEPATH`
-        safe_path: bool,
         /// -X warn_default_encoding, PYTHONWARNDEFAULTENCODING
         warn_default_encoding: u8,
+        /// -P, `PYTHONSAFEPATH`
+        safe_path: bool,
+        /// -X int_max_str_digits=number
+        int_max_str_digits: i64,
     }
 
     impl FlagsData {
@@ -1500,21 +1842,31 @@ pub mod sys {
     #[pystruct_sequence(name = "flags", data = "FlagsData", no_attr)]
     pub(super) struct PyFlags;
 
-    #[pyclass(with(PyStructSequence))]
-    impl PyFlags {
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
+    impl Py<PyFlags> {
         #[pyslot]
         fn slot_new(_cls: PyTypeRef, _args: FuncArgs, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error("cannot create 'sys.flags' instances"))
         }
 
         #[pygetset]
-        fn context_aware_warnings(&self, vm: &VirtualMachine) -> bool {
-            vm.state.config.settings.context_aware_warnings
+        const fn gil(&self) -> u8 {
+            0
         }
 
         #[pygetset]
-        fn thread_inherit_context(&self, vm: &VirtualMachine) -> bool {
-            vm.state.config.settings.thread_inherit_context
+        fn context_aware_warnings(&self, vm: &VirtualMachine) -> u8 {
+            vm.state.config.settings.context_aware_warnings as u8
+        }
+
+        #[pygetset]
+        fn thread_inherit_context(&self, vm: &VirtualMachine) -> u8 {
+            vm.state.config.settings.thread_inherit_context as u8
+        }
+
+        #[pygetset]
+        fn lazy_imports(&self, vm: &VirtualMachine) -> i8 {
+            vm.state.config.settings.lazy_imports
         }
     }
 
@@ -1530,9 +1882,9 @@ pub mod sys {
     impl ThreadInfoData {
         const INFO: Self = Self {
             name: crate::stdlib::_thread::_thread::PYTHREAD_NAME,
-            // As I know, there's only way to use lock as "Mutex" in Rust
-            // with satisfying python document spec.
-            lock: Some("mutex+cond"),
+            // RustPython uses parking_lot rather than CPython's PyMutex.
+            // None denotes a lock implementation without a Python ABI name.
+            lock: None,
             version: None,
         };
     }
@@ -1542,7 +1894,7 @@ pub mod sys {
     pub(super) struct PyThreadInfo;
 
     #[cfg(feature = "threading")]
-    #[pyclass(with(PyStructSequence))]
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
     impl PyThreadInfo {}
 
     #[pystruct_sequence_data]
@@ -1579,7 +1931,7 @@ pub mod sys {
     #[pystruct_sequence(name = "float_info", data = "FloatInfoData", no_attr)]
     pub(super) struct PyFloatInfo;
 
-    #[pyclass(with(PyStructSequence))]
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
     impl PyFloatInfo {}
 
     #[pystruct_sequence_data]
@@ -1615,7 +1967,7 @@ pub mod sys {
     #[pystruct_sequence(name = "hash_info", data = "HashInfoData", no_attr)]
     pub(super) struct PyHashInfo;
 
-    #[pyclass(with(PyStructSequence))]
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
     impl PyHashInfo {}
 
     #[pystruct_sequence_data]
@@ -1638,7 +1990,7 @@ pub mod sys {
     #[pystruct_sequence(name = "int_info", data = "IntInfoData", no_attr)]
     pub(super) struct PyIntInfo;
 
-    #[pyclass(with(PyStructSequence))]
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
     impl PyIntInfo {}
 
     #[derive(Default, Debug)]
@@ -1672,7 +2024,7 @@ pub mod sys {
     #[pystruct_sequence(name = "version_info", data = "VersionInfoData", no_attr)]
     pub struct PyVersionInfo;
 
-    #[pyclass(with(PyStructSequence))]
+    #[pyclass(with(PyStructSequence), flags(IMMUTABLETYPE))]
     impl PyVersionInfo {
         #[pyslot]
         fn slot_new(
@@ -1735,24 +2087,24 @@ pub mod sys {
     impl PyUnraisableHookArgs {}
 
     pub(crate) fn run_audit_hooks(
-        event: PyStrRef,
-        args: &PyObjectRef,
+        event: &Py<PyStr>,
+        args: &PyObject,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
-        let hooks = vm.audit_hooks.borrow().clone();
+        let hooks = vm.state.audit_hooks.lock().clone();
 
         if hooks.is_empty() {
             return Ok(());
         }
 
         for hook in hooks {
-            call_audit_hook(&hook, event.clone().into(), args, vm)?;
+            call_audit_hook(&hook, event.to_owned().into(), args, vm)?;
         }
 
         Ok(())
     }
 
-    fn audit_hook_can_trace(hook: &PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
+    fn audit_hook_can_trace(hook: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
         match hook.get_attr("__cantrace__", vm) {
             Ok(can_trace) => can_trace.try_to_bool(vm),
             Err(exc)
@@ -1767,9 +2119,9 @@ pub mod sys {
     }
 
     fn call_audit_hook(
-        hook: &PyObjectRef,
+        hook: &PyObject,
         event: PyObjectRef,
-        args: &PyObjectRef,
+        args: &PyObject,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
         // Tracing is suppressed while dispatching Python audit hooks,
@@ -1781,7 +2133,7 @@ pub mod sys {
                 if can_trace {
                     vm.leave_tracing();
                 }
-                let result = hook.call((event, args.clone()), vm).map(|_| ());
+                let result = hook.call((event, args.to_owned()), vm).map(|_| ());
                 if can_trace {
                     vm.enter_tracing();
                 }
@@ -1796,49 +2148,95 @@ pub mod sys {
 
     #[pyfunction]
     fn audit(event: PyStrRef, args: PosArgs, vm: &VirtualMachine) -> PyResult<()> {
-        if vm.audit_hooks.borrow().is_empty() {
+        if vm.state.audit_hooks.lock().is_empty() {
             return Ok(());
         }
 
-        let args_tup = vm.ctx.new_tuple(args.into_vec()).into();
-        run_audit_hooks(event, &args_tup, vm)
+        let args_tup: PyObjectRef = vm.ctx.new_tuple(args.into_vec()).into();
+        run_audit_hooks(&event, &args_tup, vm)
     }
 
     #[pyfunction]
-    fn addaudithook(hook: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-        let hooks = vm.audit_hooks.borrow().clone();
-
-        if hooks.is_empty() {
-            vm.audit_hooks.borrow_mut().push(hook);
-            return Ok(());
-        }
-
+    fn addaudithook(AuditHookArgs { hook }: AuditHookArgs, vm: &VirtualMachine) -> PyResult<()> {
         let args: PyObjectRef = vm.ctx.new_tuple(vec![]).into();
         let event: PyObjectRef = vm.ctx.new_str("sys.addaudithook").into();
 
-        for existing_hook in hooks {
-            let Err(exc) = call_audit_hook(&existing_hook, event.clone(), &args, vm) else {
-                continue;
+        // Hooks are append-only: append only once every hook present has been notified,
+        // notifying any added by other threads meanwhile. Python hooks run unlocked.
+        let mut notified = 0;
+        loop {
+            let pending = {
+                let mut hooks = vm.state.audit_hooks.lock();
+                if hooks.len() == notified {
+                    hooks.push(hook);
+                    return Ok(());
+                }
+                hooks[notified..].to_vec()
             };
-            if exc
-                .class()
-                .fast_issubclass(vm.ctx.exceptions.exception_type)
-            {
-                return Ok(());
+            for existing_hook in pending {
+                if let Err(exc) = call_audit_hook(&existing_hook, event.clone(), &args, vm) {
+                    return if exc
+                        .class()
+                        .fast_issubclass(vm.ctx.exceptions.exception_type)
+                    {
+                        Ok(())
+                    } else {
+                        Err(exc)
+                    };
+                }
+                notified += 1;
             }
-            return Err(exc);
         }
-
-        vm.audit_hooks.borrow_mut().push(hook);
-        Ok(())
     }
 }
 
-pub(crate) fn init_module(vm: &VirtualMachine, module: &Py<PyModule>, builtins: &Py<PyModule>) {
-    module.__init_methods(vm).unwrap();
-    sys::module_exec(vm, module).unwrap();
+fn sys_module_doc() -> Option<&'static str> {
+    let raw = crate::function::plain_doc(sys::DOC)?;
+    #[cfg(windows)]
+    {
+        Some(raw)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::sync::OnceLock;
+        static FILTERED: OnceLock<String> = OnceLock::new();
+        let filtered = FILTERED.get_or_init(|| {
+            let mut out = String::new();
+            for line in raw.split_inclusive('\n') {
+                if !line.contains("[Windows only]") {
+                    out.push_str(line);
+                }
+            }
+            out
+        });
+        Some(filtered.as_str())
+    }
+}
+
+pub(crate) fn init_module(
+    vm: &VirtualMachine,
+    module: &Py<PyModule>,
+    builtins: &Py<PyModule>,
+) -> PyResult<()> {
+    module.__init_methods(vm)?;
+    let _ = vm
+        .state
+        .sysdict_copy
+        .set(module.dict().copy().into_ref(&vm.ctx));
+    sys::module_exec(vm, module)?;
+    // These values decode OS bytes and can fail before the codec registry is ready.
+    // Initialize them outside infallible #[pyattr] functions so startup can report errors.
+    module.set_attr("path", vm.ctx.new_list(sys::path(vm)?), vm)?;
+    module.set_attr("argv", vm.ctx.new_list(sys::argv(vm)?), vm)?;
+    module.set_attr("orig_argv", vm.ctx.new_list(sys::orig_argv(vm)?), vm)?;
+    module.set_attr(
+        "pycache_prefix",
+        sys::pycache_prefix(vm)?.to_pyobject(vm),
+        vm,
+    )?;
 
     let modules = vm.ctx.new_dict();
+    let _ = vm.state.modules.set(modules.clone());
     modules
         .set_item("sys", module.to_owned().into(), vm)
         .unwrap();
@@ -1851,15 +2249,18 @@ pub(crate) fn init_module(vm: &VirtualMachine, module: &Py<PyModule>, builtins: 
     let jit_module = jit_def.create_module(vm).unwrap();
 
     extend_module!(vm, module, {
-        "__doc__" => sys::DOC.to_owned().to_pyobject(vm),
+        "__doc__" => sys_module_doc().to_pyobject(vm),
         "modules" => modules,
         "_jit" => jit_module,
     });
+    Ok(())
 }
 
 pub(crate) fn set_bootstrap_stderr(vm: &VirtualMachine) -> PyResult<()> {
-    let stderr = sys::BootstrapStderr.into_ref(&vm.ctx);
-    let stderr_obj: crate::PyObjectRef = stderr.into();
+    #[cfg(not(native_host_io))]
+    let stderr_obj: crate::PyObjectRef = sys::BootstrapStderr.into_ref(&vm.ctx).into();
+    #[cfg(native_host_io)]
+    let stderr_obj = vm.ctx.none();
     vm.sys_module.set_attr("stderr", stderr_obj.clone(), vm)?;
     vm.sys_module.set_attr("__stderr__", stderr_obj, vm)?;
     Ok(())
@@ -1889,7 +2290,7 @@ impl PyStderr<'_> {
                 return;
             }
         }
-        eprint!("{args}")
+        vm.write_stderr_fmt(args)
     }
 }
 

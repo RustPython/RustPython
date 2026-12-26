@@ -6,67 +6,54 @@ pub use module::raw_set_handle_inheritable;
 #[pymodule(name = "nt", with(super::os::_os))]
 pub(crate) mod module {
     use crate::{
-        Py, PyResult, TryFromObject, VirtualMachine,
-        builtins::{PyBytes, PyDictRef, PyListRef, PyStr, PyStrRef, PyTupleRef},
+        AsObject, Py, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
+        builtins::{PyBytes, PyCapsule, PyDictRef, PyListRef, PyStr, PyStrRef, PyTupleRef},
         convert::ToPyException,
-        exceptions::{self, OSErrorBuilder, ToOSErrorBuilder},
-        function::{ArgMapping, Either, OptionalArg},
+        exceptions::{self, OSErrorBuilder},
+        function::{ArgCInt, ArgIntoBool, ArgMapping, Either, FsPath, OptionalArg},
         host_env::crt_fd,
-        ospath::{OsPath, OsPathOrFd},
-        stdlib::os::{_os, DirFd, SupportFunc, SymlinkArgs},
+        ospath::{OsPath, OsPathOrFd, PathConverter},
+        stdlib::os::{_os, AccessArgs, DirFd, SupportFunc, SymlinkArgs},
     };
     use core::hint::cold_path;
     use libc::intptr_t;
     use rustpython_common::wtf8::Wtf8Buf;
+    use rustpython_host_env::msvcrt as host_msvcrt;
     use rustpython_host_env::nt as host_nt;
+    use rustpython_host_env::winapi as host_winapi;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::os::windows::io::AsRawHandle;
+
+    #[pyfunction]
+    fn get_blocking(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {
+        vm.allow_threads(|| host_nt::get_blocking_raw(fd.into_primitive()))
+            .map_err(|err| err.to_pyexception(vm))
+    }
+
+    #[pyfunction]
+    fn set_blocking(fd: ArgCInt, blocking: ArgIntoBool, vm: &VirtualMachine) -> PyResult<()> {
+        vm.allow_threads(|| host_nt::set_blocking_raw(fd.into_primitive(), blocking.into_bool()))
+            .map_err(|err| err.to_pyexception(vm))
+    }
 
     #[pyattr]
-    use libc::{O_BINARY, O_NOINHERIT, O_RANDOM, O_SEQUENTIAL, O_TEMPORARY, O_TEXT};
+    use rustpython_host_env::os::{
+        O_BINARY, O_NOINHERIT, O_RANDOM, O_SEQUENTIAL, O_TEMPORARY, O_TEXT,
+    };
 
-    // Windows spawn mode constants
     #[pyattr]
-    const P_WAIT: i32 = 0;
-    #[pyattr]
-    const P_NOWAIT: i32 = 1;
-    #[pyattr]
-    const P_OVERLAY: i32 = 2;
-    #[pyattr]
-    const P_NOWAITO: i32 = 3;
-    #[pyattr]
-    const P_DETACH: i32 = 4;
+    use host_msvcrt::{
+        EX_OK, O_SHORT_LIVED, P_DETACH, P_NOWAIT, P_NOWAITO, P_OVERLAY, P_WAIT, TMP_MAX,
+    };
 
-    // _O_SHORT_LIVED is not in libc, define manually
-    #[pyattr]
-    const O_SHORT_LIVED: i32 = 0x1000;
-
-    // Exit code constant
-    #[pyattr]
-    const EX_OK: i32 = 0;
-
-    // Maximum number of temporary files
-    #[pyattr]
-    const TMP_MAX: i32 = i32::MAX;
-
-    fn utf8_from_bytes<'a>(bytes: &'a [u8], vm: &VirtualMachine) -> PyResult<&'a str> {
-        core::str::from_utf8(bytes).map_err(|err| {
-            let reason = match err.error_len() {
-                None => "unexpected end of data",
-                Some(_) => match bytes[err.valid_up_to()] {
-                    0xc2..=0xf4 => "invalid continuation byte",
-                    _ => "invalid start byte",
-                },
-            };
-            vm.new_unicode_decode_error(
-                vm.ctx.new_str("utf-8"),
-                vm.ctx.new_bytes(bytes.to_vec()),
-                err.valid_up_to(),
-                err.error_len()
-                    .map_or(bytes.len(), |len| err.valid_up_to() + len),
-                vm.ctx.new_str(reason),
-            )
-        })
+    fn fsdecode_bytes(bytes: &Py<PyBytes>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        // Match path_converter(make_wide=True): Windows paths use the
+        // filesystem codec, including its surrogatepass error handler.
+        vm.state.codec_registry.decode_text(
+            bytes.to_owned().into(),
+            vm.fs_encoding().as_ref(),
+            Some(vm.fs_encode_errors().to_owned()),
+            vm,
+        )
     }
 
     #[pyattr]
@@ -79,18 +66,34 @@ pub(crate) mod module {
     };
 
     #[pyfunction]
-    pub(super) fn access(path: OsPath, mode: u8, vm: &VirtualMachine) -> PyResult<bool> {
-        let _ = path.to_wide_cstring(vm)?;
-        Ok(host_nt::access(path.as_ref(), mode))
+    pub(super) fn access(args: AccessArgs<'_>, vm: &VirtualMachine) -> PyResult<bool> {
+        let [] = args.dir_fd.0;
+        if !args.follow_symlinks.into_bool() {
+            return Err(vm.new_not_implemented_error(
+                "access: follow_symlinks unavailable on this platform",
+            ));
+        }
+        if args.effective_ids.into_bool() {
+            return Err(
+                vm.new_not_implemented_error("access: effective_ids unavailable on this platform")
+            );
+        }
+        let wide = args.path.0.to_wide_cstring(vm)?;
+
+        Ok(host_nt::access(&wide, args.mode.into_primitive()))
+    }
+
+    #[derive(FromArgs)]
+    struct RemoveArgs {
+        #[pyarg(any)]
+        path: OsPath,
+        #[pyarg(flatten)]
+        dir_fd: DirFd<'static, 0>,
     }
 
     #[pyfunction]
     #[pyfunction(name = "unlink")]
-    pub(super) fn remove(
-        path: OsPath,
-        dir_fd: DirFd<'static, 0>,
-        vm: &VirtualMachine,
-    ) -> PyResult<()> {
+    fn remove(RemoveArgs { path, dir_fd }: RemoveArgs, vm: &VirtualMachine) -> PyResult<()> {
         let [] = dir_fd.0;
         let wide = path.to_wide_cstring(vm)?;
         host_nt::remove(&wide).map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
@@ -110,46 +113,40 @@ pub(crate) mod module {
             args.dst.as_ref(),
             &src,
             &dst,
-            args.target_is_directory.target_is_directory,
+            args.target_is_directory.into_bool(),
         ) {
-            let builder = err.to_os_error_builder(vm);
-            let builder = builder
-                .filename(args.src.filename(vm))
-                .filename2(args.dst.filename(vm));
-            return Err(builder.build(vm).upcast());
+            return Err(OSErrorBuilder::with_filenames(
+                &err, &args.src, &args.dst, vm,
+            ));
         }
 
         Ok(())
     }
 
     #[pyfunction]
-    fn set_inheritable(
-        fd: crt_fd::Borrowed<'_>,
-        inheritable: bool,
-        vm: &VirtualMachine,
-    ) -> PyResult<()> {
-        let handle = crt_fd::as_handle(fd).map_err(|e| e.to_pyexception(vm))?;
-        set_handle_inheritable(handle.as_raw_handle() as _, inheritable, vm)
+    fn set_inheritable(fd: ArgCInt, inheritable: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
+        let handle = crt_fd::raw_handle(fd.into_primitive()).map_err(|e| e.to_pyexception(vm))?;
+        set_handle_inheritable(handle as intptr_t, inheritable.into_primitive() != 0, vm)
     }
 
     #[pyattr]
     fn environ(vm: &VirtualMachine) -> PyDictRef {
-        let environ = vm.ctx.new_dict();
-
-        for (key, value) in host_nt::visible_env_vars() {
-            if key.starts_with('=') {
-                continue;
-            }
-            environ.set_item(&key, vm.new_pyobj(value), vm).unwrap();
-        }
-        environ
+        _create_environ(vm)
     }
 
     #[pyfunction]
     fn _create_environ(vm: &VirtualMachine) -> PyDictRef {
         let environ = vm.ctx.new_dict();
         for (key, value) in host_nt::visible_env_vars() {
-            environ.set_item(&key, vm.new_pyobj(value), vm).unwrap();
+            // Like PyUnicode_FromWideChar, combine UTF-16 pairs while preserving
+            // isolated surrogates instead of requiring Unicode scalar values.
+            let key = vm
+                .ctx
+                .new_str(Wtf8Buf::from_wide(&key.encode_wide().collect::<Vec<_>>()));
+            let value = vm
+                .ctx
+                .new_str(Wtf8Buf::from_wide(&value.encode_wide().collect::<Vec<_>>()));
+            environ.set_item(&*key, value.into(), vm).unwrap();
         }
         environ
     }
@@ -159,11 +156,11 @@ pub(crate) mod module {
         #[pyarg(any)]
         path: OsPathOrFd<'a>,
         #[pyarg(any)]
-        mode: u32,
+        mode: ArgCInt,
         #[pyarg(flatten)]
         dir_fd: DirFd<'static, 0>,
-        #[pyarg(named, name = "follow_symlinks", optional)]
-        follow_symlinks: OptionalArg<bool>,
+        #[pyarg(named, default = ArgIntoBool::FALSE, py_default = "(os.name != 'nt')")]
+        follow_symlinks: ArgIntoBool,
     }
 
     const S_IWRITE: u32 = 128;
@@ -178,9 +175,17 @@ pub(crate) mod module {
             .map_err(|err| OSErrorBuilder::with_filename(&err, path.clone(), vm))
     }
 
+    #[derive(FromArgs)]
+    struct FchmodArgs {
+        #[pyarg(any)]
+        fd: i32,
+        #[pyarg(any)]
+        mode: ArgCInt,
+    }
+
     #[pyfunction]
-    fn fchmod(fd: i32, mode: u32, vm: &VirtualMachine) -> PyResult<()> {
-        fchmod_impl(fd, mode, vm)
+    fn fchmod(args: FchmodArgs, vm: &VirtualMachine) -> PyResult<()> {
+        fchmod_impl(args.fd, args.mode.into_primitive() as u32, vm)
     }
 
     #[pyfunction]
@@ -193,33 +198,32 @@ pub(crate) mod module {
         } = args;
         let [] = dir_fd.0;
 
-        // If path is a file descriptor, use fchmod
-        if let OsPathOrFd::Fd(fd) = path {
-            if follow_symlinks.into_option().is_some() {
-                return Err(
-                    vm.new_value_error("chmod: follow_symlinks is not supported with fd argument")
-                );
+        let mode = mode.into_primitive() as u32;
+        match path {
+            OsPathOrFd::Fd(fd) => fchmod_impl(fd.as_raw(), mode, vm),
+            OsPathOrFd::Path(path) if follow_symlinks.into_bool() => {
+                let wide = path.to_wide_cstring(vm)?;
+                host_nt::chmod_follow(&wide, mode, S_IWRITE)
+                    .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
             }
-            return fchmod_impl(fd.as_raw(), mode, vm);
-        }
-
-        let OsPathOrFd::Path(path) = path else {
-            unreachable!()
-        };
-
-        let follow_symlinks = follow_symlinks.into_option().unwrap_or(false);
-
-        if follow_symlinks {
-            let wide = path.to_wide_cstring(vm)?;
-            host_nt::chmod_follow(&wide, mode, S_IWRITE)
-                .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))
-        } else {
-            win32_lchmod(&path, mode, vm)
+            OsPathOrFd::Path(path) => win32_lchmod(&path, mode, vm),
         }
     }
 
-    /// Get the real file name (with correct case) without accessing the file.
-    /// Uses FindFirstFileW to get the name as stored on the filesystem.
+    #[pyfunction]
+    fn lchmod(args: LchmodArgs, vm: &VirtualMachine) -> PyResult<()> {
+        win32_lchmod(&args.path, args.mode.into_primitive() as u32, vm)
+    }
+
+    #[derive(FromArgs)]
+    struct LchmodArgs {
+        #[pyarg(any)]
+        path: OsPath,
+        #[pyarg(any)]
+        mode: ArgCInt,
+    }
+
+    // Uses FindFirstFileW to get the name as stored on the filesystem.
     #[pyfunction]
     fn _findfirstfile(path: OsPath, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let wide = path.to_wide_cstring(vm)?;
@@ -235,9 +239,18 @@ pub(crate) mod module {
         path: crate::PyObjectRef,
     }
 
+    #[derive(FromArgs)]
+    struct OsPathArg {
+        #[pyarg(any)]
+        path: OsPath,
+    }
+
     impl PathArg {
-        fn to_path_or_fd(&self, vm: &VirtualMachine) -> Option<OsPathOrFd<'static>> {
-            OsPathOrFd::try_from_object(vm, self.path.clone()).ok()
+        fn to_path_or_fd(&self, vm: &VirtualMachine) -> PyResult<Option<OsPathOrFd<'static>>> {
+            match PathConverter::new().try_path_or_fd_allow_invalid(self.path.clone(), vm) {
+                Err(err) if err.fast_isinstance(vm.ctx.exceptions.value_error) => Ok(None),
+                result => result,
+            }
         }
     }
 
@@ -320,65 +333,65 @@ pub(crate) mod module {
         }
     }
 
-    /// Check if a path is a directory.
-    /// return _testFileType(path, PY_IFDIR)
+    // return _testFileType(path, PY_IFDIR)
     #[pyfunction]
-    fn _path_isdir(args: PathArg, vm: &VirtualMachine) -> bool {
-        args.to_path_or_fd(vm)
-            .is_some_and(|p| _test_file_type(&p, PY_IFDIR))
+    fn _path_isdir(path: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
+        Ok(PathArg { path }
+            .to_path_or_fd(vm)?
+            .is_some_and(|p| _test_file_type(&p, PY_IFDIR)))
     }
 
-    /// Check if a path is a regular file.
-    /// return _testFileType(path, PY_IFREG)
+    // return _testFileType(path, PY_IFREG)
     #[pyfunction]
-    fn _path_isfile(args: PathArg, vm: &VirtualMachine) -> bool {
-        args.to_path_or_fd(vm)
-            .is_some_and(|p| _test_file_type(&p, PY_IFREG))
+    fn _path_isfile(args: PathArg, vm: &VirtualMachine) -> PyResult<bool> {
+        Ok(args
+            .to_path_or_fd(vm)?
+            .is_some_and(|p| _test_file_type(&p, PY_IFREG)))
     }
 
-    /// Check if a path is a symbolic link.
-    /// return _testFileType(path, PY_IFLNK)
+    // return _testFileType(path, PY_IFLNK)
     #[pyfunction]
-    fn _path_islink(args: PathArg, vm: &VirtualMachine) -> bool {
-        args.to_path_or_fd(vm)
-            .is_some_and(|p| _test_file_type(&p, PY_IFLNK))
+    fn _path_islink(args: PathArg, vm: &VirtualMachine) -> PyResult<bool> {
+        Ok(args
+            .to_path_or_fd(vm)?
+            .is_some_and(|p| _test_file_type(&p, PY_IFLNK)))
     }
 
-    /// Check if a path is a junction (mount point).
-    /// return _testFileType(path, PY_IFMNT)
+    // return _testFileType(path, PY_IFMNT)
     #[pyfunction]
-    fn _path_isjunction(args: PathArg, vm: &VirtualMachine) -> bool {
-        args.to_path_or_fd(vm)
-            .is_some_and(|p| _test_file_type(&p, PY_IFMNT))
+    fn _path_isjunction(args: PathArg, vm: &VirtualMachine) -> PyResult<bool> {
+        Ok(args
+            .to_path_or_fd(vm)?
+            .is_some_and(|p| _test_file_type(&p, PY_IFMNT)))
     }
 
-    /// Check if a path exists (follows symlinks).
-    /// return _testFileExists(path, TRUE)
+    // return _testFileExists(path, TRUE)
     #[pyfunction]
-    fn _path_exists(args: PathArg, vm: &VirtualMachine) -> bool {
-        args.to_path_or_fd(vm)
-            .is_some_and(|p| _test_file_exists(&p, true))
+    fn _path_exists(args: PathArg, vm: &VirtualMachine) -> PyResult<bool> {
+        Ok(args
+            .to_path_or_fd(vm)?
+            .is_some_and(|p| _test_file_exists(&p, true)))
     }
 
-    /// Check if a path exists (does not follow symlinks).
-    /// return _testFileExists(path, FALSE)
+    // return _testFileExists(path, FALSE)
     #[pyfunction]
-    fn _path_lexists(args: PathArg, vm: &VirtualMachine) -> bool {
-        args.to_path_or_fd(vm)
-            .is_some_and(|p| _test_file_exists(&p, false))
+    fn _path_lexists(args: PathArg, vm: &VirtualMachine) -> PyResult<bool> {
+        Ok(args
+            .to_path_or_fd(vm)?
+            .is_some_and(|p| _test_file_exists(&p, false)))
     }
 
-    /// Check if a path is on a Windows Dev Drive.
     #[pyfunction]
-    fn _path_isdevdrive(path: OsPath, vm: &VirtualMachine) -> PyResult<bool> {
+    fn _path_isdevdrive(args: OsPathArg, vm: &VirtualMachine) -> PyResult<bool> {
+        let path = args.path;
         let path = path.to_wide_cstring(vm)?;
         host_nt::path_isdevdrive(&path).map_err(|err| err.to_pyexception(vm))
     }
 
     #[cfg(target_env = "msvc")]
     #[pyfunction]
-    fn waitpid(pid: intptr_t, opt: i32, vm: &VirtualMachine) -> PyResult<(intptr_t, u64)> {
-        let (pid, status) = host_nt::cwait(pid, opt).map_err(|_| vm.new_last_errno_error())?;
+    fn waitpid(pid: intptr_t, options: i32, vm: &VirtualMachine) -> PyResult<(intptr_t, u64)> {
+        let (pid, status) = host_nt::cwait(pid, options).map_err(|_| vm.new_last_errno_error())?;
         // Cast to unsigned to handle large exit codes (like 0xC000013A)
         // then shift left by 8 to match POSIX waitpid format
         let ustatus = (status as u32) as u64;
@@ -392,20 +405,18 @@ pub(crate) mod module {
     }
 
     #[pyfunction]
-    fn kill(pid: i32, sig: isize, vm: &VirtualMachine) -> PyResult<()> {
-        host_nt::kill(pid as u32, sig as u32).map_err(|err| err.to_pyexception(vm))
+    fn kill(pid: i32, signal: isize, vm: &VirtualMachine) -> PyResult<()> {
+        host_nt::kill(pid as u32, signal as u32).map_err(|err| err.to_pyexception(vm))
     }
 
     #[pyfunction]
     fn get_terminal_size(
-        fd: OptionalArg<i32>,
+        fd: OptionalArg<ArgCInt>,
         vm: &VirtualMachine,
     ) -> PyResult<_os::TerminalSizeData> {
-        let fd = fd.unwrap_or(1); // default to stdout
-        let borrowed = unsafe { crt_fd::Borrowed::borrow_raw(fd) };
-        let handle = crt_fd::as_handle(borrowed).map_err(|e| e.to_pyexception(vm))?;
-        let (columns, lines) = host_nt::get_terminal_size_handle(handle.as_raw_handle() as _)
-            .map_err(|_| vm.new_last_os_error())?;
+        let fd = fd.map(ArgCInt::into_primitive).unwrap_or(1); // default to stdout
+        let (columns, lines) =
+            host_nt::get_terminal_size_fd(fd).map_err(|e| e.to_pyexception(vm))?;
         Ok(_os::TerminalSizeData { columns, lines })
     }
 
@@ -417,13 +428,18 @@ pub(crate) mod module {
         argv: Either<PyListRef, PyTupleRef>,
         vm: &VirtualMachine,
     ) -> PyResult<intptr_t> {
-        use crate::function::FsPath;
-
         let path = path.to_wide_cstring(vm)?;
 
         let argv = vm.extract_elements_with(argv.as_ref(), |obj| {
-            let fspath = FsPath::try_from_path_like(obj, true, vm)?;
-            fspath.to_wide_cstring(vm)
+            FsPath::try_from_path_like(obj, true, vm)
+                .and_then(|fspath| fspath.to_wide_cstring(vm))
+                .map_err(|err| {
+                    if err.fast_isinstance(vm.ctx.exceptions.type_error) {
+                        vm.new_type_error("spawnv() arg 2 must contain only strings")
+                    } else {
+                        err
+                    }
+                })
         })?;
 
         let first = argv
@@ -447,8 +463,6 @@ pub(crate) mod module {
         env: PyDictRef,
         vm: &VirtualMachine,
     ) -> PyResult<intptr_t> {
-        use crate::function::FsPath;
-
         let path = path.to_wide_cstring(vm)?;
 
         let argv = vm.extract_elements_with(argv.as_ref(), |obj| {
@@ -465,7 +479,7 @@ pub(crate) mod module {
         }
 
         // Build environment strings as "KEY=VALUE\0" wide strings
-        let mut env_strings: Vec<widestring::WideCString> = Vec::new();
+        let mut env_strings: Vec<widestring::WideCString> = Vec::with_capacity(env.size().used);
         for (key, value) in env {
             let key = FsPath::try_from_path_like(key, true, vm)?;
             let value = FsPath::try_from_path_like(value, true, vm)?;
@@ -481,7 +495,7 @@ pub(crate) mod module {
 
             let env_str = format!("{key_str}={value_str}");
             env_strings.push(
-                widestring::WideCString::from_os_str(&*std::ffi::OsString::from(env_str))
+                widestring::WideCString::from_str(&env_str)
                     .map_err(|err| err.to_pyexception(vm))?,
             );
         }
@@ -504,14 +518,12 @@ pub(crate) mod module {
                 vm.new_runtime_error("exec not supported for isolated subinterpreters".to_owned())
             );
         }
-        let make_widestring =
-            |s: &str| widestring::WideCString::from_os_str(s).map_err(|err| err.to_pyexception(vm));
 
         let path = path.to_wide_cstring(vm)?;
-
         let argv = vm.extract_elements_with(argv.as_ref(), |obj| {
             let arg = PyStrRef::try_from_object(vm, obj)?;
-            make_widestring(arg.expect_str())
+            widestring::WideCString::from_str(arg.expect_str())
+                .map_err(|err| err.to_pyexception(vm))
         })?;
 
         let first = argv
@@ -527,26 +539,30 @@ pub(crate) mod module {
     }
 
     #[cfg(target_env = "msvc")]
-    #[pyfunction]
-    fn execve(
+    #[derive(FromArgs)]
+    struct ExecveArgs {
+        #[pyarg(any)]
         path: OsPath,
+        #[pyarg(any)]
         argv: Either<PyListRef, PyTupleRef>,
+        #[pyarg(any)]
         env: ArgMapping,
-        vm: &VirtualMachine,
-    ) -> PyResult<()> {
+    }
+
+    #[cfg(target_env = "msvc")]
+    #[pyfunction]
+    fn execve(ExecveArgs { path, argv, env }: ExecveArgs, vm: &VirtualMachine) -> PyResult<()> {
         if !vm.state.allow_exec() {
             return Err(
                 vm.new_runtime_error("exec not supported for isolated subinterpreters".to_owned())
             );
         }
-        let make_widestring =
-            |s: &str| widestring::WideCString::from_os_str(s).map_err(|err| err.to_pyexception(vm));
 
         let path = path.to_wide_cstring(vm)?;
-
         let argv = vm.extract_elements_with(argv.as_ref(), |obj| {
             let arg = PyStrRef::try_from_object(vm, obj)?;
-            make_widestring(arg.expect_str())
+            widestring::WideCString::from_str(arg.expect_str())
+                .map_err(|err| err.to_pyexception(vm))
         })?;
 
         let first = argv
@@ -571,6 +587,7 @@ pub(crate) mod module {
                 cold_path();
                 return Err(exceptions::nul_char_error(vm));
             }
+
             // Validate: empty key or '=' in key after position 0
             // (search from index 1 because on Windows starting '=' is allowed
             // for defining hidden environment variables)
@@ -579,7 +596,9 @@ pub(crate) mod module {
             }
 
             let env_str = format!("{key_str}={value_str}");
-            env_strings.push(make_widestring(&env_str)?);
+            // SAFETY: Interior NULs are rejected above. WideCString appends the trailing NUL.
+            let env_str = unsafe { widestring::WideCString::from_str_unchecked(&env_str) };
+            env_strings.push(env_str);
         }
 
         let argv_refs: Vec<&widestring::WideCStr> = argv.iter().map(|s| s.as_ref()).collect();
@@ -593,7 +612,7 @@ pub(crate) mod module {
         let wide = path.to_wide_cstring(vm)?;
         let final_path = host_nt::getfinalpathname(&wide)
             .map_err(|err| OSErrorBuilder::with_filename(&err, path.clone(), vm))?;
-        Ok(path.mode().process_path(final_path, vm))
+        path.mode().process_path(final_path, vm)
     }
 
     #[pyfunction]
@@ -601,11 +620,12 @@ pub(crate) mod module {
         let wide = path.to_wide_cstring(vm)?;
         let buffer = host_nt::getfullpathname(&wide)
             .map_err(|err| OSErrorBuilder::with_filename(&err, path.clone(), vm))?;
-        Ok(path.mode().process_path(buffer, vm))
+        path.mode().process_path(buffer, vm)
     }
 
     #[pyfunction]
-    fn _getvolumepathname(path: OsPath, vm: &VirtualMachine) -> PyResult {
+    fn _getvolumepathname(args: OsPathArg, vm: &VirtualMachine) -> PyResult {
+        let path = args.path;
         let wide = path.to_wide_cstring(vm)?;
         let buflen = core::cmp::max(wide.len(), host_nt::MAX_PATH_USIZE);
         if buflen > u32::MAX as usize {
@@ -613,7 +633,7 @@ pub(crate) mod module {
         }
         let buffer = host_nt::getvolumepathname(&wide)
             .map_err(|err| OSErrorBuilder::with_filename(&err, path.clone(), vm))?;
-        Ok(path.mode().process_path(buffer, vm))
+        path.mode().process_path(buffer, vm)
     }
 
     /// Implements _Py_skiproot logic for Windows paths
@@ -697,15 +717,14 @@ pub(crate) mod module {
             path
         };
 
-        // Convert to wide string, validating UTF-8 for bytes input
+        // Convert through the filesystem codec for bytes input
         let (wide, is_bytes): (Vec<u16>, bool) = if let Some(s) = path.downcast_ref::<PyStr>() {
             // Use encode_wide which handles WTF-8 (including surrogates)
             let wide: Vec<u16> = s.as_wtf8().encode_wide().collect();
             (wide, false)
         } else if let Some(b) = path.downcast_ref::<PyBytes>() {
-            // On Windows, bytes must be valid UTF-8 - this raises UnicodeDecodeError if not
-            let s = utf8_from_bytes(b.as_bytes(), vm)?;
-            let wide: Vec<u16> = s.encode_utf16().collect();
+            let s = fsdecode_bytes(b, vm)?;
+            let wide: Vec<u16> = s.as_wtf8().encode_wide().collect();
             (wide, true)
         } else {
             return Err(vm.new_type_error(format!(
@@ -724,14 +743,11 @@ pub(crate) mod module {
 
         // Return as bytes if input was bytes, preserving the original content
         if is_bytes {
-            // Convert UTF-16 back to UTF-8 for bytes output
-            let drv = Wtf8Buf::from_wide(&wide[..drv_size]).into_bytes();
-            let root = Wtf8Buf::from_wide(&wide[drv_size..drv_size + root_size]).into_bytes();
-            let tail = Wtf8Buf::from_wide(&wide[drv_size + root_size..]).into_bytes();
             Ok(vm.ctx.new_tuple(vec![
-                vm.ctx.new_bytes(drv).into(),
-                vm.ctx.new_bytes(root).into(),
-                vm.ctx.new_bytes(tail).into(),
+                vm.fsencode_wide(&wide[..drv_size])?.into(),
+                vm.fsencode_wide(&wide[drv_size..drv_size + root_size])?
+                    .into(),
+                vm.fsencode_wide(&wide[drv_size + root_size..])?.into(),
             ]))
         } else {
             // For str output, use WTF-8 to handle surrogates
@@ -905,20 +921,24 @@ pub(crate) mod module {
     }
 
     #[pyfunction]
-    fn _path_normpath(path: crate::PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        // Handle path-like objects via os.fspath
-        let path = if let Some(fspath) = vm.get_method(path.clone(), identifier!(vm, __fspath__)) {
-            fspath?.call((), vm)?
-        } else {
-            path
-        };
+    fn _path_normpath(args: PathArg, vm: &VirtualMachine) -> PyResult {
+        let path = args.path;
+        // Direct strings and bytes take precedence over __fspath__, including subclasses.
+        let path =
+            if path.downcast_ref::<PyStr>().is_some() || path.downcast_ref::<PyBytes>().is_some() {
+                path
+            } else if let Some(fspath) = vm.get_method(path.clone(), identifier!(vm, __fspath__)) {
+                fspath?.call((), vm)?
+            } else {
+                path
+            };
 
         let (wide, is_bytes): (Vec<u16>, bool) = if let Some(s) = path.downcast_ref::<PyStr>() {
             let wide: Vec<u16> = s.as_wtf8().encode_wide().collect();
             (wide, false)
         } else if let Some(b) = path.downcast_ref::<PyBytes>() {
-            let s = utf8_from_bytes(b.as_bytes(), vm)?;
-            let wide: Vec<u16> = s.encode_utf16().collect();
+            let s = fsdecode_bytes(b, vm)?;
+            let wide: Vec<u16> = s.as_wtf8().encode_wide().collect();
             (wide, true)
         } else {
             return Err(vm.new_type_error(format!(
@@ -930,8 +950,7 @@ pub(crate) mod module {
         let normalized = normpath_wide(&wide);
 
         if is_bytes {
-            let bytes = Wtf8Buf::from_wide(&normalized).into_bytes();
-            Ok(vm.ctx.new_bytes(bytes).into())
+            vm.fsencode_wide(&normalized).map(Into::into)
         } else {
             let s = Wtf8Buf::from_wide(&normalized);
             Ok(vm.ctx.new_str(s).into())
@@ -939,7 +958,8 @@ pub(crate) mod module {
     }
 
     #[pyfunction]
-    fn _getdiskusage(path: OsPath, vm: &VirtualMachine) -> PyResult<(u64, u64)> {
+    fn _getdiskusage(args: OsPathArg, vm: &VirtualMachine) -> PyResult<(u64, u64)> {
+        let path = args.path;
         let path = path.to_wide_cstring(vm)?;
         host_nt::getdiskusage(&path).map_err(|err| err.to_pyexception(vm))
     }
@@ -950,10 +970,9 @@ pub(crate) mod module {
     }
 
     #[pyfunction]
-    fn get_inheritable(fd: i32, vm: &VirtualMachine) -> PyResult<bool> {
-        let borrowed = unsafe { crt_fd::Borrowed::borrow_raw(fd) };
-        let handle = crt_fd::as_handle(borrowed).map_err(|e| e.to_pyexception(vm))?;
-        get_handle_inheritable(handle.as_raw_handle() as _, vm)
+    fn get_inheritable(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {
+        let handle = crt_fd::raw_handle(fd.into_primitive()).map_err(|e| e.to_pyexception(vm))?;
+        get_handle_inheritable(handle as intptr_t, vm)
     }
 
     #[pyfunction]
@@ -985,8 +1004,15 @@ pub(crate) mod module {
         Ok(vm.ctx.new_list(result))
     }
 
+    #[derive(FromArgs)]
+    struct VolumeArg {
+        #[pyarg(any)]
+        volume: OsPath,
+    }
+
     #[pyfunction]
-    fn listmounts(volume: OsPath, vm: &VirtualMachine) -> PyResult<PyListRef> {
+    fn listmounts(args: VolumeArg, vm: &VirtualMachine) -> PyResult<PyListRef> {
+        let volume = args.volume;
         let volume = volume.to_wide_cstring(vm)?;
         let result = host_nt::listmounts(&volume)
             .map_err(|err| err.to_pyexception(vm))?
@@ -1023,8 +1049,8 @@ pub(crate) mod module {
     }
 
     #[pyfunction]
-    fn umask(mask: i32, vm: &VirtualMachine) -> PyResult<i32> {
-        host_nt::umask(mask).map_err(|e| e.to_pyexception(vm))
+    fn umask(mask: ArgCInt, vm: &VirtualMachine) -> PyResult<i32> {
+        host_nt::umask(mask.into_primitive()).map_err(|e| e.to_pyexception(vm))
     }
 
     #[pyfunction]
@@ -1044,9 +1070,9 @@ pub(crate) mod module {
 
     #[derive(FromArgs)]
     struct Dup2Args {
-        #[pyarg(positional)]
+        #[pyarg(any)]
         fd: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         fd2: i32,
         #[pyarg(any, default = true)]
         inheritable: bool,
@@ -1057,14 +1083,22 @@ pub(crate) mod module {
         host_nt::dup2(args.fd, args.fd2, args.inheritable).map_err(|e| e.to_pyexception(vm))
     }
 
-    /// Windows-specific readlink that preserves \\?\ prefix for junctions
-    /// returns the substitute name from reparse data which includes the prefix
+    #[derive(FromArgs)]
+    struct ReadlinkArgs {
+        #[pyarg(any)]
+        path: OsPath,
+        #[pyarg(flatten)]
+        dir_fd: DirFd<'static, 0>,
+    }
+
+    // returns the substitute name from reparse data which includes the prefix
     #[pyfunction]
-    fn readlink(path: OsPath, vm: &VirtualMachine) -> PyResult {
+    fn readlink(ReadlinkArgs { path, dir_fd }: ReadlinkArgs, vm: &VirtualMachine) -> PyResult {
+        let [] = dir_fd.0;
         let mode = path.mode();
         let wide = path.to_wide_cstring(vm)?;
         match host_nt::readlink(&wide) {
-            Ok(result_path) => Ok(mode.process_path(std::path::PathBuf::from(result_path), vm)),
+            Ok(result_path) => mode.process_path(std::path::PathBuf::from(result_path), vm),
             Err(host_nt::ReadlinkError::Io(err)) => {
                 Err(OSErrorBuilder::with_filename(&err, path, vm))
             }
@@ -1073,7 +1107,12 @@ pub(crate) mod module {
     }
 
     pub(crate) fn support_funcs() -> Vec<SupportFunc> {
-        Vec::new()
+        vec![SupportFunc::new(
+            "chmod",
+            Some(true),
+            Some(false),
+            Some(true),
+        )]
     }
 
     pub(crate) fn module_exec(
@@ -1089,5 +1128,124 @@ pub(crate) mod module {
     fn _is_inputhook_installed() -> bool {
         // TODO: Implement the actual logic here
         false
+    }
+
+    const DLL_DIRECTORY_COOKIE: &core::ffi::CStr = c"DLL directory cookie";
+
+    fn pystr_to_wide(s: &Py<PyStr>, vm: &VirtualMachine) -> PyResult<widestring::WideCString> {
+        widestring::WideCString::from_vec(s.as_wtf8().encode_wide().collect::<Vec<_>>())
+            .map_err(|_| vm.new_value_error("embedded null character"))
+    }
+
+    #[pyfunction]
+    fn _add_dll_directory(args: OsPathArg, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+        let path = args.path;
+        let wide = path.to_wide_cstring(vm)?;
+        let cookie = host_winapi::add_dll_directory(&wide)
+            .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))?;
+        Ok(vm
+            .ctx
+            .new_capsule(cookie, Some(DLL_DIRECTORY_COOKIE), None)
+            .into())
+    }
+
+    #[derive(FromArgs)]
+    struct DllDirectoryCookieArg {
+        #[pyarg(any)]
+        cookie: PyObjectRef,
+    }
+
+    #[pyfunction]
+    fn _remove_dll_directory(args: DllDirectoryCookieArg, vm: &VirtualMachine) -> PyResult<()> {
+        let cookie = args.cookie;
+        let not_a_cookie =
+            || vm.new_type_error("Provided cookie was not returned from os.add_dll_directory");
+        let capsule = cookie
+            .downcast_ref::<PyCapsule>()
+            .ok_or_else(not_a_cookie)?;
+        if capsule.name() != Some(DLL_DIRECTORY_COOKIE) || capsule.pointer().is_null() {
+            return Err(not_a_cookie());
+        }
+        host_winapi::remove_dll_directory(capsule.pointer())
+            .map_err(|err| err.to_pyexception(vm))?;
+        capsule.set_pointer(core::ptr::null_mut());
+        Ok(())
+    }
+
+    #[derive(FromArgs)]
+    struct StartfileArgs {
+        #[pyarg(any)]
+        filepath: OsPath,
+        #[pyarg(any, optional)]
+        operation: OptionalArg<PyStrRef>,
+        #[pyarg(any, optional)]
+        arguments: OptionalArg<PyStrRef>,
+        #[pyarg(any, default = None)]
+        cwd: Option<OsPath>,
+        #[pyarg(any, default = 1)]
+        show_cmd: i32,
+    }
+
+    #[pyfunction]
+    fn startfile(args: StartfileArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let file = args.filepath.to_wide_cstring(vm)?;
+        let operation = args
+            .operation
+            .into_option()
+            .as_ref()
+            .map(|s| pystr_to_wide(s, vm))
+            .transpose()?;
+        let arguments = args
+            .arguments
+            .into_option()
+            .as_ref()
+            .map(|s| pystr_to_wide(s, vm))
+            .transpose()?;
+        let directory = args
+            .cwd
+            .as_ref()
+            .map(|p| p.to_wide_cstring(vm))
+            .transpose()?;
+        host_winapi::shell_execute_w(
+            &file,
+            operation.as_deref(),
+            arguments.as_deref(),
+            directory.as_deref(),
+            args.show_cmd,
+        )
+        .map_err(|err| OSErrorBuilder::with_filename(&err, args.filepath, vm))
+    }
+
+    #[cfg(test)]
+    #[cfg(target_env = "msvc")]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn spawnv_argument_errors_preserve_non_type_errors() {
+            crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                for (arg, expected_type) in [
+                    (vm.ctx.new_int(123).into(), vm.ctx.exceptions.type_error),
+                    (
+                        vm.ctx.new_str("embedded\0null").into(),
+                        vm.ctx.exceptions.value_error,
+                    ),
+                ] {
+                    let argv = vm.ctx.new_list(vec![vm.ctx.new_str("unused").into(), arg]);
+                    let err =
+                        spawnv(0, OsPath::new_str("unused"), Either::A(argv), vm).unwrap_err();
+                    assert!(err.fast_isinstance(expected_type));
+                    if expected_type.is(vm.ctx.exceptions.type_error) {
+                        assert_eq!(
+                            err.args().as_slice()[0]
+                                .downcast_ref::<PyStr>()
+                                .unwrap()
+                                .as_wtf8(),
+                            "spawnv() arg 2 must contain only strings",
+                        );
+                    }
+                }
+            });
+        }
     }
 }

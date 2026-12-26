@@ -1,7 +1,31 @@
 // Python/fileutils.c in CPython
 #![allow(non_snake_case)]
 
-use alloc::ffi::CString;
+/// Check a raw descriptor without borrowing it or taking ownership.
+/// This is only a point-in-time check: another thread can close it afterwards.
+pub fn is_valid_fd(fd: i32) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    cfg_select! {
+        all(unix, not(target_os = "wasi")) => {
+            crate::fcntl::validate_fd(fd).is_ok()
+        }
+        windows => {
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+
+            let handle = crate::nt::handle_from_fd(fd);
+            handle != INVALID_HANDLE_VALUE
+                && unsafe { GetFileType(handle) } != FILE_TYPE_UNKNOWN
+        }
+        _ => {
+            let mut stat = core::mem::MaybeUninit::<libc::stat>::uninit();
+            // fstat validates the raw descriptor; no Rust fd lifetime is claimed.
+            unsafe { libc::fstat(fd, stat.as_mut_ptr()) == 0 }
+        }
+    }
+}
 
 #[cfg(not(windows))]
 pub use rustix::fs::Stat as StatStruct;
@@ -11,6 +35,16 @@ pub use windows::{StatStruct, fstat};
 
 #[cfg(not(windows))]
 pub fn fstat(fd: crate::crt_fd::Borrowed<'_>) -> std::io::Result<StatStruct> {
+    // Rustix debug asserts that the FD isn't certain values. We can avoid the double check as well
+    // as the panic by just checking if the FD is > 0 in debug builds ourselves.
+    #[cfg(any(
+        debug_assertions,
+        all(target_os = "linux", target_pointer_width = "32")
+    ))]
+    if fd.as_raw() < 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    // `fstat` returns EBADF on invalid file descriptors, including negative FDs
     rustix::fs::fstat(fd).map_err(Into::into)
 }
 
@@ -20,7 +54,6 @@ pub mod windows {
     use libc::{S_IFCHR, S_IFDIR, S_IFMT};
     use std::ffi::OsStr;
     use std::os::windows::io::AsRawHandle;
-    use std::path::Path;
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{
         ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, FILETIME, FreeLibrary, SetLastError,
@@ -51,13 +84,13 @@ pub mod windows {
         pub st_gid: i32,
         pub st_rdev: libc::c_ulong,
         pub st_size: u64,
-        pub st_atime: libc::time_t,
+        pub st_atime: crate::time::TimeT,
         pub st_atime_nsec: i32,
-        pub st_mtime: libc::time_t,
+        pub st_mtime: crate::time::TimeT,
         pub st_mtime_nsec: i32,
-        pub st_ctime: libc::time_t,
+        pub st_ctime: crate::time::TimeT,
         pub st_ctime_nsec: i32,
-        pub st_birthtime: libc::time_t,
+        pub st_birthtime: crate::time::TimeT,
         pub st_birthtime_nsec: i32,
         pub st_file_attributes: libc::c_ulong,
         pub st_reparse_tag: u32,
@@ -67,13 +100,21 @@ pub mod windows {
     impl StatStruct {
         // update_st_mode_from_path in cpython
         pub fn update_st_mode_from_path(&mut self, path: &OsStr, attr: u32) {
-            if attr & FILE_ATTRIBUTE_DIRECTORY == 0
-                && let Some(file_extension) =
-                    Path::new(path).extension().and_then(|ext| ext.to_str())
-                && (file_extension.eq_ignore_ascii_case("exe")
-                    || file_extension.eq_ignore_ascii_case("bat")
-                    || file_extension.eq_ignore_ascii_case("cmd")
-                    || file_extension.eq_ignore_ascii_case("com"))
+            if attr & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                return;
+            }
+            // The prefix and suffix are ASCII, so inspecting the encoded bytes also
+            // supports paths containing unpaired surrogates without allocation.
+            let mut path = path.as_encoded_bytes();
+            if !path.starts_with(br"\\?\") {
+                while matches!(path.last(), Some(b'.' | b' ')) {
+                    path = &path[..path.len() - 1];
+                }
+            }
+            if let Some(extension) = path.get(path.len().saturating_sub(4)..)
+                && [b".exe", b".bat", b".cmd", b".com"]
+                    .iter()
+                    .any(|suffix| extension.eq_ignore_ascii_case(*suffix))
             {
                 self.st_mode |= 0o111;
             }
@@ -151,13 +192,13 @@ pub mod windows {
         ))
     }
 
-    fn large_integer_to_time_t_nsec(input: i64) -> (libc::time_t, libc::c_int) {
+    fn large_integer_to_time_t_nsec(input: i64) -> (crate::time::TimeT, libc::c_int) {
         let nsec_out = (input % 10_000_000) * 100; // FILETIME is in units of 100 nsec.
-        let time_out = ((input / 10_000_000) - SECS_BETWEEN_EPOCHS) as libc::time_t;
+        let time_out = (input / 10_000_000) - SECS_BETWEEN_EPOCHS;
         (time_out, nsec_out as _)
     }
 
-    fn file_time_to_time_t_nsec(in_ptr: FILETIME) -> (libc::time_t, libc::c_int) {
+    fn file_time_to_time_t_nsec(in_ptr: FILETIME) -> (crate::time::TimeT, libc::c_int) {
         let in_val: i64 = unsafe { core::mem::transmute_copy(&in_ptr) };
         let nsec_out = (in_val % 10_000_000) * 100; // FILETIME is in units of 100 nsec.
         let time_out = (in_val / 10_000_000) - SECS_BETWEEN_EPOCHS;
@@ -446,7 +487,8 @@ pub unsafe fn fclose(fp: *mut CFile) -> core::ffi::c_int {
 // Open a file using std::fs::File and convert to FILE*
 // Automatically handles path encoding and EINTR retries
 pub fn fopen(path: &std::path::Path, mode: &str) -> std::io::Result<*mut CFile> {
-    use std::fs::File;
+    use core::ffi::CStr;
+    use std::{fs::File, io};
 
     // Currently only supports read mode
     // Can be extended to support "wb", "w+b", etc. if needed
@@ -466,13 +508,21 @@ pub fn fopen(path: &std::path::Path, mode: &str) -> std::io::Result<*mut CFile> 
 
         // Convert File handle to CRT file descriptor
         let handle = file.into_raw_handle();
-        let fd = unsafe { libc::open_osfhandle(handle as isize, libc::O_RDONLY) };
+        let fd = unsafe { libc::open_osfhandle(handle as isize, crate::os::O_RDONLY) };
         if fd == -1 {
             return Err(std::io::Error::last_os_error());
         }
 
+        // 16 is arbitrary but plenty of space for mode. If the user passed in an invalid mode,
+        // fdopen would fail with EINVAL so we don't need to validate the length ourselves.
+        // Truncating the buf is fine.
+        let mut mode_buf = [0u8; 16];
+        let len = mode_buf.len().saturating_sub(1).min(mode.len());
+        mode_buf[..len].copy_from_slice(&mode.as_bytes()[..len]);
+
         // Convert fd to FILE*
-        let mode_cstr = CString::new(mode).unwrap();
+        let mode_cstr = CStr::from_bytes_with_nul(&mode_buf[..=len])
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         let fp = unsafe { libc::fdopen(fd, mode_cstr.as_ptr()) };
         if fp.is_null() {
             unsafe { libc::close(fd) };
@@ -495,8 +545,16 @@ pub fn fopen(path: &std::path::Path, mode: &str) -> std::io::Result<*mut CFile> 
         // Convert File to raw fd
         let fd = file.into_raw_fd();
 
+        // 16 is arbitrary but plenty of space for mode. If the user passed in an invalid mode,
+        // fdopen would fail with EINVAL so we don't need to validate the length ourselves.
+        // Truncating the buf is fine.
+        let mut mode_buf = [0u8; 16];
+        let len = mode_buf.len().saturating_sub(1).min(mode.len());
+        mode_buf[..len].copy_from_slice(&mode.as_bytes()[..len]);
+
+        let mode_cstr = CStr::from_bytes_with_nul(&mode_buf[..=len])
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         // Convert fd to FILE*
-        let mode_cstr = CString::new(mode).unwrap();
         let fp = unsafe { libc::fdopen(fd, mode_cstr.as_ptr()) };
         if fp.is_null() {
             unsafe { libc::close(fd) };

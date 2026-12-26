@@ -10,9 +10,11 @@ use rustpython_compiler_core::OneIndexed;
 #[derive(Debug)]
 pub struct PyTraceback {
     pub next: PyMutex<Option<PyTracebackRef>>,
+    #[pymember(name = "tb_frame", audit_read)]
     pub frame: FrameObjectRef,
+    #[pymember(name = "tb_lasti")]
     #[pytraverse(skip)]
-    pub lasti: u32,
+    pub lasti: i32,
     #[pytraverse(skip)]
     pub lineno: OneIndexed,
 }
@@ -26,13 +28,12 @@ impl PyPayload for PyTraceback {
     }
 }
 
-#[pyclass(with(Constructor))]
 impl PyTraceback {
     #[must_use]
     pub const fn new(
         next: Option<PyRef<Self>>,
         frame: FrameObjectRef,
-        lasti: u32,
+        lasti: i32,
         lineno: OneIndexed,
     ) -> Self {
         Self {
@@ -42,24 +43,17 @@ impl PyTraceback {
             lineno,
         }
     }
+}
 
+#[pyclass(with(Constructor), flags(IMMUTABLETYPE))]
+impl Py<PyTraceback> {
     #[pygetset]
-    fn tb_frame(&self) -> FrameObjectRef {
-        self.frame.clone()
-    }
-
-    #[pygetset]
-    const fn tb_lasti(&self) -> u32 {
-        self.lasti
-    }
-
-    #[pygetset]
-    const fn tb_lineno(&self) -> usize {
+    fn tb_lineno(&self) -> usize {
         self.lineno.get()
     }
 
     #[pygetset]
-    fn tb_next(&self) -> Option<PyRef<Self>> {
+    fn tb_next(&self) -> Option<PyRef<PyTraceback>> {
         self.next.lock().as_ref().cloned()
     }
 
@@ -75,8 +69,8 @@ impl PyTraceback {
 
     #[pygetset(setter)]
     fn set_tb_next(
-        zelf: &Py<Self>,
-        value: PySetterValue<Option<PyRef<Self>>>,
+        zelf: &Self,
+        value: PySetterValue<Option<PyRef<PyTraceback>>>,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
         let value = match value {
@@ -98,19 +92,37 @@ impl PyTraceback {
                 }
             }
         }
-        *zelf.next.lock() = value;
+        // Dropping the old chain can finalize a frame whose locals reenter
+        // this traceback. Publish the replacement before releasing the lock.
+        let _old = core::mem::replace(&mut *zelf.next.lock(), value);
         Ok(())
     }
 }
 
+#[derive(FromArgs)]
+pub struct TracebackArgs {
+    #[pyarg(any)]
+    tb_next: Option<PyRef<PyTraceback>>,
+    #[pyarg(any)]
+    tb_frame: FrameObjectRef,
+    #[pyarg(any)]
+    tb_lasti: i32,
+    #[pyarg(any)]
+    tb_lineno: usize,
+}
+
 impl Constructor for PyTraceback {
-    type Args = (Option<PyRef<Self>>, FrameObjectRef, u32, usize);
+    type Args = TracebackArgs;
 
     fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
-        let (next, frame, lasti, lineno) = args;
-        let lineno =
-            OneIndexed::new(lineno).ok_or_else(|| vm.new_value_error("lineno must be positive"))?;
-        Ok(Self::new(next, frame, lasti, lineno))
+        let lineno = OneIndexed::new(args.tb_lineno)
+            .ok_or_else(|| vm.new_value_error("lineno must be positive"))?;
+        Ok(Self::new(
+            args.tb_next,
+            args.tb_frame,
+            args.tb_lasti,
+            lineno,
+        ))
     }
 }
 
@@ -134,7 +146,7 @@ impl serde::Serialize for PyTraceback {
         struc.serialize_field("lineno", &self.lineno.get())?;
         struc.serialize_field(
             "filename",
-            self.frame.iframe().code().source_path().as_str(),
+            &self.frame.iframe().code().source_path().to_string_lossy(),
         )?;
         struc.end()
     }

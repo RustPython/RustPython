@@ -161,7 +161,8 @@ updates:
     cooldown:
       default-days: 7
   - package-ecosystem: npm
-    directory: /
+    directories:
+      - "wasm/*"
     schedule:
       interval: weekly
     cooldown:
@@ -169,6 +170,10 @@ updates:
       semver-major-days: 30
       semver-minor-days: 7
       semver-patch-days: 3
+    groups:
+      wasm-npm:
+        patterns:
+          - "*"
   - package-ecosystem: pre-commit
     directory: /
     schedule:

@@ -13,7 +13,8 @@
 
 extern crate alloc;
 
-use alloc::string::FromUtf16Error;
+use alloc::{borrow::Cow, string::FromUtf16Error};
+use rustpython_wtf8::Wtf8Buf;
 
 use windows_sys::Win32::{
     Foundation,
@@ -24,6 +25,8 @@ use windows_sys::Win32::{
 pub type HKEY = Registry::HKEY;
 pub const ERROR_MORE_DATA: u32 = Foundation::ERROR_MORE_DATA;
 pub const ERROR_INVALID_HANDLE: u32 = Foundation::ERROR_INVALID_HANDLE;
+pub const ERROR_FILE_NOT_FOUND: u32 = Foundation::ERROR_FILE_NOT_FOUND;
+pub const ERROR_INVALID_DATA: u32 = Foundation::ERROR_INVALID_DATA;
 pub const HKEY_CLASSES_ROOT: HKEY = Registry::HKEY_CLASSES_ROOT;
 pub const HKEY_CURRENT_USER: HKEY = Registry::HKEY_CURRENT_USER;
 pub const HKEY_LOCAL_MACHINE: HKEY = Registry::HKEY_LOCAL_MACHINE;
@@ -94,6 +97,26 @@ pub fn bytes_as_wide_slice(bytes: &[u8]) -> &[u16] {
     u16_slice
 }
 
+pub fn registry_wide_units(bytes: &[u8]) -> Cow<'_, [u16]> {
+    // Windows strings use complete native-endian UTF-16 code units; CPython
+    // ignores a trailing incomplete byte.
+    let bytes = &bytes[..bytes.len() & !1];
+    // SAFETY: Every u16 bit pattern is valid and align_to checks alignment.
+    let (prefix, u16_slice, _) = unsafe { bytes.align_to::<u16>() };
+    if prefix.is_empty() {
+        Cow::Borrowed(u16_slice)
+    } else {
+        Cow::Owned(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_ne_bytes(pair))
+                .collect(),
+        )
+    }
+}
+
 pub fn close_key(hkey: Registry::HKEY) -> u32 {
     unsafe { Registry::RegCloseKey(hkey) }
 }
@@ -109,15 +132,21 @@ pub unsafe fn connect_registry(
 
 pub unsafe fn create_key(
     key: Registry::HKEY,
-    sub_key: &widestring::WideCStr,
+    sub_key: Option<&widestring::WideCStr>,
     out_key: *mut Registry::HKEY,
 ) -> u32 {
-    unsafe { Registry::RegCreateKeyW(key, sub_key.as_ptr(), out_key) }
+    unsafe {
+        Registry::RegCreateKeyW(
+            key,
+            sub_key.map_or(core::ptr::null(), |key| key.as_ptr()),
+            out_key,
+        )
+    }
 }
 
 pub unsafe fn create_key_ex(
     key: Registry::HKEY,
-    sub_key: &widestring::WideCStr,
+    sub_key: Option<&widestring::WideCStr>,
     reserved: u32,
     class: *mut u16,
     options: u32,
@@ -129,7 +158,7 @@ pub unsafe fn create_key_ex(
     unsafe {
         Registry::RegCreateKeyExW(
             key,
-            sub_key.as_ptr(),
+            sub_key.map_or(core::ptr::null(), |key| key.as_ptr()),
             reserved,
             class,
             options,
@@ -157,6 +186,11 @@ pub unsafe fn delete_key_ex(
 pub unsafe fn delete_value(key: Registry::HKEY, value_name: Option<&widestring::WideCStr>) -> u32 {
     let name_ptr = value_name.map_or(core::ptr::null(), |n| n.as_ptr());
     unsafe { Registry::RegDeleteValueW(key, name_ptr) }
+}
+
+pub unsafe fn delete_tree(key: Registry::HKEY, sub_key: Option<&widestring::WideCStr>) -> u32 {
+    let name_ptr = sub_key.map_or(core::ptr::null(), |n| n.as_ptr());
+    unsafe { Registry::RegDeleteTreeW(key, name_ptr) }
 }
 
 pub unsafe fn enum_key_ex(
@@ -278,12 +312,13 @@ pub unsafe fn load_key(
 
 pub unsafe fn open_key_ex(
     key: Registry::HKEY,
-    sub_key: &widestring::WideCStr,
+    sub_key: Option<&widestring::WideCStr>,
     options: u32,
     sam: u32,
     out_key: *mut Registry::HKEY,
 ) -> u32 {
-    unsafe { Registry::RegOpenKeyExW(key, sub_key.as_ptr(), options, sam, out_key) }
+    let name_ptr = sub_key.map_or(core::ptr::null(), |n| n.as_ptr());
+    unsafe { Registry::RegOpenKeyExW(key, name_ptr, options, sam, out_key) }
 }
 
 pub unsafe fn query_value_ex(
@@ -347,9 +382,34 @@ pub fn query_default_value(
     hkey: Registry::HKEY,
     sub_key: Option<&widestring::WideCStr>,
 ) -> Result<String, QueryStringError> {
+    query_default_value_with(hkey, sub_key, |value| {
+        String::from_utf16(value).map_err(QueryStringError::Utf16)
+    })
+}
+
+pub fn query_default_value_wtf8(
+    hkey: Registry::HKEY,
+    sub_key: Option<&widestring::WideCStr>,
+) -> Result<Wtf8Buf, QueryStringError> {
+    query_default_value_with(hkey, sub_key, |value| Ok(Wtf8Buf::from_wide(value)))
+}
+
+fn query_default_value_with<T>(
+    hkey: Registry::HKEY,
+    sub_key: Option<&widestring::WideCStr>,
+    decode: impl Fn(&[u16]) -> Result<T, QueryStringError>,
+) -> Result<T, QueryStringError> {
     let child_key = if let Some(sub_key) = sub_key.filter(|s| !s.is_empty()) {
         let mut out_key = core::ptr::null_mut();
-        let res = unsafe { open_key_ex(hkey, sub_key, 0, Registry::KEY_QUERY_VALUE, &mut out_key) };
+        let res = unsafe {
+            open_key_ex(
+                hkey,
+                Some(sub_key),
+                0,
+                Registry::KEY_QUERY_VALUE,
+                &mut out_key,
+            )
+        };
         if res != 0 {
             return Err(QueryStringError::Code(res));
         }
@@ -380,7 +440,7 @@ pub fn query_default_value(
             continue;
         }
         if res == Foundation::ERROR_FILE_NOT_FOUND {
-            break Ok(String::new());
+            break decode(&[]);
         }
         if res != 0 {
             break Err(QueryStringError::Code(res));
@@ -389,12 +449,12 @@ pub fn query_default_value(
             break Err(QueryStringError::Code(Foundation::ERROR_INVALID_DATA));
         }
 
-        let u16_slice = bytes_as_wide_slice(&buffer[..size as usize]);
+        let u16_slice = registry_wide_units(&buffer[..size as usize]);
         let len = u16_slice
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(u16_slice.len());
-        break String::from_utf16(&u16_slice[..len]).map_err(QueryStringError::Utf16);
+        break decode(&u16_slice[..len]);
     };
 
     if let Some(ck) = child_key {
@@ -406,22 +466,25 @@ pub fn query_default_value(
 
 pub fn query_value_bytes(
     hkey: Registry::HKEY,
-    wide_name: &widestring::WideCStr,
+    wide_name: Option<&widestring::WideCStr>,
 ) -> Result<(Vec<u8>, u32), u32> {
     let mut buf_size: u32 = 0;
     let res = unsafe {
         query_value_ex(
             hkey,
-            Some(wide_name),
+            wide_name,
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             &mut buf_size,
         )
     };
-    if res == Foundation::ERROR_MORE_DATA || buf_size == 0 {
+    if res == Foundation::ERROR_MORE_DATA {
         buf_size = 256;
     } else if res != 0 {
         return Err(res);
+    } else if buf_size == 0 {
+        // Keep a nonzero buffer so a value that grows between calls can retry.
+        buf_size = 256;
     }
 
     let mut ret_buf = vec![0u8; buf_size as usize];
@@ -432,7 +495,7 @@ pub fn query_value_bytes(
         let res = unsafe {
             query_value_ex(
                 hkey,
-                Some(wide_name),
+                wide_name,
                 &mut typ,
                 ret_buf.as_mut_ptr(),
                 &mut ret_size,
@@ -461,7 +524,7 @@ pub fn set_default_value(
         let res = unsafe {
             create_key_ex(
                 hkey,
-                sub_key,
+                Some(sub_key),
                 0,
                 core::ptr::null_mut(),
                 0,
@@ -516,4 +579,26 @@ pub fn expand_environment_strings(
 
     let len = out.iter().position(|&c| c == 0).unwrap_or(out.len());
     String::from_utf16(&out[..len]).map_err(ExpandEnvironmentStringsError::Utf16)
+}
+
+/// Same walk as [`expand_environment_strings`], keeping unpaired surrogates.
+pub fn expand_environment_strings_wide(
+    wide_input: &widestring::WideCStr,
+) -> Result<Vec<u16>, ExpandEnvironmentStringsError> {
+    let required_size = unsafe {
+        Environment::ExpandEnvironmentStringsW(wide_input.as_ptr(), core::ptr::null_mut(), 0)
+    };
+    if required_size == 0 {
+        return Err(ExpandEnvironmentStringsError::Os);
+    }
+    let mut out = vec![0u16; required_size as usize];
+    let written = unsafe {
+        Environment::ExpandEnvironmentStringsW(wide_input.as_ptr(), out.as_mut_ptr(), required_size)
+    };
+    if written == 0 {
+        return Err(ExpandEnvironmentStringsError::Os);
+    }
+    let end = out.iter().position(|&unit| unit == 0).unwrap_or(out.len());
+    out.truncate(end);
+    Ok(out)
 }

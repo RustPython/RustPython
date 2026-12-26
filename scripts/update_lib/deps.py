@@ -329,7 +329,6 @@ DEPENDENCIES = {
         ],
     },
     "re": {
-        "hard_deps": ["sre_compile.py", "sre_constants.py", "sre_parse.py"],
         "test": [
             "test_re.py",
             "re_tests.py",
@@ -570,10 +569,7 @@ DEPENDENCIES = {
     "io": {
         "hard_deps": ["_pyio.py"],
         "test": [
-            "test_io.py",
-            "test_bufio.py",
-            "test_fileio.py",
-            "test_memoryio.py",
+            "test_io",
         ],
     },
     "dbm": {
@@ -607,8 +603,7 @@ DEPENDENCIES = {
     "file": {
         "lib": [],
         "test": [
-            "test_file.py",
-            "test_largefile.py",
+            "test_io",
         ],
     },
     "fcntl": {
@@ -651,6 +646,7 @@ DEPENDENCIES = {
         "lib": [],
         "test": [
             "test_math.py",
+            "test_math_integer.py",
             "test_math_property.py",
         ],
     },
@@ -663,7 +659,7 @@ DEPENDENCIES = {
     },
     "zipfile": {
         "test": [
-            "test_zipfile.py",
+            "test_zipfile/",
             "test_zipfile64.py",
         ],
     },
@@ -676,7 +672,7 @@ DEPENDENCIES = {
     "profile": {
         "test": [
             "test_profile.py",
-            "test_cprofile.py",
+            "test_profiling/test_tracing_profiler.py",
         ],
     },
     "string": {
@@ -691,7 +687,7 @@ DEPENDENCIES = {
             "test_popen.py",
         ],
     },
-    "pyrepl": {
+    "_pyrepl": {
         "test": [
             "test_pyrepl",
             "test_repl.py",
@@ -807,6 +803,9 @@ def resolve_test_to_lib(test_name: str) -> str | None:
 # - hard_deps: files to migrate (tightly coupled, must be migrated together)
 # - data: directories to copy without migration
 TEST_DEPENDENCIES = {
+    "test_datetime": {
+        "hard_deps": ["datetimetester.py"],
+    },
     # Audio tests
     "test_winsound": {
         "data": ["audiodata"],

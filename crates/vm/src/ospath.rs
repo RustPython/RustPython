@@ -1,14 +1,14 @@
-use rustpython_host_env::crt_fd;
-
 use crate::{
-    AsObject, PyObjectRef, PyResult, VirtualMachine,
+    PyObjectRef, PyResult, VirtualMachine,
     builtins::{PyBytes, PyStr},
-    class::StaticType,
-    convert::{IntoPyException, ToPyException, ToPyObject, TryFromObject},
+    convert::{ToPyException, TryFromObject},
     function::FsPath,
 };
 use core::hint::cold_path;
 use std::path::{Path, PathBuf};
+
+#[cfg(feature = "host_env")]
+pub(crate) use crate::ospath_fd::{OsPathOrFd, OsPathOrFdIf};
 
 /// path_converter
 #[derive(Clone, Copy, Default)]
@@ -63,11 +63,11 @@ impl PathConverter {
     }
 
     /// Format a type error message
-    fn type_error_msg(&self, type_name: &str, allow_fd: bool) -> String {
-        let expected = if allow_fd {
-            "string, bytes, os.PathLike or integer"
-        } else {
-            "string, bytes or os.PathLike"
+    fn type_error_msg(&self, type_name: &str, allow_fd: bool, nullable: bool) -> String {
+        let expected = match (allow_fd, nullable) {
+            (true, false) => "string, bytes, os.PathLike or integer",
+            (true, true) => "string, bytes, os.PathLike, integer or None",
+            (false, _) => "string, bytes or os.PathLike",
         };
         format!(
             "{}{} should be {}, not {}",
@@ -78,37 +78,8 @@ impl PathConverter {
         )
     }
 
-    /// Convert to OsPathOrFd (path or file descriptor)
-    pub(crate) fn try_path_or_fd<'fd>(
-        &self,
-        obj: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<OsPathOrFd<'fd>> {
-        // Handle fd (before __fspath__ check, like CPython)
-        if let Some(int) = obj.try_index_opt(vm) {
-            // Warn if bool is used as a file descriptor
-            if obj
-                .class()
-                .is(crate::builtins::bool_::PyBool::static_type())
-            {
-                crate::stdlib::_warnings::warn(
-                    vm.ctx.exceptions.runtime_warning,
-                    "bool is used as a file descriptor".to_owned(),
-                    1,
-                    vm,
-                )?;
-            }
-            let fd = int?.try_to_primitive(vm)?;
-            return unsafe { crt_fd::Borrowed::try_borrow_raw(fd) }
-                .map(OsPathOrFd::Fd)
-                .map_err(|e| e.into_pyexception(vm));
-        }
-
-        self.try_path_inner(obj, true, vm).map(OsPathOrFd::Path)
-    }
-
     /// Convert to OsPath only (no fd support)
-    fn try_path_inner(
+    pub(crate) fn try_path_inner(
         &self,
         obj: PyObjectRef,
         allow_fd: bool,
@@ -120,8 +91,28 @@ impl PathConverter {
             Err(obj) => obj,
         };
 
+        self.try_pathlike(obj, allow_fd, vm)
+    }
+
+    /// Convert an object already known not to be a str or bytes.
+    pub(crate) fn try_pathlike(
+        &self,
+        obj: PyObjectRef,
+        allow_fd: bool,
+        vm: &VirtualMachine,
+    ) -> PyResult<OsPath> {
+        self.try_pathlike_with_nullable(obj, allow_fd, false, vm)
+    }
+
+    pub(crate) fn try_pathlike_with_nullable(
+        &self,
+        obj: PyObjectRef,
+        allow_fd: bool,
+        nullable: bool,
+        vm: &VirtualMachine,
+    ) -> PyResult<OsPath> {
         // Call __fspath__
-        let type_error_msg = || self.type_error_msg(&obj.class().name(), allow_fd);
+        let type_error_msg = || self.type_error_msg(&obj.class().name(), allow_fd, nullable);
         let method =
             vm.get_method_or_type_error(obj.clone(), identifier!(vm, __fspath__), type_error_msg)?;
         if vm.is_none(&method) {
@@ -132,8 +123,7 @@ impl PathConverter {
         // Match __fspath__ result
         self.try_match_str_bytes(result.clone(), vm)?.map_err(|_| {
             vm.new_type_error(format!(
-                "{}expected {}.__fspath__() to return str or bytes, not {}",
-                self.error_prefix(),
+                "expected {}.__fspath__() to return str or bytes, not {}",
                 obj.class().name(),
                 result.class().name(),
             ))
@@ -141,7 +131,7 @@ impl PathConverter {
     }
 
     /// Try to match str or bytes, returns Err(obj) if neither
-    fn try_match_str_bytes(
+    pub(crate) fn try_match_str_bytes(
         &self,
         obj: PyObjectRef,
         vm: &VirtualMachine,
@@ -169,8 +159,8 @@ impl PathConverter {
                 }))
             }
             b @ PyBytes => {
-                check_nul(&b)?;
-                let path = FsPath::bytes_as_os_str(&b, vm)?.to_owned();
+                check_nul(b.as_bytes())?;
+                let path = FsPath::bytes_as_os_str(b.as_bytes(), vm)?.into_owned();
                 Ok(Ok(OsPath {
                     path,
                     origin: Some(b.into()),
@@ -201,14 +191,22 @@ pub enum OutputMode {
 }
 
 impl OutputMode {
-    pub(super) fn process_path(self, path: impl Into<PathBuf>, vm: &VirtualMachine) -> PyObjectRef {
-        fn inner(mode: OutputMode, path: PathBuf, vm: &VirtualMachine) -> PyObjectRef {
+    pub(super) fn process_path(self, path: impl Into<PathBuf>, vm: &VirtualMachine) -> PyResult {
+        fn inner(mode: OutputMode, path: PathBuf, vm: &VirtualMachine) -> PyResult {
             match mode {
-                OutputMode::String => vm.fsdecode(path).into(),
-                OutputMode::Bytes => vm
-                    .ctx
-                    .new_bytes(path.into_os_string().into_encoded_bytes())
-                    .into(),
+                OutputMode::String => vm.fsdecode(path).map(Into::into),
+                OutputMode::Bytes => {
+                    #[cfg(windows)]
+                    if vm.state.config.settings.legacy_windows_fs_encoding {
+                        use std::os::windows::ffi::OsStrExt;
+                        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+                        return vm.fsencode_wide(&wide).map(Into::into);
+                    }
+                    Ok(vm
+                        .ctx
+                        .new_bytes(path.into_os_string().into_encoded_bytes())
+                        .into())
+                }
             }
         }
         inner(self, path.into(), vm)
@@ -219,26 +217,6 @@ impl OsPath {
     pub fn new_str(path: impl Into<std::ffi::OsString>) -> Self {
         let path = path.into();
         Self { path, origin: None }
-    }
-
-    pub(crate) fn from_fspath(fspath: FsPath, vm: &VirtualMachine) -> PyResult<Self> {
-        let path = fspath.as_os_str(vm)?.into_owned();
-        let origin = match fspath {
-            FsPath::Str(s) => s.into(),
-            FsPath::Bytes(b) => b.into(),
-        };
-        Ok(Self {
-            path,
-            origin: Some(origin),
-        })
-    }
-
-    /// Convert an object to OsPath using the os.fspath-style error message.
-    /// This is used by open() which should report "expected str, bytes or os.PathLike object, not"
-    /// instead of "should be string, bytes or os.PathLike, not".
-    pub(crate) fn try_from_fspath(obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<Self> {
-        let fspath = FsPath::try_from_path_like(obj, true, vm)?;
-        Self::from_fspath(fspath, vm)
     }
 
     #[must_use]
@@ -265,9 +243,9 @@ impl OsPath {
         widestring::WideCString::from_os_str(&self.path).map_err(|err| err.to_pyexception(vm))
     }
 
-    pub fn filename(&self, vm: &VirtualMachine) -> PyObjectRef {
+    pub fn filename(&self, vm: &VirtualMachine) -> PyResult {
         if let Some(ref origin) = self.origin {
-            origin.clone()
+            Ok(origin.clone())
         } else {
             // Default to string when no origin (e.g., from new_str)
             OutputMode::String.process_path(self.path.clone(), vm)
@@ -296,62 +274,25 @@ impl TryFromObject for OsPath {
     }
 }
 
-// path_t with allow_fd in CPython
-#[derive(Clone)]
-pub(crate) enum OsPathOrFd<'fd> {
-    Path(OsPath),
-    Fd(crt_fd::Borrowed<'fd>),
-}
-
-impl TryFromObject for OsPathOrFd<'_> {
-    fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
-        PathConverter::new().try_path_or_fd(obj, vm)
-    }
-}
-
-impl From<OsPath> for OsPathOrFd<'_> {
-    fn from(path: OsPath) -> Self {
-        Self::Path(path)
-    }
-}
-
-impl OsPathOrFd<'_> {
-    pub(crate) fn filename(&self, vm: &VirtualMachine) -> PyObjectRef {
-        match self {
-            Self::Path(path) => path.filename(vm),
-            Self::Fd(fd) => fd.to_pyobject(vm),
-        }
-    }
-}
-
-impl crate::exceptions::OSErrorBuilder {
-    #[must_use]
-    pub(crate) fn with_filename<'a>(
-        error: &std::io::Error,
-        filename: impl Into<OsPathOrFd<'a>>,
-        vm: &VirtualMachine,
-    ) -> crate::builtins::PyBaseExceptionRef {
-        // TODO: return type to PyRef<PyOSError>
-        use crate::exceptions::ToOSErrorBuilder;
-        let builder = error.to_os_error_builder(vm);
-        let builder = builder.filename(filename.into().filename(vm));
-        builder.build(vm).upcast()
+#[cfg(feature = "host_io")]
+impl OsPath {
+    pub(crate) fn from_fspath(fspath: FsPath, vm: &VirtualMachine) -> PyResult<Self> {
+        let path = fspath.as_os_str(vm)?.into_owned();
+        let origin = match fspath {
+            FsPath::Str(s) => s.into(),
+            FsPath::Bytes(b) => b.into(),
+        };
+        Ok(Self {
+            path,
+            origin: Some(origin),
+        })
     }
 
-    /// Like `with_filename`, but strips winerror on Windows.
-    /// Use for C runtime errors (open, fstat, etc.) that should produce
-    /// `[Errno X]` format instead of `[WinError X]`.
-    #[must_use]
-    pub(crate) fn with_filename_from_errno<'a>(
-        error: &std::io::Error,
-        filename: impl Into<OsPathOrFd<'a>>,
-        vm: &VirtualMachine,
-    ) -> crate::builtins::PyBaseExceptionRef {
-        use crate::exceptions::ToOSErrorBuilder;
-        let builder = error.to_os_error_builder(vm);
-        #[cfg(windows)]
-        let builder = builder.without_winerror();
-        let builder = builder.filename(filename.into().filename(vm));
-        builder.build(vm).upcast()
+    /// Convert an object to OsPath using the os.fspath-style error message.
+    /// Used by open(), which should report "expected str, bytes or os.PathLike object, not"
+    /// instead of "should be string, bytes or os.PathLike, not".
+    pub(crate) fn try_from_fspath(obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<Self> {
+        let fspath = FsPath::try_from_path_like(obj, true, vm)?;
+        Self::from_fspath(fspath, vm)
     }
 }

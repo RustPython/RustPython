@@ -4,17 +4,20 @@ pub(crate) use zlib::module_def;
 
 #[pymodule]
 mod zlib {
-    use crate::compression::DecompressArgs;
+    use crate::compression::{DecompressArgs, DecompressorArgs};
     use crate::vm::{
         Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyBytesRef, PyIntRef, PyType, PyTypeRef},
+        builtins::{PyBaseExceptionRef, PyBytes, PyBytesRef, PyIntRef, PyStr, PyType, PyTypeRef},
         common::lock::PyMutex,
-        convert::TryFromBorrowedObject,
-        function::{ArgBytesLike, ArgPrimitiveIndex, ArgSize, OptionalArg},
+        convert::TryFromObject,
+        function::{ArgBytesLike, ArgCInt, ArgIndex, OptionalArg, PySsize},
+        object::PyAtomicRef,
         types::Constructor,
     };
     use adler32::RollingAdler32 as Adler32;
     use alloc::fmt;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use num_traits::ToPrimitive;
     use rustpython_common::compression::zlib as backend;
 
     #[pyattr]
@@ -24,8 +27,19 @@ mod zlib {
         Z_NO_COMPRESSION, Z_NO_FLUSH, Z_PARTIAL_FLUSH, Z_RLE, Z_SYNC_FLUSH, Z_TREES,
     };
 
-    #[pyattr(name = "__version__")]
-    const __VERSION__: &str = "1.0";
+    #[pyfunction]
+    fn __getattr__(name: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        if name.downcast_ref::<PyStr>().and_then(|name| name.to_str()) == Some("__version__") {
+            crate::vm::stdlib::_warnings::warn(
+                vm.ctx.exceptions.deprecation_warning,
+                "'__version__' is deprecated and slated for removal in Python 3.20".to_owned(),
+                1,
+                vm,
+            )?;
+            return Ok(vm.ctx.new_str("1.0").into());
+        }
+        Err(vm.new_attribute_error(format!("module 'zlib' has no attribute {}", name.repr(vm)?)))
+    }
 
     // We statically link libz-rs, so the compile-time and runtime versions
     // always match.
@@ -38,7 +52,7 @@ mod zlib {
     #[pyattr]
     const DEF_BUF_SIZE: usize = backend::DEF_BUF_SIZE;
     #[pyattr]
-    const DEF_MEM_LEVEL: u8 = 8;
+    const DEF_MEM_LEVEL: i32 = backend::DEF_MEM_LEVEL as i32;
 
     #[pyattr(once)]
     fn error(vm: &VirtualMachine) -> PyTypeRef {
@@ -49,38 +63,106 @@ mod zlib {
         )
     }
 
+    #[derive(FromArgs)]
+    struct Adler32Args {
+        #[pyarg(positional)]
+        data: ArgBytesLike,
+        #[pyarg(positional, default = 1)]
+        value: ArgIndex,
+    }
+
     #[pyfunction]
-    fn adler32(data: ArgBytesLike, begin_state: OptionalArg<PyIntRef>) -> u32 {
+    fn adler32(args: Adler32Args) -> u32 {
+        let Adler32Args { data, value } = args;
         data.with_ref(|data| {
-            let begin_state = begin_state.map_or(1, |i| i.as_u32_mask());
-            let mut hasher = Adler32::from_value(begin_state);
+            let value = value.into_int_ref().as_u32_mask();
+            let mut hasher = Adler32::from_value(value);
             hasher.update_buffer(data);
             hasher.hash()
         })
     }
 
+    #[derive(FromArgs)]
+    struct Crc32Args {
+        #[pyarg(positional)]
+        data: ArgBytesLike,
+        #[pyarg(positional, default = 0)]
+        value: ArgIndex,
+    }
+
     #[pyfunction]
-    fn crc32(data: ArgBytesLike, begin_state: OptionalArg<PyIntRef>) -> u32 {
-        crate::binascii::crc32(data, begin_state)
+    fn crc32(args: Crc32Args) -> u32 {
+        let Crc32Args { data, value } = args;
+        crate::binascii::crc32_impl(data, value)
+    }
+
+    struct ChecksumValue(u32);
+
+    impl TryFromObject for ChecksumValue {
+        fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+            let value = obj.try_index(vm)?;
+            if !value
+                .as_bigint()
+                .to_i64()
+                .is_some_and(|value| (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&value))
+            {
+                crate::vm::stdlib::_warnings::warn(
+                    vm.ctx.exceptions.deprecation_warning,
+                    "integer value out of range".to_owned(),
+                    1,
+                    vm,
+                )?;
+            }
+            Ok(Self(value.as_u32_mask()))
+        }
+    }
+
+    fn checksum_length(len2: PyIntRef, vm: &VirtualMachine) -> PyResult<backend::ChecksumLength> {
+        let len2 = len2.try_to_primitive::<backend::ChecksumLength>(vm)?;
+        if len2 < 0 {
+            return Err(vm.new_value_error("len2 must be non-negative".to_owned()));
+        }
+        Ok(len2)
+    }
+
+    #[pyfunction]
+    fn adler32_combine(
+        adler1: ChecksumValue,
+        adler2: ChecksumValue,
+        len2: PyIntRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<u32> {
+        let len2 = checksum_length(len2, vm)?;
+        Ok(backend::adler32_combine(adler1.0, adler2.0, len2))
+    }
+
+    #[pyfunction]
+    fn crc32_combine(
+        crc1: ChecksumValue,
+        crc2: ChecksumValue,
+        len2: PyIntRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<u32> {
+        let len2 = checksum_length(len2, vm)?;
+        Ok(backend::crc32_combine(crc1.0, crc2.0, len2))
     }
 
     #[derive(FromArgs)]
     struct PyFuncCompressArgs {
         #[pyarg(positional)]
         data: ArgBytesLike,
-        #[pyarg(any, default = Level::new(Z_DEFAULT_COMPRESSION))]
-        level: Level,
-        #[pyarg(any, default = ArgPrimitiveIndex { value: MAX_WBITS })]
-        wbits: ArgPrimitiveIndex<i32>,
+        #[pyarg(any, default = ::Z_DEFAULT_COMPRESSION)]
+        level: ArgCInt,
+        #[pyarg(any, default = ::MAX_WBITS)]
+        wbits: ArgCInt,
     }
 
     #[pyfunction]
     fn compress(args: PyFuncCompressArgs, vm: &VirtualMachine) -> PyResult<PyBytesRef> {
         let PyFuncCompressArgs { data, level, wbits } = args;
-        let level = level
-            .value()
-            .ok_or_else(|| new_zlib_error("Bad compression level", vm))?;
-        let encoded = data.with_ref(|data| backend::compress(data, level, wbits.value));
+        let encoded = data.with_ref(|data| {
+            backend::compress(data, level.into_primitive(), wbits.into_primitive())
+        });
         encoded
             .map(|data| vm.ctx.new_bytes(data))
             .map_err(|err| new_init_or_zlib_error(err, vm))
@@ -90,10 +172,10 @@ mod zlib {
     struct PyFuncDecompressArgs {
         #[pyarg(positional)]
         data: ArgBytesLike,
-        #[pyarg(any, default = ArgPrimitiveIndex { value: MAX_WBITS })]
-        wbits: ArgPrimitiveIndex<i32>,
-        #[pyarg(any, default = ArgPrimitiveIndex { value: DEF_BUF_SIZE })]
-        bufsize: ArgPrimitiveIndex<usize>,
+        #[pyarg(any, default = ::MAX_WBITS)]
+        wbits: ArgCInt,
+        #[pyarg(any, default = DEF_BUF_SIZE as isize, py_default = "DEF_BUF_SIZE")]
+        bufsize: PySsize,
     }
 
     #[pyfunction]
@@ -103,15 +185,18 @@ mod zlib {
             wbits,
             bufsize,
         } = args;
-        data.with_ref(|data| backend::decompress(data, wbits.value, bufsize.value))
+        let bufsize = usize::try_from(bufsize)
+            .map_err(|_| vm.new_value_error("bufsize cannot be negative"))?;
+        data.with_ref(|data| backend::decompress(data, wbits.into_primitive(), bufsize))
             .map_err(|err| new_init_or_zlib_error(err, vm))
     }
 
     #[derive(FromArgs)]
     struct DecompressobjArgs {
-        #[pyarg(any, default = ArgPrimitiveIndex { value: MAX_WBITS })]
-        wbits: ArgPrimitiveIndex<i32>,
-        #[pyarg(any, optional)]
+        #[pyarg(any, default = ::MAX_WBITS)]
+        wbits: ArgCInt,
+        // Missing dictionary is empty bytes.
+        #[pyarg(any, optional, py_default = "b''")]
         zdict: OptionalArg<ArgBytesLike>,
     }
 
@@ -123,8 +208,9 @@ mod zlib {
 
     #[pyfunction]
     fn decompressobj(args: DecompressobjArgs, vm: &VirtualMachine) -> PyResult<PyDecompress> {
-        let decompress = backend::Decompressor::new(args.wbits.value, owned_dict(args.zdict))
-            .map_err(|err| new_init_or_zlib_error(err, vm))?;
+        let decompress =
+            backend::Decompressor::new(args.wbits.into_primitive(), owned_dict(args.zdict))
+                .map_err(|err| new_init_or_zlib_error(err, vm))?;
         Ok(PyDecompress {
             inner: PyMutex::new(PyDecompressInner {
                 decompress,
@@ -183,80 +269,92 @@ mod zlib {
         }
 
         #[pygetset]
-        fn eof(&self) -> bool {
-            self.inner.lock().decompress.eof()
+        fn eof(zelf: &Py<Self>) -> bool {
+            zelf.inner.lock().decompress.eof()
         }
 
         #[pygetset]
-        fn unused_data(&self) -> PyBytesRef {
-            self.inner.lock().unused_data.clone()
+        fn unused_data(zelf: &Py<Self>) -> PyBytesRef {
+            zelf.inner.lock().unused_data.clone()
         }
 
         #[pygetset]
-        fn unconsumed_tail(&self) -> PyBytesRef {
-            self.inner.lock().unconsumed_tail.clone()
+        fn unconsumed_tail(zelf: &Py<Self>) -> PyBytesRef {
+            zelf.inner.lock().unconsumed_tail.clone()
         }
 
         #[pymethod]
-        fn decompress(&self, args: DecompressArgs, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        fn decompress(
+            zelf: &Py<Self>,
+            args: DecompressArgs,
+            vm: &VirtualMachine,
+        ) -> PyResult<Vec<u8>> {
             let max_length: usize = args
                 .raw_max_length()
-                .unwrap_or(0)
                 .try_into()
                 .map_err(|_| vm.new_value_error("max_length must be non-negative"))?;
             let max_length = (max_length != 0).then_some(max_length);
             let data = &*args.data();
 
-            let mut inner = self.inner.lock();
+            let mut inner = zelf.inner.lock();
             let result = inner.decompress.decompress(data, max_length);
             inner.sync_visible_state(vm);
-            result.map_err(|err| new_zlib_error(err, vm))
+            result.map_err(|err| new_decompress_error(err, vm))
         }
 
         #[pymethod]
-        fn flush(&self, length: OptionalArg<ArgSize>, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        fn flush(
+            zelf: &Py<Self>,
+            length: OptionalArg<PySsize>,
+            vm: &VirtualMachine,
+        ) -> PyResult<Vec<u8>> {
             let length = match length {
-                OptionalArg::Present(ArgSize { value }) if value <= 0 => {
+                OptionalArg::Present(value) if value <= 0 => {
                     return Err(vm.new_value_error("length must be greater than zero"));
                 }
-                OptionalArg::Present(ArgSize { value }) => value as usize,
+                OptionalArg::Present(value) => value as usize,
                 OptionalArg::Missing => DEF_BUF_SIZE,
             };
 
-            let mut inner = self.inner.lock();
+            let mut inner = zelf.inner.lock();
             let result = inner.decompress.flush(length);
             inner.sync_visible_state(vm);
-            result.map_err(|err| new_zlib_error(err, vm))
+            result.map_err(|err| new_decompress_error(err, vm))
         }
 
         #[pymethod]
-        fn copy(&self, vm: &VirtualMachine) -> PyResult<Self> {
-            self.copy_inner(vm)
+        fn copy(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Self> {
+            zelf.copy_inner(vm)
         }
 
-        #[pymethod(name = "__copy__")]
-        fn copy_dunder(&self, vm: &VirtualMachine) -> PyResult<Self> {
-            self.copy_inner(vm)
+        #[pymethod]
+        fn __copy__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Self> {
+            zelf.copy_inner(vm)
         }
 
-        #[pymethod(name = "__deepcopy__")]
-        fn deepcopy(&self, _memo: PyObjectRef, vm: &VirtualMachine) -> PyResult<Self> {
-            self.copy_inner(vm)
+        #[pymethod]
+        fn __deepcopy__(
+            zelf: &Py<Self>,
+            _memo: PyObjectRef,
+            vm: &VirtualMachine,
+        ) -> PyResult<Self> {
+            zelf.copy_inner(vm)
         }
     }
 
     #[derive(FromArgs)]
     struct CompressobjArgs {
-        #[pyarg(any, default = Level::new(Z_DEFAULT_COMPRESSION))]
-        level: Level,
-        #[pyarg(any, default = DEFLATED)]
-        method: i32,
-        #[pyarg(any, default = ArgPrimitiveIndex { value: MAX_WBITS })]
-        wbits: ArgPrimitiveIndex<i32>,
-        #[pyarg(any, name = "memLevel", default = DEF_MEM_LEVEL)]
-        mem_level: u8,
-        #[pyarg(any, default = Z_DEFAULT_STRATEGY)]
-        strategy: i32,
+        #[pyarg(any, default = ::Z_DEFAULT_COMPRESSION)]
+        level: ArgCInt,
+        #[pyarg(any, default = ::DEFLATED)]
+        method: ArgCInt,
+        #[pyarg(any, default = ::MAX_WBITS)]
+        wbits: ArgCInt,
+        #[pyarg(any, name = "memLevel", default = ::DEF_MEM_LEVEL)]
+        mem_level: ArgCInt,
+        #[pyarg(any, default = ::Z_DEFAULT_STRATEGY)]
+        strategy: ArgCInt,
+        // Omission is distinct from an explicit None.
         #[pyarg(any, optional)]
         zdict: OptionalArg<ArgBytesLike>,
     }
@@ -271,16 +369,13 @@ mod zlib {
             strategy,
             zdict,
         } = args;
-        let level = level
-            .value()
-            .ok_or_else(|| vm.new_value_error("Invalid initialization option"))?;
         let zdict = owned_dict(zdict);
         let compress = backend::Compressor::new(
-            level,
-            method,
-            wbits.value,
-            mem_level.into(),
-            strategy,
+            level.into_primitive(),
+            method.into_primitive(),
+            wbits.into_primitive(),
+            mem_level.into_primitive(),
+            strategy.into_primitive(),
             zdict.as_deref(),
         )
         .map_err(|err| new_init_or_zlib_error(err, vm))?;
@@ -317,32 +412,40 @@ mod zlib {
         }
 
         #[pymethod]
-        fn compress(&self, data: ArgBytesLike, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-            data.with_ref(|data| self.inner.lock().compress(data))
+        fn compress(zelf: &Py<Self>, data: ArgBytesLike, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+            data.with_ref(|data| zelf.inner.lock().compress(data))
                 .map_err(|err| new_zlib_error(err, vm))
         }
 
         #[pymethod]
-        fn flush(&self, mode: OptionalArg<i32>, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-            self.inner
+        fn flush(
+            zelf: &Py<Self>,
+            mode: OptionalArg<ArgCInt>,
+            vm: &VirtualMachine,
+        ) -> PyResult<Vec<u8>> {
+            zelf.inner
                 .lock()
-                .flush(mode.unwrap_or(Z_FINISH))
+                .flush(mode.map(ArgCInt::into_primitive).unwrap_or(Z_FINISH))
                 .map_err(|err| new_zlib_error(err, vm))
         }
 
         #[pymethod]
-        fn copy(&self, vm: &VirtualMachine) -> PyResult<Self> {
-            self.copy_inner(vm)
+        fn copy(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Self> {
+            zelf.copy_inner(vm)
         }
 
-        #[pymethod(name = "__copy__")]
-        fn copy_dunder(&self, vm: &VirtualMachine) -> PyResult<Self> {
-            self.copy_inner(vm)
+        #[pymethod]
+        fn __copy__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Self> {
+            zelf.copy_inner(vm)
         }
 
-        #[pymethod(name = "__deepcopy__")]
-        fn deepcopy(&self, _memo: PyObjectRef, vm: &VirtualMachine) -> PyResult<Self> {
-            self.copy_inner(vm)
+        #[pymethod]
+        fn __deepcopy__(
+            zelf: &Py<Self>,
+            _memo: PyObjectRef,
+            vm: &VirtualMachine,
+        ) -> PyResult<Self> {
+            zelf.copy_inner(vm)
         }
     }
 
@@ -358,39 +461,24 @@ mod zlib {
             backend::InitError::InvalidOption => {
                 vm.new_value_error("Invalid initialization option")
             }
+            backend::InitError::Memory => vm.no_memory_error(),
             backend::InitError::Zlib(message) => new_zlib_error(message, vm),
         }
     }
 
-    struct Level(Option<i32>);
-
-    impl Level {
-        const fn new(level: i32) -> Self {
-            if matches!(
-                level,
-                Z_DEFAULT_COMPRESSION | Z_NO_COMPRESSION..=Z_BEST_COMPRESSION
-            ) {
-                Self(Some(level))
-            } else {
-                Self(None)
-            }
-        }
-
-        const fn value(self) -> Option<i32> {
-            self.0
-        }
-    }
-
-    impl<'a> TryFromBorrowedObject<'a> for Level {
-        fn try_from_borrowed_object(vm: &VirtualMachine, obj: &'a PyObject) -> PyResult<Self> {
-            let level: i32 = obj.try_index(vm)?.try_to_primitive(vm)?;
-            Ok(Self::new(level))
+    fn new_decompress_error(
+        error: backend::DecompressError,
+        vm: &VirtualMachine,
+    ) -> PyBaseExceptionRef {
+        match error {
+            backend::DecompressError::Zlib(message) => new_zlib_error(message, vm),
+            backend::DecompressError::Memory => vm.no_memory_error(),
+            backend::DecompressError::Eof => vm.new_eof_error("End of stream already reached"),
         }
     }
 
     struct PyZlibDecompressorInner {
         decompress: backend::ZlibDecompressor,
-        unused_data: PyBytesRef,
     }
 
     #[pyattr]
@@ -399,6 +487,14 @@ mod zlib {
     struct ZlibDecompressor {
         #[pytraverse(skip)]
         inner: PyMutex<PyZlibDecompressorInner>,
+        #[pymember]
+        #[pytraverse(skip)]
+        eof: AtomicBool,
+        #[pymember]
+        #[pytraverse(skip)]
+        needs_input: AtomicBool,
+        #[pymember(type = "object_ex")]
+        unused_data: PyAtomicRef<Option<PyObject>>,
     }
 
     impl fmt::Debug for ZlibDecompressor {
@@ -407,53 +503,57 @@ mod zlib {
         }
     }
 
+    // Keep the symbolic default used by CPython's Clinic signature.
+    #[derive(FromArgs)]
+    struct ZlibDecompressorArgs {
+        #[pyarg(any, default = ::MAX_WBITS)]
+        wbits: ArgCInt,
+        // Missing dictionary is empty bytes.
+        #[pyarg(any, optional, py_default = "b''")]
+        zdict: OptionalArg<ArgBytesLike>,
+    }
+
     impl Constructor for ZlibDecompressor {
-        type Args = DecompressobjArgs;
+        type Args = ZlibDecompressorArgs;
 
         fn py_new(_cls: &Py<PyType>, args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
             let decompress =
-                backend::ZlibDecompressor::new(args.wbits.value, owned_dict(args.zdict))
+                backend::ZlibDecompressor::new(args.wbits.into_primitive(), owned_dict(args.zdict))
                     .map_err(|err| new_init_or_zlib_error(err, vm))?;
             Ok(Self {
-                inner: PyMutex::new(PyZlibDecompressorInner {
-                    decompress,
-                    unused_data: vm.ctx.empty_bytes.clone(),
-                }),
+                inner: PyMutex::new(PyZlibDecompressorInner { decompress }),
+                eof: AtomicBool::new(false),
+                needs_input: AtomicBool::new(true),
+                unused_data: PyAtomicRef::from(Some(vm.ctx.empty_bytes.clone().into())),
             })
         }
     }
 
     #[pyclass(with(Constructor))]
     impl ZlibDecompressor {
-        #[pygetset]
-        fn eof(&self) -> bool {
-            self.inner.lock().decompress.eof()
-        }
-
-        #[pygetset]
-        fn unused_data(&self) -> PyBytesRef {
-            self.inner.lock().unused_data.clone()
-        }
-
-        #[pygetset]
-        fn needs_input(&self) -> bool {
-            self.inner.lock().decompress.needs_input()
-        }
-
         #[pymethod]
-        fn decompress(&self, args: DecompressArgs, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        fn decompress(
+            zelf: &Py<Self>,
+            args: DecompressorArgs,
+            vm: &VirtualMachine,
+        ) -> PyResult<Vec<u8>> {
             let max_length = args.max_length();
             let data = &*args.data();
 
-            let mut inner = self.inner.lock();
+            let mut inner = zelf.inner.lock();
             let result = inner.decompress.decompress(data, max_length);
-            if inner.unused_data.as_bytes() != inner.decompress.unused_data() {
-                inner.unused_data = vm.ctx.new_bytes(inner.decompress.unused_data().to_vec());
+            zelf.eof.store(inner.decompress.eof(), Ordering::Relaxed);
+            zelf.needs_input
+                .store(inner.decompress.needs_input(), Ordering::Relaxed);
+            let stale = zelf.unused_data.deref().is_none_or(|obj| {
+                obj.downcast_ref::<PyBytes>()
+                    .is_none_or(|bytes| bytes.as_bytes() != inner.decompress.unused_data())
+            });
+            if stale {
+                let bytes = vm.ctx.new_bytes(inner.decompress.unused_data().to_vec());
+                let _previous = unsafe { zelf.unused_data.swap(Some(bytes.into())) };
             }
-            result.map_err(|err| match err {
-                backend::DecompressError::Zlib(err) => new_zlib_error(err, vm),
-                backend::DecompressError::Eof => vm.new_eof_error("End of stream already reached"),
-            })
+            result.map_err(|err| new_decompress_error(err, vm))
         }
     }
 }

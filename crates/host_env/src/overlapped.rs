@@ -108,9 +108,8 @@ impl Operation {
     }
 
     pub fn get_result(&mut self, wait: bool) -> io::Result<TransferResult> {
-        use windows_sys::Win32::Foundation::{
-            ERROR_IO_INCOMPLETE, ERROR_OPERATION_ABORTED, ERROR_SUCCESS, GetLastError,
-        };
+        use crate::winapi::{ERROR_IO_INCOMPLETE, ERROR_OPERATION_ABORTED, ERROR_SUCCESS};
+        use windows_sys::Win32::Foundation::GetLastError;
 
         let mut transferred = 0;
         let ret = unsafe {
@@ -790,16 +789,15 @@ pub fn start_wsa_recv_from(
     }
 }
 
-pub fn connect_pipe(address: &str) -> io::Result<isize> {
+pub fn connect_pipe(address: &WideCStr) -> io::Result<isize> {
     use windows_sys::Win32::{
         Foundation::{GENERIC_READ, GENERIC_WRITE},
         Storage::FileSystem::{CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING},
     };
 
-    let address_wide: Vec<u16> = address.encode_utf16().chain(core::iter::once(0)).collect();
     let handle = unsafe {
         CreateFileW(
-            address_wide.as_ptr(),
+            address.as_ptr(),
             GENERIC_READ | GENERIC_WRITE,
             0,
             core::ptr::null(),

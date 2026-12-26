@@ -1,6 +1,6 @@
-use core::f64;
-use malachite_bigint::{BigInt, ToBigInt};
+use core::f64::consts::LOG10_2;
 use num_traits::{Signed, ToPrimitive};
+use rustpython_bigint::{BigInt, ToBigInt};
 
 #[must_use]
 pub const fn decompose_float(value: f64) -> (f64, i32) {
@@ -29,7 +29,7 @@ pub const fn decompose_float(value: f64) -> (f64, i32) {
 /// # Examples
 ///
 /// ```
-/// use malachite_bigint::BigInt;
+/// use rustpython_bigint::BigInt;
 /// use rustpython_common::float_ops::eq_int;
 /// let a = 1.0f64;
 /// let b = BigInt::from(1);
@@ -90,141 +90,7 @@ pub fn floordiv(v1: f64, v2: f64) -> Option<f64> {
     divmod(v1, v2).map(|(d, _)| d)
 }
 
-// Canonical (floordiv, mod) for floats matching CPython's _float_div_mod
-// (Objects/floatobject.c). `mod_` and `floordiv` delegate here so that
-// `divmod(a, b) == (a // b, a % b)` holds by construction.
-#[must_use]
-pub fn divmod(v1: f64, v2: f64) -> Option<(f64, f64)> {
-    if v2 == 0.0 {
-        return None;
-    }
-    let mut m = v1 % v2;
-    let mut d = (v1 - m) / v2;
-    if m != 0.0 {
-        // Non-zero remainder must have the sign of the divisor.
-        if v2.is_sign_negative() != m.is_sign_negative() {
-            m += v2;
-            d -= 1.0;
-        }
-    } else {
-        // Zero remainder: sign matches divisor (IEEE 754 / CPython contract).
-        m = (0.0_f64).copysign(v2);
-    }
-    let d = if d != 0.0 {
-        let f = d.floor();
-        // Snap up if (v1 - m) / v2 undershot the true integer quotient by
-        // more than half an ULP (mirrors CPython's `if (div - *floordiv > 0.5)`).
-        if d - f > 0.5 { f + 1.0 } else { f }
-    } else {
-        // Zero quotient: take the sign of the true quotient v1 / v2.
-        (0.0_f64).copysign(v1 / v2)
-    };
-    Some((d, m))
-}
-
-// nextafter algorithm based off of https://gitlab.com/bronsonbdevost/next_afterf
-#[allow(clippy::float_cmp)]
-#[must_use]
-pub fn nextafter(x: f64, y: f64) -> f64 {
-    if x == y {
-        y
-    } else if x.is_nan() || y.is_nan() {
-        f64::NAN
-    } else if x >= f64::INFINITY {
-        f64::MAX
-    } else if x <= f64::NEG_INFINITY {
-        f64::MIN
-    } else if x == 0.0 {
-        f64::from_bits(1).copysign(y)
-    } else {
-        // next x after 0 if y is farther from 0 than x, otherwise next towards 0
-        // the sign is a separate bit in floats, so bits+1 moves away from 0 no matter the float
-        let b = x.to_bits();
-        let bits = if (y > x) == (x > 0.0) { b + 1 } else { b - 1 };
-        let ret = f64::from_bits(bits);
-        if ret == 0.0 { ret.copysign(x) } else { ret }
-    }
-}
-
-#[allow(clippy::float_cmp)]
-#[must_use]
-pub fn nextafter_with_steps(x: f64, y: f64, steps: u64) -> f64 {
-    if x == y {
-        y
-    } else if x.is_nan() || y.is_nan() {
-        f64::NAN
-    } else if x >= f64::INFINITY {
-        f64::MAX
-    } else if x <= f64::NEG_INFINITY {
-        f64::MIN
-    } else if x == 0.0 {
-        f64::from_bits(1).copysign(y)
-    } else {
-        if steps == 0 {
-            return x;
-        }
-
-        if x.is_nan() {
-            return x;
-        }
-
-        if y.is_nan() {
-            return y;
-        }
-
-        let sign_bit: u64 = 1 << 63;
-
-        let mut ux = x.to_bits();
-        let uy = y.to_bits();
-
-        let ax = ux & !sign_bit;
-        let ay = uy & !sign_bit;
-
-        // If signs are different
-        if ((ux ^ uy) & sign_bit) != 0 {
-            return if ax + ay <= steps {
-                f64::from_bits(uy)
-            } else if ax < steps {
-                let result = (uy & sign_bit) | (steps - ax);
-                f64::from_bits(result)
-            } else {
-                ux -= steps;
-                f64::from_bits(ux)
-            };
-        }
-
-        // If signs are the same
-        if ax > ay {
-            if ax - ay >= steps {
-                ux -= steps;
-                f64::from_bits(ux)
-            } else {
-                f64::from_bits(uy)
-            }
-        } else if ay - ax >= steps {
-            ux += steps;
-            f64::from_bits(ux)
-        } else {
-            f64::from_bits(uy)
-        }
-    }
-}
-
-#[must_use]
-pub fn ulp(x: f64) -> f64 {
-    if x.is_nan() {
-        return x;
-    }
-    let x = x.abs();
-    let x2 = nextafter(x, f64::INFINITY);
-    if x2.is_infinite() {
-        // special case: x is the largest positive representable float
-        let x2 = nextafter(x, f64::NEG_INFINITY);
-        x - x2
-    } else {
-        x2 - x
-    }
-}
+pub use rustpython_literal::float::divmod;
 
 #[must_use]
 pub fn round_float_digits(x: f64, ndigits: i32) -> Option<f64> {
@@ -240,9 +106,8 @@ pub fn round_float_digits(x: f64, ndigits: i32) -> Option<f64> {
         return Some(x);
     }
 
-    const NDIGITS_MAX: i32 =
-        ((f64::MANTISSA_DIGITS as i32 - f64::MIN_EXP) as f64 * f64::consts::LOG10_2) as i32;
-    const NDIGITS_MIN: i32 = -(((f64::MAX_EXP + 1) as f64 * f64::consts::LOG10_2) as i32);
+    const NDIGITS_MAX: i32 = ((f64::MANTISSA_DIGITS as i32 - f64::MIN_EXP) as f64 * LOG10_2) as i32;
+    const NDIGITS_MIN: i32 = -(((f64::MAX_EXP + 1) as f64 * LOG10_2) as i32);
 
     if ndigits > NDIGITS_MAX {
         return Some(x);
@@ -782,52 +647,61 @@ mod tests {
     fn hash_float_smallest_subnormal() {
         // hash(5e-324) == 16777216 (CPython 3.14 ground truth). The pre-fix
         // bit-twiddling frexp returned 8404992 here.
-        assert_eq!(hash_float(f64::from_bits(1)), Some(16777216));
+        assert_eq!(
+            hash_float(f64::from_bits(1)),
+            Some(if usize::BITS == 64 { 16777216 } else { 2048 })
+        );
     }
 
     /// Differential float-hash table captured from CPython 3.14.5, spanning
     /// subnormal boundaries, powers of two across the whole exponent range, and
-    /// a spread of normals.
+    /// a spread of normals. The 32-bit column uses the same rational values
+    /// reduced modulo 2**31 - 1 instead of 2**61 - 1.
     #[test]
     fn hash_float_matches_cpython() {
-        const HASH_CASES: &[(u64, i64)] = &[
-            (0x0000000000000001, 16777216),            // smallest subnormal 5e-324
-            (0x0000000000000002, 33554432),            // subnormal
-            (0x00000000deadbeef, 62678480394911744),   // subnormal midrange
-            (0x0008000000000000, 16384),               // subnormal high bit
-            (0x000fffffffffffff, 2305843009196949503), // largest subnormal
-            (0x0010000000000000, 32768),               // DBL_MIN smallest normal
-            (0x8000000000000001, -16777216),           // negative smallest subnormal
-            (0x0020000000000000, 65536),               // 2**-1021
-            (0x0170000000000000, 137438953472),        // 2**-1000
-            (0x39b0000000000000, 4194304),             // 2**-100
-            (0x3f50000000000000, 2251799813685248),    // 2**-10
-            (0x3fe0000000000000, 1152921504606846976), // 2**-1
-            (0x3ff0000000000000, 1),                   // 2**0
-            (0x4000000000000000, 2),                   // 2**1
-            (0x4090000000000000, 1024),                // 2**10
-            (0x4630000000000000, 549755813888),        // 2**100
-            (0x7e70000000000000, 16777216),            // 2**1000
-            (0x7fe0000000000000, 140737488355328),     // 2**1023
-            (0xffe0000000000000, -140737488355328),    // -2**1023
-            (0x3ff8000000000000, 1152921504606846977), // 1.5
-            (0x400921fb54442d18, 326490430436040707),  // 3.141592653589793
-            (0x7e37e43c8800759c, 1224995262755759164), // 1e+300
-            (0x01a56e1fc2f8f359, 482449582752280463),  // 1e-300
-            (0x40c81cd6c8b43958, 1563361560246628409), // 12345.678
-            (0x3fb999999999999a, 230584300921369408),  // 0.1
-            (0x4005666666666666, 1556444031219243010), // 2.675
-            (0x4132d68700000000, 1234567),             // 1234567.0
-            (0x44dfe154f457ea13, 1428027733287631914), // 6.022e+23
-            (0x3c07a42f549647fb, 851769299698974080),  // 1.602e-19
-            (0xbff0000000000000, -2),                  // -1.0
-            (0xbfb999999999999a, -230584300921369408), // -0.1
+        const HASH_CASES: &[(u64, i64, i32)] = &[
+            (0x0000000000000001, 16777216, 2048), // smallest subnormal 5e-324
+            (0x0000000000000002, 33554432, 4096), // subnormal
+            (0x00000000deadbeef, 62678480394911744, 1844938218), // subnormal midrange
+            (0x0008000000000000, 16384, 1),       // subnormal high bit
+            (0x000fffffffffffff, 2305843009196949503, 2147481601), // largest subnormal
+            (0x0010000000000000, 32768, 2),       // DBL_MIN smallest normal
+            (0x8000000000000001, -16777216, -2048), // negative smallest subnormal
+            (0x0020000000000000, 65536, 4),       // 2**-1021
+            (0x0170000000000000, 137438953472, 8388608), // 2**-1000
+            (0x39b0000000000000, 4194304, 16777216), // 2**-100
+            (0x3f50000000000000, 2251799813685248, 2097152), // 2**-10
+            (0x3fe0000000000000, 1152921504606846976, 1073741824), // 2**-1
+            (0x3ff0000000000000, 1, 1),           // 2**0
+            (0x4000000000000000, 2, 2),           // 2**1
+            (0x4090000000000000, 1024, 1024),     // 2**10
+            (0x4630000000000000, 549755813888, 128), // 2**100
+            (0x7e70000000000000, 16777216, 256),  // 2**1000
+            (0x7fe0000000000000, 140737488355328, 1), // 2**1023
+            (0xffe0000000000000, -140737488355328, -2), // -2**1023
+            (0x3ff8000000000000, 1152921504606846977, 1073741825), // 1.5
+            (0x400921fb54442d18, 326490430436040707, 864580935), // 3.141592653589793
+            (0x7e37e43c8800759c, 1224995262755759164, 260391960), // 1e+300
+            (0x01a56e1fc2f8f359, 482449582752280463, 1685713680), // 1e-300
+            (0x40c81cd6c8b43958, 1563361560246628409, 46720115), // 12345.678
+            (0x3fb999999999999a, 230584300921369408, 1932735308), // 0.1
+            (0x4005666666666666, 1556444031219243010, 161060457), // 2.675
+            (0x4132d68700000000, 1234567, 1234567), // 1234567.0
+            (0x44dfe154f457ea13, 1428027733287631914, 1940176229), // 6.022e+23
+            (0x3c07a42f549647fb, 851769299698974080, 186692435), // 1.602e-19
+            (0xbff0000000000000, -2, -2),         // -1.0
+            (0xbfb999999999999a, -230584300921369408, -1932735308), // -0.1
         ];
-        for &(bits, expected) in HASH_CASES {
+        for &(bits, expected64, expected32) in HASH_CASES {
+            let expected = if usize::BITS == 64 {
+                expected64
+            } else {
+                i64::from(expected32)
+            };
             let v = f64::from_bits(bits);
             assert_eq!(
                 hash_float(v),
-                Some(expected),
+                Some(expected as crate::hash::PyHash),
                 "hash mismatch for {v:e} (bits {bits:#018x})"
             );
         }

@@ -1,8 +1,8 @@
 use core::ops::ControlFlow;
 use rustpython_compiler_core::bytecode::{
-    CodeObject, ConstantData, Constants, Instruction, OpArg, OpArgState,
+    CodeObject, CommonConstant, ConstantData, Constants, Instruction, Names, OpArg, OpArgState,
 };
-use rustpython_jit::{CompiledCode, JitType};
+use rustpython_jit::{CompiledCode, JitCompileError, JitType};
 use rustpython_wtf8::{Wtf8, Wtf8Buf};
 use std::collections::HashMap;
 
@@ -14,6 +14,10 @@ pub(crate) struct Function {
 
 impl Function {
     pub(crate) fn compile(self) -> CompiledCode {
+        self.try_compile().expect("Compile failure")
+    }
+
+    pub(crate) fn try_compile(self) -> Result<CompiledCode, JitCompileError> {
         let mut arg_types = Vec::new();
         for arg in self.code.arg_names().args {
             let arg_type = match self.annotations.get(AsRef::<Wtf8>::as_ref(arg.as_str())) {
@@ -38,7 +42,7 @@ impl Function {
             _ => None,
         };
 
-        rustpython_jit::compile(&self.code, &arg_types, ret_type).expect("Compile failure")
+        rustpython_jit::compile(&self.code, &arg_types, ret_type)
     }
 }
 
@@ -90,10 +94,10 @@ fn extract_annotations_from_annotate_code(code: &CodeObject) -> HashMap<Wtf8Buf,
                 stack.push((true, consti.get(arg).as_usize()));
             }
             Instruction::LoadName { namei } => {
-                stack.push((false, namei.get(arg) as usize));
+                stack.push((false, namei.get(arg).as_usize()));
             }
             Instruction::LoadGlobal { namei } => {
-                stack.push((false, (namei.get(arg) >> 1) as usize));
+                stack.push((false, namei.get(arg).name_idx().as_usize()));
             }
             Instruction::BuildMap { count } => {
                 let count = count.get(arg) as usize;
@@ -133,7 +137,7 @@ fn extract_annotations_from_annotate_code(code: &CodeObject) -> HashMap<Wtf8Buf,
                                     ),
                                 }
                             } else {
-                                match code.names.get(val_idx) {
+                                match code.names.as_slice().get(val_idx) {
                                     Some(name) => name.clone(),
                                     None => panic!(
                                         "Annotation name idx out of bounds for '{:?}': {} (len={})",
@@ -198,7 +202,7 @@ impl StackMachine {
         instruction: Instruction,
         arg: OpArg,
         constants: &Constants<ConstantData>,
-        names: &[String],
+        names: &Names<String>,
     ) -> ControlFlow<()> {
         match instruction {
             Instruction::Resume { .. } | Instruction::Cache | Instruction::NotTaken => {
@@ -207,13 +211,22 @@ impl StackMachine {
             Instruction::LoadConst { consti } => {
                 self.stack.push(constants[consti.get(arg)].clone().into())
             }
+            Instruction::LoadCommonConstant { idx } => {
+                self.stack.push(match idx.get(arg) {
+                    CommonConstant::None => StackValue::None,
+                    CommonConstant::EmptyStr => StackValue::String(String::new()),
+                    constant => unimplemented!(
+                        "common constant {constant:?} isn't yet supported in py_function!"
+                    ),
+                });
+            }
             Instruction::LoadName { namei } => self
                 .stack
-                .push(StackValue::String(names[namei.get(arg) as usize].clone())),
+                .push(StackValue::String(names[namei.get(arg)].clone())),
             Instruction::StoreName { namei } => {
                 let idx = namei.get(arg);
                 self.locals
-                    .insert(names[idx as usize].clone(), self.stack.pop().unwrap());
+                    .insert(names[idx].clone(), self.stack.pop().unwrap());
             }
             Instruction::StoreAttr { .. } => {
                 // Do nothing except throw away the stack values
@@ -309,7 +322,7 @@ impl StackMachine {
     }
 }
 
-macro_rules! jit_function {
+macro_rules! py_function {
     ($func_name:ident => $($t:tt)*) => {
         {
             let code = rustpython_derive::py_compile!(
@@ -319,8 +332,14 @@ macro_rules! jit_function {
             let code = code.decode(rustpython_compiler_core::bytecode::BasicBag);
             let mut machine = $crate::common::StackMachine::new();
             machine.run(code);
-            machine.get_function(stringify!($func_name)).compile()
+            machine.get_function(stringify!($func_name))
         }
+    };
+}
+
+macro_rules! jit_function {
+    ($func_name:ident => $($t:tt)*) => {
+        py_function!($func_name => $($t)*).compile()
     };
     ($func_name:ident($($arg_name:ident:$arg_type:ty),*) -> $ret_type:ty => $($t:tt)*) => {
         {

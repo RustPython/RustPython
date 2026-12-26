@@ -1,19 +1,19 @@
-use super::{PyStr, PyStrRef, PyType, PyTypeRef, PyWeak};
+use super::{PyStr, PyStrRef, PyType, PyWeak};
 use crate::common::lock::LazyLock;
 use crate::{
-    Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine, atomic_func,
-    class::{PyClassDef, PyClassImpl},
-    common::hash::PyHash,
-    function::{FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue, PySetterValue},
+    AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
+    atomic_func,
+    class::PyClassImpl,
+    function::{Either, FuncArgs, PyArithmeticValue, PyComparisonValue, PySetterValue},
     protocol::{PyIter, PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
-    stdlib::builtins::reversed,
     types::{
-        AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, GetAttr, Hashable,
-        IterNext, Iterable, PyComparisonOp, Representable, SetAttr,
+        AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, GetAttr, IterNext,
+        Iterable, PyComparisonOp, SetAttr,
     },
 };
+use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 
-#[pyclass(module = false, name = "weakproxy", unhashable = true)]
+#[pyclass(module = "weakref", name = "ProxyType", unhashable = true)]
 #[derive(Debug)]
 #[repr(transparent)]
 pub struct PyWeakProxy(PyWeak);
@@ -23,7 +23,7 @@ impl PyPayload for PyWeakProxy {
 
     #[inline]
     unsafe fn validate_downcastable_from(obj: &PyObject) -> bool {
-        <Self as ::rustpython_vm::class::PyClassDef>::BASICSIZE <= obj.class().slots.basicsize
+        <Self as ::rustpython_vm::class::PyClassDef>::BASICSIZE <= obj.class().slots().basicsize
             && obj
                 .class()
                 .fast_issubclass(<Self as ::rustpython_vm::class::StaticType>::static_type())
@@ -38,30 +38,26 @@ impl PyPayload for PyWeakProxy {
 #[derive(FromArgs)]
 pub struct WeakProxyNewArgs {
     #[pyarg(positional)]
-    referent: PyObjectRef,
+    object: PyObjectRef,
     #[pyarg(positional, optional)]
-    callback: OptionalArg<PyObjectRef>,
+    callback: Option<PyObjectRef>,
 }
 
 impl Constructor for PyWeakProxy {
-    type Args = WeakProxyNewArgs;
+    type Args = ();
 
-    fn slot_new(cls: PyTypeRef, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-        let _ = cls;
-        let Self::Args { referent, callback } = args.bind_for(vm, Self::NAME)?;
-        let callback = callback
-            .into_option()
-            .filter(|callback| !vm.is_none(callback));
-        let proxy = Self::new_weakproxy(referent.as_ref(), callback, vm)?;
-        Ok(proxy.into())
-    }
-
-    fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
-        unimplemented!("use slot_new")
+    fn py_new(cls: &Py<PyType>, _args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
+        Err(vm.new_type_error(format!("cannot create '{}' instances", cls.slot_name())))
     }
 }
 
 impl PyWeakProxy {
+    pub fn from_new_args(args: WeakProxyNewArgs, vm: &VirtualMachine) -> PyResult<PyRef<PyWeak>> {
+        let WeakProxyNewArgs { object, callback } = args;
+        let callback = callback.filter(|callback| !vm.is_none(callback));
+        Self::new_weakproxy(object.as_ref(), callback, vm)
+    }
+
     pub fn new_weakproxy(
         referent: &PyObject,
         callback: Option<PyObjectRef>,
@@ -82,8 +78,8 @@ impl PyWeakProxy {
 }
 
 #[pyclass(
-    module = false,
-    name = "weakcallableproxy",
+    module = "weakref",
+    name = "CallableProxyType",
     base = PyWeakProxy,
     ctx = "weakcallableproxy_type",
     unhashable = true
@@ -92,8 +88,16 @@ impl PyWeakProxy {
 #[repr(transparent)]
 pub struct PyWeakCallableProxy(PyWeakProxy);
 
-#[pyclass(with(Callable))]
+#[pyclass(with(Callable, Constructor), flags(IMMUTABLETYPE))]
 impl PyWeakCallableProxy {}
+
+impl Constructor for PyWeakCallableProxy {
+    type Args = ();
+
+    fn py_new(cls: &Py<PyType>, _args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
+        Err(vm.new_type_error(format!("cannot create '{}' instances", cls.slot_name())))
+    }
+}
 
 impl Callable for PyWeakCallableProxy {
     type Args = FuncArgs;
@@ -103,29 +107,88 @@ impl Callable for PyWeakCallableProxy {
     }
 }
 
-#[pyclass(with(
-    GetAttr,
-    SetAttr,
-    Constructor,
-    Comparable,
-    AsNumber,
-    AsSequence,
-    AsMapping,
-    Representable,
-    IterNext
-))]
 impl PyWeakProxy {
     fn try_upgrade(&self, vm: &VirtualMachine) -> PyResult {
         self.0.upgrade().ok_or_else(|| new_reference_error(vm))
     }
 
-    #[pymethod]
-    fn __str__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-        zelf.try_upgrade(vm)?.str(vm)
-    }
-
     fn len(&self, vm: &VirtualMachine) -> PyResult<usize> {
         self.try_upgrade(vm)?.length(vm)
+    }
+    fn __contains__(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
+        self.try_upgrade(vm)?
+            .sequence_unchecked()
+            .contains(needle, vm)
+    }
+
+    fn getitem(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult {
+        let obj = self.try_upgrade(vm)?;
+        obj.get_item(needle, vm)
+    }
+
+    fn setitem(&self, needle: &PyObject, value: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        let obj = self.try_upgrade(vm)?;
+        obj.set_item(needle, value, vm)
+    }
+
+    fn delitem(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+        let obj = self.try_upgrade(vm)?;
+        obj.del_item(needle, vm)
+    }
+}
+
+impl Comparable for PyWeakProxy {
+    fn slot_richcompare(
+        zelf: &PyObject,
+        other: &PyObject,
+        op: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<Either<PyObjectRef, PyComparisonValue>> {
+        proxy_binary_op(zelf, other, vm, |vm, a, b| a.rich_compare(b, op, vm)).map(Either::A)
+    }
+
+    fn cmp(
+        zelf: &Py<Self>,
+        other: &PyObject,
+        op: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyComparisonValue> {
+        match Self::slot_richcompare(zelf.as_object(), other, op, vm)? {
+            Either::A(value) => PyArithmeticValue::from_object(vm, value)
+                .map(|value| value.try_to_bool(vm))
+                .transpose(),
+            Either::B(value) => Ok(value),
+        }
+    }
+}
+
+#[pyclass(
+    with(
+        Comparable,
+        GetAttr,
+        SetAttr,
+        Constructor,
+        AsNumber,
+        AsSequence,
+        AsMapping,
+        IterNext
+    ),
+    flags(IMMUTABLETYPE)
+)]
+impl Py<PyWeakProxy> {
+    #[pymethod]
+    #[inline]
+    fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyWeakProxy>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyWeakProxy::repr_wtf8(zelf, vm)?))
+    }
+
+    /// Return str(self).
+    #[pymethod]
+    fn __str__(zelf: &Self, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        zelf.try_upgrade(vm)?.str(vm)
     }
 
     #[pymethod]
@@ -136,32 +199,7 @@ impl PyWeakProxy {
     #[pymethod]
     fn __reversed__(&self, vm: &VirtualMachine) -> PyResult {
         let obj = self.try_upgrade(vm)?;
-        reversed(obj, vm)
-    }
-    fn __contains__(&self, needle: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
-        self.try_upgrade(vm)?
-            .sequence_unchecked()
-            .contains(&needle, vm)
-    }
-
-    fn getitem(&self, needle: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        let obj = self.try_upgrade(vm)?;
-        obj.get_item(&*needle, vm)
-    }
-
-    fn setitem(
-        &self,
-        needle: PyObjectRef,
-        value: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<()> {
-        let obj = self.try_upgrade(vm)?;
-        obj.set_item(&*needle, value, vm)
-    }
-
-    fn delitem(&self, needle: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-        let obj = self.try_upgrade(vm)?;
-        obj.del_item(&*needle, vm)
+        vm.call_method(&obj, identifier!(vm, __reversed__).as_str(), ())
     }
 }
 
@@ -175,7 +213,7 @@ impl Iterable for PyWeakProxy {
 impl IterNext for PyWeakProxy {
     fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
         let obj = zelf.try_upgrade(vm)?;
-        if obj.class().slots.iternext.load().is_none() {
+        if obj.class().slots().iternext.load().is_none() {
             return Err(vm.new_type_error("Weakref proxy referenced a non-iterator"));
         }
         PyIter::new(obj).next(vm)
@@ -241,13 +279,16 @@ fn proxy_binary_op(
     a: &PyObject,
     b: &PyObject,
     vm: &VirtualMachine,
-    op: fn(&VirtualMachine, &PyObject, &PyObject) -> PyResult,
+    op: impl FnOnce(&VirtualMachine, &PyObject, &PyObject) -> PyResult,
 ) -> PyResult {
     let a_up = proxy_upgrade_opt(a, vm)?;
     let b_up = proxy_upgrade_opt(b, vm)?;
     let a_ref = a_up.as_deref().unwrap_or(a);
     let b_ref = b_up.as_deref().unwrap_or(b);
-    op(vm, a_ref, b_ref)
+    let result = op(vm, a_ref, b_ref);
+    // CPython releases unwrapped operands in argument order after the callback.
+    drop(a_up);
+    result
 }
 
 macro_rules! proxy_binary_slot {
@@ -269,7 +310,10 @@ fn proxy_ternary_op(
     let a_ref = a_up.as_deref().unwrap_or(a);
     let b_ref = b_up.as_deref().unwrap_or(b);
     let c_ref = c_up.as_deref().unwrap_or(c);
-    op(vm, a_ref, b_ref, c_ref)
+    let result = op(vm, a_ref, b_ref, c_ref);
+    drop(a_up);
+    drop(b_up);
+    result
 }
 
 macro_rules! proxy_ternary_slot {
@@ -333,29 +377,12 @@ impl AsNumber for PyWeakProxy {
     }
 }
 
-impl Comparable for PyWeakProxy {
-    fn cmp(
-        zelf: &Py<Self>,
-        other: &PyObject,
-        op: PyComparisonOp,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyComparisonValue> {
-        let obj = zelf.try_upgrade(vm)?;
-        // CPython parity (Objects/weakref.c::proxy_richcompare): delegate to
-        // PyObject_RichCompare on the referent, not the bool variant.
-        let res = obj.rich_compare(other.to_owned(), op, vm)?;
-        PyArithmeticValue::from_object(vm, res)
-            .map(|o| o.try_to_bool(vm))
-            .transpose()
-    }
-}
-
 impl AsSequence for PyWeakProxy {
     fn as_sequence() -> &'static PySequenceMethods {
         static AS_SEQUENCE: LazyLock<PySequenceMethods> = LazyLock::new(|| PySequenceMethods {
             length: atomic_func!(|seq, vm| PyWeakProxy::sequence_downcast(seq).len(vm)),
             contains: atomic_func!(|seq, needle, vm| {
-                PyWeakProxy::sequence_downcast(seq).__contains__(needle.to_owned(), vm)
+                PyWeakProxy::sequence_downcast(seq).__contains__(needle, vm)
             }),
             ..PySequenceMethods::NOT_IMPLEMENTED
         });
@@ -368,14 +395,14 @@ impl AsMapping for PyWeakProxy {
         static AS_MAPPING: PyMappingMethods = PyMappingMethods {
             length: atomic_func!(|mapping, vm| PyWeakProxy::mapping_downcast(mapping).len(vm)),
             subscript: atomic_func!(|mapping, needle, vm| {
-                PyWeakProxy::mapping_downcast(mapping).getitem(needle.to_owned(), vm)
+                PyWeakProxy::mapping_downcast(mapping).getitem(needle, vm)
             }),
             ass_subscript: atomic_func!(|mapping, needle, value, vm| {
                 let zelf = PyWeakProxy::mapping_downcast(mapping);
                 if let Some(value) = value {
-                    zelf.setitem(needle.to_owned(), value, vm)
+                    zelf.setitem(needle, value, vm)
                 } else {
-                    zelf.delitem(needle.to_owned(), vm)
+                    zelf.delitem(needle, vm)
                 }
             }),
         };
@@ -383,25 +410,24 @@ impl AsMapping for PyWeakProxy {
     }
 }
 
-impl Representable for PyWeakProxy {
+impl PyWeakProxy {
     #[inline]
-    fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-        zelf.try_upgrade(vm)?.repr(vm)
-    }
-
-    #[cold]
-    fn repr_str(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
-        unreachable!("use repr instead")
+    fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+        let id = zelf.get_id();
+        let Some(obj) = zelf.0.upgrade() else {
+            return Ok(format!("<weakproxy at {id:#x}; dead>").into());
+        };
+        let type_name = obj.class().fully_qualified_name(vm)?;
+        let obj_id = obj.get_id();
+        Ok(wtf8_concat!(
+            format!("<weakproxy at {id:#x}; to '"),
+            type_name,
+            format!("' at {obj_id:#x}>")
+        ))
     }
 }
 
 pub(crate) fn init(context: &'static Context) {
     PyWeakProxy::extend_class(context, context.types.weakproxy_type);
     PyWeakCallableProxy::extend_class(context, context.types.weakcallableproxy_type);
-}
-
-impl Hashable for PyWeakProxy {
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        zelf.try_upgrade(vm)?.hash(vm)
-    }
 }

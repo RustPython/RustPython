@@ -109,4 +109,20 @@ class cls_no_doc:
 assert not (cls_no_doc.method.__code__.co_flags & 0x4000000)
 assert cls_no_doc.method.__doc__ is None
 
+# The constant cache shares equal slices, but not their bounds with other constants.
+code = compile(
+    "a[10001:10002:10003]\ndef f(): return a[10001:10002:10003]\n"
+    "plain = (10001, 10002, 10003)",
+    "<test>",
+    "exec",
+)
+inner_code = next(c for c in code.co_consts if isinstance(c, type(code)))
+outer_slice = next(c for c in code.co_consts if isinstance(c, slice))
+inner_slice = next(c for c in inner_code.co_consts if isinstance(c, slice))
+plain = next(c for c in code.co_consts if isinstance(c, tuple))
+bounds = (outer_slice.start, outer_slice.stop, outer_slice.step)
+assert outer_slice is inner_slice
+assert bounds == plain
+assert all(bound is not value for bound, value in zip(bounds, plain, strict=True))
+
 print("All co_consts tests passed!")

@@ -1,10 +1,11 @@
 use crate::{
-    AsObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
-    builtins::{PyBaseExceptionRef, PyBytesRef, PyTuple, PyTupleRef, PyTypeRef},
-    common::{static_cell, str::wchar_t},
+    PyObject, PyObjectRef, PyResult, VirtualMachine,
+    builtins::{PyBaseExceptionRef, PyByteArray, PyBytes, PyTuple, PyTupleRef, PyTypeRef},
+    common::{lock::PyRwLock, rc::PyRc, str::wchar_t},
     convert::ToPyObject,
     exceptions,
-    function::{ArgBytesLike, ArgIntoBool, ArgIntoFloat},
+    function::{ArgIntoBool, ArgIntoComplex, ArgIntoFloat, ArgMemoryBuffer},
+    vm::InterpreterCell,
 };
 
 use rustpython_common::wtf8::Wtf8Buf;
@@ -12,65 +13,13 @@ use rustpython_common::wtf8::Wtf8Buf;
 use core::{fmt, iter::Peekable, mem};
 use half::f16;
 use itertools::Itertools;
-use malachite_bigint::BigInt;
+use num_complex::Complex64;
 use num_traits::{PrimInt, ToPrimitive};
-use std::os::raw;
+use rustpython_bigint::BigInt;
+use std::{collections::HashMap, os::raw};
 
-type PackFunc = fn(&VirtualMachine, FormatType, PyObjectRef, &mut [u8]) -> Result<(), PackError>;
+type PackFunc = fn(&VirtualMachine, FormatType, &PyObject, &mut dyn FnMut(&[u8])) -> PyResult<()>;
 type UnpackFunc = fn(&VirtualMachine, &[u8]) -> PyObjectRef;
-
-/// Why a value could not be packed.
-///
-/// `struct` reports both as `struct.error`, so the kind travels beside the
-/// exception rather than in it; `memoryview`, which reports them as TypeError
-/// and ValueError, is what needs to tell them apart.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PackErrorKind {
-    /// The value was not the kind of thing the format takes.
-    Type,
-    /// The value was the right kind, and the format has no room for it.
-    Value,
-    /// The value's own code raised, and that error is the answer as it is.
-    Raised,
-}
-
-pub struct PackError {
-    pub kind: PackErrorKind,
-    pub exception: PyBaseExceptionRef,
-}
-
-impl PackError {
-    fn new<T: Into<Wtf8Buf>>(kind: PackErrorKind, vm: &VirtualMachine, msg: T) -> Self {
-        Self {
-            kind,
-            exception: new_struct_error(vm, msg),
-        }
-    }
-
-    /// An error raised by something other than the packing itself, such as a
-    /// conversion running the value's own code.
-    fn from_exception(exception: PyBaseExceptionRef, vm: &VirtualMachine) -> Self {
-        let kind = if exception.fast_isinstance(vm.ctx.exceptions.type_error) {
-            PackErrorKind::Type
-        } else if exception.fast_isinstance(vm.ctx.exceptions.overflow_error)
-            || exception.fast_isinstance(vm.ctx.exceptions.value_error)
-        {
-            PackErrorKind::Value
-        } else {
-            PackErrorKind::Raised
-        };
-        Self { kind, exception }
-    }
-
-    /// An error that is the answer exactly as it was raised. `pack_single()`
-    /// leaves `'?'` to `PyObject_IsTrue()` this way, with no message of its own.
-    fn raised(exception: PyBaseExceptionRef) -> Self {
-        Self {
-            kind: PackErrorKind::Raised,
-            exception,
-        }
-    }
-}
 
 static OVERFLOW_MSG: &str = "total struct size too long"; // not a const to reduce code size
 
@@ -157,6 +106,8 @@ pub(crate) enum FormatType {
     Float = b'f',
     Double = b'd',
     LongDouble = b'g',
+    FloatComplex = b'F',
+    DoubleComplex = b'D',
     VoidP = b'P',
     PyObject = b'O',
 }
@@ -168,7 +119,7 @@ impl fmt::Debug for FormatType {
 }
 
 impl FormatType {
-    fn info(self, e: Endianness) -> &'static FormatInfo {
+    pub(crate) fn info(self, e: Endianness) -> &'static FormatInfo {
         use mem::{align_of, size_of};
 
         macro_rules! native_info {
@@ -221,6 +172,8 @@ impl FormatType {
                     Self::Float => nonnative_info!(f32, $end),
                     Self::Double => nonnative_info!(f64, $end),
                     Self::LongDouble => nonnative_info!(f64, $end), // long double same as double
+                    Self::FloatComplex => nonnative_info!(PackFloatComplex, $end),
+                    Self::DoubleComplex => nonnative_info!(PackDoubleComplex, $end),
                     Self::PyObject => nonnative_info!(usize, $end), // pointer size
                     _ => unreachable!(),                            // size_t or void*
                 }
@@ -260,6 +213,8 @@ impl FormatType {
                 Self::Float => native_info!(raw::c_float),
                 Self::Double => native_info!(raw::c_double),
                 Self::LongDouble => native_info!(raw::c_double), // long double same as double for now
+                Self::FloatComplex => native_info!(PackFloatComplex),
+                Self::DoubleComplex => native_info!(PackDoubleComplex),
                 Self::VoidP => native_info!(*mut raw::c_void),
                 Self::PyObject => native_info!(*mut raw::c_void), // pointer to PyObject
             },
@@ -299,8 +254,11 @@ impl FormatCode {
         let mut codes = vec![];
         while chars.peek().is_some() {
             // Skip whitespace before repeat count or format char
-            while let Some(b' ' | b'\t' | b'\n' | b'\r') = chars.peek() {
+            while let Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) = chars.peek() {
                 chars.next();
+            }
+            if chars.peek().is_none() {
+                break;
             }
 
             // determine repeat operator:
@@ -324,86 +282,30 @@ impl FormatCode {
             // determine format char:
             let c = match chars.next() {
                 Some(c) => c,
-                None => {
-                    // If we have a repeat count but only whitespace follows, error
-                    if repeat != 1 {
-                        return Err("repeat count given without format specifier".to_owned());
-                    }
-                    // Otherwise, we're done parsing
-                    break;
-                }
+                None => return Err("repeat count given without format specifier".to_owned()),
             };
 
-            // Check for embedded null character
-            if c == 0 {
-                return Err(exceptions::NulError.to_string());
-            }
-
-            // PEP3118: Handle extended format specifiers
-            // T{...} - struct, X{} - function pointer, (...) - array shape, :name: - field name
-            if c == b'T' || c == b'X' {
-                // Skip struct/function pointer: consume until matching '}'
-                if chars.peek() == Some(&b'{') {
-                    chars.next(); // consume '{'
-                    let mut depth = 1;
-                    while depth > 0 {
-                        match chars.next() {
-                            Some(b'{') => depth += 1,
-                            Some(b'}') => depth -= 1,
-                            None => return Err("unmatched '{' in format".to_owned()),
-                            _ => {}
-                        }
-                    }
-                    continue;
+            // prepare_s: struct accepts primitive fields, not the extended
+            // exporter grammar (records, subarrays, names or nested byte order).
+            let c = if c == b'Z' {
+                match chars.next() {
+                    Some(b'f') => b'F',
+                    Some(b'd') => b'D',
+                    _ => return Err("bad char in struct format".to_owned()),
                 }
-            }
-
-            if c == b'(' {
-                // Skip array shape: consume until matching ')'
-                let mut depth = 1;
-                while depth > 0 {
-                    match chars.next() {
-                        Some(b'(') => depth += 1,
-                        Some(b')') => depth -= 1,
-                        None => return Err("unmatched '(' in format".to_owned()),
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-
-            if c == b':' {
-                // Skip field name: consume until next ':'
-                loop {
-                    match chars.next() {
-                        Some(b':') => break,
-                        None => return Err("unmatched ':' in format".to_owned()),
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-
-            if c == b'{'
-                || c == b'}'
-                || c == b'&'
-                || c == b'<'
-                || c == b'>'
-                || c == b'@'
-                || c == b'='
-                || c == b'!'
-            {
-                // Skip standalone braces (pointer targets, etc.), pointer prefix, and nested endianness markers
-                continue;
-            }
-
+            } else {
+                c
+            };
             let code = FormatType::try_from(c)
                 .ok()
                 .filter(|c| match c {
-                    FormatType::SSizeT
-                    | FormatType::SizeT
-                    | FormatType::VoidP
-                    | FormatType::Ucs4Char => endianness == Endianness::Native,
+                    FormatType::SSizeT | FormatType::SizeT | FormatType::VoidP => {
+                        endianness == Endianness::Native
+                    }
+                    FormatType::WideChar
+                    | FormatType::Ucs4Char
+                    | FormatType::LongDouble
+                    | FormatType::PyObject => false,
                     _ => true,
                 })
                 .ok_or_else(|| "bad char in struct format".to_owned())?;
@@ -423,7 +325,10 @@ impl FormatCode {
                 info,
                 pre_padding: padding,
             };
-            arg_count += code.arg_count();
+            arg_count = arg_count
+                .checked_add(code.arg_count())
+                .filter(|&count| isize::try_from(count).is_ok())
+                .ok_or_else(|| OVERFLOW_MSG.to_owned())?;
             codes.push(code);
 
             offset = (info.size as isize)
@@ -471,8 +376,83 @@ pub struct FormatSpec {
     pub arg_count: usize,
 }
 
+/// Bounded, interpreter-local cache for `struct` functions and buffer comparison.
+/// Keys and specifications contain no Python objects or user callbacks.
+#[derive(Default)]
+pub struct FormatSpecCache {
+    entries: PyRwLock<HashMap<Box<[u8]>, PyRc<FormatSpec>>>,
+}
+
+impl FormatSpecCache {
+    pub fn get_or_parse(&self, format: &[u8], vm: &VirtualMachine) -> PyResult<PyRc<FormatSpec>> {
+        if let Some(spec) = self.entries.read().get(format) {
+            return Ok(spec.clone());
+        }
+
+        // Parsing can raise; neither errors nor Python conversions run under the cache lock.
+        let spec = PyRc::new(FormatSpec::parse(format, vm)?);
+        let mut entries = self.entries.write();
+        if let Some(spec) = entries.get(format) {
+            return Ok(spec.clone());
+        }
+        if entries.len() >= 100 {
+            entries.clear();
+        }
+        entries.insert(format.into(), spec.clone());
+        Ok(spec)
+    }
+
+    pub fn clear(&self) {
+        *self.entries.write() = HashMap::new();
+    }
+}
+
+trait PackBuffer {
+    fn clear(&mut self, size: usize);
+    fn write(&mut self, offset: usize, data: &[u8]);
+    fn needs_source_snapshot(&self) -> bool {
+        false
+    }
+}
+
+impl PackBuffer for [u8] {
+    fn clear(&mut self, size: usize) {
+        self[..size].fill(0);
+    }
+
+    fn write(&mut self, offset: usize, data: &[u8]) {
+        self[offset..offset + data.len()].copy_from_slice(data);
+    }
+}
+
+struct MemoryPackBuffer<'a> {
+    buffer: &'a ArgMemoryBuffer,
+    offset: usize,
+}
+
+impl PackBuffer for MemoryPackBuffer<'_> {
+    fn needs_source_snapshot(&self) -> bool {
+        true
+    }
+
+    fn clear(&mut self, size: usize) {
+        self.buffer
+            .with_ref(|data| data[self.offset..self.offset + size].fill(0));
+    }
+
+    fn write(&mut self, offset: usize, bytes: &[u8]) {
+        let start = self.offset + offset;
+        self.buffer
+            .with_ref(|data| data[start..start + bytes.len()].copy_from_slice(bytes));
+    }
+}
+
 impl FormatSpec {
     pub fn parse(fmt: &[u8], vm: &VirtualMachine) -> PyResult<Self> {
+        // prepare_s rejects embedded NULs before examining any format code.
+        if fmt.contains(&0) {
+            return Err(new_struct_error(vm, exceptions::NulError.to_string()));
+        }
         let mut chars = fmt.iter().copied().peekable();
 
         // First determine "@", "<", ">","!" or "="
@@ -491,22 +471,8 @@ impl FormatSpec {
     }
 
     pub fn pack(&self, args: Vec<PyObjectRef>, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-        self.try_pack(args, vm).map_err(|e| e.exception)
-    }
-
-    /// [`Self::pack`], keeping why a value could not be packed.
-    pub fn try_pack(
-        &self,
-        args: Vec<PyObjectRef>,
-        vm: &VirtualMachine,
-    ) -> Result<Vec<u8>, PackError> {
-        // Create data vector:
-        let mut data = vm
-            .new_zeroed_bytes(self.size)
-            .map_err(|e| PackError::from_exception(e, vm))?;
-
-        self.try_pack_into(&mut data, args, vm)?;
-
+        let mut data = vm.new_zeroed_bytes(self.size)?;
+        self.pack_into(&mut data, args, vm)?;
         Ok(data)
     }
 
@@ -516,60 +482,66 @@ impl FormatSpec {
         args: Vec<PyObjectRef>,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
-        self.try_pack_into(buffer, args, vm)
-            .map_err(|e| e.exception)
+        self.pack_to(buffer, &args, "pack", vm)
     }
 
-    /// [`Self::pack_into`], keeping why a value could not be packed.
-    pub fn try_pack_into(
+    pub fn pack_into_buffer(
         &self,
-        mut buffer: &mut [u8],
+        buffer: &ArgMemoryBuffer,
+        offset: usize,
         args: Vec<PyObjectRef>,
         vm: &VirtualMachine,
-    ) -> Result<(), PackError> {
+    ) -> PyResult<()> {
+        self.pack_to(
+            &mut MemoryPackBuffer { buffer, offset },
+            &args,
+            "pack_into",
+            vm,
+        )
+    }
+
+    fn pack_to(
+        &self,
+        buffer: &mut (impl PackBuffer + ?Sized),
+        args: &[PyObjectRef],
+        operation: &str,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         if self.arg_count != args.len() {
-            return Err(PackError::new(
-                PackErrorKind::Type,
+            return Err(new_struct_error(
                 vm,
                 format!(
-                    "pack expected {} items for packing (got {})",
-                    self.codes.len(),
+                    "{operation} expected {} items for packing (got {})",
+                    self.arg_count,
                     args.len()
                 ),
             ));
         }
 
-        let mut args = args.into_iter();
+        buffer.clear(self.size);
+        let mut args = args.iter();
+        let mut offset = 0;
         // Loop over all opcodes:
         for code in &self.codes {
-            buffer = &mut buffer[code.pre_padding..];
+            offset += code.pre_padding;
             debug!("code: {code:?}");
             match code.code {
-                FormatType::Str => {
-                    let (buf, rest) = buffer.split_at_mut(code.repeat);
-                    pack_string(vm, args.next().unwrap(), buf)
-                        .map_err(|e| PackError::from_exception(e, vm))?;
-                    buffer = rest;
-                }
-                FormatType::Pascal => {
-                    let (buf, rest) = buffer.split_at_mut(code.repeat);
-                    pack_pascal(vm, args.next().unwrap(), buf)
-                        .map_err(|e| PackError::from_exception(e, vm))?;
-                    buffer = rest;
+                FormatType::Str | FormatType::Pascal => {
+                    pack_string(vm, args.next().unwrap(), code, buffer, offset)?;
+                    offset += code.repeat;
                 }
                 FormatType::Pad => {
-                    let (pad_buf, rest) = buffer.split_at_mut(code.repeat);
-                    for el in pad_buf {
-                        *el = 0
-                    }
-                    buffer = rest;
+                    offset += code.repeat;
                 }
                 _ => {
                     let pack = code.info.pack.unwrap();
                     for arg in args.by_ref().take(code.repeat) {
-                        let (item_buf, rest) = buffer.split_at_mut(code.info.size);
-                        pack(vm, code.code, arg, item_buf)?;
-                        buffer = rest;
+                        let mut cursor = offset;
+                        pack(vm, code.code, arg, &mut |bytes| {
+                            buffer.write(cursor, bytes);
+                            cursor += bytes.len();
+                        })?;
+                        offset += code.info.size;
                     }
                 }
             }
@@ -624,29 +596,34 @@ impl FormatSpec {
     pub const fn size(&self) -> usize {
         self.size
     }
+
+    #[must_use]
+    pub fn codes_sizeof(&self) -> usize {
+        core::mem::size_of::<FormatCode>() * (self.codes.len() + 1)
+    }
 }
 
 trait Packable {
     fn pack<E: ByteOrder>(
         vm: &VirtualMachine,
         code: FormatType,
-        arg: PyObjectRef,
-        data: &mut [u8],
-    ) -> Result<(), PackError>;
+        arg: &PyObject,
+        write: &mut dyn FnMut(&[u8]),
+    ) -> PyResult<()>;
     fn unpack<E: ByteOrder>(vm: &VirtualMachine, data: &[u8]) -> PyObjectRef;
 }
 
 trait PackInt: PrimInt {
-    fn pack_int<E: ByteOrder>(self, data: &mut [u8]);
+    fn pack_int<E: ByteOrder>(self, write: &mut dyn FnMut(&[u8]));
     fn unpack_int<E: ByteOrder>(data: &[u8]) -> Self;
 }
 
 macro_rules! make_pack_prim_int {
     ($T:ty) => {
         impl PackInt for $T {
-            fn pack_int<E: ByteOrder>(self, data: &mut [u8]) {
+            fn pack_int<E: ByteOrder>(self, write: &mut dyn FnMut(&[u8])) {
                 let i = E::convert(self);
-                data.copy_from_slice(&i.to_ne_bytes());
+                write(&i.to_ne_bytes());
             }
             #[inline]
             fn unpack_int<E: ByteOrder>(data: &[u8]) -> Self {
@@ -660,11 +637,11 @@ macro_rules! make_pack_prim_int {
             fn pack<E: ByteOrder>(
                 vm: &VirtualMachine,
                 code: FormatType,
-                arg: PyObjectRef,
-                data: &mut [u8],
-            ) -> Result<(), PackError> {
+                arg: &PyObject,
+                write: &mut dyn FnMut(&[u8]),
+            ) -> PyResult<()> {
                 let i: $T = get_int_or_index(vm, code, arg)?;
-                i.pack_int::<E>(data);
+                i.pack_int::<E>(write);
                 Ok(())
             }
 
@@ -676,23 +653,15 @@ macro_rules! make_pack_prim_int {
     };
 }
 
-fn get_int_or_index<T>(
-    vm: &VirtualMachine,
-    code: FormatType,
-    arg: PyObjectRef,
-) -> Result<T, PackError>
+fn get_int_or_index<T>(vm: &VirtualMachine, code: FormatType, arg: &PyObject) -> PyResult<T>
 where
     T: PrimInt + fmt::Display + for<'a> TryFrom<&'a BigInt>,
 {
     let index = match arg.try_index_opt(vm) {
         None => {
-            return Err(PackError::new(
-                PackErrorKind::Type,
-                vm,
-                "required argument is not an integer",
-            ));
+            return Err(new_struct_error(vm, "required argument is not an integer"));
         }
-        Some(Err(e)) => return Err(PackError::from_exception(e, vm)),
+        Some(Err(e)) => return Err(e),
         Some(Ok(index)) => index,
     };
     index.try_to_primitive(vm).map_err(|_| {
@@ -708,7 +677,7 @@ where
                 T::max_value()
             )
         };
-        PackError::new(PackErrorKind::Value, vm, msg)
+        new_struct_error(vm, msg)
     })
 }
 
@@ -729,24 +698,22 @@ macro_rules! make_pack_float {
             fn pack<E: ByteOrder>(
                 vm: &VirtualMachine,
                 _code: FormatType,
-                arg: PyObjectRef,
-                data: &mut [u8],
-            ) -> Result<(), PackError> {
-                let f_64 = ArgIntoFloat::try_from_object(vm, arg)
-                    .map_err(|e| PackError::from_exception(e, vm))?
+                arg: &PyObject,
+                write: &mut dyn FnMut(&[u8]),
+            ) -> PyResult<()> {
+                let f_64 = arg
+                    .try_to_value::<ArgIntoFloat>(vm)
+                    .map_err(|_| new_struct_error(vm, "required argument is not a float"))?
                     .into_float();
                 let f = f_64 as $T;
                 if f.is_infinite() != f_64.is_infinite() {
-                    return Err(PackError {
-                        kind: PackErrorKind::Value,
-                        exception: vm.new_overflow_error(concat!(
-                            "float too large to pack with ",
-                            $fmt,
-                            " format"
-                        )),
-                    });
+                    return Err(vm.new_overflow_error(concat!(
+                        "float too large to pack with ",
+                        $fmt,
+                        " format"
+                    )));
                 }
-                f.to_bits().pack_int::<E>(data);
+                f.to_bits().pack_int::<E>(write);
                 Ok(())
             }
 
@@ -761,31 +728,141 @@ macro_rules! make_pack_float {
 make_pack_float!(f32, "f");
 make_pack_float!(f64, "d");
 
+#[repr(C)]
+struct PackFloatComplex(f32, f32);
+
+#[repr(C)]
+struct PackDoubleComplex(f64, f64);
+
+macro_rules! make_pack_complex {
+    ($T:ty, $Elem:ty, $Bits:ty, $fmt:literal) => {
+        impl Packable for $T {
+            fn pack<E: ByteOrder>(
+                vm: &VirtualMachine,
+                _code: FormatType,
+                arg: &PyObject,
+                write: &mut dyn FnMut(&[u8]),
+            ) -> PyResult<()> {
+                let c = arg
+                    .try_to_value::<ArgIntoComplex>(vm)
+                    .map_err(|_| new_struct_error(vm, "required argument is not a complex"))?
+                    .into_complex();
+                for component in [c.re, c.im] {
+                    let narrowed = component as $Elem;
+                    // CPython uses native casts for matching-endian complex formats.
+                    if E::convert(1u16) != 1 && narrowed.is_infinite() != component.is_infinite() {
+                        return Err(vm.new_overflow_error(concat!(
+                            "float too large to pack with ",
+                            $fmt,
+                            " format"
+                        )));
+                    }
+                    narrowed.to_bits().pack_int::<E>(write);
+                }
+                Ok(())
+            }
+
+            fn unpack<E: ByteOrder>(vm: &VirtualMachine, rdr: &[u8]) -> PyObjectRef {
+                let half = size_of::<$Elem>();
+                let re = <$Elem>::from_bits(<$Bits>::unpack_int::<E>(&rdr[..half])) as f64;
+                let im = <$Elem>::from_bits(<$Bits>::unpack_int::<E>(&rdr[half..half * 2])) as f64;
+                vm.ctx.new_complex(Complex64::new(re, im)).into()
+            }
+        }
+    };
+}
+
+make_pack_complex!(PackFloatComplex, f32, u32, "f");
+make_pack_complex!(PackDoubleComplex, f64, u64, "d");
+
+/// PyFloat_Pack2: round the full binary64 significand to nearest-even and
+/// preserve the sign, signaling bit and representable payload of NaNs.
+pub(crate) fn pack_float16(value: f64) -> Option<u16> {
+    let bits = value.to_bits();
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & 0x000f_ffff_ffff_ffff;
+    if exponent == 0x7ff {
+        let mut payload = (fraction >> 42) as u16;
+        if fraction != 0 && payload == 0 {
+            payload = 0x0200;
+        }
+        return Some(sign | 0x7c00 | payload);
+    }
+    let exponent = exponent - 1023;
+    if exponent > 15 {
+        return None;
+    }
+    if exponent < -25 {
+        return Some(sign);
+    }
+    let significand = (1_u64 << 52) | fraction;
+    let shift = if exponent < -14 {
+        (28 - exponent) as u32
+    } else {
+        42
+    };
+    let truncated = significand >> shift;
+    let remainder = significand & ((1_u64 << shift) - 1);
+    let halfway = 1_u64 << (shift - 1);
+    let rounded =
+        truncated + u64::from(remainder > halfway || (remainder == halfway && truncated & 1 != 0));
+    let exponent_bits = if exponent < -14 {
+        0
+    } else {
+        ((exponent + 14) as u16) << 10
+    };
+    let magnitude = exponent_bits + rounded as u16;
+    (magnitude < 0x7c00).then_some(sign | magnitude)
+}
+
+/// PyFloat_Unpack2. A hardware half conversion would quiet signaling NaNs.
+fn unpack_float16(bits: u16) -> f64 {
+    if bits & 0x7fff > 0x7c00 {
+        f64::from_bits(
+            (u64::from(bits & 0x8000) << 48)
+                | 0x7ff0_0000_0000_0000
+                | (u64::from(bits & 0x03ff) << 42),
+        )
+    } else {
+        f16::from_bits(bits).to_f64()
+    }
+}
+
+/// PyFloat_Unpack4, as used by memoryview's complex scalar conversion.
+pub(crate) fn unpack_float32(bits: u32) -> f64 {
+    if bits & 0x7fff_ffff > 0x7f80_0000 {
+        f64::from_bits(
+            (u64::from(bits & 0x8000_0000) << 32)
+                | 0x7ff0_0000_0000_0000
+                | (u64::from(bits & 0x007f_ffff) << 29),
+        )
+    } else {
+        f32::from_bits(bits) as f64
+    }
+}
+
 impl Packable for f16 {
     fn pack<E: ByteOrder>(
         vm: &VirtualMachine,
         _code: FormatType,
-        arg: PyObjectRef,
-        data: &mut [u8],
-    ) -> Result<(), PackError> {
-        let f_64 = ArgIntoFloat::try_from_object(vm, arg)
-            .map_err(|e| PackError::from_exception(e, vm))?
+        arg: &PyObject,
+        write: &mut dyn FnMut(&[u8]),
+    ) -> PyResult<()> {
+        let f_64 = arg
+            .try_to_value::<ArgIntoFloat>(vm)
+            .map_err(|_| new_struct_error(vm, "required argument is not a float"))?
             .into_float();
-        // "from_f64 should be preferred in any non-`const` context" except it gives the wrong result :/
-        let f_16 = Self::from_f64_const(f_64);
-        if f_16.is_infinite() != f_64.is_infinite() {
-            return Err(PackError {
-                kind: PackErrorKind::Value,
-                exception: vm.new_overflow_error("float too large to pack with e format"),
-            });
-        }
-        f_16.to_bits().pack_int::<E>(data);
+        let bits = pack_float16(f_64)
+            .ok_or_else(|| vm.new_overflow_error("float too large to pack with e format"))?;
+        bits.pack_int::<E>(write);
+
         Ok(())
     }
 
     fn unpack<E: ByteOrder>(vm: &VirtualMachine, rdr: &[u8]) -> PyObjectRef {
         let i = PackInt::unpack_int::<E>(rdr);
-        Self::from_bits(i).to_f64().to_pyobject(vm)
+        unpack_float16(i).to_pyobject(vm)
     }
 }
 
@@ -793,10 +870,10 @@ impl Packable for *mut raw::c_void {
     fn pack<E: ByteOrder>(
         vm: &VirtualMachine,
         code: FormatType,
-        arg: PyObjectRef,
-        data: &mut [u8],
-    ) -> Result<(), PackError> {
-        usize::pack::<E>(vm, code, arg, data)
+        arg: &PyObject,
+        write: &mut dyn FnMut(&[u8]),
+    ) -> PyResult<()> {
+        usize::pack::<E>(vm, code, arg, write)
     }
 
     fn unpack<E: ByteOrder>(vm: &VirtualMachine, rdr: &[u8]) -> PyObjectRef {
@@ -808,13 +885,11 @@ impl Packable for bool {
     fn pack<E: ByteOrder>(
         vm: &VirtualMachine,
         _code: FormatType,
-        arg: PyObjectRef,
-        data: &mut [u8],
-    ) -> Result<(), PackError> {
-        let v = ArgIntoBool::try_from_object(vm, arg)
-            .map_err(PackError::raised)?
-            .into_bool() as u8;
-        v.pack_int::<E>(data);
+        arg: &PyObject,
+        write: &mut dyn FnMut(&[u8]),
+    ) -> PyResult<()> {
+        let v = arg.try_to_value::<ArgIntoBool>(vm)?.into_bool() as u8;
+        v.pack_int::<E>(write);
         Ok(())
     }
 
@@ -827,46 +902,65 @@ impl Packable for bool {
 fn pack_char(
     vm: &VirtualMachine,
     _code: FormatType,
-    arg: PyObjectRef,
-    data: &mut [u8],
-) -> Result<(), PackError> {
-    let v = PyBytesRef::try_from_object(vm, arg).map_err(|e| PackError::from_exception(e, vm))?;
-    let ch = *v.as_bytes().iter().exactly_one().map_err(|_| {
-        PackError::new(
-            PackErrorKind::Value,
+    arg: &PyObject,
+    write: &mut dyn FnMut(&[u8]),
+) -> PyResult<()> {
+    let v = arg.try_to_ref::<PyBytes>(vm)?;
+    let ch = *v
+        .as_bytes()
+        .iter()
+        .exactly_one()
+        .map_err(|_| new_struct_error(vm, "char format requires a bytes object of length 1"))?;
+    write(&[ch]);
+    Ok(())
+}
+
+fn pack_string(
+    vm: &VirtualMachine,
+    arg: &PyObject,
+    code: &FormatCode,
+    buffer: &mut (impl PackBuffer + ?Sized),
+    offset: usize,
+) -> PyResult<()> {
+    let pascal = code.code == FormatType::Pascal;
+    let capacity = if pascal {
+        code.repeat.saturating_sub(1)
+    } else {
+        code.repeat
+    };
+    let needs_snapshot = buffer.needs_source_snapshot();
+    let mut write = |data: &[u8]| {
+        let len = data.len().min(capacity);
+        let start = offset + usize::from(pascal);
+        if len != 0 {
+            buffer.write(start, &data[..len]);
+        }
+        if pascal && code.repeat != 0 {
+            buffer.write(offset, &[len.min(255) as u8]);
+        }
+    };
+    if let Some(bytes) = arg.downcast_ref::<PyBytes>() {
+        write(bytes.as_bytes());
+    } else if let Some(bytes) = arg.downcast_ref::<PyByteArray>() {
+        if needs_snapshot {
+            let data = {
+                let data = bytes.borrow_buf();
+                data[..data.len().min(capacity)].to_vec()
+            };
+            write(&data);
+        } else {
+            write(&bytes.borrow_buf());
+        }
+    } else {
+        return Err(new_struct_error(
             vm,
-            "char format requires a bytes object of length 1",
-        )
-    })?;
-    data[0] = ch;
-    Ok(())
-}
-
-fn pack_string(vm: &VirtualMachine, arg: PyObjectRef, buf: &mut [u8]) -> PyResult<()> {
-    let b = ArgBytesLike::try_from_object(vm, arg)?;
-    b.with_ref(|data| write_string(buf, data));
-    Ok(())
-}
-
-fn pack_pascal(vm: &VirtualMachine, arg: PyObjectRef, buf: &mut [u8]) -> PyResult<()> {
-    if buf.is_empty() {
-        return Ok(());
+            format!(
+                "argument for '{}' must be a bytes object",
+                code.code as u8 as char
+            ),
+        ));
     }
-    let b = ArgBytesLike::try_from_object(vm, arg)?;
-    b.with_ref(|data| {
-        let string_length = core::cmp::min(core::cmp::min(data.len(), 255), buf.len() - 1);
-        buf[0] = string_length as u8;
-        write_string(&mut buf[1..], data);
-    });
     Ok(())
-}
-
-fn write_string(buf: &mut [u8], data: &[u8]) {
-    let len_from_data = core::cmp::min(data.len(), buf.len());
-    buf[..len_from_data].copy_from_slice(&data[..len_from_data]);
-    for byte in &mut buf[len_from_data..] {
-        *byte = 0
-    }
 }
 
 fn unpack_char(vm: &VirtualMachine, data: &[u8]) -> PyObjectRef {
@@ -877,7 +971,7 @@ fn unpack_pascal(vm: &VirtualMachine, data: &[u8]) -> PyObjectRef {
     let (&len, data) = match data.split_first() {
         Some(x) => x,
         None => {
-            // cpython throws an internal SystemError here
+            // Zero-width Pascal strings unpack to empty bytes (CPython 3.15).
             return vm.ctx.new_bytes(vec![]).into();
         }
     };
@@ -886,15 +980,92 @@ fn unpack_pascal(vm: &VirtualMachine, data: &[u8]) -> PyObjectRef {
 }
 
 // XXX: are those functions expected to be placed here?
-pub fn struct_error_type(vm: &VirtualMachine) -> &'static PyTypeRef {
-    static_cell! {
-        static INSTANCE: PyTypeRef;
-    }
-    INSTANCE.get_or_init(|| vm.ctx.new_exception_type("struct", "error", None))
+pub fn struct_error_type(vm: &VirtualMachine) -> PyTypeRef {
+    static CELL: InterpreterCell<PyTypeRef> = InterpreterCell::new();
+    CELL.get_or_init(vm, || vm.ctx.new_exception_type("struct", "error", None))
 }
 
 pub fn new_struct_error<T: Into<Wtf8Buf>>(vm: &VirtualMachine, msg: T) -> PyBaseExceptionRef {
     // can't just STRUCT_ERROR.get().unwrap() cause this could be called before from buffer
     // machinery, independent of whether _struct was ever imported
-    vm.new_exception_msg(struct_error_type(vm).clone(), msg.into())
+    vm.new_exception_msg(struct_error_type(vm), msg.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Interpreter;
+
+    #[test]
+    fn struct_parser_rejects_exporter_extensions_and_dangling_counts() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            for format in ["B\u{b}", "B\u{c}", " \t\n\r\u{b}\u{c}B"] {
+                assert_eq!(FormatSpec::parse(format.as_bytes(), vm).unwrap().size(), 1);
+            }
+            for format in [
+                "1", "B1", "0", "1 ", "B@B", "<P", "u", "w", "g", "O", "T{B:x:}", "(2)B", "&B",
+                "B:name:",
+            ] {
+                assert!(
+                    FormatSpec::parse(format.as_bytes(), vm).is_err(),
+                    "{format:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn half_conversion_preserves_every_encoding_and_rounds_full_precision() {
+        for bits in 0..=u16::MAX {
+            assert_eq!(pack_float16(unpack_float16(bits)), Some(bits), "{bits:04x}");
+        }
+        for bits in 0..0x7bff_u16 {
+            let low = unpack_float16(bits);
+            let high = unpack_float16(bits + 1);
+            let midpoint = (low + high) * 0.5;
+            let below = f64::from_bits(midpoint.to_bits() - 1);
+            let above = f64::from_bits(midpoint.to_bits() + 1);
+            let even = bits + (bits & 1);
+            for (value, expected) in [(below, bits), (midpoint, even), (above, bits + 1)] {
+                assert_eq!(pack_float16(value), Some(expected));
+                assert_eq!(pack_float16(-value), Some(expected | 0x8000));
+            }
+        }
+        assert_eq!(pack_float16(65520.0), None);
+        assert_eq!(pack_float16(-65520.0), None);
+        assert_eq!(
+            pack_float16(f64::from_bits(0x7ff0_0000_0000_0001)),
+            Some(0x7e00)
+        );
+        assert_eq!(
+            pack_float16(f64::from_bits(0xfff0_0000_0000_0001)),
+            Some(0xfe00)
+        );
+    }
+
+    #[test]
+    fn format_cache_reuses_specs_and_releases_evicted_entries() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let cache = &vm.state.struct_format_cache;
+            let spec = cache.get_or_parse(b"<IH", vm).unwrap();
+            assert!(PyRc::ptr_eq(
+                &spec,
+                &cache.get_or_parse(b"<IH", vm).unwrap()
+            ));
+            let weak = PyRc::downgrade(&spec);
+            drop(spec);
+
+            for padding in 0..100 {
+                let format = format!("{padding}x");
+                cache.get_or_parse(format.as_bytes(), vm).unwrap();
+            }
+            assert!(weak.upgrade().is_none());
+
+            let spec = cache.get_or_parse(b"<IH", vm).unwrap();
+            let weak = PyRc::downgrade(&spec);
+            drop(spec);
+            cache.clear();
+            assert!(weak.upgrade().is_none());
+        });
+    }
 }

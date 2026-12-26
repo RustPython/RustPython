@@ -51,14 +51,6 @@ class PyPickleTests(AbstractPickleModuleTests, unittest.TestCase):
     Pickler = pickle._Pickler
     Unpickler = pickle._Unpickler
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_dump_load_oob_buffers(self):
-        return super().test_dump_load_oob_buffers()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_dumps_loads_oob_buffers(self):
-        return super().test_dumps_loads_oob_buffers()
-
 
 class PyUnpicklerTests(AbstractUnpickleTests, unittest.TestCase):
 
@@ -67,6 +59,8 @@ class PyUnpicklerTests(AbstractUnpickleTests, unittest.TestCase):
     truncated_errors = (pickle.UnpicklingError, EOFError,
                         AttributeError, ValueError,
                         struct.error, IndexError, ImportError)
+    truncated_data_error = (EOFError, '')
+    size_overflow_error = (pickle.UnpicklingError, 'exceeds')
 
     def loads(self, buf, **kwds):
         f = io.BytesIO(buf)
@@ -84,18 +78,6 @@ class PyPicklingErrorTests(AbstractPicklingErrorTests, unittest.TestCase):
         p.dump(arg)
         f.seek(0)
         return bytes(f.read())
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_buffer_callback_error(self):
-        return super().test_buffer_callback_error()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_non_continuous_buffer(self):
-        return super().test_non_continuous_buffer()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_picklebuffer_error(self):
-        return super().test_picklebuffer_error()
 
 
 class PyPicklerTests(AbstractPickleTests, unittest.TestCase):
@@ -115,33 +97,9 @@ class PyPicklerTests(AbstractPickleTests, unittest.TestCase):
         u = self.unpickler(f, **kwds)
         return u.load()
 
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_buffers_error(self):
-        return super().test_buffers_error()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_bytearray_memoization(self):
-        return super().test_bytearray_memoization()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_bytes_memoization(self):
-        return super().test_bytes_memoization()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_c_methods(self):
-        return super().test_c_methods()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_in_band_buffers(self):
-        return super().test_in_band_buffers()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_oob_buffers(self):
-        return super().test_oob_buffers()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_oob_buffers_writable_to_readonly(self):
-        return super().test_oob_buffers_writable_to_readonly()
+    @unittest.expectedFailureIf(sys.getrecursionlimit() == 256, "TODO: RUSTPYTHON; default debug recursion limit is 256")
+    def test_deep_nested_struct_frozendict(self):
+        return super().test_deep_nested_struct_frozendict()
 
 
 class InMemoryPickleTests(AbstractPickleTests, AbstractUnpickleTests,
@@ -151,6 +109,8 @@ class InMemoryPickleTests(AbstractPickleTests, AbstractUnpickleTests,
     truncated_errors = (pickle.UnpicklingError, EOFError,
                         AttributeError, ValueError,
                         struct.error, IndexError, ImportError)
+    truncated_data_error = ((pickle.UnpicklingError, EOFError), '')
+    size_overflow_error = ((OverflowError, pickle.UnpicklingError), 'exceeds')
 
     def dumps(self, arg, protocol=None, **kwargs):
         return pickle.dumps(arg, protocol, **kwargs)
@@ -161,34 +121,6 @@ class InMemoryPickleTests(AbstractPickleTests, AbstractUnpickleTests,
     test_framed_write_sizes_with_delayed_writer = None
     test_find_class = None
     test_custom_find_class = None
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_buffers_error(self):
-        return super().test_buffers_error()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_bytearray_memoization(self):
-        return super().test_bytearray_memoization()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_bytes_memoization(self):
-        return super().test_bytes_memoization()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_c_methods(self):
-        return super().test_c_methods()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_in_band_buffers(self):
-        return super().test_in_band_buffers()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_oob_buffers(self):
-        return super().test_oob_buffers()
-
-    @unittest.expectedFailure  # TODO: RUSTPYTHON
-    def test_oob_buffers_writable_to_readonly(self):
-        return super().test_oob_buffers_writable_to_readonly()
 
 
 class PersistentPicklerUnpicklerMixin(object):
@@ -451,6 +383,8 @@ if has_c_implementation:
         unpickler = _pickle.Unpickler
         bad_stack_errors = (pickle.UnpicklingError,)
         truncated_errors = (pickle.UnpicklingError,)
+        truncated_data_error = (pickle.UnpicklingError, 'truncated')
+        size_overflow_error = (OverflowError, 'exceeds')
 
     class CPicklingErrorTests(PyPicklingErrorTests):
         pickler = _pickle.Pickler
@@ -458,6 +392,61 @@ if has_c_implementation:
     class CPicklerTests(PyPicklerTests):
         pickler = _pickle.Pickler
         unpickler = _pickle.Unpickler
+
+        def test_c_pickler_attributes(self):
+            pickler = _pickle.Pickler(io.BytesIO())
+            for name in 'bin', 'fast':
+                with self.subTest(name=name):
+                    for value in 0, 1, True:
+                        setattr(pickler, name, value)
+                        self.assertEqual(getattr(pickler, name), int(value))
+                    with self.assertRaises(TypeError):
+                        setattr(pickler, name, 'x')
+                    with self.assertRaises(OverflowError):
+                        setattr(pickler, name, sys.maxsize + 1)
+                    with self.assertRaises(OverflowError):
+                        setattr(pickler, name, -sys.maxsize - 2)
+                    with self.assertRaises(OverflowError):
+                        setattr(pickler, name, 2**1000)
+                    with self.assertRaises(OverflowError):
+                        setattr(pickler, name, -2**1000)
+                    with self.assertRaisesRegex(
+                            TypeError, "can't delete numeric/char attribute"):
+                        delattr(pickler, name)
+                    # a failed assignment does not change the value
+                    self.assertEqual(getattr(pickler, name), 1)
+
+            self.assertRaises(AttributeError, getattr, pickler,
+                              'dispatch_table')
+            table = {}
+            pickler.dispatch_table = table
+            self.assertIs(pickler.dispatch_table, table)
+            del pickler.dispatch_table
+            self.assertRaises(AttributeError, getattr, pickler,
+                              'dispatch_table')
+
+            pickler.memo = {}
+            self.assertEqual(pickler.memo.copy(), {})
+            with self.assertRaisesRegex(TypeError, 'must be a PicklerMemoProxy'):
+                pickler.memo = None
+            with self.assertRaisesRegex(TypeError,
+                                        'attribute deletion is not supported'):
+                del pickler.memo
+
+        def test_c_unpickler_attributes(self):
+            unpickler = _pickle.Unpickler(io.BytesIO(b'.'))
+            unpickler.memo = {}
+            self.assertEqual(unpickler.memo.copy(), {})
+            with self.assertRaisesRegex(TypeError,
+                                        'must be an UnpicklerMemoProxy'):
+                unpickler.memo = None
+            with self.assertRaisesRegex(TypeError,
+                                        'attribute deletion is not supported'):
+                del unpickler.memo
+
+        @unittest.expectedSuccess  # TODO: RUSTPYTHON; native pickler passes at the default debug recursion limit
+        def test_deep_nested_struct_frozendict(self):
+            return super().test_deep_nested_struct_frozendict()
 
     class CPersPicklerTests(PyPersPicklerTests):
         pickler = _pickle.Pickler
@@ -471,6 +460,10 @@ if has_c_implementation:
     class CDumpPickle_LoadPickle(PyPicklerTests):
         pickler = _pickle.Pickler
         unpickler = pickle._Unpickler
+
+        @unittest.expectedSuccess  # TODO: RUSTPYTHON; native pickler passes at the default debug recursion limit
+        def test_deep_nested_struct_frozendict(self):
+            return super().test_deep_nested_struct_frozendict()
 
     class DumpPickle_CLoadPickle(PyPicklerTests):
         pickler = pickle._Pickler
@@ -594,7 +587,7 @@ if has_c_implementation:
                 0)  # Write buffer is cleared after every dump().
 
         def test_unpickler(self):
-            basesize = support.calcobjsize('2P2n2P 2P2n2i5P 2P5n8P2n3i')
+            basesize = support.calcobjsize('2P2n3P 2P2n2i5P 2P5n8P2n3i')
             unpickler = _pickle.Unpickler
             P = struct.calcsize('P')  # Size of memo table entry.
             n = struct.calcsize('n')  # Size of mark table entry.

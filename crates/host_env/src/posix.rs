@@ -1,17 +1,335 @@
+// spell-checker:ignore CANTCREAT NOHOST NOPERM TEMPFAIL DATAERR NOINPUT NOUSER
+
 use alloc::ffi::CString;
 use alloc::vec::Vec;
 use core::ffi::CStr;
-#[cfg(all(unix, not(target_os = "redox")))]
 use core::ptr::NonNull;
 use std::ffi::{OsStr, OsString};
-#[cfg(target_os = "linux")]
 use std::os::fd::FromRawFd;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd};
 use std::path::Path;
 
 pub use super::posix_unix_like::*;
+pub use crate::os::{AccessMode, F_OK, R_OK, W_OK, X_OK};
 
 pub use libc::{c_char, pid_t};
+#[cfg(target_os = "linux")]
+pub mod xattr;
+
+// CPython caps subprocess extra_groups using NGROUPS_MAX from the target
+// headers, not sysconf(_SC_NGROUPS_MAX). These are the verified header values;
+// leave other targets uncapped until their compile-time limit is available.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub const SUBPROCESS_MAX_GROUPS: Option<usize> = Some(65_536);
+#[cfg(target_os = "macos")]
+pub const SUBPROCESS_MAX_GROUPS: Option<usize> = Some(16);
+#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+pub const SUBPROCESS_MAX_GROUPS: Option<usize> = Some(libc::NGROUPS_MAX as usize);
+#[cfg(not(any(
+    all(target_os = "linux", target_env = "gnu"),
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+)))]
+pub const SUBPROCESS_MAX_GROUPS: Option<usize> = None;
+
+/// `<sys/param.h>` on glibc defines NODEV as `(dev_t)-1`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub const NODEV: i32 = -1;
+
+/// `<sysexits.h>`. The `libc` crate does not bind these.
+pub const EX_OK: i32 = 0;
+pub const EX_USAGE: i32 = 64;
+pub const EX_DATAERR: i32 = 65;
+pub const EX_NOINPUT: i32 = 66;
+pub const EX_NOUSER: i32 = 67;
+pub const EX_NOHOST: i32 = 68;
+pub const EX_UNAVAILABLE: i32 = 69;
+pub const EX_SOFTWARE: i32 = 70;
+pub const EX_OSERR: i32 = 71;
+pub const EX_OSFILE: i32 = 72;
+pub const EX_CANTCREAT: i32 = 73;
+pub const EX_IOERR: i32 = 74;
+pub const EX_TEMPFAIL: i32 = 75;
+pub const EX_PROTOCOL: i32 = 76;
+pub const EX_NOPERM: i32 = 77;
+pub const EX_CONFIG: i32 = 78;
+
+/// Remaining `posix` integer names the VM still took from `libc`.
+#[cfg(any(target_os = "android", target_os = "redox", unix))]
+pub use libc::{PRIO_PGRP, PRIO_PROCESS, PRIO_USER};
+
+#[cfg(target_os = "macos")]
+pub use libc::{
+    COPYFILE_ACL, COPYFILE_DATA, COPYFILE_STAT, COPYFILE_XATTR, PRIO_DARWIN_BG, PRIO_DARWIN_NONUI,
+    PRIO_DARWIN_PROCESS, PRIO_DARWIN_THREAD, TMP_MAX,
+};
+
+#[cfg(target_os = "linux")]
+pub use libc::PIDFD_NONBLOCK;
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub use libc::{
+    CLONE_FILES, CLONE_FS, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
+    CLONE_NEWUSER, CLONE_NEWUTS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VM,
+    MFD_HUGE_SHIFT, P_PIDFD, SCHED_BATCH, SCHED_DEADLINE, SCHED_IDLE, SCHED_NORMAL,
+    SCHED_RESET_ON_FORK, SPLICE_F_MORE, SPLICE_F_MOVE, SPLICE_F_NONBLOCK,
+};
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "netbsd"))]
+pub use libc::{XATTR_CREATE, XATTR_REPLACE};
+
+#[cfg(any(target_os = "android", target_os = "freebsd", target_os = "linux"))]
+pub use libc::{
+    MFD_ALLOW_SEALING, MFD_CLOEXEC, MFD_HUGE_MASK, MFD_HUGETLB, POSIX_FADV_DONTNEED,
+    POSIX_FADV_NOREUSE, POSIX_FADV_NORMAL, POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL,
+    POSIX_FADV_WILLNEED,
+};
+
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "redox", unix))]
+pub use libc::{RTLD_LAZY, RTLD_NOW, WNOHANG};
+
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "redox", unix))]
+pub use libc::RTLD_GLOBAL;
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "netbsd"
+))]
+pub use libc::{
+    EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, TFD_CLOEXEC, TFD_NONBLOCK, TFD_TIMER_ABSTIME,
+    TFD_TIMER_CANCEL_ON_SET,
+};
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "linux",
+    target_os = "netbsd"
+))]
+pub use libc::{GRND_NONBLOCK, GRND_RANDOM};
+
+#[cfg(any(
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd"
+))]
+pub use libc::SCHED_OTHER;
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "macos"
+))]
+pub use libc::{RTLD_NODELETE, SEEK_DATA, SEEK_HOLE};
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "redox",
+    unix
+))]
+pub use libc::RTLD_LOCAL;
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "netbsd",
+    target_os = "redox",
+    unix
+))]
+pub use libc::WUNTRACED;
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd"
+))]
+pub use libc::{
+    CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED, P_ALL, P_PGID,
+    P_PID, SCHED_FIFO, SCHED_RR,
+};
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "redox"
+))]
+pub use libc::{RTLD_NOLOAD, WEXITED, WNOWAIT, WSTOPPED};
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "redox",
+    unix
+))]
+pub use libc::WCONTINUED;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub use libc::RTLD_DEEPBIND;
+
+#[cfg(unix)]
+pub use libc::{UTIME_NOW, UTIME_OMIT};
+
+#[cfg(target_os = "freebsd")]
+pub use libc::{SF_MNOWAIT, SF_NOCACHE, SF_NODISKIO, SF_SYNC};
+
+/// `pathconf` / `sysconf` names. The VM enum discriminants still took these
+/// from `libc`.
+#[cfg(unix)]
+pub use libc::{
+    _PC_CHOWN_RESTRICTED, _PC_LINK_MAX, _PC_MAX_CANON, _PC_MAX_INPUT, _PC_NAME_MAX, _PC_NO_TRUNC,
+    _PC_PATH_MAX, _PC_PIPE_BUF, _PC_VDISABLE, _SC_ARG_MAX, _SC_CHILD_MAX, _SC_CLK_TCK,
+    _SC_LOGIN_NAME_MAX, _SC_NGROUPS_MAX, _SC_OPEN_MAX, _SC_PAGE_SIZE, _SC_RE_DUP_MAX,
+    _SC_STREAM_MAX, _SC_TTY_NAME_MAX, _SC_TZNAME_MAX, _SC_VERSION,
+};
+
+#[cfg(any(
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "redox"
+))]
+pub use libc::_PC_FILESIZEBITS;
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "illumos",
+    target_os = "linux",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "redox",
+    target_os = "solaris"
+))]
+pub use libc::_PC_2_SYMLINKS;
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "openbsd",
+    target_os = "redox"
+))]
+pub use libc::_PC_ALLOC_SIZE_MIN;
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "openbsd"
+))]
+pub use libc::_PC_REC_INCR_XFER_SIZE;
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "openbsd",
+    target_os = "redox"
+))]
+pub use libc::{_PC_REC_MAX_XFER_SIZE, _PC_REC_MIN_XFER_SIZE, _PC_REC_XFER_ALIGN};
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "illumos",
+    target_os = "linux",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "redox",
+    target_os = "solaris"
+))]
+pub use libc::_PC_SYMLINK_MAX;
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "illumos",
+    target_os = "linux",
+    target_os = "openbsd",
+    target_os = "redox",
+    target_os = "solaris"
+))]
+pub use libc::{_PC_ASYNC_IO, _PC_PRIO_IO};
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "illumos",
+    target_os = "linux",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "redox",
+    target_os = "solaris"
+))]
+pub use libc::_PC_SYNC_IO;
+
+#[cfg(any(target_os = "dragonfly", target_os = "openbsd"))]
+pub use libc::_PC_TIMESTAMP_RESOLUTION;
+
+#[cfg(all(unix, not(target_os = "redox")))]
+pub use libc::{
+    _SC_2_C_BIND, _SC_2_C_DEV, _SC_2_CHAR_TERM, _SC_2_FORT_DEV, _SC_2_FORT_RUN, _SC_2_LOCALEDEF,
+    _SC_2_SW_DEV, _SC_2_UPE, _SC_2_VERSION, _SC_AIO_LISTIO_MAX, _SC_AIO_MAX,
+    _SC_AIO_PRIO_DELTA_MAX, _SC_ASYNCHRONOUS_IO, _SC_ATEXIT_MAX, _SC_BC_BASE_MAX, _SC_BC_DIM_MAX,
+    _SC_BC_SCALE_MAX, _SC_BC_STRING_MAX, _SC_COLL_WEIGHTS_MAX, _SC_DELAYTIMER_MAX,
+    _SC_EXPR_NEST_MAX, _SC_FSYNC, _SC_GETGR_R_SIZE_MAX, _SC_GETPW_R_SIZE_MAX, _SC_IOV_MAX,
+    _SC_JOB_CONTROL, _SC_LINE_MAX, _SC_MAPPED_FILES, _SC_MEMLOCK, _SC_MEMLOCK_RANGE,
+    _SC_MEMORY_PROTECTION, _SC_MESSAGE_PASSING, _SC_MQ_OPEN_MAX, _SC_MQ_PRIO_MAX,
+    _SC_NPROCESSORS_CONF, _SC_NPROCESSORS_ONLN, _SC_PHYS_PAGES, _SC_PRIORITIZED_IO,
+    _SC_PRIORITY_SCHEDULING, _SC_REALTIME_SIGNALS, _SC_RTSIG_MAX, _SC_SAVED_IDS, _SC_SEM_NSEMS_MAX,
+    _SC_SEM_VALUE_MAX, _SC_SEMAPHORES, _SC_SHARED_MEMORY_OBJECTS, _SC_SIGQUEUE_MAX,
+    _SC_SYNCHRONIZED_IO, _SC_THREAD_ATTR_STACKADDR, _SC_THREAD_ATTR_STACKSIZE,
+    _SC_THREAD_DESTRUCTOR_ITERATIONS, _SC_THREAD_KEYS_MAX, _SC_THREAD_PRIO_INHERIT,
+    _SC_THREAD_PRIO_PROTECT, _SC_THREAD_PRIORITY_SCHEDULING, _SC_THREAD_PROCESS_SHARED,
+    _SC_THREAD_SAFE_FUNCTIONS, _SC_THREAD_STACK_MIN, _SC_THREAD_THREADS_MAX, _SC_THREADS,
+    _SC_TIMER_MAX, _SC_TIMERS, _SC_XOPEN_CRYPT, _SC_XOPEN_ENH_I18N, _SC_XOPEN_LEGACY,
+    _SC_XOPEN_REALTIME, _SC_XOPEN_REALTIME_THREADS, _SC_XOPEN_SHM, _SC_XOPEN_UNIX,
+    _SC_XOPEN_VERSION, _SC_XOPEN_XCU_VERSION,
+};
+
+#[cfg(any(
+    target_os = "linux",
+    target_vendor = "apple",
+    target_os = "netbsd",
+    target_os = "fuchsia"
+))]
+pub use libc::{
+    _SC_PASS_MAX, _SC_XBS5_ILP32_OFF32, _SC_XBS5_ILP32_OFFBIG, _SC_XBS5_LP64_OFF64,
+    _SC_XBS5_LPBIG_OFFBIG,
+};
+
+#[cfg(target_os = "redox")]
+pub use libc::{_SC_HOST_NAME_MAX, _SC_SYMLOOP_MAX};
 
 pub struct UnameInfo {
     pub sysname: String,
@@ -27,7 +345,7 @@ pub struct UnameDecodeError {
     pub error: core::str::Utf8Error,
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 pub struct StatVfsInfo {
     pub f_bsize: libc::c_ulong,
@@ -43,7 +361,7 @@ pub struct StatVfsInfo {
     pub f_fsid: libc::c_ulong,
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+#[cfg(unix)]
 #[derive(Clone, Debug)]
 pub struct RawDirEntry {
     pub name: Vec<u8>,
@@ -51,7 +369,7 @@ pub struct RawDirEntry {
     pub ino: u64,
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+#[cfg(unix)]
 pub struct FdDirStream(NonNull<libc::DIR>);
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -82,6 +400,15 @@ pub enum PosixSpawnFileAction {
     },
 }
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd", target_os = "android"),
+    not(target_env = "musl")
+))]
+pub struct PosixSpawnScheduler {
+    pub policy: Option<i32>,
+    pub param: libc::sched_param,
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 pub struct PosixSpawnConfig<'a> {
     pub path: &'a CStr,
@@ -94,18 +421,28 @@ pub struct PosixSpawnConfig<'a> {
     pub setsid: bool,
     pub setsigmask: Option<&'a [i32]>,
     pub spawnp: bool,
+    #[cfg(all(
+        any(target_os = "linux", target_os = "freebsd", target_os = "android"),
+        not(target_env = "musl")
+    ))]
+    pub scheduler: Option<PosixSpawnScheduler>,
 }
 
 pub fn set_inheritable(fd: BorrowedFd<'_>, inheritable: bool) -> std::io::Result<()> {
+    set_inheritable_raw(fd.as_raw_fd(), inheritable)
+}
+
+/// Set inheritance for an integer descriptor without asserting that it is open.
+pub fn set_inheritable_raw(fd: i32, inheritable: bool) -> std::io::Result<()> {
     use nix::fcntl;
 
-    let flags = fcntl::FdFlag::from_bits_truncate(
-        fcntl::fcntl(fd, fcntl::FcntlArg::F_GETFD).map_err(std::io::Error::from)?,
-    );
+    let flags = fcntl::FdFlag::from_bits_truncate(nix::errno::Errno::result(unsafe {
+        libc::fcntl(fd, libc::F_GETFD)
+    })?);
     let mut new_flags = flags;
     new_flags.set(fcntl::FdFlag::FD_CLOEXEC, !inheritable);
     if flags != new_flags {
-        fcntl::fcntl(fd, fcntl::FcntlArg::F_SETFD(new_flags)).map_err(std::io::Error::from)?;
+        nix::errno::Errno::result(unsafe { libc::fcntl(fd, libc::F_SETFD, new_flags.bits()) })?;
     }
     Ok(())
 }
@@ -129,8 +466,9 @@ pub fn symlinkat(src: &CStr, dir_fd: BorrowedFd<'_>, dst: &CStr) -> std::io::Res
 }
 
 #[cfg(target_os = "redox")]
-pub fn symlink(src: &CStr, dst: &CStr) -> std::io::Result<()> {
-    let ret = unsafe { libc::symlink(src.as_ptr(), dst.as_ptr()) };
+pub fn symlinkat(src: &CStr, dir_fd: BorrowedFd<'_>, dst: &CStr) -> std::io::Result<()> {
+    // TODO: https://github.com/nix-rust/nix/pull/2898
+    let ret = unsafe { libc::symlinkat(src.as_ptr(), dir_fd.as_raw_fd(), dst.as_ptr()) };
     if ret < 0 {
         Err(std::io::Error::last_os_error())
     } else {
@@ -141,6 +479,16 @@ pub fn symlink(src: &CStr, dst: &CStr) -> std::io::Result<()> {
 #[cfg(not(target_os = "redox"))]
 pub fn chroot(path: &Path) -> std::io::Result<()> {
     nix::unistd::chroot(path).map_err(std::io::Error::from)
+}
+
+#[cfg(all(unix, not(target_os = "redox")))]
+pub fn fchmodat(dirfd: i32, path: &CStr, mode: libc::mode_t, flags: i32) -> std::io::Result<()> {
+    let ret = unsafe { libc::fchmodat(dirfd, path.as_ptr(), mode, flags) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
@@ -174,32 +522,20 @@ pub fn fcopyfile(in_fd: i32, out_fd: i32, flags: u32) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-pub fn link_paths(src: &CStr, dst: &CStr, follow_symlinks: bool) -> std::io::Result<()> {
+pub fn link_paths(
+    src_dir_fd: i32,
+    src: &CStr,
+    dst_dir_fd: i32,
+    dst: &CStr,
+    follow_symlinks: bool,
+) -> std::io::Result<()> {
     let flags = if follow_symlinks {
         libc::AT_SYMLINK_FOLLOW
     } else {
         0
     };
-    let ret = unsafe {
-        libc::linkat(
-            libc::AT_FDCWD,
-            src.as_ptr(),
-            libc::AT_FDCWD,
-            dst.as_ptr(),
-            flags,
-        )
-    };
+    let ret = unsafe { libc::linkat(src_dir_fd, src.as_ptr(), dst_dir_fd, dst.as_ptr(), flags) };
     if ret != 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(all(not(windows), not(target_os = "redox")))]
-pub fn remove_dir_at(dir_fd: i32, path: &CStr) -> std::io::Result<()> {
-    let ret = unsafe { libc::unlinkat(dir_fd, path.as_ptr(), libc::AT_REMOVEDIR) };
-    if ret < 0 {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(())
@@ -258,6 +594,67 @@ pub fn statvfs_fd(fd: i32) -> std::io::Result<StatVfsInfo> {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(statvfs_info_from_raw(st))
+    }
+}
+
+#[cfg(not(target_os = "redox"))]
+pub fn mkfifo(path: &CStr, mode: libc::mode_t) -> std::io::Result<()> {
+    let ret = unsafe { libc::mkfifo(path.as_ptr(), mode) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+type MkfifoAt = unsafe extern "C" fn(libc::c_int, *const libc::c_char, libc::mode_t) -> libc::c_int;
+
+#[cfg(target_vendor = "apple")]
+fn mkfifoat_symbol() -> Option<MkfifoAt> {
+    static MKFIFOAT: std::sync::OnceLock<Option<MkfifoAt>> = std::sync::OnceLock::new();
+    *MKFIFOAT.get_or_init(|| {
+        // mkfifoat was added in macOS 13 / iOS 16. Resolve it at runtime so
+        // ordinary mkfifo remains usable on older Apple systems.
+        let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"mkfifoat".as_ptr()) };
+        if symbol.is_null() {
+            None
+        } else {
+            // SAFETY: the system symbol has the MkfifoAt signature and stays
+            // loaded for the lifetime of the process.
+            Some(unsafe { core::mem::transmute::<*mut libc::c_void, MkfifoAt>(symbol) })
+        }
+    })
+}
+
+#[cfg(not(target_os = "redox"))]
+pub fn has_mkfifoat() -> bool {
+    #[cfg(target_vendor = "apple")]
+    {
+        mkfifoat_symbol().is_some()
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        !cfg!(target_os = "android")
+    }
+}
+
+#[cfg(not(any(target_os = "redox", target_os = "android")))]
+pub fn mkfifoat(dir_fd: i32, path: &CStr, mode: libc::mode_t) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    let mkfifoat = mkfifoat_symbol().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "mkfifoat unavailable on this platform",
+        )
+    })?;
+    #[cfg(not(target_vendor = "apple"))]
+    let mkfifoat = libc::mkfifoat;
+    let ret = unsafe { mkfifoat(dir_fd, path.as_ptr(), mode) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -324,7 +721,33 @@ pub fn fork() -> std::io::Result<libc::pid_t> {
 }
 
 pub fn write_fd(fd: BorrowedFd<'_>, buf: &[u8]) -> std::io::Result<usize> {
-    nix::unistd::write(fd, buf).map_err(std::io::Error::from)
+    write_fd_raw(fd.as_raw_fd(), buf)
+}
+
+/// Write through an integer descriptor, reporting invalid descriptors as OS errors.
+pub fn write_fd_raw(fd: i32, buf: &[u8]) -> std::io::Result<usize> {
+    let ret = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+    nix::errno::Errno::result(ret)
+        .map(|n| n as usize)
+        .map_err(std::io::Error::from)
+}
+
+pub fn pread(fd: i32, buf: &mut [u8], offset: libc::off_t) -> std::io::Result<usize> {
+    let ret = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), offset) };
+    if ret == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(ret as usize)
+    }
+}
+
+pub fn pwrite(fd: i32, buf: &[u8], offset: libc::off_t) -> std::io::Result<usize> {
+    let ret = unsafe { libc::pwrite(fd, buf.as_ptr().cast(), buf.len(), offset) };
+    if ret == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(ret as usize)
+    }
 }
 
 pub fn fchownat(
@@ -436,29 +859,48 @@ pub fn fchmod(fd: BorrowedFd<'_>, mode: u32) -> std::io::Result<()> {
 #[cfg(target_os = "redox")]
 pub fn utimes(
     path: &Path,
-    acc: core::time::Duration,
-    modif: core::time::Duration,
+    acc: crate::os::FileTime,
+    modif: crate::os::FileTime,
 ) -> std::io::Result<()> {
-    let tv = |d: core::time::Duration| libc::timeval {
-        tv_sec: d.as_secs() as _,
-        tv_usec: d.subsec_micros() as _,
+    let tv = |time: crate::os::FileTime| libc::timeval {
+        tv_sec: time.seconds,
+        tv_usec: (time.nanoseconds / 1_000) as _,
     };
     nix::sys::stat::utimes(path, &tv(acc).into(), &tv(modif).into()).map_err(std::io::Error::from)
+}
+
+#[cfg(all(any(target_os = "wasi", unix), not(target_os = "redox")))]
+const fn timespec(time: crate::os::FileTime) -> libc::timespec {
+    libc::timespec {
+        tv_sec: time.seconds,
+        tv_nsec: time.nanoseconds as _,
+    }
+}
+
+#[cfg(all(any(target_os = "wasi", unix), not(target_os = "redox")))]
+pub fn set_file_times(
+    fd: i32,
+    access: crate::os::FileTime,
+    modified: crate::os::FileTime,
+) -> std::io::Result<()> {
+    let times = [timespec(access), timespec(modified)];
+    let ret = unsafe { libc::futimens(fd, times.as_ptr()) };
+    if ret < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(all(any(target_os = "wasi", unix), not(target_os = "redox")))]
 pub fn set_file_times_at(
     dir_fd: i32,
     path: &CStr,
-    access: core::time::Duration,
-    modified: core::time::Duration,
+    access: crate::os::FileTime,
+    modified: crate::os::FileTime,
     follow_symlinks: bool,
 ) -> std::io::Result<()> {
-    let ts = |d: core::time::Duration| libc::timespec {
-        tv_sec: d.as_secs() as _,
-        tv_nsec: d.subsec_nanos() as _,
-    };
-    let times = [ts(access), ts(modified)];
+    let times = [timespec(access), timespec(modified)];
     let ret = unsafe {
         libc::utimensat(
             dir_fd,
@@ -556,6 +998,7 @@ pub fn get_number_of_os_threads() -> isize {
     0
 }
 
+#[cfg(any(target_os = "espidf", target_os = "horizon", target_os = "vita",))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Permissions {
     pub is_readable: bool,
@@ -563,24 +1006,8 @@ pub struct Permissions {
     pub is_executable: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AccessError {
-    InvalidMode,
-    Os(i32),
-}
-
-impl From<std::io::Error> for AccessError {
-    fn from(value: std::io::Error) -> Self {
-        Self::Os(value.raw_os_error().unwrap_or(0))
-    }
-}
-
-const F_OK: u8 = 0;
-const R_OK: u8 = 4;
-const W_OK: u8 = 2;
-const X_OK: u8 = 1;
-
-fn get_permissions(mode: u32) -> Permissions {
+#[cfg(any(target_os = "espidf", target_os = "horizon", target_os = "vita",))]
+const fn get_permissions(mode: u32) -> Permissions {
     Permissions {
         is_readable: mode & 4 != 0,
         is_writable: mode & 2 != 0,
@@ -588,6 +1015,7 @@ fn get_permissions(mode: u32) -> Permissions {
     }
 }
 
+#[cfg(any(target_os = "espidf", target_os = "horizon", target_os = "vita",))]
 pub fn get_right_permission(
     mode: u32,
     file_owner: u32,
@@ -631,44 +1059,57 @@ pub fn getgroups() -> std::io::Result<Vec<u32>> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "redox")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn getgroups() -> std::io::Result<Vec<u32>> {
     nix::unistd::getgroups()
         .map(|groups| groups.into_iter().map(|gid| gid.as_raw()).collect())
         .map_err(std::io::Error::from)
 }
 
-#[cfg(target_os = "redox")]
-pub fn getgroups() -> std::io::Result<Vec<u32>> {
-    Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
-}
-
-pub fn check_access(path: &Path, mode: u8) -> Result<bool, AccessError> {
+#[cfg(any(target_os = "espidf", target_os = "horizon", target_os = "vita",))]
+pub fn check_access(
+    dir_fd: Option<crt_fd::Borrowed<'_>>,
+    path: &Path,
+    mode: libc::c_int,
+    effective_ids: bool,
+    follow_symlinks: bool,
+) -> bool {
     use std::os::unix::fs::MetadataExt;
 
-    if mode & !(R_OK | W_OK | X_OK) != 0 {
-        return Err(AccessError::InvalidMode);
-    }
-
-    let metadata = match crate::fs::metadata(path) {
-        Ok(m) => m,
-        Err(_) => return Ok(false),
+    let Some(mode) = u8::try_from(mode).ok().and_then(AccessMode::from_bits) else {
+        return false;
     };
 
-    if mode == F_OK {
-        return Ok(true);
+    let Ok(metadata) = crate::fs::metadata(path) else {
+        return false;
+    };
+
+    if mode.is_empty() {
+        return true;
     }
 
-    let perm = get_right_permission(metadata.mode(), metadata.uid(), metadata.gid())?;
+    let Ok(perm) = get_right_permission(metadata.mode(), metadata.uid(), metadata.gid()) else {
+        return false;
+    };
 
-    let r_ok = (mode & R_OK == 0) || perm.is_readable;
-    let w_ok = (mode & W_OK == 0) || perm.is_writable;
-    let x_ok = (mode & X_OK == 0) || perm.is_executable;
+    let r_ok = !mode.contains(&crate::os::AccessFlag::R) || perm.is_readable;
+    let w_ok = !mode.contains(&crate::os::AccessFlag::W) || perm.is_writable;
+    let x_ok = !mode.contains(&crate::os::AccessFlag::X) || perm.is_executable;
 
-    Ok(r_ok && w_ok && x_ok)
+    r_ok && w_ok && x_ok
 }
 
 pub fn close_fds(above: i32, keep: &[BorrowedFd<'_>]) {
+    close_fds_impl(above, keep)
+}
+
+/// Close child descriptors using a sorted list of integer descriptors to keep.
+/// No validity or ownership is inferred from the integers.
+pub fn close_fds_raw(above: i32, keep: &[i32]) {
+    close_fds_impl(above, keep)
+}
+
+fn close_fds_impl<Fd: AsRawFd>(above: i32, keep: &[Fd]) {
     #[cfg(not(target_os = "redox"))]
     if close_dir_fds(above, keep).is_ok() {
         return;
@@ -692,9 +1133,60 @@ pub fn setup_child_fds(
     errwrite: i32,
     errpipe_read: i32,
 ) -> std::io::Result<()> {
-    for &fd in fds_to_keep {
-        if fd.as_raw_fd() != errpipe_write.as_raw_fd() {
-            set_inheritable(fd, true)?;
+    setup_child_fds_impl(
+        fds_to_keep,
+        errpipe_write.as_raw_fd(),
+        p2cread,
+        p2cwrite,
+        c2pread,
+        c2pwrite,
+        errread,
+        errwrite,
+        errpipe_read,
+    )
+}
+
+/// Prepare child descriptors without borrowing user-supplied descriptor integers.
+#[allow(clippy::too_many_arguments)]
+pub fn setup_child_fds_raw(
+    fds_to_keep: &[i32],
+    errpipe_write: i32,
+    p2cread: i32,
+    p2cwrite: i32,
+    c2pread: i32,
+    c2pwrite: i32,
+    errread: i32,
+    errwrite: i32,
+    errpipe_read: i32,
+) -> std::io::Result<()> {
+    setup_child_fds_impl(
+        fds_to_keep,
+        errpipe_write,
+        p2cread,
+        p2cwrite,
+        c2pread,
+        c2pwrite,
+        errread,
+        errwrite,
+        errpipe_read,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_child_fds_impl<Fd: AsRawFd>(
+    fds_to_keep: &[Fd],
+    errpipe_write: i32,
+    p2cread: i32,
+    p2cwrite: i32,
+    c2pread: i32,
+    c2pwrite: i32,
+    errread: i32,
+    errwrite: i32,
+    errpipe_read: i32,
+) -> std::io::Result<()> {
+    for fd in fds_to_keep {
+        if fd.as_raw_fd() != errpipe_write {
+            set_inheritable_raw(fd.as_raw_fd(), true)?;
         }
     }
 
@@ -706,8 +1198,7 @@ pub fn setup_child_fds(
     nix::unistd::close(errpipe_read).map_err(std::io::Error::from)?;
 
     let c2pwrite = if c2pwrite == 0 {
-        let fd = unsafe { BorrowedFd::borrow_raw(c2pwrite) };
-        let dup = nix::unistd::dup(fd).map_err(std::io::Error::from)?;
+        let dup = dup_raw(c2pwrite)?;
         set_inheritable(dup.as_fd(), true)?;
         dup.into_raw_fd()
     } else {
@@ -716,8 +1207,7 @@ pub fn setup_child_fds(
 
     let mut errwrite = errwrite;
     while errwrite == 0 || errwrite == 1 {
-        let fd = unsafe { BorrowedFd::borrow_raw(errwrite) };
-        let dup = nix::unistd::dup(fd).map_err(std::io::Error::from)?;
+        let dup = dup_raw(errwrite)?;
         set_inheritable(dup.as_fd(), true)?;
         errwrite = dup.into_raw_fd();
     }
@@ -728,20 +1218,23 @@ pub fn setup_child_fds(
     Ok(())
 }
 
+fn dup_raw(fd: i32) -> std::io::Result<OwnedFd> {
+    let duplicate = nix::errno::Errno::result(unsafe { libc::dup(fd) })?;
+    // SAFETY: a successful dup returns a new, owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
+}
+
 fn dup_into_stdio(fd: i32, io_fd: i32) -> std::io::Result<()> {
     if fd < 0 {
         return Ok(());
     }
-    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-    if fd.as_raw_fd() == io_fd {
-        set_inheritable(fd, true)
+    if fd == io_fd {
+        set_inheritable_raw(fd, true)
     } else {
-        match io_fd {
-            0 => nix::unistd::dup2_stdin(fd).map_err(std::io::Error::from),
-            1 => nix::unistd::dup2_stdout(fd).map_err(std::io::Error::from),
-            2 => nix::unistd::dup2_stderr(fd).map_err(std::io::Error::from),
-            _ => unreachable!(),
-        }
+        debug_assert!((0..=2).contains(&io_fd));
+        nix::errno::Errno::result(unsafe { libc::dup2(fd, io_fd) })
+            .map(drop)
+            .map_err(std::io::Error::from)
     }
 }
 
@@ -764,13 +1257,22 @@ pub fn sync() {
     unsafe { libc::sync() };
 }
 
-pub fn getlogin() -> Option<CString> {
+pub fn getlogin() -> std::io::Result<CString> {
+    let old_errno = crate::os::get_errno();
+    crate::os::clear_errno();
     let ptr = unsafe { libc::getlogin() };
-    if ptr.is_null() {
-        None
+    let result = if ptr.is_null() {
+        let errno = crate::os::get_errno();
+        Err(if errno == 0 {
+            std::io::Error::other("unable to determine login name")
+        } else {
+            std::io::Error::from_raw_os_error(errno)
+        })
     } else {
-        Some(unsafe { CStr::from_ptr(ptr) }.to_owned())
-    }
+        Ok(unsafe { CStr::from_ptr(ptr) }.to_owned())
+    };
+    crate::os::set_errno(old_errno);
+    result
 }
 
 pub fn restore_signals() {
@@ -838,8 +1340,8 @@ pub fn getegid() -> u32 {
     nix::unistd::getegid().as_raw()
 }
 
-pub fn getpgid(pid: u32) -> std::io::Result<libc::pid_t> {
-    nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid as i32)))
+pub fn getpgid(pid: libc::pid_t) -> std::io::Result<libc::pid_t> {
+    nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid)))
         .map(nix::unistd::Pid::as_raw)
         .map_err(std::io::Error::from)
 }
@@ -849,8 +1351,8 @@ pub fn getpgrp() -> libc::pid_t {
 }
 
 #[cfg(not(target_os = "redox"))]
-pub fn getsid(pid: u32) -> std::io::Result<libc::pid_t> {
-    nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(pid as i32)))
+pub fn getsid(pid: libc::pid_t) -> std::io::Result<libc::pid_t> {
+    nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(pid)))
         .map(nix::unistd::Pid::as_raw)
         .map_err(std::io::Error::from)
 }
@@ -873,10 +1375,10 @@ pub fn setegid(egid: u32) -> std::io::Result<()> {
     nix::unistd::setegid(gid_from_raw(egid)).map_err(std::io::Error::from)
 }
 
-pub fn setpgid(pid: u32, pgid: u32) -> std::io::Result<()> {
+pub fn setpgid(pid: libc::pid_t, pgid: libc::pid_t) -> std::io::Result<()> {
     nix::unistd::setpgid(
-        nix::unistd::Pid::from_raw(pid as i32),
-        nix::unistd::Pid::from_raw(pgid as i32),
+        nix::unistd::Pid::from_raw(pid),
+        nix::unistd::Pid::from_raw(pgid),
     )
     .map_err(std::io::Error::from)
 }
@@ -894,19 +1396,39 @@ pub fn setsid() -> std::io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "wasi", target_os = "redox")))]
-pub fn tcgetpgrp(fd: BorrowedFd<'_>) -> std::io::Result<libc::pid_t> {
-    nix::unistd::tcgetpgrp(fd)
-        .map(nix::unistd::Pid::as_raw)
-        .map_err(std::io::Error::from)
+pub fn tcgetpgrp(fd: libc::c_int) -> std::io::Result<libc::pid_t> {
+    let pgid = unsafe { libc::tcgetpgrp(fd) };
+    if pgid < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(pgid)
+    }
 }
 
 #[cfg(not(any(target_os = "wasi", target_os = "redox")))]
-pub fn tcsetpgrp(fd: BorrowedFd<'_>, pgid: libc::pid_t) -> std::io::Result<()> {
-    nix::unistd::tcsetpgrp(fd, nix::unistd::Pid::from_raw(pgid)).map_err(std::io::Error::from)
+pub fn tcsetpgrp(fd: libc::c_int, pgid: libc::pid_t) -> std::io::Result<()> {
+    if unsafe { libc::tcsetpgrp(fd, pgid) } < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(not(target_os = "redox"))]
-pub fn getpriority(which: PriorityWhichType, who: PriorityWhoType) -> std::io::Result<i32> {
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "libc priority argument types vary by target"
+)]
+fn libc_priority_args(
+    which: libc::c_int,
+    who: libc::c_int,
+) -> (PriorityWhichType, PriorityWhoType) {
+    (which as PriorityWhichType, who as PriorityWhoType)
+}
+
+#[cfg(not(target_os = "redox"))]
+pub fn getpriority(which: libc::c_int, who: libc::c_int) -> std::io::Result<i32> {
+    let (which, who) = libc_priority_args(which, who);
     crate::os::clear_errno();
     let retval = unsafe { libc::getpriority(which, who) };
     if crate::os::get_errno() != 0 {
@@ -918,10 +1440,11 @@ pub fn getpriority(which: PriorityWhichType, who: PriorityWhoType) -> std::io::R
 
 #[cfg(not(target_os = "redox"))]
 pub fn setpriority(
-    which: PriorityWhichType,
-    who: PriorityWhoType,
-    priority: i32,
+    which: libc::c_int,
+    who: libc::c_int,
+    priority: libc::c_int,
 ) -> std::io::Result<()> {
+    let (which, who) = libc_priority_args(which, who);
     let retval = unsafe { libc::setpriority(which, who, priority) };
     if retval == -1 {
         Err(std::io::Error::last_os_error())
@@ -939,8 +1462,46 @@ pub fn waitpid(pid: libc::pid_t, status: &mut i32, opt: i32) -> std::io::Result<
     }
 }
 
+/// `wait3(2)` is `wait4(-1, ...)`.
+pub fn wait3(options: i32) -> std::io::Result<(libc::pid_t, i32, crate::resource::RUsage)> {
+    wait4(-1, options)
+}
+
+/// `wait4(2)`. `rusage` is zeroed when `pid == 0` (WNOHANG, no child ready).
+pub fn wait4(
+    pid: libc::pid_t,
+    options: i32,
+) -> std::io::Result<(libc::pid_t, i32, crate::resource::RUsage)> {
+    let mut status = 0;
+    let mut ru = core::mem::MaybeUninit::<libc::rusage>::zeroed();
+    let res = unsafe { libc::wait4(pid, &mut status, options, ru.as_mut_ptr()) };
+    if res == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let ru = if res == 0 {
+        unsafe { core::mem::zeroed() }
+    } else {
+        unsafe { ru.assume_init() }
+    };
+    Ok((res, status, ru.into()))
+}
+
 pub fn kill(pid: i32, sig: i32) -> std::io::Result<()> {
     let ret = unsafe { libc::kill(pid, sig) };
+    if ret == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// `killpg(2)`: signal every process in a process group.
+///
+/// Not `kill(-pgid, sig)`: that spelling reads a negative pid, and `kill`
+/// takes its argument from Python where a caller can already pass one, so the
+/// two are not interchangeable at this layer.
+pub fn killpg(pgid: i32, sig: i32) -> std::io::Result<()> {
+    let ret = unsafe { libc::killpg(pgid, sig) };
     if ret == -1 {
         Err(std::io::Error::last_os_error())
     } else {
@@ -985,12 +1546,73 @@ pub fn setresuid(ruid: u32, euid: u32, suid: u32) -> std::io::Result<()> {
         .map_err(std::io::Error::from)
 }
 
+#[cfg(not(any(target_os = "wasi", target_os = "solaris", target_os = "illumos")))]
+pub fn login_tty(fd: i32) -> std::io::Result<()> {
+    let ret = unsafe { libc::login_tty(fd) };
+    if ret < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "solaris", target_os = "illumos"))]
+pub fn login_tty(fd: i32) -> std::io::Result<()> {
+    if unsafe { libc::setsid() } < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EPERM) {
+            return Err(err);
+        }
+    }
+    if unsafe { libc::ioctl(fd, libc::TIOCSCTTY, core::ptr::null::<libc::c_char>()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::dup2(fd, 0) } < 0
+        || unsafe { libc::dup2(fd, 1) } < 0
+        || unsafe { libc::dup2(fd, 2) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if fd > 2 {
+        let _ = unsafe { libc::close(fd) };
+    }
+    Ok(())
+}
+
 #[cfg(not(target_os = "redox"))]
 pub fn openpty() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let pty = nix::pty::openpty(None, None).map_err(std::io::Error::from)?;
     set_inheritable(pty.master.as_fd(), false)?;
     set_inheritable(pty.slave.as_fd(), false)?;
     Ok((pty.master, pty.slave))
+}
+
+/// `forkpty(3)`. The child is a session leader with the slave as its
+/// controlling terminal. The parent receives the master fd. The child may
+/// see `master_fd == -1` (Apple's `forkpty`); that is returned as `-1`.
+///
+/// rustix has no `forkpty`. `nix::pty::forkpty` wraps the master in
+/// `OwnedFd`, which panics on Apple's child `-1`, and its `Child` arm
+/// drops the master fd the caller returns as the second item.
+#[cfg(not(any(target_os = "redox", target_os = "wasi")))]
+pub fn forkpty() -> std::io::Result<(pid_t, i32)> {
+    let mut master_fd: libc::c_int = -1;
+    let pid = unsafe {
+        libc::forkpty(
+            &mut master_fd,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    if pid < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if pid != 0 && master_fd >= 0 {
+        let fd = unsafe { BorrowedFd::borrow_raw(master_fd) };
+        set_inheritable(fd, false)?;
+    }
+    Ok((pid, master_fd))
 }
 
 pub fn ttyname(fd: BorrowedFd<'_>) -> std::io::Result<OsString> {
@@ -1176,7 +1798,7 @@ pub fn full_fsync(fd: BorrowedFd<'_>) -> std::io::Result<()> {
     }
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
+#[cfg(unix)]
 pub fn madvise(addr: usize, len: usize, advice: i32) -> std::io::Result<()> {
     let ret = unsafe { libc::madvise(addr as *mut libc::c_void, len, advice) };
     if ret != 0 {
@@ -1214,6 +1836,47 @@ pub fn fpathconf(fd: i32, name: i32) -> std::io::Result<Option<libc::c_long>> {
     } else {
         Ok(Some(raw))
     }
+}
+
+/// `confstr` names from `<unistd.h>`. The `libc` crate does not bind `_CS_XBS5_*`.
+#[cfg(target_os = "macos")]
+pub const CONFSTR_NAMES: &[(&str, i32)] = &[
+    ("CS_PATH", libc::_CS_PATH),
+    ("CS_XBS5_ILP32_OFF32_CFLAGS", 20),
+    ("CS_XBS5_ILP32_OFF32_LDFLAGS", 21),
+    ("CS_XBS5_ILP32_OFF32_LIBS", 22),
+    ("CS_XBS5_ILP32_OFF32_LINTFLAGS", 23),
+    ("CS_XBS5_ILP32_OFFBIG_CFLAGS", 24),
+    ("CS_XBS5_ILP32_OFFBIG_LDFLAGS", 25),
+    ("CS_XBS5_ILP32_OFFBIG_LIBS", 26),
+    ("CS_XBS5_ILP32_OFFBIG_LINTFLAGS", 27),
+    ("CS_XBS5_LP64_OFF64_CFLAGS", 28),
+    ("CS_XBS5_LP64_OFF64_LDFLAGS", 29),
+    ("CS_XBS5_LP64_OFF64_LIBS", 30),
+    ("CS_XBS5_LP64_OFF64_LINTFLAGS", 31),
+    ("CS_XBS5_LPBIG_OFFBIG_CFLAGS", 32),
+    ("CS_XBS5_LPBIG_OFFBIG_LDFLAGS", 33),
+    ("CS_XBS5_LPBIG_OFFBIG_LIBS", 34),
+    ("CS_XBS5_LPBIG_OFFBIG_LINTFLAGS", 35),
+];
+
+#[cfg(target_os = "macos")]
+pub fn confstr(name: i32) -> std::io::Result<Option<CString>> {
+    crate::os::clear_errno();
+    let len = unsafe { libc::confstr(name, core::ptr::null_mut(), 0) };
+    if len == 0 {
+        // Without an error, the variable is known but has no value.
+        return if crate::os::get_errno() == 0 {
+            Ok(None)
+        } else {
+            Err(std::io::Error::last_os_error())
+        };
+    }
+    let mut value = vec![0u8; len];
+    if unsafe { libc::confstr(name, value.as_mut_ptr().cast(), len) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(CStr::from_bytes_until_nul(&value).ok().map(CStr::to_owned))
 }
 
 pub fn sysconf(name: i32) -> std::io::Result<libc::c_long> {
@@ -1277,10 +1940,14 @@ pub fn wtermsig(status: i32) -> i32 {
 
 #[cfg(target_os = "linux")]
 pub fn pidfd_open(pid: libc::pid_t, flags: u32) -> std::io::Result<OwnedFd> {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, flags) as libc::c_long };
+    // Like CPython, pass the signed PID through so the kernel can report
+    // ENOSYS or a sandbox denial even for a nonpositive PID.
+    // SAFETY: pidfd_open takes two scalar arguments and no pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, flags) };
     if fd == -1 {
         Err(std::io::Error::last_os_error())
     } else {
+        // SAFETY: a successful pidfd_open returns a new owned descriptor.
         Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
     }
 }
@@ -1414,6 +2081,32 @@ fn build_posix_spawn_attrs(
         flags.insert(nix::spawn::PosixSpawnFlags::POSIX_SPAWN_SETSIGMASK);
     }
 
+    #[cfg(all(
+        any(target_os = "linux", target_os = "freebsd", target_os = "android"),
+        not(target_env = "musl")
+    ))]
+    if let Some(scheduler) = &config.scheduler {
+        // nix does not wrap these yet; the attr type is transparent over
+        // posix_spawnattr_t.
+        let attr_ptr = (&raw mut attrp).cast::<libc::posix_spawnattr_t>();
+        if let Some(policy) = scheduler.policy {
+            let err = unsafe { libc::posix_spawnattr_setschedpolicy(attr_ptr, policy) };
+            if err != 0 {
+                return Err(std::io::Error::from_raw_os_error(err));
+            }
+            flags.insert(nix::spawn::PosixSpawnFlags::from_bits_retain(
+                libc::POSIX_SPAWN_SETSCHEDULER,
+            ));
+        }
+        let err = unsafe { libc::posix_spawnattr_setschedparam(attr_ptr, &scheduler.param) };
+        if err != 0 {
+            return Err(std::io::Error::from_raw_os_error(err));
+        }
+        flags.insert(nix::spawn::PosixSpawnFlags::from_bits_retain(
+            libc::POSIX_SPAWN_SETSCHEDPARAM,
+        ));
+    }
+
     if !flags.is_empty() {
         attrp.set_flags(flags).map_err(std::io::Error::from)?;
     }
@@ -1436,26 +2129,81 @@ pub fn posix_spawn(config: PosixSpawnConfig<'_>) -> std::io::Result<libc::pid_t>
 
 #[cfg(target_os = "linux")]
 pub fn sendfile(
-    out_fd: BorrowedFd<'_>,
-    in_fd: BorrowedFd<'_>,
-    offset: &mut crate::crt_fd::Offset,
+    out_fd: i32,
+    in_fd: i32,
+    offset: Option<&mut crate::crt_fd::Offset>,
     count: usize,
 ) -> std::io::Result<usize> {
-    nix::sys::sendfile::sendfile(out_fd, in_fd, Some(offset), count).map_err(std::io::Error::from)
+    let offset = offset.map_or(core::ptr::null_mut(), |offset| offset as *mut _);
+    // The syscall validates raw descriptor numbers; no Rust fd lifetime is claimed.
+    let result = unsafe { libc::sendfile(out_fd, in_fd, offset, count) };
+    if result < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(result as usize)
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Send from the input descriptor's current position and update that position.
+pub fn sendfile_no_offset(
+    out_fd: BorrowedFd<'_>,
+    in_fd: BorrowedFd<'_>,
+    count: usize,
+) -> std::io::Result<usize> {
+    nix::sys::sendfile::sendfile(out_fd, in_fd, None, count).map_err(std::io::Error::from)
 }
 
 #[cfg(target_os = "macos")]
 pub fn sendfile(
-    in_fd: BorrowedFd<'_>,
-    out_fd: BorrowedFd<'_>,
+    in_fd: i32,
+    out_fd: i32,
     offset: crate::crt_fd::Offset,
-    count: i64,
+    written: &mut i64,
     headers: Option<&[&[u8]]>,
     trailers: Option<&[&[u8]]>,
-) -> (std::io::Result<()>, i64) {
-    let (res, written) =
-        nix::sys::sendfile::sendfile(in_fd, out_fd, offset, Some(count), headers, trailers);
-    (res.map_err(std::io::Error::from), written)
+    flags: i32,
+) -> std::io::Result<()> {
+    let header_count = headers.map_or(0, |buffers| buffers.len());
+    let trailer_count = trailers.map_or(0, |buffers| buffers.len());
+    let (Ok(header_count), Ok(trailer_count)) =
+        (i32::try_from(header_count), i32::try_from(trailer_count))
+    else {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    };
+    let iovecs = |buffers: Option<&[&[u8]]>| {
+        buffers
+            .unwrap_or_default()
+            .iter()
+            .map(|buffer| libc::iovec {
+                iov_base: buffer.as_ptr().cast_mut().cast(),
+                iov_len: buffer.len(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut headers = iovecs(headers);
+    let mut trailers = iovecs(trailers);
+    let mut hdtr = libc::sf_hdtr {
+        headers: if headers.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            headers.as_mut_ptr()
+        },
+        hdr_cnt: header_count,
+        trailers: if trailers.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            trailers.as_mut_ptr()
+        },
+        trl_cnt: trailer_count,
+    };
+    // The slices and both iovec arrays remain live for this synchronous call.
+    let result = unsafe { libc::sendfile(in_fd, out_fd, offset, written, &mut hdtr, flags) };
+    if result < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(any(
@@ -1551,15 +2299,12 @@ pub fn exec_replace<T: AsRef<CStr>>(
     first_err.unwrap_or_else(nix::errno::Errno::last)
 }
 
-fn should_keep(above: i32, keep: &[BorrowedFd<'_>], fd: i32) -> bool {
-    fd > above
-        && keep
-            .binary_search_by_key(&fd, BorrowedFd::as_raw_fd)
-            .is_err()
+fn should_keep<Fd: AsRawFd>(above: i32, keep: &[Fd], fd: i32) -> bool {
+    fd > above && keep.binary_search_by_key(&fd, AsRawFd::as_raw_fd).is_err()
 }
 
 #[cfg(not(target_os = "redox"))]
-fn close_dir_fds(above: i32, keep: &[BorrowedFd<'_>]) -> nix::Result<()> {
+fn close_dir_fds<Fd: AsRawFd>(above: i32, keep: &[Fd]) -> nix::Result<()> {
     use nix::{dir::Dir, fcntl::OFlag};
     use std::os::fd::AsRawFd;
 
@@ -1598,44 +2343,47 @@ fn close_dir_fds(above: i32, keep: &[BorrowedFd<'_>]) -> nix::Result<()> {
 }
 
 #[cfg(target_os = "redox")]
-fn close_filetable_fds(above: i32, keep: &[BorrowedFd<'_>]) -> nix::Result<()> {
+fn close_filetable_fds<Fd: AsRawFd>(above: i32, keep: &[Fd]) -> nix::Result<()> {
     use nix::fcntl;
-    use std::os::fd::AsRawFd;
 
     let filetable = fcntl::open(
         c"/scheme/thisproc/current/filetable",
         fcntl::OFlag::O_RDONLY,
         nix::sys::stat::Mode::empty(),
     )?;
-    let read_one = || -> nix::Result<_> {
-        let mut byte = 0;
-        let n = nix::unistd::read(&filetable, std::slice::from_mut(&mut byte))?;
-        Ok((n > 0).then_some(byte))
-    };
-    while let Some(c) = read_one()? {
-        let mut parser = IntParser::default();
-        if parser.feed(c).is_err() {
-            continue;
-        }
-        let done = loop {
-            let Some(c) = read_one()? else { break true };
-            if parser.feed(c).is_err() {
-                break false;
-            }
-        };
+    let filetable_fd = filetable.as_fd().as_raw_fd();
+    let mut buf = [0u8; 8192];
+    let mut parser = IntParser::default();
+    let mut has_digits = false;
 
-        let fd = parser.num;
-        if fd != filetable.as_raw_fd() && should_keep(above, keep, fd) {
-            let _ = nix::unistd::close(fd);
-        }
-        if done {
+    loop {
+        let nread = nix::unistd::read(filetable.as_fd(), &mut buf)?;
+        if nread == 0 {
             break;
         }
+
+        for &byte in &buf[..nread] {
+            if parser.feed(byte).is_ok() {
+                has_digits = true;
+                continue;
+            }
+
+            if has_digits {
+                let fd = parser.num;
+                if fd != filetable_fd && should_keep(above, keep, fd) {
+                    let _ = nix::unistd::close(fd);
+                }
+
+                parser = IntParser::default();
+                has_digits = false;
+            }
+        }
     }
+
     Ok(())
 }
 
-fn close_fds_brute_force(above: i32, keep: &[BorrowedFd<'_>]) {
+fn close_fds_brute_force<Fd: AsRawFd>(above: i32, keep: &[Fd]) {
     debug_assert!(
         keep.windows(2)
             .all(|fds| fds[0].as_raw_fd() <= fds[1].as_raw_fd()),
@@ -1650,7 +2398,7 @@ fn close_fds_brute_force(above: i32, keep: &[BorrowedFd<'_>]) {
     let mut prev = above;
     for fd in keep
         .iter()
-        .map(BorrowedFd::as_raw_fd)
+        .map(AsRawFd::as_raw_fd)
         .chain(core::iter::once(max_fd))
     {
         for candidate in prev + 1..fd {
@@ -1673,5 +2421,84 @@ impl IntParser {
         self.num *= 10;
         self.num += digit as i32;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod subprocess_raw_fd_tests {
+    use super::*;
+
+    fn pipe_above_stdio() -> (OwnedFd, OwnedFd) {
+        let duplicate = |fd: OwnedFd, minimum| {
+            let raw =
+                nix::fcntl::fcntl(&fd, nix::fcntl::FcntlArg::F_DUPFD_CLOEXEC(minimum)).unwrap();
+            // SAFETY: F_DUPFD_CLOEXEC returned a fresh descriptor owned by this test.
+            unsafe { OwnedFd::from_raw_fd(raw) }
+        };
+        let (reader, writer) = nix::unistd::pipe().unwrap();
+        // pipe() orders endpoints by direction, not descriptor number. Allocate
+        // the fixture above stderr and in the order required by the keep list.
+        let reader = duplicate(reader, 3);
+        let writer = duplicate(writer, reader.as_raw_fd() + 1);
+        (reader, writer)
+    }
+
+    #[test]
+    fn invalid_raw_descriptors_return_ebadf() {
+        for err in [
+            set_inheritable_raw(-1, true).unwrap_err(),
+            write_fd_raw(-1, b"x").unwrap_err(),
+            dup_raw(-1).unwrap_err(),
+        ] {
+            assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        }
+    }
+
+    #[test]
+    fn invalid_kept_descriptor_stops_before_child_setup() {
+        // The first operation fails, before any close or stdio redirection.
+        let err = setup_child_fds_raw(&[-1], -2, -1, -1, -1, -1, -1, -1, -1).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[test]
+    fn raw_and_borrowed_keep_lists_select_the_same_descriptors() {
+        let (reader, writer) = pipe_above_stdio();
+        let raw = [reader.as_raw_fd(), writer.as_raw_fd()];
+        assert!(raw[0] > 2 && raw[1] > raw[0]);
+        let borrowed = [reader.as_fd(), writer.as_fd()];
+        for candidate in [2, raw[0], raw[1], raw[1] + 1] {
+            assert_eq!(
+                should_keep(2, &raw, candidate),
+                should_keep(2, &borrowed, candidate)
+            );
+        }
+        assert!(!should_keep(2, &raw, raw[0]));
+        assert!(should_keep(2, &raw, raw[1] + 1));
+    }
+
+    #[test]
+    fn raw_helpers_preserve_pipe_ownership_and_flags() {
+        let (reader, writer) = pipe_above_stdio();
+        assert!(reader.as_raw_fd() > 2 && writer.as_raw_fd() > 2);
+        let high = nix::fcntl::fcntl(&writer, nix::fcntl::FcntlArg::F_DUPFD_CLOEXEC(64)).unwrap();
+        // SAFETY: F_DUPFD_CLOEXEC returned a fresh descriptor owned by this test.
+        let high = unsafe { OwnedFd::from_raw_fd(high) };
+        let fd = high.as_raw_fd();
+        assert!(fd >= 64);
+        let flags = || nix::fcntl::fcntl(&high, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+        assert_ne!(flags() & libc::FD_CLOEXEC, 0);
+        set_inheritable_raw(fd, true).unwrap();
+        assert_eq!(flags() & libc::FD_CLOEXEC, 0);
+        set_inheritable(high.as_fd(), false).unwrap();
+        assert_ne!(flags() & libc::FD_CLOEXEC, 0);
+        assert_eq!(write_fd_raw(fd, b"x").unwrap(), 1);
+        let mut buf = [0];
+        assert_eq!(nix::unistd::read(&reader, &mut buf).unwrap(), 1);
+        assert_eq!(buf, *b"x");
+        let duplicate = dup_raw(fd).unwrap();
+        assert_eq!(write_fd(duplicate.as_fd(), b"y").unwrap(), 1);
+        assert_eq!(nix::unistd::read(&reader, &mut buf).unwrap(), 1);
+        assert_eq!(buf, *b"y");
     }
 }

@@ -1,16 +1,17 @@
 use super::{PyGenericAlias, PyType, PyTypeRef};
+#[cfg(not(feature = "threading"))]
+use crate::common::atomic::Radium;
 use crate::common::{
-    atomic::{Ordering, Radium},
+    atomic::Ordering,
     hash::{self, PyHash},
 };
 use crate::{
-    AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
+    AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
     class::PyClassImpl,
-    function::{FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
-    types::{
-        Callable, Comparable, Constructor, Hashable, Initializer, PyComparisonOp, Representable,
-    },
+    function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
+    types::{Callable, Comparable, Constructor, Initializer, PyComparisonOp},
 };
+use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 
 pub use crate::object::PyWeak;
 
@@ -24,6 +25,9 @@ pub struct WeakNewArgs {
 }
 
 impl PyPayload for PyWeak {
+    // WeakRefList::add tracks only after linking and publishing the referent.
+    const NEW_REF_UNTRACKED: bool = true;
+
     #[inline]
     fn class(ctx: &Context) -> &'static Py<PyType> {
         ctx.types.weakref_type
@@ -67,23 +71,93 @@ impl Initializer for PyWeak {
     type Args = WeakNewArgs;
 
     // weakref_tp_init: accepts args but does nothing (all init done in slot_new)
-    fn init(_zelf: PyRef<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+    fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
         Ok(())
     }
 }
 
-#[pyclass(
-    with(
-        Callable,
-        Hashable,
-        Comparable,
-        Constructor,
-        Initializer,
-        Representable
-    ),
-    flags(BASETYPE)
-)]
-impl PyWeak {
+impl Comparable for PyWeak {
+    fn slot_richcompare(
+        zelf: &PyObject,
+        other: &PyObject,
+        op: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<Either<PyObjectRef, PyComparisonValue>> {
+        if !matches!(op, PyComparisonOp::Eq | PyComparisonOp::Ne) {
+            return Ok(Either::B(PyComparisonValue::NotImplemented));
+        }
+        // PyWeakref_Check also accepts both proxy types, which share this payload.
+        let (Some(zelf), Some(other)) = (zelf.downcast_ref::<Self>(), other.downcast_ref::<Self>())
+        else {
+            return Ok(Either::B(PyComparisonValue::NotImplemented));
+        };
+        let a = zelf.upgrade();
+        let b = other.upgrade();
+        let result = match (&a, &b) {
+            // PyObject_RichCompare preserves the exact operation and raw result,
+            // including when both references point to the same object.
+            (Some(a), Some(b)) => PyObject::rich_compare(a, b, op, vm).map(Either::A),
+            _ => {
+                let equal = zelf.is(other);
+                Ok(Either::B((equal == (op == PyComparisonOp::Eq)).into()))
+            }
+        };
+        // Release the upgraded referents in argument order, also on errors.
+        drop(a);
+        result
+    }
+
+    fn cmp(
+        zelf: &Py<Self>,
+        other: &PyObject,
+        op: PyComparisonOp,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyComparisonValue> {
+        match Self::slot_richcompare(zelf.as_object(), other, op, vm)? {
+            Either::A(value) => PyArithmeticValue::from_object(vm, value)
+                .map(|value| value.try_to_bool(vm))
+                .transpose(),
+            Either::B(value) => Ok(value),
+        }
+    }
+}
+
+#[pyclass(with(Callable, Comparable, Constructor, Initializer), flags(BASETYPE))]
+impl Py<PyWeak> {
+    #[pymethod]
+    fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+        let zelf = zelf
+            .downcast_ref::<PyWeak>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+        let cached = zelf.hash.load(Ordering::Relaxed);
+        if cached != hash::SENTINEL {
+            return Ok(cached);
+        }
+        let obj = zelf
+            .upgrade()
+            .ok_or_else(|| vm.new_type_error("weak object has gone away"))?;
+        let result = obj.hash(vm).map(hash::fix_sentinel);
+        // A recursive hash may have filled the cache. The outer call still
+        // replaces it, or clears it on failure, before releasing the referent.
+        zelf.hash.store(
+            result.as_ref().copied().unwrap_or(hash::SENTINEL),
+            Ordering::Relaxed,
+        );
+        result
+    }
+
+    #[pymethod]
+    #[inline]
+    fn __repr__(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+        let zelf = zelf
+            .downcast_ref::<PyWeak>()
+            .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+        Ok(vm.ctx.new_str(PyWeak::repr_wtf8(zelf, vm)?))
+    }
+
     #[pygetset]
     fn __callback__(&self, vm: &VirtualMachine) -> PyObjectRef {
         vm.unwrap_or_none(self.get_callback())
@@ -92,78 +166,46 @@ impl PyWeak {
     #[pyclassmethod]
     fn __class_getitem__(
         cls: PyTypeRef,
-        args: PyObjectRef,
+        object: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<PyGenericAlias> {
-        PyGenericAlias::from_args(cls, args, vm)
+        PyGenericAlias::from_args(cls, object, vm)
     }
 }
 
-impl Hashable for PyWeak {
-    fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-        let hash = match zelf.hash.load(Ordering::Relaxed) {
-            hash::SENTINEL => {
-                let obj = zelf
-                    .upgrade()
-                    .ok_or_else(|| vm.new_type_error("weak object has gone away"))?;
-                let hash = obj.hash(vm)?;
-                match Radium::compare_exchange(
-                    &zelf.hash,
-                    hash::SENTINEL,
-                    hash::fix_sentinel(hash),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => hash,
-                    Err(prev_stored) => prev_stored,
-                }
-            }
-            hash => hash,
-        };
-        Ok(hash)
-    }
+/// `__name__` when that lookup yields a string. A missing name or a non-string
+/// value is left off the repr.
+fn instance_name(obj: &PyObject, vm: &VirtualMachine) -> PyResult<Option<Wtf8Buf>> {
+    let found =
+        crate::vm::PyMethod::get_special_ex::<false>(obj, identifier!(vm, __name__), vm, true)?;
+    let Some(crate::vm::PyMethod::Attribute(attr)) = found else {
+        return Ok(None);
+    };
+    Ok(attr
+        .downcast_ref::<crate::builtins::PyStr>()
+        .map(|name| name.as_wtf8().to_owned()))
 }
 
-impl Comparable for PyWeak {
-    fn cmp(
-        zelf: &Py<Self>,
-        other: &PyObject,
-        op: PyComparisonOp,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyComparisonValue> {
-        op.eq_only(|| {
-            let other = class_or_notimplemented!(Self, other);
-            let both = zelf.upgrade().zip(other.upgrade());
-            match both {
-                // CPython parity (Objects/weakref.c::weakref_richcompare): use
-                // PyObject_RichCompare on the referents, not the bool variant,
-                // so referent __eq__ runs even when referents share identity.
-                Some((a, b)) => {
-                    let res = a.rich_compare(b, PyComparisonOp::Eq, vm)?;
-                    PyArithmeticValue::from_object(vm, res)
-                        .map(|obj| obj.try_to_bool(vm))
-                        .transpose()
-                }
-                None => Ok(zelf.is(other).into()),
-            }
-        })
-    }
-}
-
-impl Representable for PyWeak {
+impl PyWeak {
     #[inline]
-    fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+    fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let id = zelf.get_id();
-        Ok(if let Some(o) = zelf.upgrade() {
-            format!(
-                "<weakref at {:#x}; to '{}' at {:#x}>",
-                id,
-                o.class().name(),
-                o.get_id(),
-            )
-        } else {
-            format!("<weakref at {id:#x}; dead>")
-        })
+        let Some(obj) = zelf.upgrade() else {
+            return Ok(format!("<weakref at {id:#x}; dead>").into());
+        };
+        let type_name = obj.class().fully_qualified_name(vm)?;
+        let obj_id = obj.get_id();
+        let suffix = match instance_name(&obj, vm)? {
+            Some(name) => wtf8_concat!(" (", name, ")"),
+            None => Wtf8Buf::new(),
+        };
+        Ok(wtf8_concat!(
+            format!("<weakref at {id:#x}; to '"),
+            type_name,
+            format!("' at {obj_id:#x}"),
+            suffix,
+            ">"
+        ))
     }
 }
 

@@ -1,15 +1,16 @@
 pub(crate) use _warnings::module_def;
 
 use crate::{Py, PyResult, VirtualMachine, builtins::PyType};
+use rustpython_common::wtf8::Wtf8Buf;
 
 pub fn warn(
     category: &Py<PyType>,
-    message: String,
+    message: impl Into<Wtf8Buf>,
     stack_level: usize,
     vm: &VirtualMachine,
 ) -> PyResult<()> {
     crate::warn::warn(
-        vm.new_pyobj(message),
+        vm.ctx.new_str(message.into()).into(),
         Some(category.to_owned()),
         isize::try_from(stack_level).unwrap_or(isize::MAX),
         None,
@@ -20,57 +21,57 @@ pub fn warn(
 #[pymodule]
 mod _warnings {
     use crate::{
-        AsObject, PyObjectRef, PyResult, VirtualMachine,
-        builtins::{PyDictRef, PyListRef, PyStrRef, PyTupleRef, PyTypeRef},
+        AsObject, PyObject, PyObjectRef, PyResult, VirtualMachine,
+        builtins::{PyAnyDict, PyDictRef, PyListRef, PyStrRef, PyTupleRef, PyTypeRef},
         convert::TryFromObject,
         function::OptionalArg,
     };
+    use rustpython_common::wtf8::wtf8_concat;
 
     #[pyattr]
     fn filters(vm: &VirtualMachine) -> PyListRef {
-        vm.state.warnings.filters.clone()
+        vm.state.warnings().filters.to_owned()
     }
 
     #[pyattr]
     fn _defaultaction(vm: &VirtualMachine) -> PyStrRef {
-        vm.state.warnings.default_action.clone()
+        vm.state.warnings().default_action.to_owned()
     }
 
     #[pyattr]
     fn _onceregistry(vm: &VirtualMachine) -> PyDictRef {
-        vm.state.warnings.once_registry.clone()
+        vm.state.warnings().once_registry.to_owned()
     }
 
     #[pyattr]
     fn _warnings_context(vm: &VirtualMachine) -> PyObjectRef {
-        vm.state
-            .warnings
-            .context_var
-            .get_or_init(|| {
-                // Try to create a real ContextVar if _contextvars is available.
-                // During early startup it may not be importable yet, in which
-                // case we fall back to None.  This is safe because
-                // context_aware_warnings defaults to False.
-                if let Ok(contextvars) = vm.import("_contextvars", 0)
-                    && let Ok(cv_cls) = contextvars.get_attr("ContextVar", vm)
-                    && let Ok(cv) = cv_cls.call(("_warnings_context",), vm)
-                {
-                    cv
-                } else {
-                    vm.ctx.none()
-                }
-            })
-            .clone()
+        if let Some(ctx) = vm.state.warnings().context_var.get() {
+            return ctx.clone();
+        }
+        // _warnings is initialized before _contextvars may be importable.
+        // Retry until ContextVar can be created; do not cache a None fallback.
+        let created = vm
+            .import("_contextvars", 0)
+            .ok()
+            .and_then(|m| m.get_attr("ContextVar", vm).ok())
+            .and_then(|cv_cls| cv_cls.call(("_warnings_context",), vm).ok());
+        match created {
+            Some(cv) => match vm.state.warnings().context_var.set(cv.clone()) {
+                Ok(()) => cv,
+                Err(_) => vm.state.warnings().context_var.get().cloned().unwrap_or(cv),
+            },
+            None => vm.ctx.none(),
+        }
     }
 
     #[pyfunction]
     fn _acquire_lock(vm: &VirtualMachine) {
-        vm.state.warnings.acquire_lock();
+        vm.state.warnings().acquire_lock();
     }
 
     #[pyfunction]
     fn _release_lock(vm: &VirtualMachine) -> PyResult<()> {
-        if !vm.state.warnings.release_lock() {
+        if !vm.state.warnings().release_lock() {
             return Err(vm.new_runtime_error("cannot release un-acquired lock"));
         }
         Ok(())
@@ -78,38 +79,35 @@ mod _warnings {
 
     #[pyfunction]
     fn _filters_mutated_lock_held(vm: &VirtualMachine) {
-        vm.state.warnings.filters_mutated();
+        vm.state.warnings().filters_mutated();
     }
 
     #[derive(FromArgs)]
     struct WarnArgs {
-        #[pyarg(positional)]
+        #[pyarg(any)]
         message: PyObjectRef,
-        #[pyarg(any, optional)]
-        category: OptionalArg<PyObjectRef>,
-        #[pyarg(any, optional)]
-        stacklevel: OptionalArg<i32>,
-        #[pyarg(named, optional)]
-        source: OptionalArg<PyObjectRef>,
-        #[pyarg(named, optional)]
+        #[pyarg(any, default = None)]
+        category: Option<PyObjectRef>,
+        #[pyarg(any, default = 1)]
+        stacklevel: isize,
+        #[pyarg(any, default = None)]
+        source: Option<PyObjectRef>,
+        #[pyarg(named, optional, py_default = "()")]
         skip_file_prefixes: OptionalArg<PyTupleRef>,
     }
 
     /// Validate and resolve the category argument, matching get_category() in C.
     fn get_category(
-        message: &PyObjectRef,
+        message: &PyObject,
         category: Option<PyObjectRef>,
         vm: &VirtualMachine,
     ) -> PyResult<Option<PyTypeRef>> {
+        if message.fast_isinstance(vm.ctx.exceptions.warning) {
+            return Ok(Some(message.class().to_owned()));
+        }
         let cat_obj = match category {
             Some(c) if !vm.is_none(&c) => c,
-            _ => {
-                return Ok(if message.fast_isinstance(vm.ctx.exceptions.warning) {
-                    Some(message.class().to_owned())
-                } else {
-                    None // will default to UserWarning in warn_explicit
-                });
-            }
+            _ => return Ok(None), // will default to UserWarning in warn_explicit
         };
 
         let cat = PyTypeRef::try_from_object(vm, cat_obj.clone()).map_err(|_| {
@@ -120,9 +118,10 @@ mod _warnings {
         })?;
 
         if !cat.fast_issubclass(vm.ctx.exceptions.warning) {
-            return Err(vm.new_type_error(format!(
-                "category must be a Warning subclass, not '{}'",
-                cat.class().name()
+            return Err(vm.new_type_error(wtf8_concat!(
+                "category must be a Warning subclass, not class '",
+                cat.fully_qualified_name(vm)?,
+                "'"
             )));
         }
 
@@ -131,14 +130,14 @@ mod _warnings {
 
     #[pyfunction]
     fn warn(args: WarnArgs, vm: &VirtualMachine) -> PyResult<()> {
-        let level = args.stacklevel.unwrap_or(1) as isize;
+        let level = args.stacklevel;
 
-        let category = get_category(&args.message, args.category.into_option(), vm)?;
+        let category = get_category(&args.message, args.category, vm)?;
 
         // Validate skip_file_prefixes: each element must be a str
         let skip_prefixes = args.skip_file_prefixes.into_option();
         if let Some(ref prefixes) = skip_prefixes {
-            for item in prefixes.iter() {
+            for item in prefixes.as_slice() {
                 if !item.class().is(vm.ctx.types.str_type) {
                     return Err(vm.new_type_error("skip_file_prefixes must be a tuple of strs"));
                 }
@@ -149,29 +148,29 @@ mod _warnings {
             args.message,
             category,
             level,
-            args.source.into_option(),
-            skip_prefixes,
+            args.source,
+            skip_prefixes.as_deref(),
             vm,
         )
     }
 
     #[derive(FromArgs)]
     struct WarnExplicitArgs {
-        #[pyarg(positional)]
+        #[pyarg(any)]
         message: PyObjectRef,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         category: PyObjectRef,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         filename: PyStrRef,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         lineno: usize,
         #[pyarg(any, optional)]
         module: OptionalArg<PyObjectRef>,
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "None")]
         registry: OptionalArg<PyObjectRef>,
-        #[pyarg(any, optional)]
+        #[pyarg(any, optional, py_default = "None")]
         module_globals: OptionalArg<PyObjectRef>,
-        #[pyarg(named, optional)]
+        #[pyarg(any, optional, py_default = "None")]
         source: OptionalArg<PyObjectRef>,
     }
 
@@ -181,13 +180,20 @@ mod _warnings {
 
         let module = args.module.into_option();
 
-        // Validate module_globals: must be None or a dict
-        if let Some(ref mg) = args.module_globals.into_option()
-            && !vm.is_none(mg)
-            && !mg.class().is(vm.ctx.types.dict_type)
-        {
-            return Err(vm.new_type_error("module_globals must be a dict"));
-        }
+        let source_line = if let Some(mg) = args.module_globals.into_option() {
+            if vm.is_none(&mg) {
+                None
+            } else if PyAnyDict::from_object(&mg).is_none() {
+                return Err(vm.new_type_error(wtf8_concat!(
+                    "module_globals must be a dict or a frozendict, not ",
+                    mg.class().fully_qualified_name(vm)?
+                )));
+            } else {
+                crate::warn::get_source_line(&mg, args.lineno, vm)?
+            }
+        } else {
+            None
+        };
 
         let category = if vm.is_none(&args.category) {
             None
@@ -205,7 +211,7 @@ mod _warnings {
             args.lineno,
             module,
             registry,
-            None, // source_line
+            source_line,
             args.source.into_option(),
             vm,
         )

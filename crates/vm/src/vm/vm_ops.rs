@@ -4,10 +4,11 @@ use crate::{
     Py, PyRef,
     builtins::{PyInt, PyStr, PyStrInterned, PyStrRef, PyType, PyUtf8Str},
     object::{AsObject, PyObject, PyObjectRef, PyResult},
-    protocol::{PyNumberBinaryOp, PyNumberTernaryOp},
+    protocol::{PyNumberBinaryOp, PyNumberSlots, PyNumberTernaryOp, PyNumberUnaryFunc, PySequence},
     types::PyComparisonOp,
 };
 use num_traits::ToPrimitive;
+use rustpython_common::wtf8::wtf8_concat;
 
 /// [CPython `method_is_overloaded`](https://github.com/python/cpython/blob/v3.14.3/Objects/typeobject.c#L9849-L9879)
 fn method_is_overloaded(
@@ -110,44 +111,55 @@ impl VirtualMachine {
     }
 
     pub fn length_hint_opt(&self, iter: PyObjectRef) -> PyResult<Option<usize>> {
-        match iter.length(self) {
-            Ok(len) => return Ok(Some(len)),
-            Err(e) => {
-                if !e.fast_isinstance(self.ctx.exceptions.type_error) {
-                    return Err(e);
+        self.length_hint_opt_ref(&iter)
+    }
+
+    pub(crate) fn length_hint_opt_ref(&self, iter: &PyObject) -> PyResult<Option<usize>> {
+        // Ask for a length only from something that could have one. `length()`
+        // answers a type with no length slot -- every iterator, every
+        // generator, which is most of what gets passed here -- by building a
+        // `TypeError` this caller immediately throws away. CPython's
+        // `PyObject_LengthHint` gates the call on the slots for the same
+        // reason.
+        if let Some(len) = iter.length_opt(self) {
+            match len {
+                Ok(len) => return Ok(Some(len)),
+                Err(e) => {
+                    if !e.fast_isinstance(self.ctx.exceptions.type_error) {
+                        return Err(e);
+                    }
                 }
             }
         }
-        let hint = match self.get_method(iter, identifier!(self, __length_hint__)) {
-            Some(hint) => hint?,
-            None => return Ok(None),
+        let result = {
+            let Some(hint) = iter.lookup_special(identifier!(self, __length_hint__), self)? else {
+                return Ok(None);
+            };
+            // Release the bound method before checking the result.
+            hint.call((), self)
         };
-        let result = match hint.call((), self) {
-            Ok(res) => {
-                if res.is(&self.ctx.not_implemented) {
-                    return Ok(None);
-                }
-                res
-            }
-            Err(e) => {
-                return if e.fast_isinstance(self.ctx.exceptions.type_error) {
-                    Ok(None)
-                } else {
-                    Err(e)
-                };
-            }
+        let hint = {
+            let result = match result {
+                Ok(result) if !result.is(&self.ctx.not_implemented) => result,
+                Ok(_) => return Ok(None),
+                Err(e) if e.fast_isinstance(self.ctx.exceptions.type_error) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let Some(hint) = result.downcast_ref::<PyInt>() else {
+                return Err(self.new_type_error(wtf8_concat!(
+                    iter.class().fully_qualified_name(self)?,
+                    ".__length_hint__() must return an int, not ",
+                    result.class().fully_qualified_name(self)?,
+                )));
+            };
+            // Release the integer before formatting a negative-size error.
+            hint.as_ssize_t(self)?
         };
-        let hint = result
-            .downcast_ref::<PyInt>()
-            .ok_or_else(|| {
-                self.new_type_error(format!(
-                    "'{}' object cannot be interpreted as an integer",
-                    result.class().name()
-                ))
-            })?
-            .try_to_primitive::<isize>(self)?;
         if hint.is_negative() {
-            Err(self.new_value_error("__length_hint__() should return >= 0"))
+            Err(self.new_value_error(wtf8_concat!(
+                iter.class().fully_qualified_name(self)?,
+                ".__length_hint__() must return a non-negative int",
+            )))
         } else {
             Ok(Some(hint as usize))
         }
@@ -155,13 +167,14 @@ impl VirtualMachine {
 
     /// Checks that the multiplication is able to be performed. On Ok returns the
     /// index as a usize for sequences to be able to use immediately.
+    /// Overflow raises MemoryError, matching CPython's allocation checks.
     pub fn check_repeat_or_overflow_error(&self, length: usize, n: isize) -> PyResult<usize> {
         if n <= 0 {
             Ok(0)
         } else {
             let n = n as usize;
             if length > crate::stdlib::sys::MAXSIZE as usize / n {
-                Err(self.new_overflow_error("repeated value are too long"))
+                Err(self.no_memory_error())
             } else {
                 Ok(n)
             }
@@ -170,23 +183,8 @@ impl VirtualMachine {
 
     /// `vec![0; len]` for a length that came from Python, where a request too
     /// large to satisfy is a `MemoryError` rather than an aborted process.
-    ///
-    /// The bytes are left for the allocator to zero, so a large request costs
-    /// no more than the pages that are actually written to.
     pub fn new_zeroed_bytes(&self, len: usize) -> PyResult<Vec<u8>> {
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        let layout =
-            core::alloc::Layout::array::<u8>(len).map_err(|_| self.new_memory_error(""))?;
-        // SAFETY: `len` is not zero, so neither is the layout's size.
-        let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
-        if ptr.is_null() {
-            return Err(self.new_memory_error(""));
-        }
-        // SAFETY: `ptr` was just allocated by the global allocator for exactly
-        // this many bytes, and every one of them is initialized to zero.
-        Ok(unsafe { Vec::from_raw_parts(ptr, len, len) })
+        rustpython_common::vec::try_zeroed(len).ok_or_else(|| self.no_memory_error())
     }
 
     /// Calling scheme used for binary operations:
@@ -278,14 +276,14 @@ impl VirtualMachine {
     ///
     /// - Otherwise, in-place modification is not supported. Handle it exactly as
     ///   a non in-place operation of the same kind.
-    fn binary_iop1(
+    pub(crate) fn binary_iop1(
         &self,
         a: &PyObject,
         b: &PyObject,
         iop_slot: PyNumberBinaryOp,
         op_slot: PyNumberBinaryOp,
     ) -> PyResult {
-        if let Some(slot) = a.class().slots.as_number.left_binary_op(iop_slot) {
+        if let Some(slot) = a.class().slots().as_number.left_binary_op(iop_slot) {
             let x = slot(a, b, self)?;
             if !x.is(&self.ctx.not_implemented) {
                 return Ok(x);
@@ -370,9 +368,12 @@ impl VirtualMachine {
             }
         }
 
+        // The modulus gets its turn whenever its slot is not one of the two
+        // already tried, which includes the case where neither operand had one:
+        // `pow(10, 2, Decimal(7))` reaches `Decimal` only this way.
         if let Some(slot_c) = class_c.slots.as_number.left_ternary_op(op_slot)
-            && slot_a.is_some_and(|slot_a| !core::ptr::fn_addr_eq(slot_a, slot_c))
-            && slot_b.is_some_and(|slot_b| !core::ptr::fn_addr_eq(slot_b, slot_c))
+            && slot_a.is_none_or(|slot_a| !core::ptr::fn_addr_eq(slot_a, slot_c))
+            && slot_b.is_none_or(|slot_b| !core::ptr::fn_addr_eq(slot_b, slot_c))
         {
             let ret = slot_c(a, b, c, self)?;
             if !ret.is(&self.ctx.not_implemented) {
@@ -409,7 +410,7 @@ impl VirtualMachine {
         op_slot: PyNumberTernaryOp,
         op_str: &str,
     ) -> PyResult {
-        if let Some(slot) = a.class().slots.as_number.left_ternary_op(iop_slot) {
+        if let Some(slot) = a.class().slots().as_number.left_ternary_op(iop_slot) {
             let x = slot(a, b, c, self)?;
             if !x.is(&self.ctx.not_implemented) {
                 return Ok(x);
@@ -482,20 +483,11 @@ impl VirtualMachine {
         if !result.is(&self.ctx.not_implemented) {
             return Ok(result);
         }
-        if let Ok(seq_a) = a.try_sequence(self) {
-            let n = b
-                .try_index(self)?
-                .as_bigint()
-                .to_isize()
-                .ok_or_else(|| self.new_overflow_error("repeated bytes are too long"))?;
-            return seq_a.repeat(n, self);
-        } else if let Ok(seq_b) = b.try_sequence(self) {
-            let n = a
-                .try_index(self)?
-                .as_bigint()
-                .to_isize()
-                .ok_or_else(|| self.new_overflow_error("repeated bytes are too long"))?;
-            return seq_b.repeat(n, self);
+        if let Some(f) = a.sequence_unchecked().slots().repeat.load() {
+            return self.sequence_repeat(f, a, b);
+        }
+        if let Some(f) = b.sequence_unchecked().slots().repeat.load() {
+            return self.sequence_repeat(f, b, a);
         }
         Err(self.new_unsupported_bin_op_error(a, b, "*"))
     }
@@ -510,43 +502,72 @@ impl VirtualMachine {
         if !result.is(&self.ctx.not_implemented) {
             return Ok(result);
         }
-        if let Ok(seq_a) = a.try_sequence(self) {
-            let n = b
-                .try_index(self)?
-                .as_bigint()
-                .to_isize()
-                .ok_or_else(|| self.new_overflow_error("repeated bytes are too long"))?;
-            return seq_a.inplace_repeat(n, self);
-        } else if let Ok(seq_b) = b.try_sequence(self) {
-            let n = a
-                .try_index(self)?
-                .as_bigint()
-                .to_isize()
-                .ok_or_else(|| self.new_overflow_error("repeated bytes are too long"))?;
-            /* Note that the right hand operand should not be
-             * mutated in this case so inplace_repeat is not
-             * used. */
-            return seq_b.repeat(n, self);
+        let a_seq = a.sequence_unchecked();
+        let a_slots = a_seq.slots();
+        if let Some(f) = a_slots
+            .inplace_repeat
+            .load()
+            .or_else(|| a_slots.repeat.load())
+        {
+            return self.sequence_repeat(f, a, b);
+        }
+        // The right operand is only tried when the left type has no sequence table at all,
+        // and every heap type has one. It is repeated, never mutated in place.
+        if !a_slots.has_any()
+            && a.class().heaptype_ext().is_none()
+            && let Some(f) = b.sequence_unchecked().slots().repeat.load()
+        {
+            return self.sequence_repeat(f, b, a);
         }
         Err(self.new_unsupported_bin_op_error(a, b, "*="))
     }
 
+    // sequence_repeat in CPython
+    fn sequence_repeat(
+        &self,
+        repeat: fn(PySequence<'_>, isize, &Self) -> PyResult,
+        seq: &PyObject,
+        n: &PyObject,
+    ) -> PyResult {
+        let index = n.try_index_opt(self).ok_or_else(|| {
+            self.new_type_error(format!(
+                "can't multiply sequence by non-int of type '{}'",
+                n.class().slot_name()
+            ))
+        })??;
+        let count = index.as_bigint().to_isize().ok_or_else(|| {
+            self.new_overflow_error(format!(
+                "cannot fit '{}' into an index-sized integer",
+                n.class().slot_name()
+            ))
+        })?;
+        repeat(seq.sequence_unchecked(), count, self)
+    }
+
+    fn unary_op(
+        &self,
+        a: &PyObject,
+        slot: impl FnOnce(&PyNumberSlots) -> Option<PyNumberUnaryFunc>,
+        op: &str,
+    ) -> PyResult {
+        let f = slot(&a.class().slots.as_number)
+            .ok_or_else(|| self.new_unsupported_unary_error(a, op))?;
+        f(a.number(), self)
+    }
+
+    // PyNumber_Absolute
     pub fn _abs(&self, a: &PyObject) -> PyResult<PyObjectRef> {
-        self.get_special_method(a, identifier!(self, __abs__))?
-            .ok_or_else(|| self.new_unsupported_unary_error(a, "abs()"))?
-            .invoke((), self)
+        self.unary_op(a, |s| s.absolute.load(), "abs()")
     }
 
+    // PyNumber_Positive
     pub fn _pos(&self, a: &PyObject) -> PyResult {
-        self.get_special_method(a, identifier!(self, __pos__))?
-            .ok_or_else(|| self.new_unsupported_unary_error(a, "unary +"))?
-            .invoke((), self)
+        self.unary_op(a, |s| s.positive.load(), "unary +")
     }
 
+    // PyNumber_Negative
     pub fn _neg(&self, a: &PyObject) -> PyResult {
-        self.get_special_method(a, identifier!(self, __neg__))?
-            .ok_or_else(|| self.new_unsupported_unary_error(a, "unary -"))?
-            .invoke((), self)
+        self.unary_op(a, |s| s.negative.load(), "unary -")
     }
 
     pub fn _invert(&self, a: &PyObject) -> PyResult {
@@ -561,9 +582,7 @@ impl VirtualMachine {
                 self,
             )?;
         }
-        self.get_special_method(a, identifier!(self, __invert__))?
-            .ok_or_else(|| self.new_unsupported_unary_error(a, "unary ~"))?
-            .invoke((), self)
+        self.unary_op(a, |s| s.invert.load(), "unary ~")
     }
 
     // PyObject_Format
@@ -600,5 +619,26 @@ impl VirtualMachine {
     pub fn _contains(&self, haystack: &PyObject, needle: &PyObject) -> PyResult<bool> {
         let seq = haystack.sequence_unchecked();
         seq.contains(needle, self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::AsObject;
+
+    #[test]
+    fn overflowing_sequence_repetition_raises_memory_error() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            assert_eq!(vm.check_repeat_or_overflow_error(3, -1).unwrap(), 0);
+            assert_eq!(vm.check_repeat_or_overflow_error(3, 2).unwrap(), 2);
+            assert_eq!(
+                vm.check_repeat_or_overflow_error(0, isize::MAX).unwrap(),
+                isize::MAX as usize,
+            );
+            let err = vm
+                .check_repeat_or_overflow_error(isize::MAX as usize, 2)
+                .unwrap_err();
+            assert!(err.fast_isinstance(vm.ctx.exceptions.memory_error));
+        });
     }
 }

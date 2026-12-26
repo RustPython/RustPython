@@ -5,18 +5,22 @@
 #[cfg_attr(not(feature = "threading"), allow(unused_imports))]
 pub(crate) use _interpchannels::clear_interpreter;
 pub(crate) use _interpchannels::module_def;
-pub(crate) use _interpchannels::{channel_id_from_parts, channel_id_parts};
+pub(crate) use _interpchannels::{
+    channel_from_xid, channel_xid_decref, channel_xid_incref, channel_xid_parts,
+    is_shareable_channel,
+};
 
 #[pymodule]
 pub(crate) mod _interpchannels {
     use crate::{
         AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyInt, PyMemoryView, PyModule, PyType},
+        builtins::{PyBaseExceptionRef, PyInt, PyMemoryView, PyModule, PyTuple, PyType, PyTypeRef},
         convert::ToPyObject,
         function::{ArgSpec, Either, FuncArgs, PyComparisonValue},
         protocol::{PyNumber, PyNumberMethods},
-        types::{AsNumber, Constructor, Hashable, PyComparisonOp, PyStructSequence, Representable},
-        vm::crossinterp::{self, Fallback, SharedValue, UNBOUND_REPLACE},
+        stdlib::time::pytime,
+        types::{AsNumber, Constructor, PyComparisonOp, PyStructSequence},
+        vm::crossinterp::{Fallback, SharedValue, UnboundOp},
     };
     use alloc::collections::BTreeMap;
     use alloc::{collections::VecDeque, sync::Arc};
@@ -25,9 +29,28 @@ pub(crate) mod _interpchannels {
     use parking_lot::{Condvar, Mutex};
     use std::{sync::OnceLock, time::Instant};
 
-    const CHANNEL_SEND: i32 = 1;
-    const CHANNEL_BOTH: i32 = 0;
-    const CHANNEL_RECV: i32 = -1;
+    #[repr(i32)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum ChannelEnd {
+        Recv = -1,
+        Both = 0,
+        Send = 1,
+    }
+
+    impl ChannelEnd {
+        const fn from_i32(v: i32) -> Option<Self> {
+            match v {
+                -1 => Some(Self::Recv),
+                0 => Some(Self::Both),
+                1 => Some(Self::Send),
+                _ => None,
+            }
+        }
+
+        const fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
 
     #[pyattr]
     #[pyexception(name = "ChannelError", base = crate::exceptions::types::PyRuntimeError)]
@@ -173,7 +196,7 @@ pub(crate) mod _interpchannels {
         interpid: i64,
         /// `None` once the owning interpreter is gone (the item is "unbound").
         data: Option<SharedValue>,
-        unboundop: i32,
+        unboundop: UnboundOp,
         waiting: Option<Arc<Waiting>>,
     }
 
@@ -279,7 +302,7 @@ pub(crate) mod _interpchannels {
     struct ChannelState {
         queue: VecDeque<ChannelItem>,
         ends: ChannelEnds,
-        unboundop: i32,
+        unboundop: UnboundOp,
         fallback: i32,
         open: bool,
         /// Send is closed and the queue is draining.
@@ -322,7 +345,7 @@ pub(crate) mod _interpchannels {
         Ok(chan.clone())
     }
 
-    fn channel_create(unboundop: i32, fallback: i32) -> i64 {
+    fn channel_create(unboundop: UnboundOp, fallback: i32) -> i64 {
         let mut table = channels().lock();
         let cid = table.next_id;
         table.next_id += 1;
@@ -347,18 +370,23 @@ pub(crate) mod _interpchannels {
 
     /// `channel_destroy`: forget the channel entirely.
     fn channel_destroy(cid: i64) -> ChanResult<Vec<(Arc<Waiting>, bool)>> {
-        let mut table = channels().lock();
-        let entry = table.refs.remove(&cid).ok_or(ChanErr::NotFound)?;
-        Ok(match entry.chan {
-            Some(chan) => drain_queue(&mut chan.state.lock()),
-            None => Vec::new(),
-        })
+        let entry = channels()
+            .lock()
+            .refs
+            .remove(&cid)
+            .ok_or(ChanErr::NotFound)?;
+        let items = match entry.chan {
+            Some(chan) => core::mem::take(&mut chan.state.lock().queue),
+            None => VecDeque::new(),
+        };
+        Ok(retire_items(items))
     }
 
-    fn drain_queue(state: &mut ChannelState) -> Vec<(Arc<Waiting>, bool)> {
-        state
-            .queue
-            .drain(..)
+    // Shared buffers can run owner callbacks when released. Call only after
+    // unlocking both the directory and channel state.
+    fn retire_items(items: VecDeque<ChannelItem>) -> Vec<(Arc<Waiting>, bool)> {
+        items
+            .into_iter()
             .filter_map(|item| item.waiting.map(|w| (w, false)))
             .collect()
     }
@@ -375,10 +403,12 @@ pub(crate) mod _interpchannels {
             return Vec::new();
         }
         let entry = table.refs.remove(&cid).expect("just looked it up");
-        match entry.chan {
-            Some(chan) => drain_queue(&mut chan.state.lock()),
-            None => Vec::new(),
-        }
+        drop(table);
+        let items = match entry.chan {
+            Some(chan) => core::mem::take(&mut chan.state.lock().queue),
+            None => VecDeque::new(),
+        };
+        retire_items(items)
     }
 
     /// `_channels_add_id_object`.
@@ -396,7 +426,7 @@ pub(crate) mod _interpchannels {
         let Some(entry) = table.refs.get_mut(&cid) else {
             return;
         };
-        let Some(chan) = entry.chan.as_ref() else {
+        let Some(chan) = entry.chan.as_deref() else {
             return;
         };
         let done = {
@@ -420,14 +450,14 @@ pub(crate) mod _interpchannels {
         let entry = table.refs.get_mut(&cid).ok_or(ChanErr::NotFound)?;
         let chan = entry.chan.as_ref().ok_or(ChanErr::Closed)?.clone();
         let mut state = chan.state.lock();
-        if !force && end == CHANNEL_SEND && state.closing {
+        if !force && end == ChannelEnd::Send.as_i32() && state.closing {
             return Err(ChanErr::Closed);
         }
         if !state.open {
             return Err(ChanErr::Closed);
         }
         if !force && !state.queue.is_empty() {
-            if end != CHANNEL_SEND {
+            if end != ChannelEnd::Send.as_i32() {
                 return Err(ChanErr::NotEmpty);
             }
             if state.closing {
@@ -437,12 +467,13 @@ pub(crate) mod _interpchannels {
             state.closing = true;
             return Ok(Vec::new());
         }
-        let waiters = drain_queue(&mut state);
+        let items = core::mem::take(&mut state.queue);
         state.open = false;
         state.ends.release_all();
         drop(state);
         entry.chan = None;
-        Ok(waiters)
+        drop(table);
+        Ok(retire_items(items))
     }
 
     /// `channel_release`: close one or both ends for the current interpreter.
@@ -467,6 +498,7 @@ pub(crate) mod _interpchannels {
             .filter_map(|r| r.chan.clone())
             .collect();
         let mut waiters = Vec::new();
+        let mut dropped = Vec::new();
         for chan in chans {
             let mut state = chan.state.lock();
             let mut i = 0;
@@ -476,35 +508,33 @@ pub(crate) mod _interpchannels {
                     i += 1;
                     continue;
                 }
-                if item.unboundop == crossinterp::UNBOUND_REMOVE {
+                if item.unboundop == UnboundOp::Remove {
                     let item = state.queue.remove(i).expect("index checked");
                     if let Some(w) = item.waiting {
                         waiters.push((w, false));
                     }
+                    dropped.push(item.data);
                     continue;
                 }
                 // UNBOUND_ERROR / UNBOUND_REPLACE keep the slot but throw the
                 // data away; the item is now "unbound".
-                item.data = None;
+                dropped.push(item.data.take());
                 i += 1;
             }
             state.ends.clear_interpreter(interpid);
             state.open = state.ends.is_open();
         }
         release_waiters_detached(waiters);
+        drop(dropped);
     }
 
     /// `resolve_unboundop`.
-    fn resolve_unboundop(arg: i32, default: i32, vm: &VirtualMachine) -> PyResult<i32> {
+    fn resolve_unboundop(arg: i32, default: UnboundOp, vm: &VirtualMachine) -> PyResult<UnboundOp> {
         if arg < 0 {
             return Ok(default);
         }
-        match arg {
-            crossinterp::UNBOUND_REMOVE
-            | crossinterp::UNBOUND_ERROR
-            | crossinterp::UNBOUND_REPLACE => Ok(arg),
-            _ => Err(vm.new_value_error(format!("unsupported unboundop {arg}"))),
-        }
+        UnboundOp::from_i32(arg)
+            .ok_or_else(|| vm.new_value_error(format!("unsupported unboundop {arg}")))
     }
 
     /// `resolve_fallback`.
@@ -517,7 +547,7 @@ pub(crate) mod _interpchannels {
     /// `channel_id_converter`.
     fn parse_cid(obj: &PyObject, vm: &VirtualMachine) -> PyResult<(i64, i32)> {
         if let Some(cid) = obj.downcast_ref::<ChannelID>() {
-            return Ok((cid.cid, cid.end));
+            return Ok((cid.cid, cid.end.as_i32()));
         }
         if !obj.number().is_index() {
             return Err(vm.new_type_error(format!(
@@ -536,7 +566,7 @@ pub(crate) mod _interpchannels {
                 vm.new_value_error(format!("channel ID must be a non-negative int, got {repr}"))
             );
         }
-        Ok((id, CHANNEL_BOTH))
+        Ok((id, ChannelEnd::Both.as_i32()))
     }
 
     /// The single-`cid` signature shared by several module functions.
@@ -557,7 +587,11 @@ pub(crate) mod _interpchannels {
         args: &FuncArgs,
         func: &'static str,
         vm: &VirtualMachine,
-    ) -> PyResult<Vec<Option<PyObjectRef>>> {
+    ) -> PyResult<(i64, bool, bool, bool)> {
+        let mut cid = None;
+        let mut send = false;
+        let mut recv = false;
+        let mut force = false;
         ArgSpec {
             fname: func,
             keywords: &["cid", "send", "recv", "force"],
@@ -566,38 +600,40 @@ pub(crate) mod _interpchannels {
         }
         .parse_with(
             args,
-            |i, obj, vm| match i {
-                0 => parse_cid(obj, vm).map(drop),
-                _ => Ok(()),
+            |i, obj, vm| {
+                match i {
+                    0 => cid = Some(parse_cid(obj, vm)?.0),
+                    1 => send = flag(obj, vm)?,
+                    2 => recv = flag(obj, vm)?,
+                    3 => force = flag(obj, vm)?,
+                    _ => unreachable!(),
+                }
+                Ok(())
             },
             vm,
-        )
+        )?;
+        Ok((cid.unwrap(), send, recv, force))
     }
 
     /// The `p` converter: a predicate that only reads truthiness.
-    fn flag(slot: Option<&PyObjectRef>, vm: &VirtualMachine) -> PyResult<bool> {
-        match slot {
-            Some(o) => o.clone().is_true(vm),
-            None => Ok(false),
-        }
+    fn flag(obj: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
+        obj.to_owned().is_true(vm)
     }
 
     /// The `i` converter.
-    fn int_arg(slot: Option<&PyObject>, vm: &VirtualMachine) -> PyResult<Option<i32>> {
-        slot.map(|o| {
-            let ival = o.try_index(vm)?.as_bigint().to_i64().ok_or_else(|| {
+    fn int_arg(obj: &PyObject, vm: &VirtualMachine) -> PyResult<i32> {
+        let ival =
+            obj.try_index(vm)?.as_bigint().to_i64().ok_or_else(|| {
                 vm.new_overflow_error("Python int too large to convert to C long")
             })?;
-            i32::try_from(ival).map_err(|_| {
-                let msg = if ival > i32::MAX as i64 {
-                    "signed integer is greater than maximum"
-                } else {
-                    "signed integer is less than minimum"
-                };
-                vm.new_overflow_error(msg)
-            })
+        i32::try_from(ival).map_err(|_| {
+            let msg = if ival > i32::MAX as i64 {
+                "signed integer is greater than maximum"
+            } else {
+                "signed integer is less than minimum"
+            };
+            vm.new_overflow_error(msg)
         })
-        .transpose()
     }
 
     #[pyattr]
@@ -605,7 +641,7 @@ pub(crate) mod _interpchannels {
     #[derive(Debug, PyPayload)]
     pub(crate) struct ChannelID {
         cid: i64,
-        end: i32,
+        end: ChannelEnd,
         resolve: bool,
     }
 
@@ -615,22 +651,15 @@ pub(crate) mod _interpchannels {
         }
     }
 
-    impl Representable for ChannelID {
+    impl ChannelID {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
+        fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
             let name = zelf.class().name().to_string();
-            Ok(match zelf.end {
-                CHANNEL_SEND => format!("{name}({}, send=True)", zelf.cid),
-                CHANNEL_RECV => format!("{name}({}, recv=True)", zelf.cid),
-                _ => format!("{name}({})", zelf.cid),
-            })
-        }
-    }
-
-    impl Hashable for ChannelID {
-        #[inline]
-        fn hash(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<rustpython_common::hash::PyHash> {
-            vm.ctx.new_int(zelf.cid).as_object().hash(vm)
+            match zelf.end {
+                ChannelEnd::Send => format!("{name}({}, send=True)", zelf.cid),
+                ChannelEnd::Recv => format!("{name}({}, recv=True)", zelf.cid),
+                ChannelEnd::Both => format!("{name}({})", zelf.cid),
+            }
         }
     }
 
@@ -651,12 +680,33 @@ pub(crate) mod _interpchannels {
         }
     }
 
-    #[pyclass(
-        with(Representable, Hashable, AsNumber),
-        flags(BASETYPE, IMMUTABLETYPE, DISALLOW_INSTANTIATION)
-    )]
-    impl ChannelID {
-        /// `channelid_richcompare`.
+    #[pyclass(with(AsNumber), flags(BASETYPE, IMMUTABLETYPE, DISALLOW_INSTANTIATION))]
+    impl Py<ChannelID> {
+        #[pymethod]
+        #[inline]
+        fn __hash__(
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<rustpython_common::hash::PyHash> {
+            let zelf = zelf
+                .downcast_ref::<ChannelID>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            vm.ctx.new_int(zelf.cid).as_object().hash(vm)
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<ChannelID>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(ChannelID::repr_str(zelf, vm)))
+        }
+
+        // `channelid_richcompare`.
         #[pyslot]
         fn slot_richcompare(
             zelf: &PyObject,
@@ -667,10 +717,10 @@ pub(crate) mod _interpchannels {
             if !matches!(op, PyComparisonOp::Eq | PyComparisonOp::Ne) {
                 return Ok(Either::B(PyComparisonValue::NotImplemented));
             }
-            let Some(zelf) = zelf.downcast_ref::<Self>() else {
+            let Some(zelf) = zelf.downcast_ref::<ChannelID>() else {
                 return Ok(Either::B(PyComparisonValue::NotImplemented));
             };
-            let equal = if let Some(o) = other.downcast_ref::<Self>() {
+            let equal = if let Some(o) = other.downcast_ref::<ChannelID>() {
                 zelf.end == o.end && zelf.cid == o.cid
             } else if let Some(n) = other.downcast_ref::<PyInt>() {
                 // Fast path
@@ -690,20 +740,20 @@ pub(crate) mod _interpchannels {
         #[pygetset]
         fn end(&self) -> String {
             match self.end {
-                CHANNEL_SEND => "send".to_owned(),
-                CHANNEL_RECV => "recv".to_owned(),
-                _ => "both".to_owned(),
+                ChannelEnd::Send => "send".to_owned(),
+                ChannelEnd::Recv => "recv".to_owned(),
+                ChannelEnd::Both => "both".to_owned(),
             }
         }
 
-        #[pygetset(name = "send")]
-        fn send_end(&self, vm: &VirtualMachine) -> PyResult {
-            channel_id_from_parts(self.cid, CHANNEL_SEND, true, self.resolve, vm)
+        #[pygetset]
+        fn send(&self, vm: &VirtualMachine) -> PyResult {
+            channel_id_from_parts(self.cid, ChannelEnd::Send.as_i32(), true, self.resolve, vm)
         }
 
-        #[pygetset(name = "recv")]
-        fn recv_end(&self, vm: &VirtualMachine) -> PyResult {
-            channel_id_from_parts(self.cid, CHANNEL_RECV, true, self.resolve, vm)
+        #[pygetset]
+        fn recv(&self, vm: &VirtualMachine) -> PyResult {
+            channel_id_from_parts(self.cid, ChannelEnd::Recv.as_i32(), true, self.resolve, vm)
         }
 
         #[pymethod]
@@ -713,7 +763,7 @@ pub(crate) mod _interpchannels {
     }
 
     /// `newchannelid`.
-    pub(crate) fn channel_id_from_parts(
+    fn channel_id_from_parts(
         cid: i64,
         end: i32,
         force: bool,
@@ -725,16 +775,148 @@ pub(crate) mod _interpchannels {
             Err(ChanErr::NotFound) if force => {}
             Err(e) => return Err(e.into_py(cid, vm)),
         }
+        let end = ChannelEnd::from_i32(end).unwrap_or(ChannelEnd::Both);
         Ok(ChannelID { cid, end, resolve }.to_pyobject(vm))
     }
 
-    pub(crate) fn channel_id_parts(obj: &PyObject) -> Option<(i64, i32)> {
-        obj.downcast_ref::<ChannelID>().map(|c| (c.cid, c.end))
+    pub(crate) fn channel_xid_incref(cid: i64) -> bool {
+        add_cid_object(cid).is_ok()
+    }
+
+    pub(crate) fn channel_xid_decref(cid: i64) {
+        // A retired item can own another channel lease. Queue those nested
+        // releases on the current thread rather than recursively dropping the
+        // queues. No borrow or lock is held while a payload is destroyed.
+        std::thread_local! {
+            static RETIRING: core::cell::RefCell<Option<Vec<i64>>> =
+                const { core::cell::RefCell::new(None) };
+        }
+        RETIRING.with(|pending| {
+            {
+                let mut pending = pending.borrow_mut();
+                if let Some(pending) = pending.as_mut() {
+                    pending.push(cid);
+                    return;
+                }
+                *pending = Some(Vec::new());
+            }
+
+            let mut next = Some(cid);
+            while let Some(cid) = next {
+                release_waiters_detached(release_cid_object(cid));
+                let mut pending = pending.borrow_mut();
+                next = pending.as_mut().expect("retirement is active").pop();
+                if next.is_none() {
+                    *pending = None;
+                }
+            }
+        });
+    }
+
+    // The module's native state keeps the latest registration per interpreter.
+    // Read one snapshot so a reload cannot mix two generations of endpoint types.
+    fn registered_types(vm: &VirtualMachine) -> Option<crate::PyRef<PyTuple>> {
+        let module = vm
+            .state
+            .modules
+            .get()?
+            .get_item_opt("_interpchannels", vm)
+            .ok()??;
+        let module = module.downcast_ref::<PyModule>()?;
+        module.native_state()?.downcast::<PyTuple>().ok()
+    }
+
+    fn is_registered_endpoint(obj: &PyObject, vm: &VirtualMachine) -> bool {
+        registered_types(vm).is_some_and(|types| {
+            types
+                .as_slice()
+                .iter()
+                .any(|cls| obj.class().as_object().is(cls))
+        })
+    }
+
+    pub(crate) fn is_shareable_channel(obj: &PyObject, vm: &VirtualMachine) -> bool {
+        obj.downcastable::<ChannelID>() || is_registered_endpoint(obj, vm)
+    }
+
+    pub(crate) fn channel_xid_parts(
+        obj: &PyObject,
+        vm: &VirtualMachine,
+    ) -> Option<PyResult<(i64, i32, bool, bool)>> {
+        if let Some(id) = obj.downcast_ref::<ChannelID>() {
+            return Some(Ok((id.cid, id.end.as_i32(), id.resolve, false)));
+        }
+        if !is_registered_endpoint(obj, vm) {
+            return None;
+        }
+        Some(obj.get_attr("_id", vm).and_then(|obj| {
+            obj.downcast_ref::<ChannelID>()
+                .map(|id| (id.cid, id.end.as_i32(), id.resolve, true))
+                .ok_or_else(|| {
+                    vm.new_type_error(format!(
+                        "'_id' attribute must be an _interpchannels.ChannelID object, not {}",
+                        obj.class().slot_name()
+                    ))
+                })
+        }))
+    }
+
+    fn endpoint_type(end: ChannelEnd, vm: &VirtualMachine) -> PyResult<PyTypeRef> {
+        let index = usize::from(end == ChannelEnd::Recv);
+        let lookup = || {
+            registered_types(vm).and_then(|types| {
+                types
+                    .as_slice()
+                    .get(index)?
+                    .clone()
+                    .downcast::<PyType>()
+                    .ok()
+            })
+        };
+        if let Some(cls) = lookup() {
+            return Ok(cls);
+        }
+        if vm.import("concurrent.interpreters._channels", 0).is_err() {
+            vm.import("test.support.channels", 0)?;
+        }
+        lookup().ok_or_else(|| vm.new_runtime_error("channel end type is not registered"))
+    }
+
+    pub(crate) fn channel_from_xid(
+        cid: i64,
+        end: i32,
+        resolve: bool,
+        endpoint: bool,
+        vm: &VirtualMachine,
+    ) -> PyResult {
+        vm.import("_interpchannels", 0)?;
+        let id = channel_id_from_parts(cid, end, false, false, vm)?;
+        let direction = ChannelEnd::from_i32(end).unwrap_or(ChannelEnd::Both);
+        if direction == ChannelEnd::Both {
+            return Ok(id);
+        }
+        let build_end = || {
+            endpoint_type(direction, vm)?
+                .as_object()
+                .call((id.clone(),), vm)
+        };
+        if endpoint {
+            build_end()
+        } else if resolve {
+            Ok(build_end().unwrap_or(id))
+        } else {
+            Ok(id)
+        }
     }
 
     /// `_channelid_new`.
     fn channel_id_new(args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-        let parsed = ArgSpec {
+        let mut channel = None;
+        let mut send = None;
+        let mut recv = None;
+        let mut force = false;
+        let mut resolve = false;
+        ArgSpec {
             fname: "ChannelID.__new__",
             keywords: &["id", "send", "recv", "force", "_resolve"],
             required: 1,
@@ -742,27 +924,27 @@ pub(crate) mod _interpchannels {
         }
         .parse_with(
             &args,
-            |i, obj, vm| match i {
-                0 => parse_cid(obj, vm).map(drop),
-                _ => Ok(()),
+            |i, obj, vm| {
+                match i {
+                    0 => channel = Some(parse_cid(obj, vm)?),
+                    1 => send = Some(flag(obj, vm)?),
+                    2 => recv = Some(flag(obj, vm)?),
+                    3 => force = flag(obj, vm)?,
+                    4 => resolve = flag(obj, vm)?,
+                    _ => unreachable!(),
+                }
+                Ok(())
             },
             vm,
         )?;
-        let (cid, mut end) = parse_cid(parsed[0].as_deref().unwrap(), vm)?;
-        let tri = |slot: Option<&PyObjectRef>| -> PyResult<Option<bool>> {
-            slot.map(|o| o.clone().is_true(vm)).transpose()
-        };
-        let send = tri(parsed[1].as_ref())?;
-        let recv = tri(parsed[2].as_ref())?;
-        let force = flag(parsed[3].as_ref(), vm)?;
-        let resolve = flag(parsed[4].as_ref(), vm)?;
+        let (cid, mut end) = channel.unwrap();
         match (send, recv) {
             (Some(false), Some(false)) => {
                 return Err(vm.new_value_error("'send' and 'recv' cannot both be False"));
             }
-            (Some(true), Some(true)) => end = CHANNEL_BOTH,
-            (Some(true), _) => end = CHANNEL_SEND,
-            (_, Some(true)) => end = CHANNEL_RECV,
+            (Some(true), Some(true)) => end = ChannelEnd::Both.as_i32(),
+            (Some(true), _) => end = ChannelEnd::Send.as_i32(),
+            (_, Some(true)) => end = ChannelEnd::Recv.as_i32(),
             _ => {}
         }
         channel_id_from_parts(cid, end, force, resolve, vm)
@@ -809,19 +991,30 @@ pub(crate) mod _interpchannels {
 
     #[pyfunction]
     fn create(args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-        let parsed = ArgSpec {
+        let mut unboundarg = -1;
+        let mut fallbackarg = -1;
+        ArgSpec {
             fname: "create",
             keywords: &["unboundop", "fallback"],
             required: 0,
             max_positional: 2,
         }
-        .parse(&args, vm)?;
-        let unboundarg = int_arg(parsed[0].as_deref(), vm)?.unwrap_or(-1);
-        let fallbackarg = int_arg(parsed[1].as_deref(), vm)?.unwrap_or(-1);
-        let unboundop = resolve_unboundop(unboundarg, UNBOUND_REPLACE, vm)?;
+        .parse_with(
+            &args,
+            |i, obj, vm| {
+                match i {
+                    0 => unboundarg = int_arg(obj, vm)?,
+                    1 => fallbackarg = int_arg(obj, vm)?,
+                    _ => unreachable!(),
+                }
+                Ok(())
+            },
+            vm,
+        )?;
+        let unboundop = resolve_unboundop(unboundarg, UnboundOp::Replace, vm)?;
         let fallback = resolve_fallback(fallbackarg, Fallback::Full.as_i32(), vm)?;
         let cid = channel_create(unboundop, fallback.as_i32());
-        channel_id_from_parts(cid, CHANNEL_BOTH, false, false, vm)
+        channel_id_from_parts(cid, ChannelEnd::Both.as_i32(), false, false, vm)
     }
 
     #[pyfunction]
@@ -832,20 +1025,14 @@ pub(crate) mod _interpchannels {
         Ok(())
     }
 
-    #[pyfunction]
-    fn list_all(args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-        if !args.args.is_empty() || !args.kwargs.is_empty() {
-            return Err(vm.new_type_error(format!(
-                "_interpchannels.list_all() takes no arguments ({} given)",
-                args.args.len() + args.kwargs.len()
-            )));
-        }
-        let chans: Vec<(i64, i32, i32)> = channels()
+    #[pyfunction(signature_from_flags)]
+    fn list_all(vm: &VirtualMachine) -> PyResult {
+        let chans: Vec<(i64, UnboundOp, i32)> = channels()
             .lock()
             .refs
             .iter()
             .filter_map(|(&cid, r)| {
-                let state = r.chan.as_ref()?.state.lock();
+                let state = r.chan.as_deref()?.state.lock();
                 Some((cid, state.unboundop, state.fallback))
             })
             .collect();
@@ -854,8 +1041,8 @@ pub(crate) mod _interpchannels {
             items.push(
                 vm.ctx
                     .new_tuple(vec![
-                        channel_id_from_parts(cid, CHANNEL_BOTH, false, false, vm)?,
-                        vm.ctx.new_int(unboundop).into(),
+                        channel_id_from_parts(cid, ChannelEnd::Both.as_i32(), false, false, vm)?,
+                        vm.ctx.new_int(unboundop.as_i32()).into(),
                         vm.ctx.new_int(fallback).into(),
                     ])
                     .into(),
@@ -866,7 +1053,9 @@ pub(crate) mod _interpchannels {
 
     #[pyfunction]
     fn list_interpreters(args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-        let parsed = ArgSpec {
+        let mut cid = None;
+        let mut send = false;
+        ArgSpec {
             fname: "channel_list_interpreters",
             keywords: &["cid", "send"],
             required: 2,
@@ -874,21 +1063,26 @@ pub(crate) mod _interpchannels {
         }
         .parse_with(
             &args,
-            |i, obj, vm| match i {
-                0 => parse_cid(obj, vm).map(drop),
-                _ => Ok(()),
+            |i, obj, vm| {
+                match i {
+                    0 => cid = Some(parse_cid(obj, vm)?.0),
+                    1 => send = flag(obj, vm)?,
+                    _ => unreachable!(),
+                }
+                Ok(())
             },
             vm,
         )?;
-        let cid = parse_cid(parsed[0].as_deref().unwrap(), vm)?.0;
-        let send = flag(parsed[1].as_ref(), vm)?;
+        let cid = cid.unwrap();
         let chan = channels_lookup(cid).map_err(|e| e.into_py(cid, vm))?;
+        let interpreters = crate::vm::runtime::list_interpreters();
         let state = chan.state.lock();
         if send && state.closing {
+            drop(state);
             return Err(ChanErr::Closed.into_py(cid, vm));
         }
         let mut out = Vec::new();
-        for info in crate::vm::runtime::list_interpreters() {
+        for info in interpreters {
             if state.ends.find(info.id, send).is_some_and(|i| {
                 if send {
                     state.ends.send[i].1
@@ -896,10 +1090,18 @@ pub(crate) mod _interpchannels {
                     state.ends.recv[i].1
                 }
             }) {
-                out.push(vm.ctx.new_int(info.id).into());
+                out.push(info.id);
             }
         }
-        Ok(vm.ctx.new_list(out).into())
+        drop(state);
+        Ok(vm
+            .ctx
+            .new_list(
+                out.into_iter()
+                    .map(|id| vm.ctx.new_int(id).into())
+                    .collect(),
+            )
+            .into())
     }
 
     /// `channel_send` up to its `closing` check, which precedes converting the
@@ -924,7 +1126,7 @@ pub(crate) mod _interpchannels {
         chan: &Channel,
         cid: i64,
         value: SharedValue,
-        unboundop: i32,
+        unboundop: UnboundOp,
         blocking: bool,
         timeout: Option<Duration>,
         vm: &VirtualMachine,
@@ -971,15 +1173,18 @@ pub(crate) mod _interpchannels {
         if timed_out {
             // The send is failing now, so make sure the item won't be received.
             let mut state = chan.state.lock();
-            if let Some(pos) = state.queue.iter().position(|it| {
-                it.waiting
-                    .as_ref()
-                    .is_some_and(|w| Arc::ptr_eq(w, &waiting))
-            }) {
-                state.queue.remove(pos);
-            }
+            let removed = state
+                .queue
+                .iter()
+                .position(|it| {
+                    it.waiting
+                        .as_ref()
+                        .is_some_and(|w| Arc::ptr_eq(w, &waiting))
+                })
+                .and_then(|pos| state.queue.remove(pos));
             drop(state);
             finish_closing(cid);
+            drop(removed);
             if !waiting.state.lock().received {
                 return Err(vm
                     .new_os_subtype_error(
@@ -1001,7 +1206,18 @@ pub(crate) mod _interpchannels {
         args: &FuncArgs,
         func: &'static str,
         vm: &VirtualMachine,
-    ) -> PyResult<(i64, PyObjectRef, i32, Fallback, bool, Option<Duration>)> {
+    ) -> PyResult<(
+        i64,
+        PyObjectRef,
+        UnboundOp,
+        Fallback,
+        bool,
+        Option<Duration>,
+    )> {
+        let mut cid = None;
+        let mut unboundarg = -1;
+        let mut fallbackarg = -1;
+        let mut blocking = true;
         let parsed = ArgSpec {
             fname: func,
             keywords: &["cid", "obj", "unboundop", "fallback", "blocking", "timeout"],
@@ -1010,21 +1226,20 @@ pub(crate) mod _interpchannels {
         }
         .parse_with(
             args,
-            |i, obj, vm| match i {
-                0 => parse_cid(obj, vm).map(drop),
-                2 | 3 => int_arg(Some(obj), vm).map(drop),
-                _ => Ok(()),
+            |i, obj, vm| {
+                match i {
+                    0 => cid = Some(parse_cid(obj, vm)?.0),
+                    2 => unboundarg = int_arg(obj, vm)?,
+                    3 => fallbackarg = int_arg(obj, vm)?,
+                    4 => blocking = flag(obj, vm)?,
+                    _ => {}
+                }
+                Ok(())
             },
             vm,
         )?;
-        let cid = parse_cid(parsed[0].as_deref().unwrap(), vm)?.0;
+        let cid = cid.unwrap();
         let obj = parsed[1].clone().unwrap();
-        let unboundarg = int_arg(parsed[2].as_deref(), vm)?.unwrap_or(-1);
-        let fallbackarg = int_arg(parsed[3].as_deref(), vm)?.unwrap_or(-1);
-        let blocking = match &parsed[4] {
-            Some(o) => o.clone().is_true(vm)?,
-            None => true,
-        };
         let timeout = parse_timeout(parsed[5].as_deref(), blocking, vm)?;
         // The channel is only consulted when one of the arguments needs its default.
         let (default_unboundop, default_fallback) = if unboundarg < 0 || fallbackarg < 0 {
@@ -1032,7 +1247,7 @@ pub(crate) mod _interpchannels {
             let state = chan.state.lock();
             (state.unboundop, state.fallback)
         } else {
-            (-1, -1)
+            (UnboundOp::Replace, -1)
         };
         let unboundop = resolve_unboundop(unboundarg, default_unboundop, vm)?;
         let fallback = resolve_fallback(fallbackarg, default_fallback, vm)?;
@@ -1071,23 +1286,34 @@ pub(crate) mod _interpchannels {
         if !blocking {
             return Err(vm.new_value_error("can't specify a timeout for a non-blocking call"));
         }
-        let secs = t.try_float(vm)?.to_f64();
-        if secs < 0.0 {
+        let nanoseconds = pytime::from_seconds_object(t, pytime::Round::Up, vm)?;
+        if nanoseconds < 0 {
             return Err(vm.new_value_error("timeout value must be a non-negative number"));
         }
-        Ok(Some(Duration::from_secs_f64(secs)))
+        pytime::check_thread_timeout(nanoseconds, vm)?;
+        Ok(Some(Duration::from_nanos(nanoseconds as u64)))
     }
 
     #[pyfunction]
     fn recv(args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+        let mut cid = None;
         let parsed = ArgSpec {
             fname: "channel_recv",
             keywords: &["cid", "default"],
             required: 1,
             max_positional: 2,
         }
-        .parse(&args, vm)?;
-        let cid = parse_cid(parsed[0].as_deref().unwrap(), vm)?.0;
+        .parse_with(
+            &args,
+            |i, obj, vm| {
+                if i == 0 {
+                    cid = Some(parse_cid(obj, vm)?.0);
+                }
+                Ok(())
+            },
+            vm,
+        )?;
+        let cid = cid.unwrap();
         let default = parsed[1].as_deref();
         let popped = channel_next(cid, vm.state.interpreter_id);
         finish_closing(cid);
@@ -1104,14 +1330,17 @@ pub(crate) mod _interpchannels {
             // The item was unbound.
             return Ok(vm
                 .ctx
-                .new_tuple(vec![vm.ctx.none(), vm.ctx.new_int(unboundop).into()])
+                .new_tuple(vec![
+                    vm.ctx.none(),
+                    vm.ctx.new_int(unboundop.as_i32()).into(),
+                ])
                 .into());
         };
-        let obj = data.into_object(vm)?;
+        let obj = data.into_object(vm);
         if let Some(w) = waiting {
-            release_waiters(vec![(w, true)], vm);
+            release_waiters(vec![(w, obj.is_ok())], vm);
         }
-        Ok(vm.ctx.new_tuple(vec![obj, vm.ctx.none()]).into())
+        Ok(vm.ctx.new_tuple(vec![obj?, vm.ctx.none()]).into())
     }
 
     /// `_channel_next`.
@@ -1119,7 +1348,7 @@ pub(crate) mod _interpchannels {
     fn channel_next(
         cid: i64,
         interpid: i64,
-    ) -> ChanResult<(Option<SharedValue>, i32, Option<Arc<Waiting>>)> {
+    ) -> ChanResult<(Option<SharedValue>, UnboundOp, Option<Arc<Waiting>>)> {
         let chan = channels_lookup(cid)?;
         let mut state = chan.state.lock();
         if !state.open {
@@ -1142,11 +1371,7 @@ pub(crate) mod _interpchannels {
 
     #[pyfunction]
     fn close(args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-        let parsed = end_args(&args, "channel_close", vm)?;
-        let cid = parse_cid(parsed[0].as_deref().unwrap(), vm)?.0;
-        let send = flag(parsed[1].as_ref(), vm)?;
-        let recv = flag(parsed[2].as_ref(), vm)?;
-        let force = flag(parsed[3].as_ref(), vm)?;
+        let (cid, send, recv, force) = end_args(&args, "channel_close", vm)?;
         let end = i32::from(send) - i32::from(recv);
         let waiters = channel_close(cid, end, force).map_err(|e| e.into_py(cid, vm))?;
         release_waiters(waiters, vm);
@@ -1155,10 +1380,8 @@ pub(crate) mod _interpchannels {
 
     #[pyfunction]
     fn release(args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-        let parsed = end_args(&args, "channel_release", vm)?;
-        let cid = parse_cid(parsed[0].as_deref().unwrap(), vm)?.0;
-        let mut send = flag(parsed[1].as_ref(), vm)?;
-        let mut recv = flag(parsed[2].as_ref(), vm)?;
+        // The legacy parser converts force even though channel_release ignores it.
+        let (cid, mut send, mut recv, _force) = end_args(&args, "channel_release", vm)?;
         if !send && !recv {
             send = true;
             recv = true;
@@ -1201,7 +1424,7 @@ pub(crate) mod _interpchannels {
             recv_associated: false,
             recv_released: false,
         };
-        let Some(chan) = entry.chan.as_ref() else {
+        let Some(chan) = entry.chan.as_deref() else {
             return Ok(info);
         };
         let state = chan.state.lock();
@@ -1271,7 +1494,7 @@ pub(crate) mod _interpchannels {
         Ok(vm
             .ctx
             .new_tuple(vec![
-                vm.ctx.new_int(unboundop).into(),
+                vm.ctx.new_int(unboundop.as_i32()).into(),
                 vm.ctx.new_int(fallback).into(),
             ])
             .into())
@@ -1283,7 +1506,11 @@ pub(crate) mod _interpchannels {
     }
 
     #[pyfunction]
-    fn _register_end_types(args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+    fn _register_end_types(
+        module: &Py<PyModule>,
+        args: FuncArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         let parsed = ArgSpec {
             fname: "_register_end_types",
             keywords: &["send", "recv"],
@@ -1292,10 +1519,12 @@ pub(crate) mod _interpchannels {
         }
         .parse(&args, vm)?;
         for (slot, name) in parsed.iter().zip(["send", "recv"]) {
-            if !slot.as_ref().unwrap().downcastable::<PyType>() {
+            if !slot.as_deref().unwrap().downcastable::<PyType>() {
                 return Err(vm.new_type_error(format!("expected a type for '{name}'")));
             }
         }
+        let types = parsed.into_iter().flatten().collect::<Vec<_>>();
+        module.set_native_state(vm.ctx.new_tuple(types).into());
         Ok(())
     }
 

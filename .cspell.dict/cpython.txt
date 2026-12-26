@@ -40,6 +40,7 @@ cidx
 cjkcodecs
 CLASSDEREF
 classdict
+cleandoc
 cmpop
 CNOTAB
 codedepth
@@ -61,6 +62,7 @@ dictbytype
 DICTFLAG
 dictoffset
 distpoint
+drvsize
 dynload
 elts
 eooh
@@ -85,6 +87,7 @@ finalizers
 firsttraceable
 flowgraph
 formatfloat
+framesize
 freelist
 freevar
 freevars
@@ -93,6 +96,7 @@ fsrc
 getdict
 getfunc
 getiter
+getlasti
 getsets
 getslice
 globalgetvar
@@ -139,14 +143,17 @@ Lshift
 lslpp
 lsprof
 MAXBLOCKS
+MAXFSTRINGLEVEL
 maxdepth
 mbiencoder
 mbstreamreader
 mbstreamwriter
 metavars
+mimalloc
 miscompiles
 mult
 multibytecodec
+mycmp
 mystricmp
 mystrnicmp
 nameobj
@@ -176,8 +183,13 @@ npools
 nseen
 NSIGNALS
 numer
+numdupes
+numkwonly
+numposorkw
 nvars
 obmalloc
+odict
+ODICT
 opname
 opnames
 orelse
@@ -200,6 +212,7 @@ preds
 preinitialized
 pybuilddir
 pycore
+PYGC
 pyinner
 pydecimal
 pyerrors
@@ -209,11 +222,13 @@ pylifecycle
 pymain
 pymem
 pyrepl
+pyrun
 pystate
 pystrcmp
 PYTHONTRACEMALLOC
 PYTHONUTF8
 pythonw
+pytime
 PYTHREAD_NAME
 recvd
 releasebuffer
@@ -257,6 +272,8 @@ templatelib
 testconsole
 threadstate
 ticketer
+timespec
+timeval
 tmptype
 tok_oldval
 tstate
@@ -293,3 +310,4 @@ XSETREF
 xibufferview
 xstat
 XXPRIME
+ENOTCAPABLE

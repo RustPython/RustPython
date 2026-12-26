@@ -5,46 +5,54 @@ pub(crate) use _heapq::module_def;
 mod _heapq {
 
     use crate::vm::{
-        AsObject, PyObjectRef, PyResult, VirtualMachine,
+        Py, PyObjectRef, PyResult, VirtualMachine,
         builtins::{PyList, PyListRef},
         types::PyComparisonOp,
     };
 
     /// [CPython's siftdown](https://github.com/python/cpython/blob/v3.14.5/Modules/_heapqmodule.c#L25-L68)
     fn siftdown(
-        heap: &PyListRef,
+        heap: &Py<PyList>,
         startpos: usize,
         mut pos: usize,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
         let size = heap.__len__();
 
-        let newitem = match heap.borrow_vec().get(pos) {
-            Some(v) => v.clone(),
-            None => return Err(vm.new_index_error("index out of range")),
-        };
+        if pos >= size {
+            return Err(vm.new_index_error("index out of range"));
+        }
 
-        // Follow the path to the root, moving parents down until finding
-        // a place newitem fits.
+        // Re-read both entries after each comparison: user code can replace
+        // elements without changing the list's size.
         while pos > startpos {
             let parentpos = (pos - 1) >> 1;
-            let parent = {
+            let (newitem, parent) = {
                 let vec = heap.borrow_vec();
-                vec[parentpos].clone()
+                if vec.len() != size {
+                    drop(vec);
+                    return Err(vm.new_runtime_error("list changed size during iteration"));
+                }
+                (vec[pos].clone(), vec[parentpos].clone())
             };
 
-            let cmp = newitem.rich_compare_bool(&parent, PyComparisonOp::Lt, vm)?;
-
-            if size != heap.__len__() {
-                return Err(vm.new_runtime_error("list changed size during iteration"));
-            }
+            let cmp = newitem.rich_compare_bool(&parent, PyComparisonOp::Lt, vm);
+            drop(parent);
+            drop(newitem);
+            let cmp = cmp?;
 
             if !cmp {
+                if heap.__len__() != size {
+                    return Err(vm.new_runtime_error("list changed size during iteration"));
+                }
                 break;
             }
-
             {
                 let mut vec = heap.borrow_vec_mut();
+                if vec.len() != size {
+                    drop(vec);
+                    return Err(vm.new_runtime_error("list changed size during iteration"));
+                }
                 vec.swap(pos, parentpos);
             }
 
@@ -55,7 +63,7 @@ mod _heapq {
     }
 
     /// [CPython's siftup](https://github.com/python/cpython/blob/v3.14.5/Modules/_heapqmodule.c#L70-L118)
-    fn siftup(heap: &PyListRef, mut pos: usize, vm: &VirtualMachine) -> PyResult<()> {
+    fn siftup(heap: &Py<PyList>, mut pos: usize, vm: &VirtualMachine) -> PyResult<()> {
         let endpos = heap.__len__();
         let startpos = pos;
 
@@ -73,23 +81,28 @@ mod _heapq {
             if childpos + 1 < endpos {
                 let (a, b) = {
                     let vec = heap.borrow_vec();
+                    if vec.len() != endpos {
+                        drop(vec);
+                        return Err(vm.new_runtime_error("list changed size during iteration"));
+                    }
                     (vec[childpos].clone(), vec[childpos + 1].clone())
                 };
 
-                let cmp = a.rich_compare_bool(&b, PyComparisonOp::Lt, vm)?;
-
-                if endpos != heap.__len__() {
-                    return Err(vm.new_runtime_error("list changed size during iteration"));
-                }
-
+                let cmp = a.rich_compare_bool(&b, PyComparisonOp::Lt, vm);
+                drop(a);
+                let cmp = cmp?;
                 if !cmp {
                     childpos += 1;
                 }
             }
 
             {
-                // Move the smaller child up
+                // Move the smaller child up.
                 let mut vec = heap.borrow_vec_mut();
+                if vec.len() != endpos {
+                    drop(vec);
+                    return Err(vm.new_runtime_error("list changed size during iteration"));
+                }
                 vec.swap(pos, childpos);
             }
 
@@ -106,155 +119,139 @@ mod _heapq {
     /// - [CPython's _heapq_heappush_impl](https://github.com/python/cpython/blob/v3.14.5/Modules/_heapqmodule.c#L131-L150)
     /// - [CPython's _heapq_heappush_max_impl](https://github.com/python/cpython/blob/v3.14.5/Modules/_heapqmodule.c#L512-L532)
     fn heappush_internal<F>(
-        heap: &PyListRef,
+        heap: &Py<PyList>,
         item: PyObjectRef,
         siftdown_func: F,
         vm: &VirtualMachine,
     ) -> PyResult<()>
     where
-        F: Fn(&PyListRef, usize, usize, &VirtualMachine) -> PyResult<()>,
+        F: Fn(&Py<PyList>, usize, usize, &VirtualMachine) -> PyResult<()>,
     {
-        {
+        let pos = {
             let mut vec = heap.borrow_vec_mut();
-            vec.push(item);
-        }
+            vec.push(item.clone());
+            vec.len() - 1
+        };
 
-        let size = heap.__len__();
-
-        siftdown_func(heap, 0, size - 1, vm)
+        let result = siftdown_func(heap, 0, pos, vm);
+        drop(item);
+        result
     }
 
     #[pyfunction]
-    fn heappush(heap: PyObjectRef, item: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-        let lst = heap.downcast::<PyList>().map_err(|obj| {
-            vm.new_type_error(format!(
-                "heappush() argument 1 must be list, not {}",
-                obj.class().name()
-            ))
-        })?;
-
-        heappush_internal(&lst, item, siftdown, vm)
+    fn heappush(heap: PyListRef, item: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        heappush_internal(&heap, item, siftdown, vm)
     }
 
     /// [CPython's heappop_internal](https://github.com/python/cpython/blob/v3.14.5/Modules/_heapqmodule.c#L152-L183)
     fn heappop_internal<F>(
-        heap: &PyListRef,
+        heap: &Py<PyList>,
         siftup_func: F,
         vm: &VirtualMachine,
     ) -> PyResult<PyObjectRef>
     where
-        F: Fn(&PyListRef, usize, &VirtualMachine) -> PyResult<()>,
+        F: Fn(&Py<PyList>, usize, &VirtualMachine) -> PyResult<()>,
     {
-        let Some(lastelt) = heap.borrow_vec_mut().pop() else {
+        let popped = {
+            let mut vec = heap.borrow_vec_mut();
+            vec.pop().map(|lastelt| {
+                if vec.is_empty() {
+                    (lastelt, false)
+                } else {
+                    (core::mem::replace(&mut vec[0], lastelt), true)
+                }
+            })
+        };
+        let Some((returnitem, needs_sift)) = popped else {
             return Err(vm.new_index_error("index out of range"));
         };
 
-        if heap.borrow_vec().is_empty() {
-            return Ok(lastelt);
-        };
-
-        let returnitem = {
-            let mut vec = heap.borrow_vec_mut();
-            let root = vec[0].clone();
-            vec[0] = lastelt;
-            root
-        };
-
-        siftup_func(heap, 0, vm)?;
+        if needs_sift {
+            siftup_func(heap, 0, vm)?;
+        }
         Ok(returnitem)
     }
 
     #[pyfunction]
-    fn heappop(heap: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
-        let lst = heap.downcast::<PyList>().map_err(|obj| {
-            vm.new_type_error(format!(
-                "heappop() argument 1 must be list, not {}",
-                obj.class().name()
-            ))
-        })?;
-
-        heappop_internal(&lst, siftup, vm)
+    fn heappop(heap: PyListRef, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+        heappop_internal(&heap, siftup, vm)
     }
 
     /// [CPython's heapreplace_internal](https://github.com/python/cpython/blob/v3.14.5/Modules/_heapqmodule.c#L202-L220)
     fn heapreplace_internal<F>(
-        heap: &PyListRef,
+        heap: &Py<PyList>,
         item: PyObjectRef,
         siftup_func: F,
         vm: &VirtualMachine,
     ) -> PyResult<PyObjectRef>
     where
-        F: Fn(&PyListRef, usize, &VirtualMachine) -> PyResult<()>,
+        F: Fn(&Py<PyList>, usize, &VirtualMachine) -> PyResult<()>,
     {
         let returnitem = {
             let mut vec = heap.borrow_vec_mut();
             let root = match vec.first() {
                 Some(v) => v.clone(),
-                None => return Err(vm.new_index_error("index out of range")),
+                None => {
+                    drop(vec);
+                    return Err(vm.new_index_error("index out of range"));
+                }
             };
 
-            vec[0] = item;
+            vec[0] = item.clone();
             root
         };
 
         siftup_func(heap, 0, vm)?;
+        drop(item);
         Ok(returnitem)
     }
 
     #[pyfunction]
     fn heapreplace(
-        heap: PyObjectRef,
+        heap: PyListRef,
         item: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<PyObjectRef> {
-        let lst = heap.downcast::<PyList>().map_err(|obj| {
-            vm.new_type_error(format!(
-                "heapreplace() argument 1 must be list, not {}",
-                obj.class().name()
-            ))
-        })?;
-
-        heapreplace_internal(&lst, item, siftup, vm)
+        heapreplace_internal(&heap, item, siftup, vm)
     }
 
     #[pyfunction]
     fn heappushpop(
-        heap: PyObjectRef,
+        heap: PyListRef,
         item: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<PyObjectRef> {
-        let lst = heap.downcast::<PyList>().map_err(|obj| {
-            vm.new_type_error(format!(
-                "heappushpop() argument 1 must be list, not {}",
-                obj.class().name()
-            ))
-        })?;
-
         let top = {
-            let vec = lst.borrow_vec();
+            let vec = heap.borrow_vec();
             match vec.first() {
                 Some(v) => v.clone(),
                 None => return Ok(item),
             }
         };
 
-        let cmp = top.rich_compare_bool(&item, PyComparisonOp::Lt, vm)?;
+        let cmp = top.rich_compare_bool(&item, PyComparisonOp::Lt, vm);
+        drop(top);
+        let cmp = cmp?;
         if !cmp {
             return Ok(item);
         }
 
         let returnitem = {
-            let mut vec = lst.borrow_vec_mut();
+            let mut vec = heap.borrow_vec_mut();
             let root = match vec.first() {
                 Some(v) => v.clone(),
-                None => return Err(vm.new_index_error("index out of range")),
+                None => {
+                    drop(vec);
+                    return Err(vm.new_index_error("index out of range"));
+                }
             };
 
-            vec[0] = item;
+            vec[0] = item.clone();
             root
         };
 
-        siftup(&lst, 0, vm)?;
+        siftup(&heap, 0, vm)?;
+        drop(item);
         Ok(returnitem)
     }
 
@@ -272,12 +269,12 @@ mod _heapq {
 
     /// [CPython's cache_friendly_heapify](https://github.com/python/cpython/blob/v3.14.5/Modules/_heapqmodule.c#L311-L362)
     fn cache_friendly_heapify<F>(
-        heap: &PyListRef,
+        heap: &Py<PyList>,
         siftup_func: F,
         vm: &VirtualMachine,
     ) -> PyResult<()>
     where
-        F: Fn(&PyListRef, usize, &VirtualMachine) -> PyResult<()>,
+        F: Fn(&Py<PyList>, usize, &VirtualMachine) -> PyResult<()>,
     {
         let m = heap.__len__() >> 1; // index of first childless node
         let leftmost = keep_top_bit(m + 1) - 1; // leftmost node in row of m 
@@ -315,9 +312,9 @@ mod _heapq {
     }
 
     /// [CPython's heapify_internal](https://github.com/python/cpython/blob/v3.14.5/Modules/_heapqmodule.c#L364-L388)
-    fn heapify_internal<F>(heap: &PyListRef, siftup_func: F, vm: &VirtualMachine) -> PyResult<()>
+    fn heapify_internal<F>(heap: &Py<PyList>, siftup_func: F, vm: &VirtualMachine) -> PyResult<()>
     where
-        F: Fn(&PyListRef, usize, &VirtualMachine) -> PyResult<()>,
+        F: Fn(&Py<PyList>, usize, &VirtualMachine) -> PyResult<()>,
     {
         let n = heap.__len__();
 
@@ -333,52 +330,53 @@ mod _heapq {
     }
 
     #[pyfunction]
-    fn heapify(heap: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-        let lst = heap.downcast::<PyList>().map_err(|obj| {
-            vm.new_type_error(format!(
-                "heapify() argument 1 must be list, not {}",
-                obj.class().name()
-            ))
-        })?;
-
-        heapify_internal(&lst, siftup, vm)
+    fn heapify(heap: PyListRef, vm: &VirtualMachine) -> PyResult<()> {
+        heapify_internal(&heap, siftup, vm)
     }
 
     /// [CPython's siftdown_max](https://github.com/python/cpython/blob/v3.14.5/Modules/_heapqmodule.c#L407-L449)
     fn siftdown_max(
-        heap: &PyListRef,
+        heap: &Py<PyList>,
         startpos: usize,
         mut pos: usize,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
         let size = heap.__len__();
 
-        let newitem = match heap.borrow_vec().get(pos) {
-            Some(v) => v.clone(),
-            None => return Err(vm.new_index_error("index out of range")),
-        };
+        if pos >= size {
+            return Err(vm.new_index_error("index out of range"));
+        }
 
-        // Follow the path to the root, moving parents down until finding
-        // a place newitem fits.
+        // Re-read both entries after each comparison: user code can replace
+        // elements without changing the list's size.
         while pos > startpos {
             let parentpos = (pos - 1) >> 1;
-            let parent = {
+            let (newitem, parent) = {
                 let vec = heap.borrow_vec();
-                vec[parentpos].clone()
+                if vec.len() != size {
+                    drop(vec);
+                    return Err(vm.new_runtime_error("list changed size during iteration"));
+                }
+                (vec[pos].clone(), vec[parentpos].clone())
             };
 
-            let cmp = parent.rich_compare_bool(&newitem, PyComparisonOp::Lt, vm)?;
-
-            if size != heap.__len__() {
-                return Err(vm.new_runtime_error("list changed size during iteration"));
-            }
+            let cmp = parent.rich_compare_bool(&newitem, PyComparisonOp::Lt, vm);
+            drop(parent);
+            drop(newitem);
+            let cmp = cmp?;
 
             if !cmp {
+                if heap.__len__() != size {
+                    return Err(vm.new_runtime_error("list changed size during iteration"));
+                }
                 break;
             }
-
             {
                 let mut vec = heap.borrow_vec_mut();
+                if vec.len() != size {
+                    drop(vec);
+                    return Err(vm.new_runtime_error("list changed size during iteration"));
+                }
                 vec.swap(pos, parentpos);
             }
 
@@ -389,7 +387,7 @@ mod _heapq {
     }
 
     /// [CPython's siftup_max](https://github.com/python/cpython/blob/v3.14.5/Modules/_heapqmodule.c#L451-L499)
-    fn siftup_max(heap: &PyListRef, mut pos: usize, vm: &VirtualMachine) -> PyResult<()> {
+    fn siftup_max(heap: &Py<PyList>, mut pos: usize, vm: &VirtualMachine) -> PyResult<()> {
         let endpos = heap.__len__();
         let startpos = pos;
 
@@ -407,23 +405,28 @@ mod _heapq {
             if childpos + 1 < endpos {
                 let (a, b) = {
                     let vec = heap.borrow_vec();
+                    if vec.len() != endpos {
+                        drop(vec);
+                        return Err(vm.new_runtime_error("list changed size during iteration"));
+                    }
                     (vec[childpos + 1].clone(), vec[childpos].clone())
                 };
 
-                let cmp = a.rich_compare_bool(&b, PyComparisonOp::Lt, vm)?;
-
-                if endpos != heap.__len__() {
-                    return Err(vm.new_runtime_error("list changed size during iteration"));
-                }
-
+                let cmp = a.rich_compare_bool(&b, PyComparisonOp::Lt, vm);
+                drop(a);
+                let cmp = cmp?;
                 if !cmp {
                     childpos += 1;
                 }
             }
 
             {
-                // Move the larger child up
+                // Move the larger child up.
                 let mut vec = heap.borrow_vec_mut();
+                if vec.len() != endpos {
+                    drop(vec);
+                    return Err(vm.new_runtime_error("list changed size during iteration"));
+                }
                 vec.swap(pos, childpos);
             }
 
@@ -435,95 +438,66 @@ mod _heapq {
     }
 
     #[pyfunction]
-    fn heappush_max(heap: PyObjectRef, item: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-        let lst = heap.downcast::<PyList>().map_err(|obj| {
-            vm.new_type_error(format!(
-                "heappush_max() argument 1 must be list, not {}",
-                obj.class().name()
-            ))
-        })?;
-
-        heappush_internal(&lst, item, siftdown_max, vm)
+    fn heappush_max(heap: PyListRef, item: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        heappush_internal(&heap, item, siftdown_max, vm)
     }
 
     #[pyfunction]
-    fn heappop_max(heap: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
-        let lst = heap.downcast::<PyList>().map_err(|obj| {
-            vm.new_type_error(format!(
-                "heappop_max() argument 1 must be list, not {}",
-                obj.class().name()
-            ))
-        })?;
-
-        heappop_internal(&lst, siftup_max, vm)
+    fn heappop_max(heap: PyListRef, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+        heappop_internal(&heap, siftup_max, vm)
     }
 
     #[pyfunction]
     fn heapreplace_max(
-        heap: PyObjectRef,
+        heap: PyListRef,
         item: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<PyObjectRef> {
-        let lst = heap.downcast::<PyList>().map_err(|obj| {
-            vm.new_type_error(format!(
-                "heapreplace_max() argument 1 must be list, not {}",
-                obj.class().name()
-            ))
-        })?;
-
-        heapreplace_internal(&lst, item, siftup_max, vm)
+        heapreplace_internal(&heap, item, siftup_max, vm)
     }
 
     #[pyfunction]
-    fn heapify_max(heap: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
-        let lst = heap.downcast::<PyList>().map_err(|obj| {
-            vm.new_type_error(format!(
-                "heapify_max() argument 1 must be list, not {}",
-                obj.class().name()
-            ))
-        })?;
-
-        heapify_internal(&lst, siftup_max, vm)
+    fn heapify_max(heap: PyListRef, vm: &VirtualMachine) -> PyResult<()> {
+        heapify_internal(&heap, siftup_max, vm)
     }
 
     #[pyfunction]
     fn heappushpop_max(
-        heap: PyObjectRef,
+        heap: PyListRef,
         item: PyObjectRef,
         vm: &VirtualMachine,
     ) -> PyResult<PyObjectRef> {
-        let lst = heap.downcast::<PyList>().map_err(|obj| {
-            vm.new_type_error(format!(
-                "heappushpop_max() argument 1 must be list, not {}",
-                obj.class().name()
-            ))
-        })?;
-
         let top = {
-            let vec = lst.borrow_vec();
+            let vec = heap.borrow_vec();
             match vec.first() {
                 Some(v) => v.clone(),
                 None => return Ok(item),
             }
         };
 
-        let cmp = item.rich_compare_bool(&top, PyComparisonOp::Lt, vm)?;
+        let cmp = item.rich_compare_bool(&top, PyComparisonOp::Lt, vm);
+        drop(top);
+        let cmp = cmp?;
         if !cmp {
             return Ok(item);
         }
 
         let returnitem = {
-            let mut vec = lst.borrow_vec_mut();
+            let mut vec = heap.borrow_vec_mut();
             let root = match vec.first() {
                 Some(v) => v.clone(),
-                None => return Err(vm.new_index_error("index out of range")),
+                None => {
+                    drop(vec);
+                    return Err(vm.new_index_error("index out of range"));
+                }
             };
 
-            vec[0] = item;
+            vec[0] = item.clone();
             root
         };
 
-        siftup_max(&lst, 0, vm)?;
+        siftup_max(&heap, 0, vm)?;
+        drop(item);
         Ok(returnitem)
     }
 }

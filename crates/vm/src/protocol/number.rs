@@ -1,15 +1,15 @@
 use core::ops::Deref;
+use rustpython_common::wtf8::wtf8_concat;
 
 use crossbeam_utils::atomic::AtomicCell;
 
 use crate::{
-    AsObject, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromBorrowedObject,
-    VirtualMachine,
+    AsObject, Py, PyObject, PyObjectRef, PyRef, PyResult, TryFromBorrowedObject, VirtualMachine,
     builtins::{
         PyBaseExceptionRef, PyByteArray, PyBytes, PyComplex, PyFloat, PyInt, PyIntRef, PyStr, int,
     },
     common::{
-        int::{BytesToIntError, bytes_to_int},
+        int::BytesToIntError,
         str::{PyKindStr, transform_decimal_and_space_to_ascii},
     },
     function::ArgBytesLike,
@@ -27,13 +27,16 @@ use alloc::borrow::Cow;
 /// a base, and only `int` and `float` accept bytes-like input, so each keeps its own
 /// entry point around this one.
 ///
-/// A string holding surrogates can never be a valid literal, so it folds to an
-/// empty — and therefore invalid — one.
-pub fn numeric_literal_from_str(s: &PyStr) -> Cow<'_, str> {
+/// Surrogates cannot form a valid literal. Normalize their valid prefix too,
+/// so underscore validation can still distinguish a malformed separator from
+/// another invalid character.
+pub fn numeric_literal_from_str(s: &Py<PyStr>) -> Cow<'_, str> {
     match s.as_str_kind() {
-        PyKindStr::Ascii(s) => Cow::Borrowed(s.trim().as_str()),
-        PyKindStr::Utf8(s) => transform_decimal_and_space_to_ascii(s.trim()),
-        PyKindStr::Wtf8(_) => Cow::Borrowed(""),
+        PyKindStr::Ascii(s) => Cow::Borrowed(s.as_str()),
+        PyKindStr::Utf8(s) => transform_decimal_and_space_to_ascii(s),
+        PyKindStr::Wtf8(s) => {
+            Cow::Owned(transform_decimal_and_space_to_ascii(&s.to_string_lossy()).into_owned())
+        }
     }
 }
 
@@ -53,47 +56,50 @@ impl PyObject {
         } else if let Some(i) = self.downcast_ref::<PyInt>() {
             Some(Ok(vm.ctx.new_bigint(i.as_bigint())))
         } else {
-            self.number().index(vm)
+            self.number().index(vm).map(|result| {
+                let result = result?;
+                if result.class().is(vm.ctx.types.int_type) {
+                    Ok(result)
+                } else {
+                    Ok(vm.ctx.new_bigint(result.as_bigint()))
+                }
+            })
         }
     }
 
     #[inline]
     pub fn try_index(&self, vm: &VirtualMachine) -> PyResult<PyIntRef> {
         self.try_index_opt(vm).transpose()?.ok_or_else(|| {
+            let name = self.class().slot_name();
+            let name = &name[..name.floor_char_boundary(name.len().min(200))];
             vm.new_type_error(format!(
-                "'{}' object cannot be interpreted as an integer",
-                self.class().slot_name()
+                "'{name}' object cannot be interpreted as an integer"
             ))
         })
     }
 
     pub fn try_int(&self, vm: &VirtualMachine) -> PyResult<PyIntRef> {
-        fn try_convert(obj: &PyObject, lit: &[u8], vm: &VirtualMachine) -> PyResult<PyIntRef> {
-            let base = 10;
-            let digit_limit = vm.state.int_max_str_digits.load();
-
-            let i = bytes_to_int(lit, base, digit_limit)
-                .map_err(|e| handle_bytes_to_int_err(e, obj, vm))?;
-            Ok(PyInt::from(i).into_ref(&vm.ctx))
-        }
-
         if let Some(i) = self.downcast_ref_if_exact::<PyInt>(vm) {
             Ok(i.to_owned())
         } else if let Some(i) = self.number().int(vm).or_else(|| self.try_index_opt(vm)) {
             i
         } else if let Some(s) = self.downcast_ref::<PyStr>() {
-            try_convert(self, numeric_literal_from_str(s).as_bytes(), vm)
+            int::from_str_literal(s, 10, vm).map(|value| vm.ctx.new_int(value))
         } else if let Some(bytes) = self.downcast_ref::<PyBytes>() {
-            try_convert(self, bytes, vm)
+            int::from_bytes_literal(bytes.as_bytes(), 10, vm).map(|value| vm.ctx.new_int(value))
         } else if let Some(bytearray) = self.downcast_ref::<PyByteArray>() {
-            try_convert(self, &bytearray.borrow_buf(), vm)
+            int::from_bytes_literal(&bytearray.borrow_buf(), 10, vm)
+                .map(|value| vm.ctx.new_int(value))
         } else if let Ok(buffer) = ArgBytesLike::try_from_borrowed_object(vm, self) {
-            // TODO: replace to PyBuffer
-            try_convert(self, &buffer.borrow_buf(), vm)
+            // Generic exporters are copied before parsing, as in PyNumber_Long.
+            // Do not call an exporter's repr while its buffer is borrowed.
+            let bytes = buffer.borrow_buf().to_vec();
+            int::from_bytes_literal(&bytes, 10, vm).map(|value| vm.ctx.new_int(value))
         } else {
+            let name = self.class().slot_name();
+            let name = &name[..name.floor_char_boundary(name.len().min(200))];
             Err(vm.new_type_error(format!(
-                "int() argument must be a string, a bytes-like object or a real number, not '{}'",
-                self.class().slot_name()
+                "int() argument must be a string, a bytes-like object or a real number, not '{name}'"
             )))
         }
     }
@@ -661,70 +667,57 @@ impl PyNumber<'_> {
     // PyIndex_Check
     #[must_use]
     pub fn is_index(self) -> bool {
-        self.class().slots.as_number.index.load().is_some()
+        self.class().slots().as_number.index.load().is_some()
     }
 
     #[inline]
     pub fn int(self, vm: &VirtualMachine) -> Option<PyResult<PyIntRef>> {
-        self.class().slots.as_number.int.load().map(|f| {
-            let ret = f(self, vm)?;
-
-            if let Some(ret) = ret.downcast_ref_if_exact::<PyInt>(vm) {
-                return Ok(ret.to_owned());
-            }
-
-            let ret_class = ret.class().to_owned();
-            if let Some(ret) = ret.downcast_ref::<PyInt>() {
-                let msg = format!(
-                    "__int__ returned non-int (type {}).  \
-The ability to return an instance of a strict subclass of int is deprecated, \
-and may be removed in a future version of Python.",
-                    ret_class.slot_name()
-                );
-                _warnings::warn(vm.ctx.exceptions.deprecation_warning, msg, 1, vm)?;
-
-                Ok(ret.to_owned())
+        self.class().slots().as_number.int.load().map(|f| {
+            let ret = self.int_result(f(self, vm)?, "__int__", vm)?;
+            if ret.class().is(vm.ctx.types.int_type) {
+                Ok(ret)
             } else {
-                Err(vm.new_type_error(format!(
-                    "__int__ returned non-int (type {})",
-                    ret_class.slot_name()
-                )))
+                Ok(vm.ctx.new_bigint(ret.as_bigint()))
             }
         })
     }
 
     #[inline]
     pub fn index(self, vm: &VirtualMachine) -> Option<PyResult<PyIntRef>> {
-        self.class().slots.as_number.index.load().map(|f| {
-            let ret = f(self, vm)?;
+        self.class()
+            .slots()
+            .as_number
+            .index
+            .load()
+            .map(|f| self.int_result(f(self, vm)?, "__index__", vm))
+    }
 
-            if let Some(ret) = ret.downcast_ref_if_exact::<PyInt>(vm) {
-                return Ok(ret.to_owned());
-            }
-
-            let ret_class = ret.class().to_owned();
-            if let Some(ret) = ret.downcast_ref::<PyInt>() {
-                let msg = format!(
-                    "__index__ returned non-int (type {}).  \
-The ability to return an instance of a strict subclass of int is deprecated, \
-and may be removed in a future version of Python.",
-                    ret_class.slot_name()
-                );
-                _warnings::warn(vm.ctx.exceptions.deprecation_warning, msg, 1, vm)?;
-
-                Ok(ret.to_owned())
-            } else {
-                Err(vm.new_type_error(format!(
-                    "__index__ returned non-int (type {})",
-                    ret_class.slot_name()
-                )))
-            }
-        })
+    fn int_result(self, ret: PyObjectRef, method: &str, vm: &VirtualMachine) -> PyResult<PyIntRef> {
+        if let Some(ret) = ret.downcast_ref_if_exact::<PyInt>(vm) {
+            return Ok(ret.to_owned());
+        }
+        let message = wtf8_concat!(
+            self.class().fully_qualified_name(vm)?,
+            ".",
+            method,
+            "() must return an int, not ",
+            ret.class().fully_qualified_name(vm)?
+        );
+        let Ok(ret) = ret.downcast::<PyInt>() else {
+            return Err(vm.new_type_error(message));
+        };
+        let warning = wtf8_concat!(
+            message,
+            ".  The ability to return an instance of a strict subclass of int ",
+            "is deprecated, and may be removed in a future version of Python."
+        );
+        _warnings::warn(vm.ctx.exceptions.deprecation_warning, warning, 1, vm)?;
+        Ok(ret)
     }
 
     #[inline]
     pub fn float(self, vm: &VirtualMachine) -> Option<PyResult<PyRef<PyFloat>>> {
-        self.class().slots.as_number.float.load().map(|f| {
+        self.class().slots().as_number.float.load().map(|f| {
             let ret = f(self, vm)?;
 
             if let Some(ret) = ret.downcast_ref_if_exact::<PyFloat>(vm) {
@@ -732,23 +725,14 @@ and may be removed in a future version of Python.",
             }
 
             let ret_class = ret.class().to_owned();
+            let message = wtf8_concat!(self.class().fully_qualified_name(vm)?, ".__float__() must return a float, not ", ret_class.fully_qualified_name(vm)?);
             if let Some(ret) = ret.downcast_ref::<PyFloat>() {
-                let msg = format!(
-                    "{}.__float__ returned non-float (type {}).  \
-The ability to return an instance of a strict subclass of float is deprecated, \
-and may be removed in a future version of Python.",
-                    self.class().slot_name(),
-                    ret_class.slot_name()
-                );
+                let msg = wtf8_concat!(message, ".  The ability to return an instance of a strict subclass of float is deprecated, and may be removed in a future version of Python.");
                 _warnings::warn(vm.ctx.exceptions.deprecation_warning, msg, 1, vm)?;
 
                 Ok(ret.to_owned())
             } else {
-                Err(vm.new_type_error(format!(
-                    "{}.__float__ returned non-float (type {})",
-                    self.class().slot_name(),
-                    ret_class.slot_name()
-                )))
+                Err(vm.new_type_error(message))
             }
         })
     }
@@ -756,7 +740,7 @@ and may be removed in a future version of Python.",
     // PyNumber_Check - slots are now inherited
     #[must_use]
     pub fn check(obj: &PyObject) -> bool {
-        let methods = &obj.class().slots.as_number;
+        let methods = &obj.class().slots().as_number;
         let has_number = methods.int.load().is_some()
             || methods.index.load().is_some()
             || methods.float.load().is_some();
@@ -775,17 +759,16 @@ pub fn handle_bytes_to_int_err(
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            vm.new_value_error(format!("invalid literal for int() with base {base}: {v}"))
+            // %.200R is a code-point limit on the repr, not a UTF-8 byte limit.
+            let end = v.char_index_to_byte(200);
+            vm.new_value_error(wtf8_concat!(
+                format!("invalid literal for int() with base {base}: "),
+                &v.as_wtf8()[..end]
+            ))
         }
         BytesToIntError::InvalidBase => {
             vm.new_value_error("int() base must be >= 2 and <= 36, or 0")
         }
-        BytesToIntError::DigitLimit { got, limit } => {
-            let msg = format!(
-                "Exceeds the limit ({limit} digits) for integer string conversion: \
-value has {got} digits; use sys.set_int_max_str_digits() to increase the limit"
-            );
-            vm.new_value_error(msg)
-        }
+        BytesToIntError::DigitLimit { got, limit } => int::str_digit_limit_error(got, limit, vm),
     }
 }

@@ -8,6 +8,9 @@
 )]
 #![allow(static_mut_refs)]
 
+mod c_stack;
+pub use c_stack::dump_c_stack;
+
 #[cfg(unix)]
 use alloc::vec::Vec;
 #[cfg(unix)]
@@ -126,6 +129,92 @@ impl Default for RegisteredUserSignal {
 
 #[cfg(unix)]
 static USER_SIGNALS: Mutex<Option<Vec<RegisteredUserSignal>>> = Mutex::new(None);
+
+// Signal handlers cannot take USER_SIGNALS: delivery may interrupt a thread
+// holding that mutex. Publish only the copyable dump configuration separately.
+// Keep the original descriptor number (not a dup), including its dup2 behavior.
+// Previous dispositions and chaining remain in the existing bookkeeping path;
+// this does not make concurrent chain/unregister signal-safe.
+#[cfg(all(unix, target_has_atomic = "64"))]
+mod user_signal_config {
+    use super::{USER_SIGNAL_CAPACITY, UserSignal};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    const ENABLED: u64 = 1 << 32;
+    const ALL_THREADS: u64 = 1 << 33;
+    const CHAIN: u64 = 1 << 34;
+    static SLOTS: [AtomicU64; USER_SIGNAL_CAPACITY] =
+        [const { AtomicU64::new(0) }; USER_SIGNAL_CAPACITY];
+
+    fn encode(signal: UserSignal) -> u64 {
+        u64::from(signal.fd as u32)
+            | ENABLED
+            | if signal.all_threads { ALL_THREADS } else { 0 }
+            | if signal.chain { CHAIN } else { 0 }
+    }
+
+    fn decode(value: u64) -> Option<UserSignal> {
+        (value & ENABLED != 0).then_some(UserSignal {
+            fd: value as u32 as i32,
+            all_threads: value & ALL_THREADS != 0,
+            chain: value & CHAIN != 0,
+        })
+    }
+
+    pub(super) fn store(signum: usize, signal: Option<UserSignal>) {
+        SLOTS[signum].store(signal.map_or(0, encode), Ordering::SeqCst);
+    }
+
+    pub(super) fn load(signum: usize) -> Option<UserSignal> {
+        decode(SLOTS.get(signum)?.load(Ordering::SeqCst))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn configuration_preserves_descriptor_bits_and_flags() {
+            for fd in [0, 1, i32::MAX, i32::MIN, -1] {
+                for all_threads in [false, true] {
+                    for chain in [false, true] {
+                        let actual = decode(encode(UserSignal {
+                            fd,
+                            all_threads,
+                            chain,
+                        }))
+                        .unwrap();
+                        assert_eq!(actual.fd, fd);
+                        assert_eq!(actual.all_threads, all_threads);
+                        assert_eq!(actual.chain, chain);
+                    }
+                }
+            }
+            assert!(decode(0).is_none());
+        }
+
+        #[test]
+        fn reading_configuration_does_not_lock_registration_bookkeeping() {
+            // Slot zero is never a valid registration. Model a signal interrupting
+            // the writer, without installing a process-global test disposition.
+            let _writer = super::super::USER_SIGNALS.lock();
+            store(
+                0,
+                Some(UserSignal {
+                    fd: 17,
+                    all_threads: true,
+                    chain: false,
+                }),
+            );
+            let actual = super::super::get_user_signal(0).unwrap();
+            store(0, None);
+            assert_eq!(actual.fd, 17);
+            assert!(actual.all_threads);
+            assert!(!actual.chain);
+            assert!(super::super::get_user_signal(USER_SIGNAL_CAPACITY).is_none());
+        }
+    }
+}
 
 pub fn write_fd(fd: i32, buf: &[u8]) {
     let _ = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len() as _) };
@@ -259,7 +348,14 @@ pub fn exit_immediately(code: libc::c_int) -> ! {
     unsafe { libc::_exit(code) }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, target_has_atomic = "64"))]
+pub fn get_user_signal(signum: usize) -> Option<UserSignal> {
+    user_signal_config::load(signum)
+}
+
+// Preserve the existing implementation on targets without lock-free 64-bit
+// atomics. Its signal-context mutex limitation is not fixed by this change.
+#[cfg(all(unix, not(target_has_atomic = "64")))]
 pub fn get_user_signal(signum: usize) -> Option<UserSignal> {
     let guard = USER_SIGNALS.lock();
     guard
@@ -316,6 +412,15 @@ pub fn register_user_signal(
     entry.fd = fd;
     entry.all_threads = all_threads;
     entry.chain = chain;
+    #[cfg(target_has_atomic = "64")]
+    user_signal_config::store(
+        signum,
+        Some(UserSignal {
+            fd,
+            all_threads,
+            chain,
+        }),
+    );
     Ok(())
 }
 
@@ -337,6 +442,8 @@ pub fn unregister_user_signal(signum: libc::c_int) -> bool {
     }
 
     let previous = entry.previous;
+    #[cfg(target_has_atomic = "64")]
+    user_signal_config::store(signum, None);
     *entry = RegisteredUserSignal::default();
     restore_sigaction(signum as libc::c_int, &previous);
     true
@@ -490,17 +597,82 @@ pub fn ignore_exception(code: u32) -> bool {
 #[cfg(windows)]
 pub fn exception_description(code: u32) -> Option<&'static str> {
     match code {
-        0xC0000005 => Some("access violation"),
-        0xC000008C => Some("float divide by zero"),
-        0xC0000091 => Some("float overflow"),
-        0xC0000094 => Some("int divide by zero"),
-        0xC0000095 => Some("integer overflow"),
-        0xC0000006 => Some("page error"),
-        0xC00000FD => Some("stack overflow"),
-        0xC000001D => Some("illegal instruction"),
+        EXCEPTION_ACCESS_VIOLATION => Some("access violation"),
+        EXCEPTION_FLT_DIVIDE_BY_ZERO => Some("float divide by zero"),
+        EXCEPTION_FLT_OVERFLOW => Some("float overflow"),
+        EXCEPTION_INT_DIVIDE_BY_ZERO => Some("int divide by zero"),
+        EXCEPTION_INT_OVERFLOW => Some("integer overflow"),
+        EXCEPTION_IN_PAGE_ERROR => Some("page error"),
+        EXCEPTION_STACK_OVERFLOW => Some("stack overflow"),
+        EXCEPTION_ILLEGAL_INSTRUCTION => Some("illegal instruction"),
         _ => None,
     }
 }
+
+/// `EXCEPTION_CONTINUE_SEARCH`: this handler only reports; later
+/// handlers decide the process fate.
+#[cfg(windows)]
+pub const EXCEPTION_CONTINUE_SEARCH: i32 =
+    windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
+
+#[cfg(windows)]
+pub const EXCEPTION_ACCESS_VIOLATION: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION as u32;
+#[cfg(windows)]
+pub const EXCEPTION_ARRAY_BOUNDS_EXCEEDED: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_ARRAY_BOUNDS_EXCEEDED as u32;
+#[cfg(windows)]
+pub const EXCEPTION_BREAKPOINT: u32 = windows_sys::Win32::Foundation::EXCEPTION_BREAKPOINT as u32;
+#[cfg(windows)]
+pub const EXCEPTION_DATATYPE_MISALIGNMENT: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_DATATYPE_MISALIGNMENT as u32;
+#[cfg(windows)]
+pub const EXCEPTION_FLT_DENORMAL_OPERAND: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_FLT_DENORMAL_OPERAND as u32;
+#[cfg(windows)]
+pub const EXCEPTION_FLT_DIVIDE_BY_ZERO: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_FLT_DIVIDE_BY_ZERO as u32;
+#[cfg(windows)]
+pub const EXCEPTION_FLT_INEXACT_RESULT: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_FLT_INEXACT_RESULT as u32;
+#[cfg(windows)]
+pub const EXCEPTION_FLT_INVALID_OPERATION: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_FLT_INVALID_OPERATION as u32;
+#[cfg(windows)]
+pub const EXCEPTION_FLT_OVERFLOW: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_FLT_OVERFLOW as u32;
+#[cfg(windows)]
+pub const EXCEPTION_FLT_STACK_CHECK: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_FLT_STACK_CHECK as u32;
+#[cfg(windows)]
+pub const EXCEPTION_FLT_UNDERFLOW: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_FLT_UNDERFLOW as u32;
+#[cfg(windows)]
+pub const EXCEPTION_INT_DIVIDE_BY_ZERO: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_INT_DIVIDE_BY_ZERO as u32;
+#[cfg(windows)]
+pub const EXCEPTION_INT_OVERFLOW: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_INT_OVERFLOW as u32;
+#[cfg(windows)]
+pub const EXCEPTION_IN_PAGE_ERROR: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_IN_PAGE_ERROR as u32;
+#[cfg(windows)]
+pub const EXCEPTION_PRIV_INSTRUCTION: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_PRIV_INSTRUCTION as u32;
+#[cfg(windows)]
+pub const EXCEPTION_SINGLE_STEP: u32 = windows_sys::Win32::Foundation::EXCEPTION_SINGLE_STEP as u32;
+#[cfg(windows)]
+pub const EXCEPTION_STACK_OVERFLOW: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_STACK_OVERFLOW as u32;
+#[cfg(windows)]
+pub const EXCEPTION_ILLEGAL_INSTRUCTION: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_ILLEGAL_INSTRUCTION as u32;
+#[cfg(windows)]
+pub const EXCEPTION_NONCONTINUABLE: u32 =
+    windows_sys::Win32::System::SystemServices::EXCEPTION_NONCONTINUABLE;
+#[cfg(windows)]
+pub const EXCEPTION_NONCONTINUABLE_EXCEPTION: u32 =
+    windows_sys::Win32::Foundation::EXCEPTION_NONCONTINUABLE_EXCEPTION as u32;
 
 #[cfg(windows)]
 pub unsafe fn exception_code(exc_info: *mut EXCEPTION_POINTERS) -> u32 {
@@ -511,5 +683,5 @@ pub unsafe fn exception_code(exc_info: *mut EXCEPTION_POINTERS) -> u32 {
 #[cfg(windows)]
 #[inline]
 pub fn is_access_violation(code: u32) -> bool {
-    code == 0xC0000005
+    code == EXCEPTION_ACCESS_VIOLATION
 }

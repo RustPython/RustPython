@@ -10,16 +10,20 @@ repository.workspace = true
 license.workspace = true
 
 [features]
-default = ["compiler", "wasmbind", "gc", "host_env", "stdio"]
-host_env = []
+default = ["compiler", "wasmbind", "gc", "host_env", "stdio", "doc"]
+doc = ["dep:rustpython-doc", "dep:xz"]
+host_env = ["host_io", "rustpython-host_env/ctypes"]
+# FileIO without unrelated host modules such as ctypes, subprocess and signals.
+host_io = ["rustpython-host_env/host_io", "dep:rustpython-wasi-host"]
 stdio = []
 importlib = []
 encodings = ["importlib"]
 vm-tracing-logging = []
+opcode-histogram = []
 flame-it = ["flame", "flamer"]
 freeze-stdlib = ["encodings"]
 jit = ["rustpython-jit"]
-threading = ["rustpython-common/threading"]
+threading = ["rustpython-common/threading", "dep:parking_lot_core"]
 gc = []
 compiler = ["parser", "codegen", "rustpython-compiler"]
 ast = ["ruff_python_ast", "ruff_text_size"]
@@ -32,6 +36,7 @@ wasmbind = ["rustpython-common/wasm_js", "jiff/js", "wasm-bindgen"]
 rustpython-compiler = { workspace = true, optional = true }
 rustpython-codegen = { workspace = true, optional = true }
 rustpython-common = { workspace = true }
+rustpython-doc = { workspace = true, optional = true }
 rustpython-derive = { workspace = true }
 rustpython-host_env = { workspace = true }
 rustpython-jit = { workspace = true, optional = true }
@@ -46,6 +51,7 @@ rustpython-unicode = { workspace = true }
 
 ascii = { workspace = true }
 bitflags = { workspace = true }
+bitflagset = { workspace = true }
 bstr = { workspace = true }
 crossbeam-utils = { workspace = true }
 constant_time_eq = { workspace = true }
@@ -55,20 +61,21 @@ indexmap = { workspace = true }
 itertools = { workspace = true }
 itoa = { workspace = true }
 is-macro = { workspace = true }
-jiff = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
-malachite-bigint = { workspace = true }
+rustpython-bigint = { workspace = true }
 num-complex = { workspace = true }
 num-integer = { workspace = true }
 num-traits = { workspace = true }
 num_enum = { workspace = true }
 parking_lot = { workspace = true }
+parking_lot_core = { workspace = true, optional = true }
 paste = { workspace = true }
 rapidhash = { workspace = true }
 scopeguard = { workspace = true }
 serde = { workspace = true, optional = true }
 static_assertions = { workspace = true }
+xz = { workspace = true, optional = true }
 strum = { workspace = true }
 strum_macros = { workspace = true }
 thiserror = { workspace = true }
@@ -81,19 +88,23 @@ psm = { workspace = true }
 optional = { workspace = true }
 result-like = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
-exitcode = { workspace = true }
-
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 widestring = { workspace = true }
+rustpython-wasi-host = { path = "../wasi_host", version = "0.6.1", optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = { workspace = true, optional = true }
 
+[target.'cfg(not(unix))'.dependencies]
+jiff = { workspace = true }
+
 [build-dependencies]
 glob = { workspace = true }
-itertools = { workspace = true }
 jiff = { workspace = true }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "host_io_runner"
+required-features = ["compiler", "host_io", "stdio"]

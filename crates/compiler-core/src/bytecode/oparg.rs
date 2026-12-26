@@ -342,7 +342,10 @@ oparg_enum!(
     }
 );
 
-pub type NameIdx = u32;
+/// Values used in the oparg for `GET_ITER`.
+pub const GET_ITER_YIELD_FROM: u32 = 1;
+pub const GET_ITER_YIELD_FROM_NO_CHECK: u32 = 2;
+pub const GET_ITER_YIELD_FROM_CORO_CHECK: u32 = 3;
 
 impl OpArgType for u32 {}
 
@@ -756,6 +759,16 @@ oparg_enum!(
         BuiltinList = (5, "list"),
         /// Built-in `set` type
         BuiltinSet = (6, "set"),
+        /// The None singleton.
+        None = (7, "None"),
+        /// The empty string.
+        EmptyStr = (8, "empty string"),
+        /// The true singleton.
+        True = (9, "True"),
+        /// The false singleton.
+        False = (10, "False"),
+        /// Integer minus one.
+        MinusOne = (11, "-1"),
     }
 );
 
@@ -879,6 +892,12 @@ newtype_oparg!(
 newtype_oparg!(
     #[derive(Clone, Copy)]
     #[repr(transparent)]
+    pub struct NameIdx(u32)
+);
+
+newtype_oparg!(
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
     pub struct LoadAttr(u32)
 );
 
@@ -886,6 +905,18 @@ newtype_oparg!(
     #[derive(Clone, Copy)]
     #[repr(transparent)]
     pub struct LoadSuperAttr(u32)
+);
+
+newtype_oparg!(
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub struct LoadGlobal(u32)
+);
+
+newtype_oparg!(
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub struct ImportName(u32)
 );
 
 newtype_oparg!(
@@ -906,11 +937,11 @@ newtype_oparg!(
 );
 
 impl ResumeContext {
-    /// [CPython `RESUME_OPARG_LOCATION_MASK`](https://github.com/python/cpython/blob/v3.14.3/Include/internal/pycore_opcode_utils.h#L84)
-    pub const LOCATION_MASK: u32 = 0x3;
+    /// [CPython `RESUME_OPARG_LOCATION_MASK`](https://github.com/python/cpython/blob/v3.15.0/Include/internal/pycore_opcode_utils.h#L92)
+    pub const LOCATION_MASK: u32 = 0x7;
 
-    /// [CPython `RESUME_OPARG_DEPTH1_MASK`](https://github.com/python/cpython/blob/v3.14.3/Include/internal/pycore_opcode_utils.h#L85)
-    pub const DEPTH1_MASK: u32 = 0x4;
+    /// [CPython `RESUME_OPARG_DEPTH1_MASK`](https://github.com/python/cpython/blob/v3.15.0/Include/internal/pycore_opcode_utils.h#L93)
+    pub const DEPTH1_MASK: u32 = 0x8;
 
     #[must_use]
     pub const fn new(location: ResumeLocation, is_exception_depth1: bool) -> Self {
@@ -926,8 +957,8 @@ impl ResumeContext {
     /// Resume location is determined by [`Self::LOCATION_MASK`].
     #[must_use]
     pub fn location(&self) -> ResumeLocation {
-        // SAFETY: The mask should return a value that is in range.
-        unsafe { ResumeLocation::try_from(self.as_u32() & Self::LOCATION_MASK).unwrap_unchecked() }
+        ResumeLocation::try_from(self.as_u32() & Self::LOCATION_MASK)
+            .expect("invalid RESUME location")
     }
 
     /// True if the bit at [`Self::DEPTH1_MASK`] is on.
@@ -947,6 +978,9 @@ pub enum ResumeLocation {
     AfterYieldFrom,
     /// After an `await` expression.
     AfterAwait,
+    /// Start of a generator expression, before its outermost iterator is
+    /// acquired and the generator is created.
+    AtGenExprStart,
 }
 
 impl From<ResumeLocation> for ResumeContext {
@@ -964,6 +998,7 @@ impl TryFrom<u32> for ResumeLocation {
             1 => Self::AfterYield,
             2 => Self::AfterYieldFrom,
             3 => Self::AfterAwait,
+            4 => Self::AtGenExprStart,
             _ => return Err(Self::Error::InvalidBytecode),
         })
     }
@@ -977,6 +1012,7 @@ impl ResumeLocation {
             Self::AfterYield => 1,
             Self::AfterYieldFrom => 2,
             Self::AfterAwait => 3,
+            Self::AtGenExprStart => 4,
         }
     }
 
@@ -1017,13 +1053,13 @@ impl VarNums {
 
 impl LoadAttr {
     #[must_use]
-    pub const fn new(name_idx: u32, is_method: bool) -> Self {
-        Self::from_u32((name_idx << 1) | (is_method as u32))
+    pub const fn new(name_idx: NameIdx, is_method: bool) -> Self {
+        Self::from_u32((name_idx.as_u32() << 1) | (is_method as u32))
     }
 
     #[must_use]
-    pub const fn name_idx(self) -> u32 {
-        self.0 >> 1
+    pub const fn name_idx(self) -> NameIdx {
+        NameIdx::from_u32(self.0 >> 1)
     }
 
     #[must_use]
@@ -1034,13 +1070,15 @@ impl LoadAttr {
 
 impl LoadSuperAttr {
     #[must_use]
-    pub const fn new(name_idx: u32, is_load_method: bool, has_class: bool) -> Self {
-        Self::from_u32((name_idx << 2) | (is_load_method as u32) | ((has_class as u32) << 1))
+    pub const fn new(name_idx: NameIdx, is_load_method: bool, has_class: bool) -> Self {
+        Self::from_u32(
+            (name_idx.as_u32() << 2) | (is_load_method as u32) | ((has_class as u32) << 1),
+        )
     }
 
     #[must_use]
-    pub const fn name_idx(self) -> u32 {
-        self.0 >> 2
+    pub const fn name_idx(self) -> NameIdx {
+        NameIdx::from_u32(self.0 >> 2)
     }
 
     #[must_use]
@@ -1051,5 +1089,39 @@ impl LoadSuperAttr {
     #[must_use]
     pub const fn has_class(self) -> bool {
         (self.0 & 2) == 2
+    }
+}
+
+impl LoadGlobal {
+    #[must_use]
+    pub const fn new(name_idx: NameIdx, push_null: bool) -> Self {
+        Self::from_u32((name_idx.as_u32() << 1) | (push_null as u32))
+    }
+
+    #[must_use]
+    pub const fn name_idx(self) -> NameIdx {
+        NameIdx::from_u32(self.0 >> 1)
+    }
+
+    #[must_use]
+    pub const fn push_null(self) -> bool {
+        (self.0 & 1) == 1
+    }
+}
+
+impl ImportName {
+    #[must_use]
+    pub const fn new(name_idx: NameIdx, flags: u32) -> Self {
+        Self::from_u32((name_idx.as_u32() << 2) | flags)
+    }
+
+    #[must_use]
+    pub const fn name_idx(self) -> NameIdx {
+        NameIdx::from_u32(self.0 >> 2)
+    }
+
+    #[must_use]
+    pub const fn flags(self) -> u32 {
+        self.0 & 3
     }
 }

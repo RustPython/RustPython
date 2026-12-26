@@ -2,7 +2,7 @@ pub(super) use ssl_cert::{PySSLCertificate, cert_to_certificate, cert_to_py, obj
 
 // Certificate type for SSL module
 
-#[pymodule(sub)]
+#[pymodule(sub, name = "_ssl")]
 pub(crate) mod ssl_cert {
     use crate::{
         common::{ascii, hash::PyHash},
@@ -10,8 +10,8 @@ pub(crate) mod ssl_cert {
             Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
             class_or_notimplemented,
             convert::{ToPyException, ToPyObject},
-            function::{FsPath, OptionalArg, PyComparisonValue},
-            types::{Comparable, Hashable, PyComparisonOp, Representable},
+            function::{FsPath, PyComparisonValue},
+            types::{Comparable, PyComparisonOp},
         },
     };
     use foreign_types_shared::ForeignTypeRef;
@@ -67,23 +67,46 @@ pub(crate) mod ssl_cert {
         }
     }
 
-    #[pyclass(
-        flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION),
-        with(Comparable, Hashable, Representable)
-    )]
+    #[derive(FromArgs)]
+    struct CertificatePublicBytesArgs {
+        #[pyarg(any, default = ENCODING_PEM, py_default = "Encoding.PEM")]
+        format: i32,
+    }
+
+    #[pyclass(flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION), with(Comparable))]
     impl PySSLCertificate {
         #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Self>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            // Use subject name hash as certificate hash
+            let hash = unsafe { sys::X509_subject_name_hash(zelf.cert.as_ptr()) };
+            Ok(hash as PyHash)
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(
+            zelf: &PyObject,
+            vm: &VirtualMachine,
+        ) -> PyResult<::rustpython_vm::builtins::PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<PySSLCertificate>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(PySSLCertificate::repr_str(zelf, vm)?))
+        }
+
+        #[pymethod]
         fn public_bytes(
-            &self,
-            format: OptionalArg<i32>,
+            zelf: &Py<Self>,
+            args: CertificatePublicBytesArgs,
             vm: &VirtualMachine,
         ) -> PyResult<PyObjectRef> {
-            let format = format.unwrap_or(ENCODING_PEM);
-
-            match format {
+            match args.format {
                 ENCODING_DER => {
                     // DER encoding
-                    let der = self
+                    let der = zelf
                         .cert
                         .to_der()
                         .map_err(|e| convert_openssl_error(vm, e))?;
@@ -91,7 +114,7 @@ pub(crate) mod ssl_cert {
                 }
                 ENCODING_PEM => {
                     // PEM encoding - returns string
-                    let pem = self
+                    let pem = zelf
                         .cert
                         .to_pem()
                         .map_err(|e| convert_openssl_error(vm, e))?;
@@ -104,8 +127,8 @@ pub(crate) mod ssl_cert {
         }
 
         #[pymethod]
-        fn get_info(&self, vm: &VirtualMachine) -> PyResult {
-            cert_to_dict(vm, &self.cert)
+        fn get_info(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult {
+            cert_to_dict(vm, &zelf.cert)
         }
     }
 
@@ -138,15 +161,7 @@ pub(crate) mod ssl_cert {
         }
     }
 
-    impl Hashable for PySSLCertificate {
-        fn hash(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyHash> {
-            // Use subject name hash as certificate hash
-            let hash = unsafe { sys::X509_subject_name_hash(zelf.cert.as_ptr()) };
-            Ok(hash as PyHash)
-        }
-    }
-
-    impl Representable for PySSLCertificate {
+    impl PySSLCertificate {
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<String> {
             // Build subject string like "CN=localhost, O=Python"
             let subject = zelf.cert.subject_name();
@@ -157,8 +172,10 @@ pub(crate) mod ssl_cert {
                     Ok(sn) => sn.to_string(),
                     Err(_) => obj2txt(entry.object(), true).unwrap_or_default(),
                 };
-                if let Ok(value) = entry.data().as_utf8() {
-                    parts.push(format!("{}={}", name, value));
+                if let Ok(value) = entry.data().to_string() {
+                    // Preserve this repr's pre-existing display of the C string.
+                    let value = value.split('\0').next().unwrap_or_default();
+                    parts.push(format!("{name}={value}"));
                 }
             }
             if parts.is_empty() {

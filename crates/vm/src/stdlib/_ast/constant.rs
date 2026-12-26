@@ -1,15 +1,16 @@
 use super::*;
-use crate::builtins::{PyComplex, PyFrozenSet, PyTuple};
+use crate::builtins::{PyComplex, PyFrozenSet, PyIntRef, PyTuple};
 use ast::str_prefix::StringLiteralPrefix;
+use rustpython_bigint::BigInt;
 use rustpython_codegen::compile::ruff_int_to_bigint;
 use rustpython_common::wtf8::Wtf8Buf;
-use rustpython_compiler_core::{SourceFile, bytecode::ConstantData};
+use rustpython_compiler_core::{AstConstantKind, bytecode::ConstantData};
 
 #[derive(Debug)]
 pub(super) struct Constant {
+    pub(super) node_index: ast::AtomicNodeIndex,
     pub(super) range: TextRange,
     pub(super) value: ConstantLiteral,
-    kind: Option<Box<str>>,
     invalid_type: Option<String>,
 }
 
@@ -21,88 +22,89 @@ impl Constant {
     ) -> Self {
         let value = value.into();
         Self {
+            node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::Str { value, prefix },
-            kind: None,
             invalid_type: None,
         }
     }
 
-    pub(super) const fn new_int(value: ast::Int, range: TextRange) -> Self {
+    pub(super) fn new_int(value: ast::Int, range: TextRange) -> Self {
         Self {
+            node_index: ast::AtomicNodeIndex::NONE,
             range,
-            value: ConstantLiteral::Int(value),
-            kind: None,
+            value: ConstantLiteral::Int(ruff_int_to_bigint(&value).unwrap()),
             invalid_type: None,
         }
     }
 
     pub(super) const fn new_float(value: f64, range: TextRange) -> Self {
         Self {
+            node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::Float(value),
-            kind: None,
             invalid_type: None,
         }
     }
 
     pub(super) const fn new_complex(real: f64, imag: f64, range: TextRange) -> Self {
         Self {
+            node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::Complex { real, imag },
-            kind: None,
             invalid_type: None,
         }
     }
 
     pub(super) const fn new_bytes(value: Box<[u8]>, range: TextRange) -> Self {
         Self {
+            node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::Bytes(value),
-            kind: None,
             invalid_type: None,
         }
     }
 
     pub(super) const fn new_bool(value: bool, range: TextRange) -> Self {
         Self {
+            node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::Bool(value),
-            kind: None,
             invalid_type: None,
         }
     }
 
     pub(super) const fn new_none(range: TextRange) -> Self {
         Self {
+            node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::None,
-            kind: None,
             invalid_type: None,
         }
     }
 
     pub(super) const fn new_ellipsis(range: TextRange) -> Self {
         Self {
+            node_index: ast::AtomicNodeIndex::NONE,
             range,
             value: ConstantLiteral::Ellipsis,
-            kind: None,
             invalid_type: None,
         }
     }
 
     pub(crate) fn into_expr(self) -> ast::Expr {
         let Self {
+            node_index,
             range,
             value,
-            kind,
             invalid_type,
         } = self;
+        let kind = constant_literal_kind(&value);
         ast::Expr::Constant(ast::ExprConstant {
-            node_index: Default::default(),
+            node_index,
             range,
-            value: constant_data_to_ast_constant_value(constant_literal_to_constant_data(&value)),
-            kind: kind.or_else(|| constant_literal_kind(&value)),
+            value: constant_data_to_ast_constant_value(constant_literal_to_constant_data(value)),
+            kind,
             invalid_type: invalid_type.map(String::into_boxed_str),
         })
     }
@@ -117,7 +119,7 @@ pub(crate) enum ConstantLiteral {
         prefix: StringLiteralPrefix,
     },
     Bytes(Box<[u8]>),
-    Int(ast::Int),
+    Int(BigInt),
     Tuple(Vec<Self>),
     FrozenSet(Vec<Self>),
     Float(f64),
@@ -126,6 +128,27 @@ pub(crate) enum ConstantLiteral {
         imag: f64,
     },
     Ellipsis,
+}
+
+impl Constant {
+    pub(super) fn record_wtf8_value(&self, source_file: &AstSourceContext, range: AstNodeRange) {
+        if source_file.needs_wtf8_constants() && self.value.contains_surrogate() {
+            source_file
+                .record_wtf8_constant(range, constant_literal_to_constant_data(self.value.clone()));
+        }
+    }
+}
+
+impl ConstantLiteral {
+    fn contains_surrogate(&self) -> bool {
+        match self {
+            Self::Str { value, .. } => value.as_str().is_err(),
+            Self::Tuple(values) | Self::FrozenSet(values) => {
+                values.iter().any(Self::contains_surrogate)
+            }
+            _ => false,
+        }
+    }
 }
 
 pub(super) fn invalid_constant_type(expr: &ast::Expr) -> Option<Box<str>> {
@@ -137,7 +160,7 @@ pub(super) fn invalid_constant_type(expr: &ast::Expr) -> Option<Box<str>> {
 
 pub(super) fn runtime_string_from_pyobject(
     vm: &VirtualMachine,
-    object: PyObjectRef,
+    object: &PyObject,
 ) -> (Option<Box<str>>, Option<Vec<u8>>) {
     runtime_string_from_object(vm, object)
 }
@@ -152,26 +175,33 @@ pub(super) fn runtime_string_object(
 
 pub(super) fn expr_constant_to_object(
     vm: &VirtualMachine,
-    source_file: &SourceFile,
+    source_file: &AstSourceContext,
     expr: ast::ExprConstant,
 ) -> PyObjectRef {
     let ast::ExprConstant {
-        node_index: _,
+        node_index,
         range,
         value,
         kind,
         invalid_type: _,
     } = expr;
-    let constant = ast_constant_value_to_constant_data(value);
+    // CPython's ast2obj_constant takes another reference to the original
+    // object. A newly folded Constant has a non-Constant input node ID and
+    // therefore takes the ordinary value conversion path.
+    let (constant, kind) = match source_file.roundtrip_constant(node_index.load()) {
+        Some(input) => (input.value, input.kind.unwrap_or_else(|| vm.ctx.none())),
+        None => (
+            constant_data_to_object(vm, ast_constant_value_to_constant_data(value)),
+            kind.map_or_else(|| vm.ctx.none(), |kind| vm.ctx.new_str(kind).into()),
+        ),
+    };
     let node = NodeAst
         .into_ref_with_type(vm, pyast::NodeExprConstant::static_type().to_owned())
         .unwrap();
     let dict = node.as_object().dict().unwrap();
-    dict.set_item("value", constant_data_to_object(vm, constant), vm)
-        .unwrap();
-    let kind = kind.map_or_else(|| vm.ctx.none(), |kind| vm.ctx.new_str(kind).into());
+    dict.set_item("value", constant, vm).unwrap();
     dict.set_item("kind", kind, vm).unwrap();
-    node_add_location(&dict, range, vm, source_file);
+    node_add_location_for_node(&dict, range, vm, source_file, node_index.load());
     node.into()
 }
 
@@ -195,34 +225,30 @@ pub(super) fn runtime_stmt_type_comment_object(
     runtime_string_object(vm, value, bytes)
 }
 
-fn constant_literal_to_constant_data(value: &ConstantLiteral) -> ConstantData {
+fn constant_literal_to_constant_data(value: ConstantLiteral) -> ConstantData {
     match value {
         ConstantLiteral::None => ConstantData::None,
-        ConstantLiteral::Bool(value) => ConstantData::Boolean { value: *value },
-        ConstantLiteral::Str { value, .. } => ConstantData::Str {
-            value: value.clone(),
-        },
+        ConstantLiteral::Bool(value) => ConstantData::Boolean { value },
+        ConstantLiteral::Str { value, .. } => ConstantData::Str { value },
         ConstantLiteral::Bytes(value) => ConstantData::Bytes {
-            value: value.to_vec(),
+            value: value.into_vec(),
         },
-        ConstantLiteral::Int(value) => ConstantData::Integer {
-            value: ruff_int_to_bigint(value).unwrap(),
-        },
+        ConstantLiteral::Int(value) => ConstantData::Integer { value },
         ConstantLiteral::Tuple(value) => ConstantData::Tuple {
             elements: value
-                .iter()
+                .into_iter()
                 .map(constant_literal_to_constant_data)
                 .collect(),
         },
         ConstantLiteral::FrozenSet(value) => ConstantData::Frozenset {
             elements: value
-                .iter()
+                .into_iter()
                 .map(constant_literal_to_constant_data)
                 .collect(),
         },
-        ConstantLiteral::Float(value) => ConstantData::Float { value: *value },
+        ConstantLiteral::Float(value) => ConstantData::Float { value },
         ConstantLiteral::Complex { real, imag } => ConstantData::Complex {
-            value: num_complex::Complex::new(*real, *imag),
+            value: num_complex::Complex::new(real, imag),
         },
         ConstantLiteral::Ellipsis => ConstantData::Ellipsis,
     }
@@ -306,16 +332,15 @@ pub(super) fn ast_constant_value_to_constant_data(value: ast::ConstantValue) -> 
 
 pub(super) fn constant_object_to_constant_data(
     vm: &VirtualMachine,
-    source_file: &SourceFile,
     value_object: PyObjectRef,
 ) -> PyResult<ConstantData> {
-    let value = ConstantLiteral::ast_from_object(vm, source_file, value_object)?;
-    Ok(constant_literal_to_constant_data(&value))
+    let value = ConstantLiteral::from_object(vm, value_object)?;
+    Ok(constant_literal_to_constant_data(value))
 }
 
 fn runtime_string_from_object(
     vm: &VirtualMachine,
-    object: PyObjectRef,
+    object: &PyObject,
 ) -> (Option<Box<str>>, Option<Vec<u8>>) {
     if object.class().is(vm.ctx.types.str_type) {
         (
@@ -351,20 +376,23 @@ fn runtime_string_to_object(
     }
 }
 
-fn first_invalid_constant_type(vm: &VirtualMachine, value_object: PyObjectRef) -> PyResult<String> {
+fn first_invalid_constant_type(vm: &VirtualMachine, value_object: &PyObject) -> PyResult<String> {
     let cls = value_object.class();
     let class_name = cls.name().to_owned();
     if cls.is(vm.ctx.types.tuple_type) {
         vm.with_recursion(" during compilation", || {
-            let tuple = value_object.clone().downcast::<PyTuple>().map_err(|obj| {
-                vm.new_type_error(format!(
-                    "Expected type {}, not {}",
-                    PyTuple::static_type().name(),
-                    obj.class().name()
-                ))
-            })?;
-            for item in tuple.iter() {
-                if let Some(invalid_type) = first_invalid_constant_type_opt(vm, item.clone())? {
+            let tuple = value_object
+                .to_owned()
+                .downcast::<PyTuple>()
+                .map_err(|obj| {
+                    vm.new_type_error(format!(
+                        "Expected type {}, not {}",
+                        PyTuple::static_type().name(),
+                        obj.class().name()
+                    ))
+                })?;
+            for item in tuple.as_slice() {
+                if let Some(invalid_type) = first_invalid_constant_type_opt(vm, item)? {
                     return Ok(invalid_type);
                 }
             }
@@ -372,9 +400,9 @@ fn first_invalid_constant_type(vm: &VirtualMachine, value_object: PyObjectRef) -
         })
     } else if cls.is(vm.ctx.types.frozenset_type) {
         vm.with_recursion(" during compilation", || {
-            let set = value_object.clone().downcast::<PyFrozenSet>().unwrap();
+            let set = value_object.to_owned().downcast::<PyFrozenSet>().unwrap();
             for item in set.elements() {
-                if let Some(invalid_type) = first_invalid_constant_type_opt(vm, item)? {
+                if let Some(invalid_type) = first_invalid_constant_type_opt(vm, &item)? {
                     return Ok(invalid_type);
                 }
             }
@@ -387,7 +415,7 @@ fn first_invalid_constant_type(vm: &VirtualMachine, value_object: PyObjectRef) -
 
 fn first_invalid_constant_type_opt(
     vm: &VirtualMachine,
-    value_object: PyObjectRef,
+    value_object: &PyObject,
 ) -> PyResult<Option<String>> {
     let cls = value_object.class();
     if cls.is(vm.ctx.types.none_type)
@@ -427,8 +455,8 @@ fn constant_data_to_object(vm: &VirtualMachine, constant: ConstantData) -> PyObj
         )
         .unwrap()
         .into_pyobject(vm),
-        ConstantData::Float { value } => vm.ctx.new_float(value).into_pyobject(vm),
-        ConstantData::Complex { value } => vm.ctx.new_complex(value).into_pyobject(vm),
+        ConstantData::Float { value } => vm.ctx.new_float(value).into(),
+        ConstantData::Complex { value } => vm.ctx.new_complex(value).into(),
         ConstantData::Ellipsis => vm.ctx.ellipsis.clone().into(),
         ConstantData::Code { .. } | ConstantData::Slice { .. } => {
             unreachable!("ast.Constant values cannot contain code objects or slices")
@@ -439,103 +467,118 @@ fn constant_data_to_object(vm: &VirtualMachine, constant: ConstantData) -> PyObj
 // constructor
 pub(super) fn constant_from_object_with_range(
     vm: &VirtualMachine,
-    source_file: &SourceFile,
-    object: PyObjectRef,
-    range: TextRange,
+    source_file: &AstSourceContext,
+    object: &PyObject,
+    range: AstNodeRange,
 ) -> PyResult<Constant> {
-    let value_object = get_node_field(vm, &object, "value", "Constant")?;
-    let (value, invalid_type) =
-        match ConstantLiteral::ast_from_object(vm, source_file, value_object.clone()) {
-            Ok(value) => (value, None),
-            Err(_) => (
-                ConstantLiteral::None,
-                Some(first_invalid_constant_type(vm, value_object)?),
-            ),
-        };
-    let kind = get_node_field_opt(vm, &object, "kind")?
-        .map(|object| {
-            if !object.class().is(vm.ctx.types.str_type) {
-                return Err(vm.new_type_error("AST string must be of type str"));
-            }
-            Ok(object.try_to_value::<String>(vm)?.into_boxed_str())
-        })
-        .transpose()?;
+    let value_object = get_node_field(vm, object, "value", "Constant")?;
+    let (value, invalid_type) = match ConstantLiteral::from_object(vm, value_object.clone()) {
+        Ok(value) => (value, None),
+        Err(_) => (
+            ConstantLiteral::None,
+            Some(first_invalid_constant_type(vm, &value_object)?),
+        ),
+    };
+    // Keep the original object for AST-to-AST round trips. CPython's
+    // annotation unparser writes this field before repr(value), except for
+    // Ellipsis. Its Unicode writer uses str() for an exact bytes field.
+    let kind = get_ast_string_field_opt(vm, object, "kind")?;
+    if invalid_type.is_none() {
+        if let Some(kind) = &kind
+            && !matches!(&value, ConstantLiteral::Ellipsis)
+        {
+            let kind = if let Some(text) = kind.downcast_ref::<crate::builtins::PyStr>() {
+                AstConstantKind::Text(text.as_wtf8().into())
+            } else {
+                let bytes = kind
+                    .downcast_ref::<crate::builtins::PyBytes>()
+                    .expect("AST kind field was validated as str or bytes");
+                AstConstantKind::Bytes(bytes.as_bytes().into())
+            };
+            source_file.record_constant_kind(range, kind);
+        }
+        source_file.record_roundtrip_constant(range, &value_object, kind);
+    }
+
+    if match &value {
+        ConstantLiteral::Float(value) => value.is_nan(),
+        ConstantLiteral::Complex { real, imag } => real.is_nan() || imag.is_nan(),
+        _ => false,
+    } {
+        source_file.mark_non_reflexive_constant(range, value_object);
+    }
 
     Ok(Constant {
-        range,
+        node_index: range.node_index(),
+        range: range.range,
         value,
-        kind,
         invalid_type,
     })
 }
 
 impl Node for Constant {
-    fn ast_to_object(self, vm: &VirtualMachine, source_file: &SourceFile) -> PyObjectRef {
+    fn ast_to_object(self, vm: &VirtualMachine, source_file: &AstSourceContext) -> PyObjectRef {
         let Self {
+            node_index,
             range,
             value,
-            kind,
             invalid_type: _,
         } = self;
         let node = NodeAst
             .into_ref_with_type(vm, pyast::NodeExprConstant::static_type().to_owned())
             .unwrap();
-        let kind = kind
-            .or_else(|| constant_literal_kind(&value))
-            .map_or_else(|| vm.ctx.none(), |kind| vm.ctx.new_str(kind).into());
-        let value = value.ast_to_object(vm, source_file);
+        let (value, kind) = match source_file.roundtrip_constant(node_index.load()) {
+            Some(input) => (input.value, input.kind.unwrap_or_else(|| vm.ctx.none())),
+            None => {
+                let kind = constant_literal_kind(&value)
+                    .map_or_else(|| vm.ctx.none(), |kind| vm.ctx.new_str(kind).into());
+                (value.into_object(vm), kind)
+            }
+        };
         let dict = node.as_object().dict().unwrap();
         dict.set_item("value", value, vm).unwrap();
         dict.set_item("kind", kind, vm).unwrap();
-        node_add_location(&dict, range, vm, source_file);
+        node_add_location_for_node(&dict, range, vm, source_file, node_index.load());
         node.into()
     }
 
     fn ast_from_object(
         vm: &VirtualMachine,
-        source_file: &SourceFile,
+        source_file: &AstSourceContext,
         object: PyObjectRef,
     ) -> PyResult<Self> {
-        let range = range_from_object(vm, source_file, object.clone(), "Constant")?;
-        constant_from_object_with_range(vm, source_file, object, range)
+        let range = range_from_object(vm, source_file, &object, "Constant")?;
+        constant_from_object_with_range(vm, source_file, &object, range)
     }
 }
 
-impl Node for ConstantLiteral {
-    fn ast_to_object(self, vm: &VirtualMachine, source_file: &SourceFile) -> PyObjectRef {
+impl ConstantLiteral {
+    fn into_object(self, vm: &VirtualMachine) -> PyObjectRef {
         match self {
             Self::None => vm.ctx.none(),
             Self::Bool(value) => vm.ctx.new_bool(value).to_pyobject(vm),
             Self::Str { value, .. } => vm.ctx.new_str(value).to_pyobject(vm),
             Self::Bytes(value) => vm.ctx.new_bytes(value.into()).to_pyobject(vm),
-            Self::Int(value) => value.ast_to_object(vm, source_file),
+            Self::Int(value) => vm.ctx.new_int(value).into(),
             Self::Tuple(value) => {
-                let value = value
-                    .into_iter()
-                    .map(|c| c.ast_to_object(vm, source_file))
-                    .collect();
+                let value = value.into_iter().map(|c| c.into_object(vm)).collect();
                 vm.ctx.new_tuple(value).to_pyobject(vm)
             }
-            Self::FrozenSet(value) => PyFrozenSet::from_iter(
-                vm,
-                value.into_iter().map(|c| c.ast_to_object(vm, source_file)),
-            )
-            .unwrap()
-            .into_pyobject(vm),
-            Self::Float(value) => vm.ctx.new_float(value).into_pyobject(vm),
+            Self::FrozenSet(value) => {
+                PyFrozenSet::from_iter(vm, value.into_iter().map(|c| c.into_object(vm)))
+                    .unwrap()
+                    .into_pyobject(vm)
+            }
+            Self::Float(value) => vm.ctx.new_float(value).into(),
             Self::Complex { real, imag } => vm
                 .ctx
                 .new_complex(num_complex::Complex::new(real, imag))
-                .into_pyobject(vm),
+                .into(),
             Self::Ellipsis => vm.ctx.ellipsis.clone().into(),
         }
     }
 
-    fn ast_from_object(
-        vm: &VirtualMachine,
-        source_file: &SourceFile,
-        value_object: PyObjectRef,
-    ) -> PyResult<Self> {
+    fn from_object(vm: &VirtualMachine, value_object: PyObjectRef) -> PyResult<Self> {
         let cls = value_object.class();
         let value = if cls.is(vm.ctx.types.none_type) {
             Self::None
@@ -559,7 +602,9 @@ impl Node for ConstantLiteral {
         } else if cls.is(vm.ctx.types.bytes_type) {
             Self::Bytes(value_object.try_to_value::<Vec<u8>>(vm)?.into())
         } else if cls.is(vm.ctx.types.int_type) {
-            Self::Int(Node::ast_from_object(vm, source_file, value_object)?)
+            // An AST constant stores an integer value, not an unsigned source token.
+            let value: PyIntRef = value_object.try_into_value(vm)?;
+            Self::Int(value.as_bigint().clone())
         } else if cls.is(vm.ctx.types.tuple_type) {
             let tuple = value_object.downcast::<PyTuple>().map_err(|obj| {
                 vm.new_type_error(format!(
@@ -572,9 +617,7 @@ impl Node for ConstantLiteral {
                 .into_iter()
                 .map(|object| {
                     let object = object.clone();
-                    vm.with_recursion(" during compilation", || {
-                        Node::ast_from_object(vm, source_file, object)
-                    })
+                    vm.with_recursion(" during compilation", || Self::from_object(vm, object))
                 })
                 .collect::<PyResult<_>>()?;
             Self::Tuple(tuple)
@@ -584,9 +627,7 @@ impl Node for ConstantLiteral {
                 .elements()
                 .into_iter()
                 .map(|object| {
-                    vm.with_recursion(" during compilation", || {
-                        Node::ast_from_object(vm, source_file, object)
-                    })
+                    vm.with_recursion(" during compilation", || Self::from_object(vm, object))
                 })
                 .collect::<PyResult<_>>()?;
             Self::FrozenSet(elements)
@@ -623,30 +664,31 @@ impl Node for ConstantLiteral {
 
 pub(super) fn number_literal_to_object(
     vm: &VirtualMachine,
-    source_file: &SourceFile,
+    source_file: &AstSourceContext,
     constant: ast::ExprNumberLiteral,
 ) -> PyObjectRef {
     let ast::ExprNumberLiteral {
-        node_index: _,
+        node_index,
         range,
         value,
         ..
     } = constant;
-    let c = match value {
+    let mut c = match value {
         ast::Number::Int(n) => Constant::new_int(n, range),
         ast::Number::Float(n) => Constant::new_float(n, range),
         ast::Number::Complex { real, imag } => Constant::new_complex(real, imag, range),
     };
+    c.node_index = node_index;
     c.ast_to_object(vm, source_file)
 }
 
 pub(super) fn string_literal_to_object(
     vm: &VirtualMachine,
-    source_file: &SourceFile,
+    source_file: &AstSourceContext,
     constant: ast::ExprStringLiteral,
 ) -> PyObjectRef {
     let ast::ExprStringLiteral {
-        node_index: _,
+        node_index,
         range,
         value,
         ..
@@ -654,67 +696,70 @@ pub(super) fn string_literal_to_object(
     let prefix = value
         .iter()
         .next()
-        .map_or(StringLiteralPrefix::Empty, |part| part.flags.prefix());
+        .map_or(StringLiteralPrefix::Empty, |part| {
+            rustpython_codegen::string_literal_ast_prefix(source_file, part)
+        });
     let value = rustpython_codegen::string_literal_value(source_file, &value);
-    let c = Constant::new_str(value, prefix, range);
+    let mut c = Constant::new_str(value, prefix, range);
+    c.node_index = node_index;
     c.ast_to_object(vm, source_file)
 }
 
 pub(super) fn bytes_literal_to_object(
     vm: &VirtualMachine,
-    source_file: &SourceFile,
+    source_file: &AstSourceContext,
     constant: ast::ExprBytesLiteral,
 ) -> PyObjectRef {
     let ast::ExprBytesLiteral {
-        node_index: _,
+        node_index,
         range,
         value,
         ..
     } = constant;
     let bytes = value.as_slice().iter().flat_map(|b| b.value.iter());
-    let c = Constant::new_bytes(bytes.copied().collect(), range);
+    let mut c = Constant::new_bytes(bytes.copied().collect(), range);
+    c.node_index = node_index;
     c.ast_to_object(vm, source_file)
 }
 
 pub(super) fn boolean_literal_to_object(
     vm: &VirtualMachine,
-    source_file: &SourceFile,
+    source_file: &AstSourceContext,
     constant: ast::ExprBooleanLiteral,
 ) -> PyObjectRef {
     let ast::ExprBooleanLiteral {
-        node_index: _,
+        node_index,
         range,
         value,
         ..
     } = constant;
-    let c = Constant::new_bool(value, range);
+    let mut c = Constant::new_bool(value, range);
+    c.node_index = node_index;
     c.ast_to_object(vm, source_file)
 }
 
 pub(super) fn none_literal_to_object(
     vm: &VirtualMachine,
-    source_file: &SourceFile,
+    source_file: &AstSourceContext,
     constant: ast::ExprNoneLiteral,
 ) -> PyObjectRef {
     let ast::ExprNoneLiteral {
-        node_index: _,
-        range,
-        ..
+        node_index, range, ..
     } = constant;
-    let c = Constant::new_none(range);
+    let mut c = Constant::new_none(range);
+    c.node_index = node_index;
     c.ast_to_object(vm, source_file)
 }
 
 pub(super) fn ellipsis_literal_to_object(
     vm: &VirtualMachine,
-    source_file: &SourceFile,
+    source_file: &AstSourceContext,
     constant: ast::ExprEllipsisLiteral,
 ) -> PyObjectRef {
     let ast::ExprEllipsisLiteral {
-        node_index: _,
-        range,
-        ..
+        node_index, range, ..
     } = constant;
-    let c = Constant::new_ellipsis(range);
+    let mut c = Constant::new_ellipsis(range);
+    c.node_index = node_index;
     c.ast_to_object(vm, source_file)
 }

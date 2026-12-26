@@ -99,7 +99,6 @@ class DeadlockAvoidanceTests:
         self.assertEqual(len(results), NTHREADS)
         return results
 
-    @unittest.skip("TODO: RUSTPYTHON; sometimes hangs")
     def test_deadlock(self):
         results = self.run_deadlock_avoidance_test(True)
         # At least one of the threads detected a potential deadlock on its
@@ -109,7 +108,6 @@ class DeadlockAvoidanceTests:
         self.assertGreaterEqual(nb_deadlocks, 1)
         self.assertEqual(results.count((True, True)), len(results) - nb_deadlocks)
 
-    @unittest.skip("TODO: RUSTPYTHON; flaky test")
     def test_no_deadlock(self):
         results = self.run_deadlock_avoidance_test(False)
         self.assertEqual(results.count((True, False)), 0)
@@ -153,10 +151,6 @@ class LifetimeTests:
  Source_LifetimeTests
  ) = test_util.test_both(LifetimeTests, init=init)
 
-# TODO: RUSTPYTHON; dead weakref module locks not cleaned up in frozen bootstrap
-Frozen_LifetimeTests.test_all_locks = unittest.skip("TODO: RUSTPYTHON")(
-    Frozen_LifetimeTests.test_all_locks
-)
 
 def setUpModule():
     thread_info = threading_helper.threading_setup()

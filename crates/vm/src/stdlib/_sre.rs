@@ -12,10 +12,10 @@ mod _sre {
         common::wtf8::{Wtf8, Wtf8Buf, wtf8_concat},
         common::{ascii, hash::PyHash},
         convert::ToPyObject,
-        function::{ArgCallable, OptionalArg, PosArgs, PyComparisonValue},
+        function::{ArgCallable, DefaultRepr, PosArgs, PyComparisonValue},
         protocol::{BufferFlags, PyBuffer, PyCallable, PyMappingMethods},
         stdlib::sys,
-        types::{AsMapping, Comparable, Hashable, Representable},
+        types::{AsMapping, Comparable},
     };
     use core::str;
     use crossbeam_utils::atomic::AtomicCell;
@@ -35,30 +35,41 @@ mod _sre {
     }
 
     #[pyfunction]
-    fn ascii_iscased(ch: i32) -> bool {
-        (b'a' as i32..=b'z' as i32).contains(&ch) || (b'A' as i32..=b'Z' as i32).contains(&ch)
+    fn ascii_iscased(character: i32) -> bool {
+        (b'a' as i32..=b'z' as i32).contains(&character)
+            || (b'A' as i32..=b'Z' as i32).contains(&character)
     }
 
     #[pyfunction]
-    fn unicode_iscased(ch: i32) -> bool {
-        char::from_u32(ch as u32).is_some_and(rustpython_unicode::case::is_cased)
+    fn unicode_iscased(character: i32) -> bool {
+        char::from_u32(character as u32).is_some_and(rustpython_unicode::case::is_cased)
     }
 
     #[pyfunction]
-    fn ascii_tolower(ch: i32) -> i32 {
-        lower_ascii(ch as u32) as i32
+    fn ascii_tolower(character: i32) -> i32 {
+        lower_ascii(character as u32) as i32
     }
 
     #[pyfunction]
-    fn unicode_tolower(ch: i32) -> i32 {
-        lower_unicode(ch as u32) as i32
+    fn unicode_tolower(character: i32) -> i32 {
+        lower_unicode(character as u32) as i32
     }
 
     trait SreStr: StrDrive {
         fn slice(&self, start: usize, end: usize, vm: &VirtualMachine) -> PyObjectRef;
 
         fn create_request(self, pattern: &Pattern, start: usize, end: usize) -> Request<'_, Self> {
-            Request::new(self, start, end, &pattern.code, false)
+            let request = Request::new(self, start, end, &pattern.code, false);
+            #[cfg(all(feature = "host_env", any(unix, windows)))]
+            let request = Request {
+                locale: rustpython_sre_engine::Locale {
+                    is_alnum: rustpython_host_env::locale::byte_isalnum,
+                    to_lower: rustpython_host_env::locale::byte_tolower,
+                    to_upper: rustpython_host_env::locale::byte_toupper,
+                },
+                ..request
+            };
+            request
         }
     }
 
@@ -210,16 +221,32 @@ mod _sre {
         }
     }
 
-    #[pyfunction]
-    fn compile(
+    #[derive(FromArgs)]
+    struct CompileArgs {
+        #[pyarg(any)]
         pattern: PyObjectRef,
-        flags: u16,
+        #[pyarg(any)]
+        flags: i32,
+        #[pyarg(any)]
         code: PyObjectRef,
+        #[pyarg(any)]
         groups: usize,
+        #[pyarg(any)]
         groupindex: PyDictRef,
+        #[pyarg(any)]
         indexgroup: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<Pattern> {
+    }
+
+    #[pyfunction]
+    fn compile(args: CompileArgs, vm: &VirtualMachine) -> PyResult<Pattern> {
+        let CompileArgs {
+            pattern,
+            flags,
+            code,
+            groups,
+            groupindex,
+            indexgroup,
+        } = args;
         // FIXME:
         // pattern could only be None if called by re.Scanner
         // re.Scanner has no official API and in CPython's implement
@@ -229,7 +256,7 @@ mod _sre {
         let code = code.try_to_value(vm)?;
         Ok(Pattern {
             pattern,
-            flags: SreFlag::from_bits_truncate(flags),
+            flags,
             code,
             groups,
             groupindex,
@@ -246,7 +273,15 @@ mod _sre {
         items: Vec<(usize, PyObjectRef)>,
     }
 
-    #[pyclass]
+    /// One `TemplateObject.items` element: `Py_ssize_t` index, object pointer.
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct SreTemplateItem {
+        _index: isize,
+        _literal: *mut PyObject,
+    }
+
+    #[pyclass(itemsize = core::mem::size_of::<SreTemplateItem>())]
     impl Template {
         fn compile(
             pattern: PyRef<Pattern>,
@@ -289,12 +324,50 @@ mod _sre {
     }
 
     #[derive(FromArgs)]
+    struct GroupArg {
+        #[pyarg(positional, default = 0)]
+        group: PyObjectRef,
+    }
+
+    #[derive(FromArgs)]
+    struct ExpandArgs {
+        #[pyarg(any)]
+        template: PyObjectRef,
+    }
+
+    #[derive(FromArgs)]
+    struct DefaultArg {
+        // Missing default is None.
+        #[pyarg(any, default = None)]
+        default: Option<PyObjectRef>,
+    }
+
+    /// A position in the searched string, taken as a Py_ssize_t; a negative
+    /// one means the start of the string.
+    #[derive(Clone, Copy)]
+    struct StringPos(usize);
+
+    impl StringPos {
+        const fn py_default(self) -> DefaultRepr {
+            DefaultRepr::Int(self.0 as i128)
+        }
+    }
+
+    impl TryFromObject for StringPos {
+        fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+            let pos: isize = obj.try_into_value(vm)?;
+            Ok(Self(pos.max(0) as usize))
+        }
+    }
+
+    #[derive(FromArgs)]
     struct StringArgs {
         string: PyObjectRef,
-        #[pyarg(any, default = 0)]
-        pos: usize,
-        #[pyarg(any, default = sys::MAXSIZE as usize)]
-        endpos: usize,
+        #[pyarg(any, default = StringPos(0))]
+        pos: StringPos,
+        // Platform ssize maximum, shown as sys.maxsize.
+        #[pyarg(any, default = StringPos(sys::MAXSIZE as usize), py_default = "sys.maxsize")]
+        endpos: StringPos,
     }
 
     #[derive(FromArgs)]
@@ -302,14 +375,14 @@ mod _sre {
         // repl: Either<ArgCallable, PyStrRef>,
         repl: PyObjectRef,
         string: PyObjectRef,
-        #[pyarg(any, default = 0)]
-        count: usize,
+        #[pyarg(any, default)]
+        count: isize,
     }
 
     #[derive(FromArgs)]
     struct SplitArgs {
         string: PyObjectRef,
-        #[pyarg(any, default = 0)]
+        #[pyarg(any, default)]
         maxsplit: isize,
     }
 
@@ -318,7 +391,7 @@ mod _sre {
     #[derive(Debug, PyPayload)]
     pub(crate) struct Pattern {
         pub pattern: PyObjectRef,
-        pub flags: SreFlag,
+        pub flags: i32,
         pub code: Vec<u32>,
         pub groups: usize,
         pub groupindex: PyDictRef,
@@ -327,11 +400,16 @@ mod _sre {
     }
 
     macro_rules! with_sre_str {
-        ($pattern:expr, $string:expr, $vm:expr, $f:expr) => {{
+        ($pattern:expr, $string:expr, $vm:expr, $f:expr) => {
+            with_sre_str!($pattern, $string, $vm, $f, None::<&PyBuffer>)
+        };
+        ($pattern:expr, $string:expr, $vm:expr, $f:expr, $buffer:expr) => {{
             // Bind once: the branches only borrow the subject, and callers pass
             // a temporary (`&x.clone()`) that would otherwise be rebuilt per arm.
             let subject = $string;
-            if $pattern.isbytes {
+            if let Some(buffer) = $buffer {
+                buffer.contiguous_or_collect($f)
+            } else if $pattern.isbytes {
                 Pattern::with_bytes(subject, $vm, $f)
             } else if Pattern::is_ascii_str(subject) {
                 Pattern::with_ascii_str(subject, $vm, $f)
@@ -341,19 +419,11 @@ mod _sre {
         }};
     }
 
-    #[pyclass(with(Hashable, Comparable, Representable), flags(HAS_WEAKREF))]
     impl Pattern {
         fn downcast_str<'a>(string: &'a PyObject, vm: &VirtualMachine) -> PyResult<&'a Py<PyStr>> {
             string.downcast_ref::<PyStr>().ok_or_else(|| {
                 vm.new_type_error(format!("expected string got '{}'", string.class()))
             })
-        }
-
-        fn with_str<F, R>(string: &PyObject, vm: &VirtualMachine, f: F) -> PyResult<R>
-        where
-            F: FnOnce(&Wtf8) -> PyResult<R>,
-        {
-            f(Self::downcast_str(string, vm)?.as_wtf8())
         }
 
         /// Whether a `str` subject can take the [`AsciiStr`] drive.
@@ -389,9 +459,190 @@ mod _sre {
             PyBuffer::from_object(vm, string, BufferFlags::SIMPLE)?.contiguous_or_collect(f)
         }
 
+        fn sub_impl(
+            zelf: &Py<Self>,
+            sub_args: SubArgs,
+            subn: bool,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            let SubArgs {
+                repl,
+                string,
+                count,
+            } = sub_args;
+
+            enum FilterType<'a> {
+                Literal(PyObjectRef),
+                Callable(PyCallable<'a>),
+                Template(PyRef<Template>),
+            }
+
+            let filter = if let Some(callable) = repl.to_callable() {
+                FilterType::Callable(callable)
+            } else {
+                // Literal detection is independent of the pattern's type. A
+                // mismatched literal only fails when a match actually uses it.
+                // Other objects must go through re's template compiler, which
+                // also supplies the replacement conversion errors.
+                let literal = if let Some(repl) = repl.downcast_ref::<PyStr>() {
+                    !repl.as_wtf8().contains("\\".as_ref())
+                } else {
+                    Self::with_bytes(&repl, vm, |x| Ok(!x.contains(&b'\\'))).unwrap_or(false)
+                };
+                if literal {
+                    FilterType::Literal(repl)
+                } else {
+                    let template = Template::compile(zelf.to_owned(), repl, vm)?;
+                    if template.items.is_empty() {
+                        FilterType::Literal(template.literal.clone())
+                    } else {
+                        FilterType::Template(template)
+                    }
+                }
+            };
+
+            // Keep the export until searching finishes, but never hold a byte
+            // borrow while invoking a replacement. Callbacks may mutate bytes
+            // in place or inspect their match; resizing must remain forbidden.
+            let buffer = if zelf.isbytes {
+                Some(PyBuffer::from_object(vm, &string, BufferFlags::SIMPLE)?)
+            } else {
+                Self::downcast_str(&string, vm)?;
+                None
+            };
+            let mut sub_list: Vec<PyObjectRef> = Vec::new();
+            let mut n = 0;
+            let mut last_pos = 0;
+            let mut must_advance = false;
+            let mut state = State::default();
+
+            while count == 0 || n < count {
+                let matched = with_sre_str!(
+                    zelf,
+                    &string,
+                    vm,
+                    |s| {
+                        let mut req = s.create_request(zelf, last_pos, usize::MAX);
+                        req.must_advance = must_advance;
+                        // Reuse mark storage, replacing the cursor with one
+                        // from this borrow before the engine can read it.
+                        state.reset(&req, last_pos);
+                        if !state.search(req) {
+                            return Ok(None);
+                        }
+
+                        if last_pos < state.start {
+                            sub_list.push(s.slice(last_pos, state.start, vm));
+                        }
+                        last_pos = state.cursor.position;
+                        must_advance = last_pos == state.start;
+                        let callback = match &filter {
+                            FilterType::Literal(literal) => {
+                                sub_list.push(literal.clone());
+                                None
+                            }
+                            FilterType::Template(template) => {
+                                let matched =
+                                    Match::new(&mut state, zelf.to_owned(), string.clone());
+                                matched.expand_template(template, s, &mut sub_list, vm);
+                                None
+                            }
+                            FilterType::Callable(callable) => {
+                                let mut matched =
+                                    Match::new(&mut state, zelf.to_owned(), string.clone());
+                                matched.pos = 0;
+                                matched.endpos = s.count();
+                                Some((matched, callable))
+                            }
+                        };
+                        Ok(Some(callback))
+                    },
+                    buffer.as_ref()
+                )?;
+                let Some(matched) = matched else {
+                    break;
+                };
+
+                if let Some((matched, callable)) = matched {
+                    // Only offsets and the original subject escape the search
+                    // borrow. Reacquiring it next time observes in-place edits.
+                    let replacement = callable.invoke((matched.into_ref(&vm.ctx),), vm)?;
+                    if !vm.is_none(&replacement) {
+                        sub_list.push(replacement);
+                    }
+                }
+                n += 1;
+            }
+
+            with_sre_str!(
+                zelf,
+                &string,
+                vm,
+                |s| {
+                    if last_pos < s.count() {
+                        sub_list.push(s.slice(last_pos, s.count(), vm));
+                    }
+                    Ok(())
+                },
+                buffer.as_ref()
+            )?;
+            // Joining can itself access buffer-valued replacements. Release
+            // the subject export and replacement filter before that step.
+            drop(buffer);
+            drop(filter);
+            let list = PyList::from(sub_list).into_pyobject(vm);
+            let join_type: PyObjectRef = if zelf.isbytes {
+                vm.ctx.new_bytes(vec![]).into()
+            } else {
+                vm.ctx.new_str(ascii!("")).into()
+            };
+            let ret = vm.call_method(&join_type, "join", (list,))?;
+            Ok(if subn { (ret, n).to_pyobject(vm) } else { ret })
+        }
+    }
+
+    #[pyclass(
+        itemsize = core::mem::size_of::<u32>(),
+        with(Comparable ),
+        flags(HAS_WEAKREF)
+    )]
+    impl Py<Pattern> {
+        #[pymethod]
+        fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
+            let zelf = zelf
+                .downcast_ref::<Pattern>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __hash__"))?;
+            let hash = zelf.pattern.hash(vm)?;
+            let (_, code, _) = unsafe { zelf.code.align_to::<u8>() };
+            let hash = hash ^ crate::vm::hash_secret().hash_bytes(code);
+            let hash = hash ^ (zelf.flags as PyHash);
+            let hash = hash ^ (zelf.isbytes as PyHash);
+            Ok(hash)
+        }
+
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Pattern>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Pattern::repr_wtf8(zelf, vm)?))
+        }
+
+        #[pymethod]
+        fn __copy__(zelf: PyRef<Pattern>) -> PyRef<Pattern> {
+            zelf
+        }
+
+        #[pymethod]
+        fn __deepcopy__(zelf: PyRef<Pattern>, _memo: PyObjectRef) -> PyRef<Pattern> {
+            zelf
+        }
+
+        #[pymethod(name = "prefixmatch")]
         #[pymethod(name = "match")]
         fn py_match(
-            zelf: PyRef<Self>,
+            zelf: PyRef<Pattern>,
             string_args: StringArgs,
             vm: &VirtualMachine,
         ) -> PyResult<Option<PyRef<Match>>> {
@@ -401,7 +652,7 @@ mod _sre {
                 endpos,
             } = string_args;
             with_sre_str!(zelf, &string.clone(), vm, |x| {
-                let req = x.create_request(&zelf, pos, endpos);
+                let req = x.create_request(&zelf, pos.0, endpos.0);
                 let mut state = State::default();
                 Ok(state
                     .py_match(&req)
@@ -411,12 +662,12 @@ mod _sre {
 
         #[pymethod]
         fn fullmatch(
-            zelf: PyRef<Self>,
+            zelf: PyRef<Pattern>,
             string_args: StringArgs,
             vm: &VirtualMachine,
         ) -> PyResult<Option<PyRef<Match>>> {
             with_sre_str!(zelf, &string_args.string.clone(), vm, |x| {
-                let mut req = x.create_request(&zelf, string_args.pos, string_args.endpos);
+                let mut req = x.create_request(&zelf, string_args.pos.0, string_args.endpos.0);
                 req.match_all = true;
                 let mut state = State::default();
                 Ok(state.py_match(&req).then(|| {
@@ -427,12 +678,12 @@ mod _sre {
 
         #[pymethod]
         fn search(
-            zelf: PyRef<Self>,
+            zelf: PyRef<Pattern>,
             string_args: StringArgs,
             vm: &VirtualMachine,
         ) -> PyResult<Option<PyRef<Match>>> {
             with_sre_str!(zelf, &string_args.string.clone(), vm, |x| {
-                let req = x.create_request(&zelf, string_args.pos, string_args.endpos);
+                let req = x.create_request(&zelf, string_args.pos.0, string_args.endpos.0);
                 let mut state = State::default();
                 Ok(state.search(req).then(|| {
                     Match::new(&mut state, zelf.clone(), string_args.string).into_ref(&vm.ctx)
@@ -442,12 +693,12 @@ mod _sre {
 
         #[pymethod]
         fn findall(
-            zelf: PyRef<Self>,
+            zelf: PyRef<Pattern>,
             string_args: StringArgs,
             vm: &VirtualMachine,
         ) -> PyResult<Vec<PyObjectRef>> {
             with_sre_str!(zelf, &string_args.string, vm, |s| {
-                let req = s.create_request(&zelf, string_args.pos, string_args.endpos);
+                let req = s.create_request(&zelf, string_args.pos.0, string_args.endpos.0);
                 let state = State::default();
                 let mut match_list: Vec<PyObjectRef> = Vec::new();
                 let mut iter = SearchIter { req, state };
@@ -470,7 +721,13 @@ mod _sre {
                         m.get_slice(zelf.groups, s, vm)
                             .unwrap_or_else(|| empty.clone())
                     } else {
-                        m.groups(OptionalArg::Present(empty.clone()), vm)?.into()
+                        m.groups(
+                            DefaultArg {
+                                default: Some(empty.clone()),
+                            },
+                            vm,
+                        )?
+                        .into()
                     };
 
                     match_list.push(item);
@@ -482,18 +739,11 @@ mod _sre {
 
         #[pymethod]
         fn finditer(
-            zelf: PyRef<Self>,
+            zelf: PyRef<Pattern>,
             string_args: StringArgs,
             vm: &VirtualMachine,
         ) -> PyResult<PyCallableIterator> {
-            let scanner = SreScanner {
-                pattern: zelf,
-                string: string_args.string,
-                start: AtomicCell::new(string_args.pos),
-                end: string_args.endpos,
-                must_advance: AtomicCell::new(false),
-            }
-            .into_ref(&vm.ctx);
+            let scanner = Self::scanner(zelf, string_args, vm)?;
             let search = vm.get_str_method(scanner.into(), "search").unwrap()?;
             let search = ArgCallable::try_from_object(vm, search)?;
             let iterator = PyCallableIterator::new(search, vm.ctx.none());
@@ -502,33 +752,44 @@ mod _sre {
 
         #[pymethod]
         fn scanner(
-            zelf: PyRef<Self>,
+            zelf: PyRef<Pattern>,
             string_args: StringArgs,
             vm: &VirtualMachine,
-        ) -> PyRef<SreScanner> {
-            SreScanner {
+        ) -> PyResult<PyRef<SreScanner>> {
+            let buffer = if zelf.isbytes {
+                Some(PyBuffer::from_object(
+                    vm,
+                    &string_args.string,
+                    BufferFlags::SIMPLE,
+                )?)
+            } else {
+                Pattern::downcast_str(&string_args.string, vm)?;
+                None
+            };
+            Ok(SreScanner {
                 pattern: zelf,
                 string: string_args.string,
-                start: AtomicCell::new(string_args.pos),
-                end: string_args.endpos,
+                buffer,
+                start: AtomicCell::new(string_args.pos.0),
+                end: string_args.endpos.0,
                 must_advance: AtomicCell::new(false),
             }
-            .into_ref(&vm.ctx)
+            .into_ref(&vm.ctx))
         }
 
         #[pymethod]
-        fn sub(zelf: PyRef<Self>, sub_args: SubArgs, vm: &VirtualMachine) -> PyResult {
-            Self::sub_impl(zelf, sub_args, false, vm)
+        fn sub(zelf: PyRef<Pattern>, sub_args: SubArgs, vm: &VirtualMachine) -> PyResult {
+            Pattern::sub_impl(&zelf, sub_args, false, vm)
         }
 
         #[pymethod]
-        fn subn(zelf: PyRef<Self>, sub_args: SubArgs, vm: &VirtualMachine) -> PyResult {
-            Self::sub_impl(zelf, sub_args, true, vm)
+        fn subn(zelf: PyRef<Pattern>, sub_args: SubArgs, vm: &VirtualMachine) -> PyResult {
+            Pattern::sub_impl(&zelf, sub_args, true, vm)
         }
 
         #[pymethod]
         fn split(
-            zelf: PyRef<Self>,
+            zelf: PyRef<Pattern>,
             split_args: SplitArgs,
             vm: &VirtualMachine,
         ) -> PyResult<Vec<PyObjectRef>> {
@@ -564,8 +825,8 @@ mod _sre {
         }
 
         #[pygetset]
-        const fn flags(&self) -> u16 {
-            self.flags.bits()
+        fn flags(&self) -> i32 {
+            self.flags
         }
 
         #[pygetset]
@@ -580,7 +841,7 @@ mod _sre {
         }
 
         #[pygetset]
-        const fn groups(&self) -> usize {
+        fn groups(&self) -> usize {
             self.groups
         }
 
@@ -589,105 +850,13 @@ mod _sre {
             self.pattern.clone()
         }
 
-        fn sub_impl(
-            zelf: PyRef<Self>,
-            sub_args: SubArgs,
-            subn: bool,
-            vm: &VirtualMachine,
-        ) -> PyResult {
-            let SubArgs {
-                repl,
-                string,
-                count,
-            } = sub_args;
-
-            enum FilterType<'a> {
-                Literal(PyObjectRef),
-                Callable(PyCallable<'a>),
-                Template(PyRef<Template>),
-            }
-
-            let filter = if let Some(callable) = repl.to_callable() {
-                FilterType::Callable(callable)
-            } else {
-                let is_template = if zelf.isbytes {
-                    Self::with_bytes(&repl, vm, |x| Ok(x.contains(&b'\\')))?
-                } else {
-                    Self::with_str(&repl, vm, |x| Ok(x.contains("\\".as_ref())))?
-                };
-
-                if is_template {
-                    FilterType::Template(Template::compile(zelf.clone(), repl, vm)?)
-                } else {
-                    FilterType::Literal(repl)
-                }
-            };
-
-            with_sre_str!(zelf, &string, vm, |s| {
-                let req = s.create_request(&zelf, 0, usize::MAX);
-                let state = State::default();
-                let mut sub_list: Vec<PyObjectRef> = Vec::new();
-                let mut iter = SearchIter { req, state };
-                let mut n = 0;
-                let mut last_pos = 0;
-
-                while (count == 0 || n < count) && iter.next().is_some() {
-                    if last_pos < iter.state.start {
-                        /* get segment before this match */
-                        sub_list.push(s.slice(last_pos, iter.state.start, vm));
-                    }
-
-                    match &filter {
-                        FilterType::Literal(literal) => sub_list.push(literal.clone()),
-                        FilterType::Callable(callable) => {
-                            let m = Match::new(&mut iter.state, zelf.clone(), string.clone())
-                                .into_ref(&vm.ctx);
-                            sub_list.push(callable.invoke((m,), vm)?);
-                        }
-                        FilterType::Template(template) => {
-                            let m = Match::new(&mut iter.state, zelf.clone(), string.clone());
-                            m.expand_template(template, s, &mut sub_list, vm);
-                        }
-                    };
-
-                    last_pos = iter.state.cursor.position;
-                    n += 1;
-                }
-
-                /* get segment following last match */
-                sub_list.push(s.slice(last_pos, iter.req.end, vm));
-
-                let list = PyList::from(sub_list).into_pyobject(vm);
-
-                let join_type: PyObjectRef = if zelf.isbytes {
-                    vm.ctx.new_bytes(vec![]).into()
-                } else {
-                    vm.ctx.new_str(ascii!("")).into()
-                };
-                let ret = vm.call_method(&join_type, "join", (list,))?;
-
-                Ok(if subn { (ret, n).to_pyobject(vm) } else { ret })
-            })
-        }
-
         #[pyclassmethod]
         fn __class_getitem__(
             cls: PyTypeRef,
-            args: PyObjectRef,
+            object: PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult<PyGenericAlias> {
-            PyGenericAlias::from_args(cls, args, vm)
-        }
-    }
-
-    impl Hashable for Pattern {
-        fn hash(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<PyHash> {
-            let hash = zelf.pattern.hash(vm)?;
-            let (_, code, _) = unsafe { zelf.code.align_to::<u8>() };
-            let hash = hash ^ vm.state.hash_secret.hash_bytes(code);
-            let hash = hash ^ (zelf.flags.bits() as PyHash);
-            let hash = hash ^ (zelf.isbytes as i64);
-            Ok(hash)
+            PyGenericAlias::from_args(cls, object, vm)
         }
     }
 
@@ -716,7 +885,7 @@ mod _sre {
         }
     }
 
-    impl Representable for Pattern {
+    impl Pattern {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let flag_names = [
@@ -733,17 +902,24 @@ mod _sre {
             /* Omit re.UNICODE for valid string patterns. */
             let mut flags = zelf.flags;
             if !zelf.isbytes
-                && (flags & (SreFlag::LOCALE | SreFlag::UNICODE | SreFlag::ASCII))
-                    == SreFlag::UNICODE
+                && (flags & i32::from((SreFlag::LOCALE | SreFlag::UNICODE | SreFlag::ASCII).bits()))
+                    == i32::from(SreFlag::UNICODE.bits())
             {
-                flags &= !SreFlag::UNICODE;
+                flags &= !i32::from(SreFlag::UNICODE.bits());
             }
 
-            let flags = flag_names
-                .iter()
-                .filter(|(_, flag)| flags.contains(*flag))
-                .map(|(name, _)| name)
-                .join("|");
+            let mut flag_items = Vec::new();
+            for (name, flag) in flag_names {
+                let flag = i32::from(flag.bits());
+                if flags & flag != 0 {
+                    flag_items.push(name.to_owned());
+                    flags &= !flag;
+                }
+            }
+            if flags != 0 {
+                flag_items.push(format!("0x{:x}", flags as u32));
+            }
+            let flags = flag_items.join("|");
 
             let pattern = zelf.pattern.repr(vm)?;
             let mut result = Wtf8Buf::from("re.compile(");
@@ -774,7 +950,6 @@ mod _sre {
         regs: Vec<(isize, isize)>,
     }
 
-    #[pyclass(with(AsMapping, Representable), flags(DISALLOW_INSTANTIATION))]
     impl Match {
         pub(crate) fn new(state: &mut State, pattern: PyRef<Pattern>, string: PyObjectRef) -> Self {
             let string_position = state.cursor.position;
@@ -802,114 +977,6 @@ mod _sre {
             }
         }
 
-        #[pygetset]
-        const fn pos(&self) -> usize {
-            self.pos
-        }
-
-        #[pygetset]
-        const fn endpos(&self) -> usize {
-            self.endpos
-        }
-
-        #[pygetset]
-        const fn lastindex(&self) -> Option<isize> {
-            if self.lastindex >= 0 {
-                Some(self.lastindex)
-            } else {
-                None
-            }
-        }
-
-        #[pygetset]
-        fn lastgroup(&self) -> Option<PyStrRef> {
-            let i = self.lastindex.to_usize()?;
-            self.pattern.indexgroup.get(i)?.clone()
-        }
-
-        #[pygetset]
-        fn re(&self) -> PyRef<Pattern> {
-            self.pattern.clone()
-        }
-
-        #[pygetset]
-        fn string(&self) -> PyObjectRef {
-            self.string.clone()
-        }
-
-        #[pygetset]
-        fn regs(&self, vm: &VirtualMachine) -> PyTupleRef {
-            PyTuple::new_ref(
-                self.regs.iter().map(|&x| x.to_pyobject(vm)).collect(),
-                &vm.ctx,
-            )
-        }
-
-        #[pymethod]
-        fn start(&self, group: OptionalArg<PyObjectRef>, vm: &VirtualMachine) -> PyResult<isize> {
-            self.span(group, vm).map(|x| x.0)
-        }
-
-        #[pymethod]
-        fn end(&self, group: OptionalArg<PyObjectRef>, vm: &VirtualMachine) -> PyResult<isize> {
-            self.span(group, vm).map(|x| x.1)
-        }
-
-        #[pymethod]
-        fn span(
-            &self,
-            group: OptionalArg<PyObjectRef>,
-            vm: &VirtualMachine,
-        ) -> PyResult<(isize, isize)> {
-            let index = group.map_or(Ok(0), |group| {
-                self.get_index(group, vm)
-                    .ok_or_else(|| vm.new_index_error("no such group"))
-            })?;
-            Ok(self.regs[index])
-        }
-
-        #[pymethod]
-        fn expand(zelf: PyRef<Self>, template: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            let template = Template::compile(zelf.pattern.clone(), template, vm)?;
-            with_sre_str!(zelf.pattern, &zelf.string, vm, |s| {
-                let mut list: Vec<PyObjectRef> = Vec::new();
-                zelf.expand_template(&template, s, &mut list, vm);
-
-                let join_type: PyObjectRef = if zelf.pattern.isbytes {
-                    vm.ctx.new_bytes(vec![]).into()
-                } else {
-                    vm.ctx.new_str(ascii!("")).into()
-                };
-                vm.call_method(&join_type, "join", (PyList::from(list).into_pyobject(vm),))
-            })
-        }
-
-        #[pymethod]
-        fn group(&self, args: PosArgs<PyObjectRef>, vm: &VirtualMachine) -> PyResult {
-            with_sre_str!(self.pattern, &self.string, vm, |str_drive| {
-                let args = args.into_vec();
-                if args.is_empty() {
-                    return Ok(self.get_slice(0, str_drive, vm).unwrap().to_pyobject(vm));
-                }
-                let mut v: Vec<PyObjectRef> = args
-                    .into_iter()
-                    .map(|x| {
-                        self.get_index(x, vm)
-                            .ok_or_else(|| vm.new_index_error("no such group"))
-                            .map(|index| {
-                                self.get_slice(index, str_drive, vm)
-                                    .map_or_else(|| vm.ctx.none(), |x| x.to_pyobject(vm))
-                            })
-                    })
-                    .try_collect()?;
-                if v.len() == 1 {
-                    Ok(v.pop().unwrap())
-                } else {
-                    Ok(vm.ctx.new_tuple(v).into())
-                }
-            })
-        }
-
         fn __getitem__(
             &self,
             group: PyObjectRef,
@@ -917,60 +984,19 @@ mod _sre {
         ) -> PyResult<Option<PyObjectRef>> {
             with_sre_str!(self.pattern, &self.string, vm, |str_drive| {
                 let i = self
-                    .get_index(group, vm)
+                    .get_index(&group, vm)
                     .ok_or_else(|| vm.new_index_error("no such group"))?;
                 Ok(self.get_slice(i, str_drive, vm))
             })
         }
 
-        #[pymethod]
-        fn groups(
-            &self,
-            default: OptionalArg<PyObjectRef>,
-            vm: &VirtualMachine,
-        ) -> PyResult<PyTupleRef> {
-            let default = default.unwrap_or_else(|| vm.ctx.none());
-
-            with_sre_str!(self.pattern, &self.string, vm, |str_drive| {
-                let v: Vec<PyObjectRef> = (1..self.regs.len())
-                    .map(|i| {
-                        self.get_slice(i, str_drive, vm)
-                            .map_or_else(|| default.clone(), |s| s.to_pyobject(vm))
-                    })
-                    .collect();
-                Ok(PyTuple::new_ref(v, &vm.ctx))
-            })
-        }
-
-        #[pymethod]
-        fn groupdict(
-            &self,
-            default: OptionalArg<PyObjectRef>,
-            vm: &VirtualMachine,
-        ) -> PyResult<PyDictRef> {
-            let default = default.unwrap_or_else(|| vm.ctx.none());
-
-            with_sre_str!(self.pattern, &self.string, vm, |str_drive| {
-                let dict = vm.ctx.new_dict();
-
-                for (key, index) in self.pattern.groupindex.clone() {
-                    let value = self
-                        .get_index(index, vm)
-                        .and_then(|x| self.get_slice(x, str_drive, vm))
-                        .map_or_else(|| default.clone(), |x| x.to_pyobject(vm));
-                    dict.set_item(&*key, value, vm)?;
-                }
-                Ok(dict)
-            })
-        }
-
-        fn get_index(&self, group: PyObjectRef, vm: &VirtualMachine) -> Option<usize> {
+        fn get_index(&self, group: &PyObject, vm: &VirtualMachine) -> Option<usize> {
             let i = if let Ok(i) = group.try_index(vm) {
                 i
             } else {
                 self.pattern
                     .groupindex
-                    .get_item_opt(&*group, vm)
+                    .get_item_opt(group, vm)
                     .ok()??
                     .downcast::<PyInt>()
                     .ok()?
@@ -1016,13 +1042,184 @@ mod _sre {
             }
         }
 
+        fn groups(&self, args: DefaultArg, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
+            let default = args.default.unwrap_or_else(|| vm.ctx.none());
+
+            with_sre_str!(self.pattern, &self.string, vm, |str_drive| {
+                let v: Vec<PyObjectRef> = (1..self.regs.len())
+                    .map(|i| {
+                        self.get_slice(i, str_drive, vm)
+                            .map_or_else(|| default.clone(), |s| s.to_pyobject(vm))
+                    })
+                    .collect();
+                Ok(PyTuple::new_ref(v, &vm.ctx))
+            })
+        }
+    }
+
+    #[pyclass(
+        itemsize = core::mem::size_of::<isize>(),
+        with(AsMapping ),
+        flags(DISALLOW_INSTANTIATION)
+    )]
+    impl Py<Match> {
+        #[pymethod]
+        #[inline]
+        fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+            let zelf = zelf
+                .downcast_ref::<Match>()
+                .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
+            Ok(vm.ctx.new_str(Match::repr_wtf8(zelf, vm)?))
+        }
+
+        #[pymethod]
+        fn __copy__(zelf: PyRef<Match>) -> PyRef<Match> {
+            zelf
+        }
+
+        #[pymethod]
+        fn __deepcopy__(zelf: PyRef<Match>, _memo: PyObjectRef) -> PyRef<Match> {
+            zelf
+        }
+
+        #[pygetset]
+        fn pos(&self) -> usize {
+            self.pos
+        }
+
+        #[pygetset]
+        fn endpos(&self) -> usize {
+            self.endpos
+        }
+
+        #[pygetset]
+        fn lastindex(&self) -> Option<isize> {
+            if self.lastindex >= 0 {
+                Some(self.lastindex)
+            } else {
+                None
+            }
+        }
+
+        #[pygetset]
+        fn lastgroup(&self) -> Option<PyStrRef> {
+            let i = self.lastindex.to_usize()?;
+            self.pattern.indexgroup.get(i)?.clone()
+        }
+
+        #[pygetset]
+        fn re(&self) -> PyRef<Pattern> {
+            self.pattern.clone()
+        }
+
+        #[pygetset]
+        fn string(&self) -> PyObjectRef {
+            self.string.clone()
+        }
+
+        #[pygetset]
+        fn regs(&self, vm: &VirtualMachine) -> PyTupleRef {
+            PyTuple::new_ref(
+                self.regs.iter().map(|&x| x.to_pyobject(vm)).collect(),
+                &vm.ctx,
+            )
+        }
+
+        #[pymethod]
+        fn start(&self, args: GroupArg, vm: &VirtualMachine) -> PyResult<isize> {
+            self.span(args, vm).map(|x| x.0)
+        }
+
+        #[pymethod]
+        fn end(&self, args: GroupArg, vm: &VirtualMachine) -> PyResult<isize> {
+            self.span(args, vm).map(|x| x.1)
+        }
+
+        #[pymethod]
+        fn span(&self, args: GroupArg, vm: &VirtualMachine) -> PyResult<(isize, isize)> {
+            let GroupArg { group } = args;
+            let index = self
+                .get_index(&group, vm)
+                .ok_or_else(|| vm.new_index_error("no such group"))?;
+            Ok(self.regs[index])
+        }
+
+        #[pymethod]
+        fn expand(
+            zelf: PyRef<Match>,
+            ExpandArgs { template }: ExpandArgs,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            let template = Template::compile(zelf.pattern.clone(), template, vm)?;
+            with_sre_str!(zelf.pattern, &zelf.string, vm, |s| {
+                let mut list: Vec<PyObjectRef> = Vec::new();
+                zelf.expand_template(&template, s, &mut list, vm);
+
+                let join_type: PyObjectRef = if zelf.pattern.isbytes {
+                    vm.ctx.new_bytes(vec![]).into()
+                } else {
+                    vm.ctx.new_str(ascii!("")).into()
+                };
+                vm.call_method(&join_type, "join", (PyList::from(list).into_pyobject(vm),))
+            })
+        }
+
+        #[pymethod]
+        fn group(&self, args: PosArgs<PyObjectRef>, vm: &VirtualMachine) -> PyResult {
+            with_sre_str!(self.pattern, &self.string, vm, |str_drive| {
+                let args = args.into_vec();
+                if args.is_empty() {
+                    return Ok(self.get_slice(0, str_drive, vm).unwrap().to_pyobject(vm));
+                }
+                let mut v: Vec<PyObjectRef> = args
+                    .into_iter()
+                    .map(|x| {
+                        self.get_index(&x, vm)
+                            .ok_or_else(|| vm.new_index_error("no such group"))
+                            .map(|index| {
+                                self.get_slice(index, str_drive, vm)
+                                    .map_or_else(|| vm.ctx.none(), |x| x.to_pyobject(vm))
+                            })
+                    })
+                    .try_collect()?;
+                if v.len() == 1 {
+                    Ok(v.pop().unwrap())
+                } else {
+                    Ok(vm.ctx.new_tuple(v).into())
+                }
+            })
+        }
+
+        #[pymethod]
+        fn groups(&self, args: DefaultArg, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
+            self.payload.groups(args, vm)
+        }
+
+        #[pymethod]
+        fn groupdict(&self, args: DefaultArg, vm: &VirtualMachine) -> PyResult<PyDictRef> {
+            let default = args.default.unwrap_or_else(|| vm.ctx.none());
+
+            with_sre_str!(self.pattern, &self.string, vm, |str_drive| {
+                let dict = vm.ctx.new_dict();
+
+                for (key, index) in self.pattern.groupindex.clone() {
+                    let value = self
+                        .get_index(&index, vm)
+                        .and_then(|x| self.get_slice(x, str_drive, vm))
+                        .map_or_else(|| default.clone(), |x| x.to_pyobject(vm));
+                    dict.set_item(&*key, value, vm)?;
+                }
+                Ok(dict)
+            })
+        }
+
         #[pyclassmethod]
         fn __class_getitem__(
             cls: PyTypeRef,
-            args: PyObjectRef,
+            object: PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult<PyGenericAlias> {
-            PyGenericAlias::from_args(cls, args, vm)
+            PyGenericAlias::from_args(cls, object, vm)
         }
     }
 
@@ -1041,7 +1238,7 @@ mod _sre {
         }
     }
 
-    impl Representable for Match {
+    impl Match {
         #[inline]
         fn repr_wtf8(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             with_sre_str!(zelf.pattern, &zelf.string, vm, |str_drive| {
@@ -1060,40 +1257,54 @@ mod _sre {
     }
 
     #[pyattr]
-    #[pyclass(name = "SRE_Scanner")]
+    #[pyclass(name = "SRE_Scanner", traverse)]
     #[derive(Debug, PyPayload)]
     struct SreScanner {
         pattern: PyRef<Pattern>,
         string: PyObjectRef,
+        buffer: Option<PyBuffer>,
+        #[pytraverse(skip)]
         start: AtomicCell<usize>,
+        #[pytraverse(skip)]
         end: usize,
+        #[pytraverse(skip)]
         must_advance: AtomicCell<bool>,
     }
 
+    #[pyclass(with(Py))]
+    impl SreScanner {}
+
     #[pyclass]
-    impl SreScanner {
+    impl Py<SreScanner> {
         #[pygetset]
         fn pattern(&self) -> PyRef<Pattern> {
             self.pattern.clone()
         }
 
+        #[pymethod(name = "prefixmatch")]
         #[pymethod(name = "match")]
         fn py_match(&self, vm: &VirtualMachine) -> PyResult<Option<PyRef<Match>>> {
-            with_sre_str!(self.pattern, &self.string.clone(), vm, |s| {
-                let mut req = s.create_request(&self.pattern, self.start.load(), self.end);
-                let mut state = State::default();
-                req.must_advance = self.must_advance.load();
-                let has_matched = state.py_match(&req);
+            with_sre_str!(
+                self.pattern,
+                &self.string.clone(),
+                vm,
+                |s| {
+                    let mut req = s.create_request(&self.pattern, self.start.load(), self.end);
+                    let mut state = State::default();
+                    req.must_advance = self.must_advance.load();
+                    let has_matched = state.py_match(&req);
 
-                self.must_advance
-                    .store(state.cursor.position == state.start);
-                self.start.store(state.cursor.position);
+                    self.must_advance
+                        .store(state.cursor.position == state.start);
+                    self.start.store(state.cursor.position);
 
-                Ok(has_matched.then(|| {
-                    Match::new(&mut state, self.pattern.clone(), self.string.clone())
-                        .into_ref(&vm.ctx)
-                }))
-            })
+                    Ok(has_matched.then(|| {
+                        Match::new(&mut state, self.pattern.clone(), self.string.clone())
+                            .into_ref(&vm.ctx)
+                    }))
+                },
+                self.buffer.as_ref()
+            )
         }
 
         #[pymethod]
@@ -1101,22 +1312,28 @@ mod _sre {
             if self.start.load() > self.end {
                 return Ok(None);
             }
-            with_sre_str!(self.pattern, &self.string.clone(), vm, |s| {
-                let mut req = s.create_request(&self.pattern, self.start.load(), self.end);
-                let mut state = State::default();
-                req.must_advance = self.must_advance.load();
+            with_sre_str!(
+                self.pattern,
+                &self.string.clone(),
+                vm,
+                |s| {
+                    let mut req = s.create_request(&self.pattern, self.start.load(), self.end);
+                    let mut state = State::default();
+                    req.must_advance = self.must_advance.load();
 
-                let has_matched = state.search(req);
+                    let has_matched = state.search(req);
 
-                self.must_advance
-                    .store(state.cursor.position == state.start);
-                self.start.store(state.cursor.position);
+                    self.must_advance
+                        .store(state.cursor.position == state.start);
+                    self.start.store(state.cursor.position);
 
-                Ok(has_matched.then(|| {
-                    Match::new(&mut state, self.pattern.clone(), self.string.clone())
-                        .into_ref(&vm.ctx)
-                }))
-            })
+                    Ok(has_matched.then(|| {
+                        Match::new(&mut state, self.pattern.clone(), self.string.clone())
+                            .into_ref(&vm.ctx)
+                    }))
+                },
+                self.buffer.as_ref()
+            )
         }
     }
 }
