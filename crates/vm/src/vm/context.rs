@@ -318,7 +318,8 @@ impl Context {
 
         #[inline]
         fn create_object<T: PyObjectPayload>(payload: T, cls: &'static Py<PyType>) -> PyRef<T> {
-            PyRef::new_ref(payload, cls.to_owned(), None)
+            // SAFETY: every call below passes the class of T.
+            unsafe { PyRef::new_ref(payload, cls.to_owned(), None) }
         }
 
         let none = create_object(PyNone, PyNone::static_type());
@@ -331,13 +332,7 @@ impl Context {
         );
 
         let int_cache_pool = Self::INT_CACHE_POOL_RANGE
-            .map(|v| {
-                PyRef::new_ref(
-                    PyInt::from(BigInt::from(v)),
-                    types.int_type.to_owned(),
-                    None,
-                )
-            })
+            .map(|v| create_object(PyInt::from(BigInt::from(v)), types.int_type))
             .collect::<Vec<PyIntRef>>();
 
         let string_pool = StringPool::default();
@@ -358,11 +353,7 @@ impl Context {
         let true_value = create_object(PyBool(PyInt::from(1)), types.bool_type);
         let false_value = create_object(PyBool(PyInt::from(0)), types.bool_type);
 
-        let empty_frozenset = PyRef::new_ref(
-            PyFrozenSet::default(),
-            types.frozenset_type.to_owned(),
-            None,
-        );
+        let empty_frozenset = create_object(PyFrozenSet::default(), types.frozenset_type);
 
         let names = unsafe { ConstName::new(&string_pool, types.str_type) };
 
@@ -703,7 +694,7 @@ impl Context {
             flags.with_call_convention(F::ARGS),
             doc,
         );
-        PyRef::new_ref(payload, self.types.method_def.to_owned(), None)
+        payload.into_ref(self)
     }
 
     pub fn new_raw_method_def(
@@ -714,7 +705,7 @@ impl Context {
         doc: ItemDoc,
     ) -> PyRef<HeapMethodDef> {
         let payload = HeapMethodDef::with_owned_function(name, Box::new(f), flags, doc);
-        PyRef::new_ref(payload, self.types.method_def.to_owned(), None)
+        payload.into_ref(self)
     }
 
     #[inline]
@@ -780,7 +771,7 @@ impl Context {
         F: IntoPyGetterFunc<T>,
     {
         let getset = PyGetSet::new(name, class, self).with_get(f);
-        PyRef::new_ref(getset, self.types.getset_type.to_owned(), None)
+        getset.into_ref(self)
     }
 
     pub fn new_static_getset<G, S, T, U>(
@@ -795,7 +786,7 @@ impl Context {
         S: IntoPySetterFunc<U>,
     {
         let getset = PyGetSet::new(name, class, self).with_get(g).with_set(s);
-        PyRef::new_ref(getset, self.types.getset_type.to_owned(), None)
+        getset.into_ref(self)
     }
 
     /// Creates a new [`PyGetSet`] with a heap type.
@@ -811,7 +802,7 @@ impl Context {
         S: IntoPySetterFunc<U>,
     {
         let getset = PyGetSet::new(name, class, self).with_get(g).with_set(s);
-        PyRef::new_ref(getset, self.types.getset_type.to_owned(), None)
+        getset.into_ref(self)
     }
 
     pub fn new_base_object(&self, class: PyTypeRef, dict: Option<PyDictRef>) -> PyObjectRef {
@@ -819,7 +810,14 @@ impl Context {
             class.slots.flags.has_feature(PyTypeFlags::HAS_DICT),
             dict.is_some()
         );
-        PyRef::new_ref(object::PyBaseObject, class, dict).into()
+        assert_eq!(
+            class.slots.basicsize,
+            self.types.object_type.slots.basicsize,
+            "'{}' has a native payload of its own",
+            class.name()
+        );
+        // SAFETY: just checked that class adds no native payload to object.
+        unsafe { PyRef::new_ref(object::PyBaseObject, class, dict) }.into()
     }
 
     pub fn new_capsule(

@@ -271,8 +271,8 @@ impl InternableString for String {
     type Interned = str;
     #[inline]
     fn into_pyref_exact(self, str_type: PyTypeRef) -> PyRefExact<PyStr> {
-        let obj = PyRef::new_ref(PyStr::from(self), str_type, None);
-        unsafe { PyRefExact::new_unchecked(obj) }
+        // SAFETY: the callers pass the str type.
+        unsafe { PyRefExact::new_unchecked(PyRef::new_ref(PyStr::from(self), str_type, None)) }
     }
 }
 
@@ -289,8 +289,8 @@ impl InternableString for Wtf8Buf {
     type Interned = Wtf8;
 
     fn into_pyref_exact(self, str_type: PyTypeRef) -> PyRefExact<PyStr> {
-        let obj = PyRef::new_ref(PyStr::from(self), str_type, None);
-        unsafe { PyRefExact::new_unchecked(obj) }
+        // SAFETY: the callers pass the str type.
+        unsafe { PyRefExact::new_unchecked(PyRef::new_ref(PyStr::from(self), str_type, None)) }
     }
 }
 

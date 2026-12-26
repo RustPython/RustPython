@@ -59,7 +59,7 @@ impl VirtualMachine {
 
     pub fn new_code(&self, code: impl IntoCodeObject) -> PyRef<PyCode> {
         let code = code.into_pycode(self);
-        PyRef::new_ref(code, self.ctx.types.code_type.to_owned(), None)
+        code.into_ref(&self.ctx)
     }
 
     pub fn new_tuple(&self, value: impl IntoPyTuple) -> PyTupleRef {
@@ -85,11 +85,14 @@ impl VirtualMachine {
         dict: PyDictRef,
         doc: Option<PyStrRef>,
     ) -> PyResult<PyRef<PyModule>> {
-        let module = PyRef::new_ref(
-            PyModule::new(),
-            self.ctx.types.module_type.to_owned(),
-            Some(dict),
-        );
+        // SAFETY: the class is PyModule::class.
+        let module = unsafe {
+            PyRef::new_ref(
+                PyModule::new(),
+                self.ctx.types.module_type.to_owned(),
+                Some(dict),
+            )
+        };
         module.init_dict(
             self.ctx.intern_str(name),
             doc.as_ref().map(|doc| doc.as_object()),
@@ -304,14 +307,19 @@ impl VirtualMachine {
         msg: Wtf8Buf,
         dict: PyDictRef,
     ) -> PyBaseExceptionRef {
-        PyRef::new_ref(
-            // TODO: this constructor might be invalid, because multiple
-            // exception (even builtin ones) are using custom constructors,
-            // see `OSError` as an example:
-            PyBaseException::new(vec![self.ctx.new_str(msg).into()], self),
-            exc_type,
-            Some(dict),
-        )
+        // Exception types with fields of their own, such as OSError, need their
+        // own constructor.
+        assert!(
+            exc_type.fast_issubclass(self.ctx.exceptions.base_exception_type)
+                && exc_type.slots.basicsize
+                    == self.ctx.exceptions.base_exception_type.slots.basicsize,
+            "vm.new_exception_msg_dict() requires a BaseException-sized type, got {}",
+            exc_type.name()
+        );
+        let payload = PyBaseException::new(vec![self.ctx.new_str(msg).into()], self);
+        // SAFETY: just checked that exc_type adds no native payload to
+        // BaseException.
+        unsafe { PyRef::new_ref(payload, exc_type, Some(dict)) }
     }
 
     pub fn new_no_attribute_error(&self, obj: PyObjectRef, name: PyStrRef) -> PyBaseExceptionRef {

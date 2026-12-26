@@ -1833,11 +1833,14 @@ impl PyCData {
                     // have already been copied, and owners must match those bytes.
                     // The tuple participates in GC immediately; only collection
                     // is left to the next ordinary allocation.
-                    refs.snapshot = Some(PyRef::new_ref_without_collection(
-                        PyTuple::new_unchecked(refs.snapshot().into_boxed_slice()),
-                        vm.ctx.types.tuple_type.to_owned(),
-                        None,
-                    ));
+                    // SAFETY: the class is PyTuple::class.
+                    refs.snapshot = Some(unsafe {
+                        PyRef::new_ref_without_collection(
+                            PyTuple::new_unchecked(refs.snapshot().into_boxed_slice()),
+                            vm.ctx.types.tuple_type.to_owned(),
+                            None,
+                        )
+                    });
                 }
                 Some(HiddenRefs::Snapshot(
                     refs.snapshot.as_ref().unwrap().clone(),

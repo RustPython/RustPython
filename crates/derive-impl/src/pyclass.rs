@@ -1974,11 +1974,7 @@ impl ToTokens for GetSetNursery {
                     }
                     class.set_str_attr(
                         #name,
-                        ::rustpython_vm::PyRef::new_ref(
-                            getset,
-                            ctx.types.getset_type.to_owned(),
-                            None,
-                        ),
+                        ::rustpython_vm::PyPayload::into_ref(getset, ctx),
                         ctx,
                     );
                 }

@@ -199,7 +199,7 @@ pub trait StaticType {
     }
 }
 
-pub trait PyClassDef {
+pub trait PyClassDef: 'static {
     const NAME: &'static str;
     const MODULE_NAME: Option<&'static str>;
     const TP_NAME: &'static str;

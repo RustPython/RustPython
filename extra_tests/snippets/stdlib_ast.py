@@ -731,3 +731,15 @@ for flags in (ast.PyCF_ONLY_AST, ast.PyCF_ONLY_AST | ast.PyCF_OPTIMIZED_AST):
         is_async = result.body.generators[0].is_async
         assert type(is_async) is int, (flags, value, type(is_async))
         assert is_async == int(value), (flags, value, is_async)
+
+
+# A class that inherits a native payload from another base is not an AST node
+# that can be copied. It is refused at the latest when it is copied.
+def copy_int_ast():
+    class IntAst(int, ast.AST):
+        pass
+
+    IntAst.__deepcopy__(int.__new__(IntAst, 7), {})
+
+
+assert_raises(TypeError, copy_int_ast)

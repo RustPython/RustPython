@@ -56,11 +56,7 @@ impl PyNativeFunction {
     }
 
     pub fn into_ref(self, ctx: &Context) -> PyRef<Self> {
-        PyRef::new_ref(
-            self,
-            ctx.types.builtin_function_or_method_type.to_owned(),
-            None,
-        )
+        <Self as PyPayload>::into_ref(self, ctx)
     }
 
     // PyCFunction_GET_SELF

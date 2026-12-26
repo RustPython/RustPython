@@ -607,11 +607,11 @@ mod _multibytecodec {
             return Err(vm.new_lookup_error("no such codec is supported."));
         };
         // Keep the type alive whichever module was imported first.
-        let class = <MultibyteCodec as PyClassImpl>::make_static_type();
+        let _ = <MultibyteCodec as PyClassImpl>::make_static_type();
         let payload = MultibyteCodec {
             codec: CodecRef { codec, encoding },
         };
-        Ok(PyRef::new_ref(payload, class, None).into())
+        Ok(payload.into_ref(&vm.ctx).into())
     }
 
     // `__create_codec`, which turns the capsule `getcodec` hands it into a
