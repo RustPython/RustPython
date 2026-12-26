@@ -2041,6 +2041,9 @@ mod _io {
         }
         #[pymethod]
         fn detach(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
+            // Check initialization before invoking an overridable flush, as
+            // in CPython's _Buffered.detach. Don't hold the lock across it.
+            zelf.get_raw_unlocked(vm)?;
             vm.call_method(zelf.as_object(), "flush", ())?;
             let mut data = zelf.lock(vm)?;
             data.flags.insert(BufferedFlags::DETACHED);
