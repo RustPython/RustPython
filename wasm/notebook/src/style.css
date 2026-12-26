@@ -132,18 +132,16 @@ ul.list-inline li {
     justify-content: space-between;
 }
 
-.split-view div {
+.split-view > div {
     flex-basis: 50%;
+    min-width: 0;
+    min-height: 0;
 }
 
 .full-height {
     height: calc(90vh - 60px);
 }
 
-.CodeMirror,
-.CodeMirror-wrap {
-    height: 100% !important;
-}
 #rp-notebook {
     font-size: 1rem;
     padding: 10px;
@@ -154,8 +152,8 @@ ul.list-inline li {
     margin: 0;
 }
 
-.CodeMirror {
-    height: 100% !important;
+.cm-editor {
+    height: 100%;
 }
 
 .nav-bar-links a {

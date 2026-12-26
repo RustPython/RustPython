@@ -1,17 +1,8 @@
 import './style.css';
 // Code Mirror
-// https://github.com/codemirror/codemirror
-import CodeMirror from 'codemirror';
-import 'codemirror/mode/python/python';
-import 'codemirror/mode/javascript/javascript';
-import 'codemirror/mode/css/css';
-import 'codemirror/mode/markdown/markdown';
-import 'codemirror/mode/stex/stex';
-import 'codemirror/addon/comment/comment';
-import 'codemirror/lib/codemirror.css';
-import 'codemirror/theme/ayu-mirage.css';
-
-import { selectBuffer, openBuffer, newBuf } from './editor';
+// https://codemirror.net
+import { Editor, selectBuffer, openBuffer, newBuf } from './editor';
+import { ayuMirage } from './theme';
 
 import { genericFetch } from './tools';
 
@@ -24,6 +15,7 @@ import {
     runPython,
     runJS,
     addCSS,
+    getStyle,
     checkCssStatus,
     renderMarkdown,
     renderMath,
@@ -56,20 +48,12 @@ const notebook = document.getElementById('rp-notebook');
 // the created ones are main/python/js/css
 // user has the option to add their own documents.
 // all new documents are python docs
-// adapted/inspired from https://codemirror.net/demo/buffers.html
-const primaryEditor = CodeMirror(document.getElementById('primary-editor'), {
-    theme: 'ayu-mirage',
-    lineNumbers: true,
-    lineWrapping: true,
-});
-
-const secondaryEditor = CodeMirror(
-    document.getElementById('secondary-editor'),
-    {
-        lineNumbers: true,
-        lineWrapping: true,
-    },
+const primaryEditor = new Editor(
+    document.getElementById('primary-editor'),
+    ayuMirage,
 );
+
+const secondaryEditor = new Editor(document.getElementById('secondary-editor'));
 
 const buffers = {};
 
@@ -161,7 +145,7 @@ async function executeNotebook() {
             break;
         case 'modified':
             // remove the old style then add the new one
-            document.getElementsByTagName('style')[0].remove();
+            getStyle().remove();
             addCSS(cssCode);
             break;
         default:
@@ -277,12 +261,14 @@ document.getElementById('import-code').addEventListener('click', function () {
 });
 
 // click on an item in the list
-CodeMirror.on(buffersList, 'click', function (e) {
+buffersList.addEventListener('click', function (e) {
+    // a click between the tabs is on the list itself
+    if (e.target === buffersList) return;
     selectBuffer(primaryEditor, buffers, e.target.dataset.language);
 });
 
 // select an item in the dropdown
-CodeMirror.on(buffersDropDown, 'change', function () {
+buffersDropDown.addEventListener('change', function () {
     selectBuffer(
         secondaryEditor,
         buffers,
@@ -292,12 +278,12 @@ CodeMirror.on(buffersDropDown, 'change', function () {
 
 // when css code editor changes
 // update data attribute flag to modified
-CodeMirror.on(buffers['css'], 'change', function () {
-    let style = document.getElementsByTagName('style')[0];
+buffers['css'].onChange = function () {
+    let style = getStyle();
     if (style) {
         style.dataset.status = 'modified';
     }
-});
+};
 
 document
     .getElementById('buffers-list')
