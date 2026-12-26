@@ -39,3 +39,18 @@ if sys.platform == "wasi":
         assert str(caught.exception) == "unsupported langinfo constant"
     finally:
         _locale.setlocale(_locale.LC_ALL, before)
+
+    # Frozen Wasm executables can include libc signatures in ordinary data.
+    # Verify the probe does not mistake those strings for imported libraries.
+    import platform
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as tempdir:
+        module = Path(tempdir) / "example.wasm"
+        module.write_bytes(b"\0asm\x01\0\0\0GLIBC_2.9")
+        assert platform.libc_ver(module) == ("", "")
+        assert platform.libc_ver(module, "unknown", "0", chunksize=1) == (
+            "unknown",
+            "0",
+        )

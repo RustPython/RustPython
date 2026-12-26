@@ -12,8 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WASI_MODULE = Path("target/wasm32-wasip1/wasm-release/rustpython.wasm")
-# platform.libc_ver() opens sys.executable during test_calendar import.
-EXECUTABLE_READERS = frozenset({"test_calendar"})
+# platform.libc_ver() can open sys.executable during these suites.
+EXECUTABLE_READERS = frozenset({"test_calendar", "test_strptime"})
 ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
 SUITE_NAME = re.compile(r"(?:test\.)?test_[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*")
 TEST_TOTALS = re.compile(r"^Total tests: run=[0-9,]+(?:\s|$)", re.M)

@@ -208,6 +208,11 @@ def libc_ver(executable=None, lib='', version='', chunksize=16384):
     executable = os.path.realpath(executable)
     ver = None
     with open(executable, 'rb') as f:
+        # XXX: RustPython. A WebAssembly module can embed the frozen standard
+        # library and its test fixtures, including literal GLIBC version names.
+        # Those bytes cannot identify a native libc or its version.
+        if f.peek(4).startswith(b'\0asm'):
+            return lib, version
         binary = f.read(chunksize)
         pos = 0
         while pos < len(binary):
