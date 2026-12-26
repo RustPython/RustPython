@@ -1408,3 +1408,37 @@ def check_buffered_detach_before_flush():
 
 
 check_buffered_detach_before_flush()
+
+
+# The pair probes both capabilities before constructing its two buffers.
+# If the writer then fails construction, the reader is released as well.
+class FailsWriterConstruction(BytesIO):
+    def __init__(self):
+        super().__init__()
+        self.probes = 0
+
+    def writable(self):
+        self.probes += 1
+        return self.probes == 1
+
+
+for initialized in (False, True):
+    pair = io.BufferedRWPair.__new__(io.BufferedRWPair)
+    if initialized:
+        pair.__init__(BytesIO(b"old"), BytesIO())
+    reader = BytesIO(b"new")
+    writer = FailsWriterConstruction()
+    with assert_raises(io.UnsupportedOperation):
+        pair.__init__(reader, writer)
+    assert writer.probes == 2
+    assert reader.closed
+    with assert_raises(RuntimeError):
+        pair.closed
+    with assert_raises(ValueError):
+        pair.read(1)
+    with assert_raises(ValueError):
+        pair.write(b"x")
+
+    pair.__init__(BytesIO(b"ok"), BytesIO())
+    assert pair.read() == b"ok"
+    pair.close()

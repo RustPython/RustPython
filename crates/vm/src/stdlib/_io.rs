@@ -160,7 +160,7 @@ mod _io {
     use super::*;
     use crate::vm::InterpreterCell;
     use crate::{
-        AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
+        AsObject, Context, Py, PyAtomicRef, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
         TryFromBorrowedObject, TryFromObject,
         builtins::{
             PyBaseExceptionRef, PyBool, PyByteArray, PyBytes, PyBytesRef, PyDict, PyMemoryView,
@@ -2086,7 +2086,7 @@ mod _io {
             data.raw_owned(self.raw_cell(), vm)
         }
 
-        // Payload helper. BufferedRWPair calls this on its embedded writer.
+        // Also used by BufferedRWPair when forwarding to its writer.
         fn closed_impl(&self, vm: &VirtualMachine) -> PyResult {
             self.get_raw_unlocked(vm)?.get_attr("closed", vm)
         }
@@ -2470,7 +2470,7 @@ mod _io {
             data.write(raw_cell, buffer, vm)
         }
 
-        // Payload helper. BufferedRWPair calls this on its embedded writer.
+        // Also used by BufferedRWPair when forwarding to its writer.
         fn flush_impl(&self, vm: &VirtualMachine) -> PyResult<()> {
             let mut data = self.writer().lock(vm)?;
             let raw_cell = self.writer().raw_cell();
@@ -2685,26 +2685,34 @@ mod _io {
 
     #[pyattr]
     #[pyclass(name = "BufferedRWPair", base = _BufferedIOBase)]
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct BufferedRWPair {
         _base: _BufferedIOBase,
-        read: BufferedReader,
-        write: BufferedWriter,
+        read: PyAtomicRef<Option<BufferedReader>>,
+        write: PyAtomicRef<Option<BufferedWriter>>,
     }
 
-    impl BufferedReadable for BufferedRWPair {
-        type Reader = BufferedReader;
-
-        fn reader(&self) -> &Self::Reader {
-            &self.read
+    impl Default for BufferedRWPair {
+        fn default() -> Self {
+            Self {
+                _base: _BufferedIOBase::default(),
+                read: None.into(),
+                write: None.into(),
+            }
         }
     }
 
-    impl BufferedWritable for BufferedRWPair {
-        type Writer = BufferedWriter;
+    impl BufferedRWPair {
+        fn reader(&self, vm: &VirtualMachine) -> PyResult<PyRef<BufferedReader>> {
+            self.read
+                .load_owned()
+                .ok_or_else(|| vm.new_value_error("I/O operation on uninitialized object"))
+        }
 
-        fn writer(&self) -> &Self::Writer {
-            &self.write
+        fn writer(&self, vm: &VirtualMachine) -> PyResult<PyRef<BufferedWriter>> {
+            self.write
+                .load_owned()
+                .ok_or_else(|| vm.new_value_error("I/O operation on uninitialized object"))
         }
     }
 
@@ -2725,48 +2733,99 @@ mod _io {
             check_stream_capability(&reader, "readable", vm)?;
             check_stream_capability(&writer, "writable", vm)?;
             let size = BufferSize { buffer_size };
-            zelf.read.init(reader, size.clone(), vm)?;
-            zelf.write.init(writer, size, vm)?;
+
+            let read = BufferedReader::default();
+            if let Err(error) = read.init(reader, size.clone(), vm) {
+                let _ = zelf.read.store(None);
+                return Err(error);
+            }
+            let _ = zelf.read.store(Some(read.into_ref(&vm.ctx)));
+
+            let write = BufferedWriter::default();
+            if let Err(error) = write.init(writer, size, vm) {
+                let _ = zelf.write.store(None);
+                // Match CPython: a failed writer does not leave a readable half-pair.
+                let _ = zelf.read.store(None);
+                return Err(error);
+            }
+            let _ = zelf.write.store(Some(write.into_ref(&vm.ctx)));
             Ok(())
         }
     }
 
     #[pyclass(
-        with(
-            Constructor,
-            Initializer,
-            BufferedReadable,
-            BufferedWritable,
-            Destructor
-        ),
+        with(Constructor, Initializer, Destructor),
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
     )]
     impl Py<BufferedRWPair> {
         #[pymethod]
+        fn read(&self, size: OptionalSize, vm: &VirtualMachine) -> PyResult<Option<PyBytesRef>> {
+            BufferedReadable::read(&*self.reader(vm)?, size, vm)
+        }
+
+        #[pymethod]
+        fn peek(&self, size: PeekSize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+            BufferedReadable::peek(&*self.reader(vm)?, size, vm)
+        }
+
+        #[pymethod]
+        fn read1(&self, size: Read1Size, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+            BufferedReadable::read1(&*self.reader(vm)?, size, vm)
+        }
+
+        #[pymethod]
+        fn readinto(
+            &self,
+            buffer: ArgMemoryBuffer,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<usize>> {
+            BufferedReadable::readinto(&*self.reader(vm)?, buffer, vm)
+        }
+
+        #[pymethod]
+        fn readinto1(
+            &self,
+            buffer: ArgMemoryBuffer,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<usize>> {
+            BufferedReadable::readinto1(&*self.reader(vm)?, buffer, vm)
+        }
+
+        #[pymethod]
+        fn write(&self, buffer: ArgBytesLike, vm: &VirtualMachine) -> PyResult<usize> {
+            BufferedWritable::write(&*self.writer(vm)?, buffer, vm)
+        }
+
+        #[pymethod]
         fn flush(&self, vm: &VirtualMachine) -> PyResult<()> {
-            self.write.flush_impl(vm)
+            self.writer(vm)?.flush_impl(vm)
         }
 
         #[pymethod]
         fn readable(&self, vm: &VirtualMachine) -> PyResult {
-            self.read.call_raw_noargs("readable", vm)
+            self.reader(vm)?.call_raw_noargs("readable", vm)
         }
 
         #[pymethod]
         fn writable(&self, vm: &VirtualMachine) -> PyResult {
-            self.write.call_raw_noargs("writable", vm)
+            self.writer(vm)?.call_raw_noargs("writable", vm)
         }
 
         #[pygetset]
         fn closed(&self, vm: &VirtualMachine) -> PyResult {
-            self.write.closed_impl(vm)
+            self.write
+                .load_owned()
+                .ok_or_else(|| {
+                    vm.new_runtime_error("the BufferedRWPair object is being garbage-collected")
+                })?
+                .closed_impl(vm)
         }
 
         #[pymethod]
         fn isatty(&self, vm: &VirtualMachine) -> PyResult {
-            let res = self.write.call_raw_noargs("isatty", vm)?;
+            let res = self.writer(vm)?.call_raw_noargs("isatty", vm)?;
             if res.is(&vm.ctx.false_value) {
-                self.read.call_raw_noargs("isatty", vm)
+                self.reader(vm)?.call_raw_noargs("isatty", vm)
             } else {
                 Ok(res)
             }
@@ -2774,8 +2833,11 @@ mod _io {
 
         #[pymethod]
         fn close(&self, vm: &VirtualMachine) -> PyResult {
-            let write_res = self.write.close_strict(vm).map(drop);
-            let read_res = self.read.close_strict(vm);
+            let write_res = self
+                .writer(vm)
+                .and_then(|writer| writer.close_strict(vm))
+                .map(drop);
+            let read_res = self.reader(vm).and_then(|reader| reader.close_strict(vm));
             exception_chain(write_res, read_res)
         }
     }
@@ -6378,8 +6440,12 @@ mod _io {
             return;
         }
         if let Some(brw) = obj.downcast_ref::<BufferedRWPair>() {
-            unsafe { reinit_thread_mutex_after_fork(&brw.read.data) };
-            unsafe { reinit_thread_mutex_after_fork(&brw.write.data) };
+            if let Some(reader) = brw.read.load_owned() {
+                reinit_io_locks(reader.as_object());
+            }
+            if let Some(writer) = brw.write.load_owned() {
+                reinit_io_locks(writer.as_object());
+            }
         }
     }
 
