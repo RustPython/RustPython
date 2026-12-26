@@ -9415,142 +9415,122 @@ impl<'warnings> Compiler<'warnings> {
     }
 
     fn compile_call(&mut self, func: &ast::Expr, args: &ast::Arguments) -> CompileResult<()> {
-        // Save the call expression's source range so CALL instructions use the
-        // call start line, not the last argument's line.
         let call_range = self.current_source_span;
         self.validate_keywords(&args.keywords)?;
-        let uses_ex_call = self.call_uses_ex_call(args);
-        let genexpr_call_name = if uses_ex_call {
-            None
-        } else {
-            self.cpython_genexpr_call_name(func, args)?
-        };
+        if self.maybe_optimize_method_call(func, args, call_range)? {
+            return Ok(());
+        }
 
-        // Method call: obj → LOAD_ATTR_METHOD → [method, self_or_null] → args → CALL
-        // Regular call: func → PUSH_NULL → args → CALL
-        if let ast::Expr::Attribute(ast::ExprAttribute { value, attr, .. }) = &func {
-            if !self.can_use_cpython_method_call(value, args) {
-                self.check_caller(func)?;
-                self.compile_expression(func)?;
-                self.set_source_node(func.range(), func.node_index());
-                emit!(self, Instruction::PushNull)?;
-                self.codegen_call_helper(0, args, call_range, None)?;
-                return Ok(());
-            }
+        // CPython codegen_call uses one fallback for both attributes that
+        // failed the method optimization and all other callables.
+        let genexpr_name = self.cpython_genexpr_call_name(func, args)?;
+        let builtin = genexpr_name.and_then(|name| self.detect_builtin_generator_call(name));
+        let optimized_end = builtin.map(|_| self.new_block()).transpose()?;
+        let raw_end = optimized_end
+            .is_none()
+            .then(|| self.current_code_info().new_instr_sequence_label());
 
-            // Check for super() method call optimization
-            if let Some(super_type) = self.can_optimize_super_call(value, attr.as_str()) {
-                // super().method() or super(cls, self).method() optimization
-                // CALL path: [global_super, class, self] → LOAD_SUPER_METHOD → [method, self]
-                let ast::Expr::Call(ast::ExprCall {
-                    func: super_func, ..
-                }) = value.as_ref()
-                else {
-                    unreachable!("can_optimize_super_call only accepts calls");
-                };
-                self.load_args_for_super(
-                    &super_type,
-                    self.node_span(super_func.as_ref()),
-                    self.node_span(value.as_ref()),
-                )?;
-                let attr_access_range = self.update_start_span_to_match_attr(
-                    self.node_span(func),
-                    self.node_span(func),
-                    attr.as_str(),
-                )?;
-                self.set_source_node(func.range(), func.node_index());
-                let idx = self.name(attr.as_str())?;
-                match super_type {
-                    SuperCallType::TwoArg { .. } => {
-                        self.emit_load_super_method(idx)?;
-                    }
-                    SuperCallType::ZeroArg => {
-                        self.emit_load_zero_super_method(idx)?;
-                    }
-                }
-                // NOP for line tracking at .method( line
-                self.restore_source_span(attr_access_range);
-                emit!(self, Instruction::Nop)?;
-            } else {
-                self.compile_expression(value)?;
-                let idx = self.name(attr.as_str())?;
-                let attr_access_range = self.update_start_span_to_match_attr(
-                    self.node_span(func),
-                    self.node_span(func),
-                    attr.as_str(),
-                )?;
-                self.restore_source_span(attr_access_range);
-                self.emit_load_attr_method(idx)?;
-            }
-            // CALL at .method( line (not the full expression line)
-            self.compile_method_call_arguments(
-                args,
-                self.update_start_span_to_match_attr(
-                    call_range,
-                    self.node_span(func),
-                    attr.as_str(),
-                )?,
-                self.update_start_span_to_match_attr(
-                    self.node_span(func),
-                    self.node_span(func),
-                    attr.as_str(),
-                )?,
-            )?;
-        } else if let Some(kind) =
-            genexpr_call_name.and_then(|name| self.detect_builtin_generator_call(name))
-        {
-            let skip_normal_call = self.new_block()?;
-            self.check_caller(func)?;
-            self.compile_expression(func)?;
-            self.optimize_builtin_generator_call(
-                kind,
-                &args.args[0],
-                self.node_span(func),
-                skip_normal_call,
-            )?;
-            self.set_source_node(func.range(), func.node_index());
-            emit!(self, Instruction::PushNull)?;
-            self.codegen_call_helper(0, args, call_range, None)?;
-            self.use_cpython_label_block(skip_normal_call)?;
-        } else {
-            // Regular call: push func, then NULL for self_or_null slot
-            // Stack layout: [func, NULL, args...] - same as method call [func, self, args...]
-            // CPython `codegen_call()` always creates and uses
-            // `skip_normal_call`, even when `maybe_optimize_function_call()`
-            // leaves it untargeted.
-            let skip_normal_call = self.current_code_info().new_instr_sequence_label();
-            self.check_caller(func)?;
-            self.compile_expression(func)?;
-            if genexpr_call_name.is_some() {
-                // CPython `maybe_optimize_function_call()` creates and uses
-                // `skip_optimization` for every name(genexpr) shape after
-                // loading the function, even when the name is not all/any/tuple/list/set.
-                let skip_optimization = self.current_code_info().new_instr_sequence_label();
-                let result = self
-                    .current_code_info()
-                    .use_raw_instr_sequence_label(skip_optimization);
-                propagate_internal(self, result)?;
-            }
-            self.set_source_node(func.range(), func.node_index());
-            emit!(self, Instruction::PushNull)?;
-            self.codegen_call_helper(0, args, call_range, None)?;
+        self.check_caller(func)?;
+        self.compile_expression(func)?;
+        if let (Some(kind), Some(end)) = (builtin, optimized_end) {
+            self.optimize_builtin_generator_call(kind, &args.args[0], self.node_span(func), end)?;
+        } else if genexpr_name.is_some() {
+            // Like CPython, use the optimization label even if the name
+            // is not one of the supported builtins.
+            let skip_optimization = self.current_code_info().new_instr_sequence_label();
             let result = self
                 .current_code_info()
-                .use_raw_instr_sequence_label(skip_normal_call);
+                .use_raw_instr_sequence_label(skip_optimization);
+            propagate_internal(self, result)?;
+        }
+        self.set_source_node(func.range(), func.node_index());
+        emit!(self, Instruction::PushNull)?;
+        self.codegen_call_helper(0, args, call_range, None)?;
+        if let Some(end) = optimized_end {
+            self.use_cpython_label_block(end)?;
+        } else if let Some(end) = raw_end {
+            let result = self.current_code_info().use_raw_instr_sequence_label(end);
             propagate_internal(self, result)?;
         }
         Ok(())
     }
 
-    fn call_uses_ex_call(&self, arguments: &ast::Arguments) -> bool {
-        let has_starred = arguments
-            .args
-            .iter()
-            .any(|arg| matches!(arg, ast::Expr::Starred(_)));
-        let has_double_star = arguments.keywords.iter().any(|k| k.arg.is_none());
-        let too_big =
-            arguments.args.len() + arguments.keywords.len() * 2 > STACK_USE_GUIDELINE as usize;
-        has_starred || has_double_star || too_big
+    /// CPython maybe_optimize_method_call: return false without emitting
+    /// instructions when this must use the ordinary call path.
+    fn maybe_optimize_method_call(
+        &mut self,
+        func: &ast::Expr,
+        args: &ast::Arguments,
+        call_range: CompilerSourceSpan,
+    ) -> CompileResult<bool> {
+        let ast::Expr::Attribute(ast::ExprAttribute {
+            value,
+            attr,
+            ctx: ast::ExprContext::Load,
+            ..
+        }) = func
+        else {
+            return Ok(false);
+        };
+        if !self.can_use_cpython_method_call(value, args) {
+            return Ok(false);
+        }
+
+        // Check for super() method call optimization
+        if let Some(super_type) = self.can_optimize_super_call(value, attr.as_str()) {
+            // super().method() or super(cls, self).method() optimization
+            // CALL path: [global_super, class, self] → LOAD_SUPER_METHOD → [method, self]
+            let ast::Expr::Call(ast::ExprCall {
+                func: super_func, ..
+            }) = value.as_ref()
+            else {
+                unreachable!("can_optimize_super_call only accepts calls");
+            };
+            self.load_args_for_super(
+                &super_type,
+                self.node_span(super_func.as_ref()),
+                self.node_span(value.as_ref()),
+            )?;
+            let attr_access_range = self.update_start_span_to_match_attr(
+                self.node_span(func),
+                self.node_span(func),
+                attr.as_str(),
+            )?;
+            self.set_source_node(func.range(), func.node_index());
+            let idx = self.name(attr.as_str())?;
+            match super_type {
+                SuperCallType::TwoArg { .. } => {
+                    self.emit_load_super_method(idx)?;
+                }
+                SuperCallType::ZeroArg => {
+                    self.emit_load_zero_super_method(idx)?;
+                }
+            }
+            // NOP for line tracking at .method( line
+            self.restore_source_span(attr_access_range);
+            emit!(self, Instruction::Nop)?;
+        } else {
+            self.compile_expression(value)?;
+            let idx = self.name(attr.as_str())?;
+            let attr_access_range = self.update_start_span_to_match_attr(
+                self.node_span(func),
+                self.node_span(func),
+                attr.as_str(),
+            )?;
+            self.restore_source_span(attr_access_range);
+            self.emit_load_attr_method(idx)?;
+        }
+        // CALL at .method( line (not the full expression line)
+        self.compile_method_call_arguments(
+            args,
+            self.update_start_span_to_match_attr(call_range, self.node_span(func), attr.as_str())?,
+            self.update_start_span_to_match_attr(
+                self.node_span(func),
+                self.node_span(func),
+                attr.as_str(),
+            )?,
+        )?;
+        Ok(true)
     }
 
     /// Reject duplicate keyword-argument names in a call.
