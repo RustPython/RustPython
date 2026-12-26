@@ -589,9 +589,8 @@ mod _io {
         }
 
         #[pymethod]
-        fn __exit__(zelf: PyObjectRef, _args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            vm.call_method(&zelf, "close", ())?;
-            Ok(())
+        fn __exit__(zelf: PyObjectRef, _args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+            vm.call_method(&zelf, "close", ())
         }
 
         #[pymethod]
@@ -2308,12 +2307,11 @@ mod _io {
         }
 
         #[pymethod]
-        fn flush(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
+        fn flush(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult {
             // BufferedReader uses _Buffered_simple_flush, not the writer's
             // flush-and-rewind operation. The raw stream handles closed errors.
             let raw = zelf.reader().get_raw_unlocked(vm)?;
-            vm.call_method(&raw, "flush", ())?;
-            Ok(())
+            vm.call_method(&raw, "flush", ())
         }
     }
 
@@ -4717,21 +4715,21 @@ mod _io {
         }
 
         #[pymethod]
-        fn close(zelf: PyRef<TextIOWrapper>, vm: &VirtualMachine) -> PyResult<()> {
+        fn close(zelf: PyRef<TextIOWrapper>, vm: &VirtualMachine) -> PyResult {
             let _textio = zelf.lock(vm)?;
             let Some(buffer) = zelf.buffer.load_owned() else {
                 return Err(vm.new_value_error("underlying buffer has been detached"));
             };
             drop(_textio);
             if file_closed(&buffer, vm)? {
-                return Ok(());
+                return Ok(vm.ctx.none());
             }
             // https://github.com/python/cpython/issues/142594
             // The file_closed() check above may have triggered a reentrant
             // call to detach() via a custom `closed` property.
             // If so, the buffer is now detached and we should return early.
             if zelf.buffer.deref().is_none() {
-                return Ok(());
+                return Ok(vm.ctx.none());
             }
             if zelf.finalizing.load(Ordering::Relaxed) {
                 // _dealloc_warn: delegate to buffer._dealloc_warn(source)
@@ -4739,8 +4737,7 @@ mod _io {
             }
             let flush_res = vm.call_method(zelf.as_object(), "flush", ()).map(drop);
             let close_res = text_buffer(&zelf.buffer, vm)
-                .and_then(|buffer| vm.call_method(&buffer, "close", ()))
-                .map(drop);
+                .and_then(|buffer| vm.call_method(&buffer, "close", ()));
             exception_chain(flush_res, close_res)
         }
 
