@@ -25,7 +25,7 @@ use node::Node;
 use ruff_python_ast as ast;
 use ruff_text_size::{Ranged, TextRange, TextSize, TextSlice};
 use rustpython_compiler_core::{
-    LineIndex, OneIndexed, PositionEncoding, SourceFile, SourceFileBuilder, SourceLocation,
+    OneIndexed, PositionEncoding, SourceFile, SourceFileBuilder, SourceLocation,
 };
 
 #[cfg(feature = "parser")]
@@ -330,8 +330,8 @@ struct PySourceRange {
 }
 
 fn text_range_to_source_range(source_file: &SourceFile, text_range: TextRange) -> PySourceRange {
-    let index = LineIndex::from_source_text(source_file.clone().source_text());
-    let source = &source_file.source_text();
+    let index = source_file.index();
+    let source = source_file.source_text();
 
     if source.is_empty() {
         return PySourceRange {
@@ -820,8 +820,8 @@ fn range_from_object_impl(
 }
 
 fn source_range_to_text_range(source_file: &SourceFile, location: PySourceRange) -> TextRange {
-    let index = LineIndex::from_source_text(source_file.clone().source_text());
-    let source = &source_file.source_text();
+    let index = source_file.index();
+    let source = source_file.source_text();
 
     if source.is_empty() {
         return TextRange::new(TextSize::new(0), TextSize::new(0));

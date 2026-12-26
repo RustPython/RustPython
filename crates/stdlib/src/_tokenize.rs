@@ -139,6 +139,7 @@ mod _tokenize {
                                             .match_indices('\0')
                                             .map(|(offset, _)| TextSize::from(offset as u32))
                                             .collect(),
+                                        line_count: accumulated.lines().count(),
                                         source: accumulated,
                                         tokens,
                                         errors,
@@ -200,7 +201,9 @@ mod _tokenize {
             tokens,
             errors,
             line_index,
+            line_count,
         } = data.as_ref();
+        let line_count = *line_count;
 
         // Emit pending empty FSTRING_MIDDLE (for format spec nesting)
         if let Some((mid_type, mid_line, mid_col, mid_line_str)) =
@@ -479,7 +482,7 @@ mod _tokenize {
                     let line = line_index.line_column(range.end(), source).line.get();
                     ("", line, 0, line, 0, source.full_line_str(range.end()))
                 } else if kind == TokenKind::Dedent {
-                    let last_line = source.lines().count();
+                    let last_line = line_count;
                     let default_pos = if extra_tokens {
                         (last_line + 1, 0)
                     } else {
@@ -620,7 +623,7 @@ mod _tokenize {
         // raises SyntaxError("unexpected EOF in multi-line statement") in this case.
         {
             if has_unclosed_brackets(tokens, source) {
-                let last_line = source.lines().count();
+                let last_line = line_count;
                 let offset = if has_unclosed_interpolation(tokens) {
                     last_physical_line(source)
                         .trim_end_matches('\n')
@@ -638,7 +641,7 @@ mod _tokenize {
         }
 
         // All tokens consumed — emit ENDMARKER
-        let last_line = source.lines().count();
+        let last_line = line_count;
         let (em_line, em_col, em_line_str): (usize, isize, &str) = if extra_tokens {
             (last_line + 1, 0, "")
         } else {
@@ -1314,6 +1317,8 @@ mod _tokenize {
         tokens: Vec<Token>,
         errors: Vec<ParseError>,
         line_index: LineIndex,
+        /// How many lines `source` has: every DEDENT is reported against it.
+        line_count: usize,
     }
 
     #[derive(Clone, Debug)]
