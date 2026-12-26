@@ -708,6 +708,29 @@ pub(crate) mod _thread {
         kwargs: OptionalArg<PyObjectRef>,
     }
 
+    fn check_thread_start(vm: &VirtualMachine) -> PyResult<()> {
+        use core::sync::atomic::Ordering;
+
+        if !vm.state.allow_threads() {
+            return Err(
+                vm.new_runtime_error("thread is not supported for isolated subinterpreters")
+            );
+        }
+        if vm.state.finalizing.load(Ordering::Acquire) {
+            return Err(vm.new_exception_msg(
+                vm.ctx.exceptions.python_finalization_error.to_owned(),
+                "can't create new thread at interpreter shutdown".into(),
+            ));
+        }
+        // A later hook can still unwind without returning an owner for the worker.
+        if !vm.state.ready.load(Ordering::Acquire) {
+            return Err(
+                vm.new_runtime_error("can't start new thread during interpreter initialization")
+            );
+        }
+        Ok(())
+    }
+
     #[pyfunction]
     fn start_new_thread(parsed: StartNewThreadArgs, vm: &VirtualMachine) -> PyResult<u64> {
         // PyArg_UnpackTuple checks the call shape before any of these checks.
@@ -744,23 +767,7 @@ pub(crate) mod _thread {
             )
         })?;
 
-        if !vm.state.allow_threads() {
-            return Err(vm.new_runtime_error(
-                "thread is not supported for isolated subinterpreters".to_owned(),
-            ));
-        }
-        if vm
-            .state
-            .finalizing
-            .load(core::sync::atomic::Ordering::Acquire)
-        {
-            return Err(vm.new_exception_msg(
-                vm.ctx.exceptions.python_finalization_error.to_owned(),
-                "can't create new thread at interpreter shutdown"
-                    .to_owned()
-                    .into(),
-            ));
-        }
+        check_thread_start(vm)?;
 
         let args = FuncArgs::new(
             args.as_slice().to_vec(),
@@ -2179,23 +2186,7 @@ pub(crate) mod _thread {
             )
         })?;
 
-        if !vm.state.allow_threads() {
-            return Err(vm.new_runtime_error(
-                "thread is not supported for isolated subinterpreters".to_owned(),
-            ));
-        }
-        if vm
-            .state
-            .finalizing
-            .load(core::sync::atomic::Ordering::Acquire)
-        {
-            return Err(vm.new_exception_msg(
-                vm.ctx.exceptions.python_finalization_error.to_owned(),
-                "can't create new thread at interpreter shutdown"
-                    .to_owned()
-                    .into(),
-            ));
-        }
+        check_thread_start(vm)?;
 
         let handle = match handle {
             Some(h) => h,

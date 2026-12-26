@@ -59,12 +59,12 @@ struct RegistryEntry {
     state: alloc::rc::Weak<PyGlobalState>,
 }
 
-/// `main_id` value before any main interpreter has been registered.
+/// `main_id` value before any top-level interpreter has finished startup.
 const NO_MAIN_INTERPRETER: i64 = -1;
 
 struct InterpreterRegistry {
     next_id: AtomicI64,
-    /// Id of the first registered `is_main` interpreter (PEP 734 `get_main()`),
+    /// Id of the first ready `is_main` interpreter (PEP 734 `get_main()`),
     /// or [`NO_MAIN_INTERPRETER`].
     main_id: AtomicI64,
     /// id → entry. Main interpreter is always id 0 when created first.
@@ -273,12 +273,12 @@ impl InterpreterConfig {
     }
 }
 
-/// Id of the main interpreter (PEP 734 `get_main()`), or `None` before any
-/// interpreter has been created.
+/// Id of the main interpreter (PEP 734 `get_main()`), or `None` until the first
+/// top-level interpreter finishes startup.
 ///
 /// This is distinct from [`PyGlobalState::is_main`]: every top-level (non-sub)
 /// interpreter carries `is_main` for its own signal / main-thread bookkeeping,
-/// but only the first one registered becomes *the* main.
+/// but only the first one to finish startup becomes *the* main.
 #[must_use]
 pub fn main_interpreter_id() -> Option<i64> {
     match registry().main_id.load(Ordering::Acquire) {
@@ -349,18 +349,6 @@ fn insert_registry_entry(state: &PyRc<PyGlobalState>) {
 
 /// Register an interpreter state in the registry.
 pub(crate) fn register_interpreter(state: &PyRc<PyGlobalState>) {
-    let id = state.interpreter_id;
-    if state.is_main {
-        // First `is_main` interpreter defines the main for `get_main()`.
-        // Additional top-level Interpreters (embedding) keep their own `is_main`
-        // flag but do not displace the recorded main.
-        let _ = registry().main_id.compare_exchange(
-            NO_MAIN_INTERPRETER,
-            id,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        );
-    }
     // The registering thread is running the new interpreter, so detach for the
     // whole insert rather than only for the wait.
     let detached = crate::vm::thread::try_with_current_vm(|vm| {
@@ -368,6 +356,22 @@ pub(crate) fn register_interpreter(state: &PyRc<PyGlobalState>) {
     });
     if detached.is_none() {
         insert_registry_entry(state);
+    }
+}
+
+/// Registration is needed for fork before running Python. Only a successful
+/// bootstrap may claim the process main ID, since a hook can unwind.
+pub(crate) fn mark_interpreter_ready(state: &PyGlobalState) {
+    state.ready.store(true, Ordering::Release);
+    if state.is_main {
+        // Additional top-level interpreters keep their own `is_main` flag but
+        // do not displace the recorded main.
+        let _ = registry().main_id.compare_exchange(
+            NO_MAIN_INTERPRETER,
+            state.interpreter_id,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
     }
 }
 

@@ -948,14 +948,14 @@ pub(crate) struct CallableCache {
 pub struct PyGlobalState {
     #[cfg(native_host_io)]
     pub(crate) host_io: crate::native_host_io::HostIo,
-    /// Unique process-global interpreter id (main is [`MAIN_INTERPRETER_ID`]).
+    /// Unique process-global interpreter id.
     pub interpreter_id: i64,
     /// Top-level interpreter whose runtime owns this interpreter.
     pub runtime_root_id: i64,
     /// How this interpreter was created.
     pub whence: runtime::InterpreterWhence,
     /// True for every top-level (non-sub) interpreter, each of which keeps its
-    /// own signal and main-thread bookkeeping. Only the first one registered
+    /// own signal and main-thread bookkeeping. Only the first one to finish startup
     /// becomes *the* process main — see [`runtime::main_interpreter_id`].
     pub is_main: bool,
     pub config: PyConfig,
@@ -1055,7 +1055,7 @@ pub struct PyGlobalState {
     pub own_gil: bool,
     /// `threads.main`: the ident of the thread running `__main__`, if any.
     pub running_main: AtomicCell<Option<u64>>,
-    /// True after `initialize()` has finished (CPython "ready").
+    /// True once core initialization and all startup hooks have succeeded.
     pub ready: AtomicBool,
     /// Optional ID refcount used by `_interpreters.create(reqrefs=True)`.
     pub id_refcount: AtomicI64,

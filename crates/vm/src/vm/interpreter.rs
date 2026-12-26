@@ -313,7 +313,7 @@ where
                 runtime::publish_thread_factory(vm.state.interpreter_id, &factory);
             }
             // Publish readiness only after arbitrary-ID thread creation is available.
-            vm.state.ready.store(true, Ordering::Release);
+            runtime::mark_interpreter_ready(&vm.state);
         }
     }
 
@@ -472,7 +472,8 @@ impl InterpreterBuilder {
     /// Add a custom initialization hook.
     ///
     /// Hooks run in order on the attached thread after successful core
-    /// initialization, before the interpreter is marked ready. Use
+    /// initialization, before the interpreter is marked ready. Python threads
+    /// can only be started once all hooks have returned. Use
     /// [Self::configure_paths] for configuration needed during startup.
     ///
     /// # Example
@@ -650,7 +651,7 @@ impl Interpreter {
         Self::builder(settings).build_with_init(init)
     }
 
-    /// Process-global interpreter id (main is [`super::MAIN_INTERPRETER_ID`]).
+    /// Process-global interpreter id. See [`Self::is_process_main`] for the main role.
     #[inline]
     #[must_use]
     pub fn id(&self) -> i64 {
@@ -677,7 +678,7 @@ impl Interpreter {
     /// Whether this is the PEP 734 process main interpreter (`get_main()`).
     ///
     /// Unlike [`Interpreter::is_main`], which is set for every top-level
-    /// interpreter, this is true for only the single first-registered main.
+    /// interpreter, this is true only for the first one to finish startup.
     #[inline]
     #[must_use]
     pub fn is_process_main(&self) -> bool {
