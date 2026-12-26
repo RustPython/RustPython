@@ -277,11 +277,7 @@ impl PyMethodDef {
             module: crate::object::PyAtomicRef::new_empty(),
             _method_def_owner: owner,
         };
-        PyRef::new_ref(
-            function,
-            ctx.types.builtin_function_or_method_type.to_owned(),
-            None,
-        )
+        function.into_ref(ctx)
     }
 
     pub fn build_method(
@@ -291,7 +287,7 @@ impl PyMethodDef {
     ) -> PyRef<PyMethodDescriptor> {
         debug_assert!(self.flags.contains(PyMethodFlags::METHOD));
         let method = self.to_method(class, ctx);
-        PyRef::new_ref(method, ctx.types.method_descriptor_type.to_owned(), None)
+        method.into_ref(ctx)
     }
 
     pub fn build_bound_method(
@@ -300,11 +296,7 @@ impl PyMethodDef {
         obj: PyObjectRef,
         class: &'static Py<PyType>,
     ) -> PyRef<PyNativeMethod> {
-        PyRef::new_ref(
-            self.to_bound_method(obj, class),
-            ctx.types.builtin_method_type.to_owned(),
-            None,
-        )
+        self.to_bound_method(obj, class).into_ref(ctx)
     }
 
     pub fn build_classmethod(
@@ -497,11 +489,7 @@ impl Py<HeapMethodDef> {
         let mut function = unsafe { self.method() }.to_function();
         function._method_def_owner = Some(self.to_owned().into());
         function.zelf = zelf;
-        PyRef::new_ref(
-            function,
-            vm.ctx.types.builtin_function_or_method_type.to_owned(),
-            None,
-        )
+        function.into_ref(&vm.ctx)
     }
 
     pub fn build_method(
@@ -511,11 +499,7 @@ impl Py<HeapMethodDef> {
     ) -> PyRef<PyMethodDescriptor> {
         let mut function = unsafe { self.method() }.to_method(class, &vm.ctx);
         function._method_def_owner = Some(self.to_owned().into());
-        PyRef::new_ref(
-            function,
-            vm.ctx.types.method_descriptor_type.to_owned(),
-            None,
-        )
+        function.into_ref(&vm.ctx)
     }
 
     pub fn build_classmethod(
@@ -525,11 +509,7 @@ impl Py<HeapMethodDef> {
     ) -> PyRef<PyClassMethodDescriptor> {
         let mut function = PyClassMethodDescriptor::new(unsafe { self.method() }, class, &vm.ctx);
         function._method_def_owner = Some(self.to_owned().into());
-        PyRef::new_ref(
-            function,
-            vm.ctx.types.classmethod_descriptor_type.to_owned(),
-            None,
-        )
+        function.into_ref(&vm.ctx)
     }
 }
 

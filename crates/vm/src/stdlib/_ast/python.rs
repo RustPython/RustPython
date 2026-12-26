@@ -224,21 +224,13 @@ pub(crate) mod _ast {
             return Ok(existing);
         }
 
-        let cls = zelf.class();
-        let copied_dict = if cls
-            .slots
-            .flags
-            .has_feature(crate::types::PyTypeFlags::HAS_DICT)
-        {
-            Some(vm.ctx.new_dict())
-        } else {
-            None
-        };
-        let copied = vm.ctx.new_base_object(cls.to_owned(), copied_dict.clone());
+        let copied: PyObjectRef = NodeAst
+            .into_ref_with_type(vm, zelf.class().to_owned())?
+            .into();
 
         memo_dict.set_item(&*memo_key, copied.clone(), vm)?;
 
-        if let (Some(src_dict), Some(dst_dict)) = (zelf.as_object().dict(), copied_dict) {
+        if let (Some(src_dict), Some(dst_dict)) = (zelf.as_object().dict(), copied.dict()) {
             let deepcopy = vm.import("copy", 0)?.get_attr("deepcopy", vm)?;
             for (key, value) in src_dict.items_vec() {
                 let copied_value = deepcopy.call((value, memo.to_owned()), vm)?;
@@ -314,18 +306,7 @@ pub(crate) mod _ast {
             // Returning the cached singleton here makes user-added attributes
             // like `parent` leak across unrelated trees and breaks deepcopy.
             // AST nodes accept extra arguments (unlike object.__new__).
-            let dict = if cls
-                .slots
-                .flags
-                .has_feature(crate::types::PyTypeFlags::HAS_DICT)
-            {
-                Some(vm.ctx.new_dict())
-            } else {
-                None
-            };
-            let zelf = vm.ctx.new_base_object(cls, dict);
-
-            Ok(zelf)
+            Ok(Self.into_ref_with_type(vm, cls)?.into())
         }
 
         fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {

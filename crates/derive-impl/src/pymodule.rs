@@ -5,7 +5,8 @@ use crate::pystructseq::PyStructSequenceMeta;
 use crate::util::{
     ALL_ALLOWED_NAMES, AttrItemMeta, AttributeExt, ClassItemMeta, ContentItem, ContentItemInner,
     ErrorVec, FunctionItemMeta, ItemMeta, ItemNursery, ModuleItemMeta, SimpleItemMeta,
-    flags_signature_doc_tokens, internal_doc_tokens, iter_use_idents, pyclass_ident_and_attrs,
+    flags_signature_doc_tokens, internal_doc_tokens, item_attr_name, iter_use_idents,
+    pyclass_ident_and_attrs,
 };
 use core::str::FromStr;
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
@@ -453,8 +454,7 @@ where
     while let Some((_, attr)) = iter.peek() {
         // take all cfgs but no py items
         let attr = *attr;
-        if let Some(ident) = attr.path().get_ident() {
-            let attr_name = ident.to_string();
+        if let Some(attr_name) = item_attr_name(attr)? {
             if attr_name == "cfg" {
                 cfgs.push(attr.clone());
             } else if ALL_ALLOWED_NAMES.contains(&attr_name.as_str()) {
@@ -468,9 +468,7 @@ where
     let mut py_attrs = Vec::new();
     for (i, attr) in iter {
         // take py items but no cfgs
-        let attr_name = if let Some(ident) = attr.path().get_ident() {
-            ident.to_string()
-        } else {
+        let Some(attr_name) = item_attr_name(attr)? else {
             continue;
         };
         if attr_name == "cfg" {
@@ -1124,5 +1122,64 @@ impl ModuleItem for AttributeItem {
             .add_item(ident, py_names, cfgs, tokens, 1);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand(module: Item) -> String {
+        impl_pymodule(parse_quote!(), module).unwrap().to_string()
+    }
+
+    #[test]
+    fn qualified_item_attr_is_rejected() {
+        for (item, message) in [
+            (
+                parse_quote!(
+                    #[vm::pyfunction]
+                    fn f() {}
+                ),
+                "use #[pyfunction] instead of #[vm::pyfunction]",
+            ),
+            (
+                parse_quote!(
+                    #[pyattr]
+                    #[vm::pyclass(name = "C")]
+                    struct C;
+                ),
+                "use #[pyclass] instead of #[vm::pyclass]",
+            ),
+            (
+                parse_quote!(
+                    #[::rustpython_vm::pymodule]
+                    mod child {}
+                ),
+                "use #[pymodule] instead of #[::rustpython_vm::pymodule]",
+            ),
+        ] {
+            let item: Item = item;
+            let tokens = expand(parse_quote!(mod example { #item }));
+            assert!(tokens.contains("compile_error"), "{tokens}");
+            assert!(tokens.contains(message), "{tokens}");
+        }
+    }
+
+    #[test]
+    fn unrelated_attr_path_is_skipped() {
+        let tokens = expand(parse_quote! {
+            mod example {
+                #[rustfmt::skip]
+                #[pyfunction]
+                fn f() {}
+
+                // The macro on an `impl` is expanded on its own.
+                #[vm::pyclass]
+                impl C {}
+            }
+        });
+        assert!(!tokens.contains("compile_error"), "{tokens}");
+        assert!(tokens.contains("PyMethodDef :: new_const"), "{tokens}");
     }
 }

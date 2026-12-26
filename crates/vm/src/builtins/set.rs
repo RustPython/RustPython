@@ -2015,11 +2015,9 @@ mod reference_tests {
     fn frozenset_gc_tracking_covers_native_construction() {
         crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
             let key: PyObjectRef = vm.ctx.new_int(1000).into();
-            let atomic = PyRef::new_ref(
-                PyFrozenSet::from_iter(vm, [key.clone()]).unwrap(),
-                vm.ctx.types.frozenset_type.to_owned(),
-                None,
-            );
+            let atomic = PyFrozenSet::from_iter(vm, [key.clone()])
+                .unwrap()
+                .into_ref(&vm.ctx);
             assert!(!atomic.as_object().is_gc_tracked());
             let nested = PyFrozenSet::from_iter(vm, [atomic.into()])
                 .unwrap()

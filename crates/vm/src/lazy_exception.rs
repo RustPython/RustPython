@@ -396,7 +396,7 @@ text_message!(&str, String, Box<Wtf8>, Wtf8Buf, ascii::AsciiString);
 
 // There is no `From<PyRef<PyBaseException>>`: a second `From` for the error of
 // `PyResult` would leave the error type of `(|| { f()?; Ok(()) })()?` open.
-impl<T: crate::PyPayload + crate::class::StaticType> FromSubclassRef<T> for PyBaseExceptionRef {
+impl<T: crate::PyPayload + crate::class::PyClassDef> FromSubclassRef<T> for PyBaseExceptionRef {
     #[inline]
     fn from_subclass_ref(exc: PyRef<T>) -> Self {
         Self::new(PyRef::from_subclass_ref(exc))

@@ -1077,16 +1077,21 @@ mod decl {
 
     #[pyfunction]
     fn _fatal_error_c_thread() {
-        // This would call Py_FatalError in a new C thread
-        // For RustPython, we just panic in a new thread
+        // CPython calls Py_FatalError in a new C thread. That thread has no
+        // Python thread state, so a free-threaded build reports no Python stack.
         #[cfg(not(target_arch = "wasm32"))]
         {
             suppress_crash_report();
-            std::thread::spawn(|| {
-                panic!("Fatal Python error: in new thread");
-            });
-            // Wait a bit for the thread to panic
-            std::thread::sleep(core::time::Duration::from_secs(1));
+            let _ = thread::spawn(|| {
+                puts(
+                    2, // stderr
+                    "Fatal Python error: faulthandler_fatal_error_thread: in new thread\n\
+                     Python runtime state: initialized\n\n\
+                     Stack (most recent call first):\n  <freed thread state>\n",
+                );
+                host_faulthandler::abort_process();
+            })
+            .join();
         }
     }
 

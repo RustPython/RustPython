@@ -1018,7 +1018,8 @@ pub(crate) mod _asyncio {
     impl PyFutureIter {
         #[pyslot]
         fn slot_alloc(cls: PyTypeRef, nitems: usize, vm: &VirtualMachine) -> PyResult {
-            alloc_default::<Self>(cls, nitems, vm)
+            // SAFETY: the type is not a base type, so cls is the class of Self.
+            unsafe { alloc_default::<Self>(cls, nitems, vm) }
         }
 
         #[pymethod]
@@ -2836,7 +2837,8 @@ pub(crate) mod _asyncio {
 
         #[pyslot]
         fn slot_alloc(cls: PyTypeRef, nitems: usize, vm: &VirtualMachine) -> PyResult {
-            alloc_default::<Self>(cls, nitems, vm)
+            // SAFETY: the type is not a base type, so cls is the class of Self.
+            unsafe { alloc_default::<Self>(cls, nitems, vm) }
         }
 
         fn new(task: PyObjectRef) -> Self {

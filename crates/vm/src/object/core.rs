@@ -15,7 +15,7 @@ use crate::{
     vm::VirtualMachine,
 };
 use crate::{
-    class::StaticType,
+    class::{PyClassDef, StaticType},
     object::traverse::{MaybeTraverse, Traverse, TraverseFn},
 };
 
@@ -837,7 +837,9 @@ impl WeakRefList {
             callback: UnsafeCell::new(callback),
             hash: Radium::new(crate::common::hash::SENTINEL),
         };
-        let weak = PyRef::new_ref(weak_payload, cls, dict);
+        // SAFETY: the callers pass a class whose payload is PyWeak: the
+        // reference and proxy types, or a subclass that weakref.__new__ got.
+        let weak = unsafe { PyRef::new_ref(weak_payload, cls, dict) };
 
         // Re-acquire lock for linked list insertion
         let _lock = weakref_lock::lock(obj as *const PyObject as usize);
@@ -1797,13 +1799,8 @@ impl PyObjectRef {
     /// another downcast can be attempted without unnecessary cloning.
     #[inline]
     pub fn downcast_exact<T: PyPayload>(self, vm: &VirtualMachine) -> Result<PyRefExact<T>, Self> {
-        if self.class().is(T::class(&vm.ctx)) {
-            // TODO: is this always true?
-            assert!(
-                self.downcastable::<T>(),
-                "obj.__class__ is T::class() but payload is not T"
-            );
-            // SAFETY: just asserted that downcastable::<T>()
+        if self.class().is(T::class(&vm.ctx)) && self.downcastable::<T>() {
+            // SAFETY: just checked that downcastable::<T>()
             Ok(unsafe { PyRefExact::new_unchecked(PyRef::from_obj_unchecked(self)) })
         } else {
             Err(self)
@@ -1939,7 +1936,7 @@ impl PyObject {
     #[deprecated(note = "use downcastable instead")]
     #[inline(always)]
     pub fn payload_is<T: PyPayload>(&self) -> bool {
-        self.0.vtable.typeid == T::PAYLOAD_TYPE_ID
+        self.downcastable::<T>()
     }
 
     /// Force to return payload as T.
@@ -1972,7 +1969,10 @@ impl PyObject {
         &self.0.typ
     }
 
-    pub fn set_class(&self, typ: PyTypeRef, vm: &VirtualMachine) {
+    /// # Safety
+    /// The payload of this object must be the one that `typ` promises. See
+    /// [`PyRef::new_ref`].
+    pub(crate) unsafe fn set_class(&self, typ: PyTypeRef, vm: &VirtualMachine) {
         self.0.typ.swap_to_temporary_refs(typ, vm);
     }
 
@@ -2094,9 +2094,14 @@ impl PyObject {
 
     #[inline(always)]
     pub fn downcast_ref_if_exact<T: PyPayload>(&self, vm: &VirtualMachine) -> Option<&Py<T>> {
-        self.class()
-            .is(T::class(&vm.ctx))
-            .then(|| unsafe { self.downcast_unchecked_ref::<T>() })
+        // PyRef::new_ref requires the payload that the class promises, so the
+        // class decides, unless T narrows a class that it shares with another
+        // payload.
+        let is_exact = self.class().is(T::class(&vm.ctx))
+            // SAFETY: the class promises a payload rooted at T::PAYLOAD_TYPE_ID.
+            && (!T::NARROWS_CLASS || unsafe { T::validate_downcastable_from(self) });
+        // SAFETY: just checked that the payload is a valid T.
+        is_exact.then(|| unsafe { self.downcast_unchecked_ref::<T>() })
     }
 
     /// # Safety
@@ -3109,9 +3114,24 @@ impl<T: PyPayload> PyRef<T> {
 }
 
 impl<T: PyPayload + crate::object::MaybeTraverse + core::fmt::Debug> PyRef<T> {
+    /// Allocate an object of class `typ` that holds `payload`.
+    ///
+    /// Prefer [`PyPayload::into_ref`], which uses the class of `T`, or
+    /// [`PyPayload::into_ref_with_type`], which checks the class.
+    ///
+    /// # Safety
+    /// `T` must be the payload that `typ` promises: `typ` is `T::class` or a
+    /// subclass of it that adds no native payload. Downcasts trust the class of
+    /// an object, so a class that promises a larger or different payload makes
+    /// them read memory that was never allocated.
     #[inline(always)]
-    pub fn new_ref(payload: T, typ: crate::builtins::PyTypeRef, dict: Option<PyDictRef>) -> Self {
-        Self::new_ref_impl(payload, typ, dict, true, true)
+    pub unsafe fn new_ref(
+        payload: T,
+        typ: crate::builtins::PyTypeRef,
+        dict: Option<PyDictRef>,
+    ) -> Self {
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::new_ref_impl(payload, typ, dict, true, true) }
     }
 
     /// Allocate without putting the object on a GC list.
@@ -3119,17 +3139,24 @@ impl<T: PyPayload + crate::object::MaybeTraverse + core::fmt::Debug> PyRef<T> {
     /// For objects every interpreter shares, such as static types and the tuples
     /// they own, and for objects allocated before the interpreter that will own
     /// them is current.
+    ///
+    /// # Safety
+    /// Same as [`PyRef::new_ref`].
     #[inline(always)]
-    pub(crate) fn new_ref_untracked(
+    pub(crate) unsafe fn new_ref_untracked(
         payload: T,
         typ: crate::builtins::PyTypeRef,
         dict: Option<PyDictRef>,
     ) -> Self {
-        Self::new_ref_impl(payload, typ, dict, false, false)
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::new_ref_impl(payload, typ, dict, false, false) }
     }
 
     /// Allocate and track internal storage without running collection during
     /// publication. The next ordinary tracked allocation still checks thresholds.
+    ///
+    /// # Safety
+    /// Same as [`PyRef::new_ref`].
     #[cfg(all(
         feature = "host_env",
         any(
@@ -3140,16 +3167,19 @@ impl<T: PyPayload + crate::object::MaybeTraverse + core::fmt::Debug> PyRef<T> {
         ),
         not(any(target_env = "musl", target_env = "sgx"))
     ))]
-    pub(crate) fn new_ref_without_collection(
+    pub(crate) unsafe fn new_ref_without_collection(
         payload: T,
         typ: crate::builtins::PyTypeRef,
         dict: Option<PyDictRef>,
     ) -> Self {
-        Self::new_ref_impl(payload, typ, dict, false, true)
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::new_ref_impl(payload, typ, dict, false, true) }
     }
 
+    /// # Safety
+    /// Same as [`PyRef::new_ref`].
     #[inline(always)]
-    fn new_ref_impl(
+    unsafe fn new_ref_impl(
         payload: T,
         typ: crate::builtins::PyTypeRef,
         dict: Option<PyDictRef>,
@@ -3266,29 +3296,37 @@ where
             marker: PhantomData,
         }
     }
+
+    /// Converts `PyRef<T>` to `PyRef<U>` where U is a native ancestor of T, or
+    /// to a [`PyBaseExceptionRef`](crate::builtins::PyBaseExceptionRef).
+    ///
+    /// See [`Py::upcast_ref`].
     #[inline]
     #[must_use]
     pub fn upcast<R: FromSubclassRef<T>>(self) -> R
     where
-        T: StaticType,
+        T: PyClassDef,
     {
         R::from_subclass_ref(self)
     }
 }
 
-/// An owner that can take a reference to a subclass, for [`PyRef::upcast`].
+/// An owner that can take a reference to a native subclass, for [`PyRef::upcast`].
 pub trait FromSubclassRef<T> {
     fn from_subclass_ref(obj: PyRef<T>) -> Self;
 }
 
-impl<T: PyPayload + StaticType, U: PyPayload + StaticType> FromSubclassRef<T> for PyRef<U> {
+impl<T: PyPayload + PyClassDef, U: PyPayload + PyClassDef> FromSubclassRef<T> for PyRef<U> {
     #[inline]
     fn from_subclass_ref(obj: PyRef<T>) -> Self {
-        debug_assert!(T::static_type().is_subtype(U::static_type()));
-        let obj: PyObjectRef = obj.into();
-        match obj.downcast::<U>() {
-            Ok(upcast_ref) => upcast_ref,
-            Err(_) => unsafe { core::hint::unreachable_unchecked() },
+        assert_native_ancestor::<T, U>();
+        // The Python class or MRO may have changed since this typed reference
+        // was constructed, but the native prefix has not.
+        let ptr = obj.ptr.cast();
+        core::mem::forget(obj);
+        Self {
+            ptr,
+            marker: PhantomData,
         }
     }
 }
@@ -3302,16 +3340,40 @@ impl<T: crate::class::PySubclass> Py<T> {
         unsafe { &*(self as *const Self as *const Py<T::Base>) }
     }
 
-    /// Converts `&Py<T>` to `&Py<U>` where U is an ancestor type.
+    /// Converts `&Py<T>` to `&Py<U>` where U is a native ancestor of T.
+    ///
+    /// The native bases of T decide this, independently of the Python MRO.
+    ///
+    /// # Panics
+    /// Panics if U is not a native ancestor of T. The answer depends only on
+    /// the two types, so a valid conversion has no check left at run time.
     #[inline]
-    pub fn upcast_ref<U: PyPayload + StaticType>(&self) -> &Py<U>
+    pub fn upcast_ref<U: PyPayload + PyClassDef>(&self) -> &Py<U>
     where
-        T: StaticType,
+        T: PyClassDef,
     {
-        debug_assert!(T::static_type().is_subtype(U::static_type()));
-        // SAFETY: T is a subtype of U, so Py<T> can be viewed as Py<U>.
+        assert_native_ancestor::<T, U>();
+        // SAFETY: U is a native ancestor of T, so its payload is a prefix of T
+        // with the same payload offset and a compatible alignment.
         unsafe { &*(self as *const Self as *const Py<U>) }
     }
+}
+
+#[inline(always)]
+fn assert_native_ancestor<T: PyPayload + PyClassDef, U: PyPayload + PyClassDef>() {
+    assert!(
+        T::PAYLOAD_TYPE_ID == U::PAYLOAD_TYPE_ID && is_native_ancestor::<T, U>(),
+        "invalid native upcast"
+    );
+}
+
+/// Whether U is T or one of the bases declared by T and its bases.
+#[inline]
+fn is_native_ancestor<T: PyClassDef, U: PyClassDef>() -> bool {
+    let typeid = TypeId::of::<T>();
+    typeid == TypeId::of::<U>()
+        // The base of `object` is itself.
+        || (typeid != TypeId::of::<T::Base>() && is_native_ancestor::<T::Base, U>())
 }
 
 impl<T> Borrow<PyObject> for PyRef<T> {
@@ -3603,7 +3665,9 @@ pub(crate) fn init_type_hierarchy() -> BootstrapTypeHierarchy {
         tp_version_tag: core::sync::atomic::AtomicU32::new(0),
         tp_versions_used: core::sync::atomic::AtomicU16::new(0),
     };
-    let weakref_type = PyRef::new_ref_untracked(weakref_payload, type_type.clone(), None);
+    // SAFETY: type_type is the class of PyType.
+    let weakref_type =
+        unsafe { PyRef::new_ref_untracked(weakref_payload, type_type.clone(), None) };
     // weakref's mro is [weakref, object]
     weakref_type.mro.write().insert(0, weakref_type.clone());
     register_static(&weakref_type);
@@ -3697,11 +3761,7 @@ mod tests {
     fn pyref_object_ownership_and_raw_roundtrip() {
         let drops = alloc::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
         let ctx = crate::Context::genesis();
-        let typed = PyRef::new_ref(
-            RefProbe(drops.clone()),
-            ctx.types.object_type.to_owned(),
-            None,
-        );
+        let typed = RefProbe(drops.clone()).into_ref(ctx);
         let pointer = typed.as_object() as *const PyObject;
         assert_eq!(typed.as_object().strong_count(), 1);
         let erased: PyRef<PyObject> = typed.clone().into();
@@ -3729,11 +3789,7 @@ mod tests {
         // Both constructors transfer a Vec allocation into erased tuple storage.
         for explicit_type in [false, true] {
             let drops = alloc::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
-            let item = PyRef::new_ref(
-                RefProbe(drops.clone()),
-                ctx.types.object_type.to_owned(),
-                None,
-            );
+            let item = RefProbe(drops.clone()).into_ref(ctx);
             let mut elements = Vec::with_capacity(4);
             elements.push(item.clone());
             let tuple = if explicit_type {
@@ -3754,6 +3810,164 @@ mod tests {
             drop(untyped);
             assert_eq!(drops.load(core::sync::atomic::Ordering::SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn native_downcasts_validate_the_allocation() {
+        use crate::{
+            builtins::builtin_func::{PyNativeFunction, PyNativeMethod},
+            class::PyClassImpl,
+            function::{ItemDoc, PyMethodDef, PyMethodFlags},
+        };
+
+        #[pyclass(module = false, name = "AllocationBase")]
+        #[derive(Debug, PyPayload)]
+        struct AllocationBase {
+            value: usize,
+        }
+
+        #[pyclass(flags(BASETYPE))]
+        impl AllocationBase {}
+
+        #[pyclass(module = false, name = "AllocationDerived", base = AllocationBase)]
+        #[derive(Debug)]
+        struct AllocationDerived {
+            base: AllocationBase,
+            value: usize,
+        }
+
+        #[pyclass]
+        impl AllocationDerived {}
+
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let _ = AllocationBase::make_static_type();
+            let derived = AllocationDerived::make_static_type();
+            // A class reference does not enlarge the allocated Rust payload.
+            assert!(
+                AllocationBase { value: 5 }
+                    .into_ref_with_type(vm, derived.clone())
+                    .is_err()
+            );
+            let base = AllocationBase { value: 5 }.into_ref(&vm.ctx);
+            assert!(!base.as_object().downcastable::<AllocationDerived>());
+            let actual = AllocationDerived {
+                base: AllocationBase { value: 5 },
+                value: 17,
+            }
+            .into_ref_with_type(vm, derived)
+            .unwrap();
+            assert_eq!(
+                actual
+                    .as_object()
+                    .downcast_ref::<AllocationDerived>()
+                    .unwrap()
+                    .value,
+                17
+            );
+            assert_eq!(
+                actual
+                    .as_object()
+                    .downcast_ref::<AllocationBase>()
+                    .unwrap()
+                    .value,
+                5
+            );
+
+            const METHOD: PyMethodDef = PyMethodDef::new_const(
+                "identity",
+                |value: PyObjectRef| value,
+                PyMethodFlags::METHOD,
+                ItemDoc::NONE,
+            );
+            let function = METHOD.build_function(&vm.ctx);
+            // CFunction and CMethod have distinct Python classes and Rust layouts.
+            assert!(!function.as_object().downcastable::<PyNativeMethod>());
+            assert!(
+                function
+                    .as_object()
+                    .downcast_ref_if_exact::<PyNativeMethod>(vm)
+                    .is_none()
+            );
+            assert!(
+                function
+                    .as_object()
+                    .to_owned()
+                    .downcast_exact::<PyNativeMethod>(vm)
+                    .is_err()
+            );
+            let method =
+                METHOD.build_bound_method(&vm.ctx, vm.ctx.none(), vm.ctx.types.object_type);
+            assert!(method.as_object().downcastable::<PyNativeMethod>());
+            assert!(method.as_object().downcastable::<PyNativeFunction>());
+        });
+    }
+
+    #[test]
+    fn exact_downcast_validates_a_payload_that_narrows_its_class() {
+        use crate::builtins::{PyStr, PyUtf8Str};
+        use crate::common::wtf8::{CodePoint, Wtf8Buf};
+
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let utf8 = vm.ctx.new_str("a");
+            let mut wtf8 = Wtf8Buf::new();
+            wtf8.push(CodePoint::from_u32(0xd800).unwrap());
+            let surrogate = vm.ctx.new_str(wtf8);
+            for (string, is_utf8) in [(utf8, true), (surrogate, false)] {
+                let obj = string.as_object();
+                assert!(obj.downcast_ref_if_exact::<PyStr>(vm).is_some());
+                let exact = obj.downcast_ref_if_exact::<PyUtf8Str>(vm);
+                assert_eq!(exact.is_some(), is_utf8);
+                let exact = obj.to_owned().downcast_exact::<PyUtf8Str>(vm);
+                assert_eq!(exact.is_ok(), is_utf8);
+            }
+        });
+    }
+
+    #[test]
+    fn owning_exact_downcast_validates_a_payload_that_borrows_its_class() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            // RefProbe::class is `object`, which does not promise a RefProbe.
+            let object = vm
+                .ctx
+                .new_base_object(vm.ctx.types.object_type.to_owned(), None);
+            assert!(object.downcast_exact::<RefProbe>(vm).is_err());
+        });
+    }
+
+    #[test]
+    fn native_upcasts_ignore_python_mro() {
+        use crate::exceptions::types::{PyException, PyUnicodeError};
+        use core::panic::AssertUnwindSafe;
+        use std::panic::catch_unwind;
+
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let class = vm.ctx.new_class(
+                None,
+                "HiddenOSErrorBase",
+                vm.ctx.exceptions.os_error.to_owned(),
+                Default::default(),
+            );
+            let marker: PyObjectRef = vm.ctx.new_int(42).into();
+            let error = vm.new_os_subtype_error(class.clone(), None, marker.clone());
+            // A custom MRO can omit native bases without changing the allocation.
+            *class.mro.write() = vec![class.clone(), vm.ctx.types.object_type.to_owned()];
+            assert!(!error.as_object().downcastable::<PyException>());
+
+            let base = error.upcast_ref::<PyException>();
+            assert!(base.as_object().is(error.as_object()));
+            assert!(base.to_base().get_arg(0).unwrap().is(&marker));
+            let base = error.clone().upcast::<PyRef<PyException>>();
+            assert!(base.as_object().is(error.as_object()));
+            assert!(base.into_base().get_arg(0).unwrap().is(&marker));
+
+            // Both exception payloads share PAYLOAD_TYPE_ID, but not their layout.
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| error.upcast_ref::<PyUnicodeError>())).is_err()
+            );
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| error.upcast::<PyRef<PyUnicodeError>>())).is_err()
+            );
+        });
     }
 
     #[test]
@@ -3958,20 +4172,23 @@ mod tests {
                     .then(|| vm.ctx.new_dict());
                 // Exercise the allocator boundary directly: an uninitialized
                 // weakref must not be published through GC generation lists.
-                let unpublished = PyRef::new_ref(
-                    PyWeak {
-                        pointers: Pointers::new(),
-                        wr_object: Radium::new(ptr::null_mut()),
-                        list: NonNull::dangling(),
-                        weakrefs_lock: weakref_lock::select(
-                            target.as_object() as *const PyObject as usize
-                        ),
-                        callback: UnsafeCell::new(None),
-                        hash: Radium::new(crate::common::hash::SENTINEL),
-                    },
-                    class.clone(),
-                    dict,
-                );
+                // SAFETY: the class is PyWeak::class.
+                let unpublished = unsafe {
+                    PyRef::new_ref(
+                        PyWeak {
+                            pointers: Pointers::new(),
+                            wr_object: Radium::new(ptr::null_mut()),
+                            list: NonNull::dangling(),
+                            weakrefs_lock: weakref_lock::select(target.as_object()
+                                as *const PyObject
+                                as usize),
+                            callback: UnsafeCell::new(None),
+                            hash: Radium::new(crate::common::hash::SENTINEL),
+                        },
+                        class.clone(),
+                        dict,
+                    )
+                };
                 assert_eq!(unpublished.as_object().0.gc_bits.load(Ordering::Relaxed), 0);
                 assert!(!unpublished.as_object().is_gc_tracked());
                 assert!(

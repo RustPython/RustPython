@@ -276,8 +276,8 @@ fn power_unsigned(base: ComplexParts, exponent: u32) -> ComplexParts {
 }
 
 /// CPython's complex_pow dispatch and arithmetic, shared by the interpreter
-/// and constant folder. `None` signals division by zero; each caller handles
-/// nonfinite results according to its own policy.
+/// and constant folder. `None` signals the domain error that complex_pow
+/// maps to ZeroDivisionError; callers handle range errors separately.
 #[must_use]
 pub fn power(base: ComplexParts, exponent: ComplexParts) -> Option<ComplexParts> {
     let integer = exponent.0 as i32;
@@ -307,12 +307,30 @@ pub fn power(base: ComplexParts, exponent: ComplexParts) -> Option<ComplexParts>
         len *= (-angle * exponent.1).exp();
         phase += exponent.1 * magnitude.ln();
     }
+    // _Py_c_pow uses libm sin/cos and complex_pow maps EDOM to
+    // ZeroDivisionError. glibc sets EDOM for an infinite phase, not for
+    // a NaN phase. This distinction also tells Codegen whether it may fold.
+    if cfg!(all(target_os = "linux", target_env = "gnu")) && phase.is_infinite() {
+        return None;
+    }
     Some((len * phase.cos(), len * phase.sin()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn power_distinguishes_infinite_and_nan_phases() {
+        let inf = f64::INFINITY;
+        assert_eq!(power((2.0, 0.0), (0.0, inf)), None);
+        assert_eq!(power((0.0, 1.0), (inf, 0.0)), None);
+        assert_eq!(power((inf, 0.0), (0.0, 1.0)), None);
+        let (re, im) = power((f64::NAN, 0.0), (0.0, inf)).unwrap();
+        assert!(re.is_nan() && im.is_nan());
+        assert_eq!(power((inf, 0.0), (0.0, 0.0)), Some((1.0, 0.0)));
+    }
 
     #[test]
     fn parse_rejects_internal_whitespace() {

@@ -1118,6 +1118,12 @@ fn compute_ret_spec(
         return RetSpec::Code('i');
     };
 
+    // A class that is not a ctypes type is called with a C int, like any other
+    // callable, even if it has a `_type_`.
+    if restype_type.stg_info_opt().is_none() {
+        return RetSpec::Code('i');
+    }
+
     // Pointer return via TYPEFLAG_ISPOINTER (c_void_p, c_char_p, c_wchar_p, POINTER(T))
     if restype_type
         .stg_info_opt()
@@ -1665,24 +1671,21 @@ fn convert_raw_result(
     call_info: &CallInfo,
     vm: &VirtualMachine,
 ) -> PyResult<Option<PyObjectRef>> {
-    // Result register image as bytes + size (None for void): pointer/scalar
-    // returns are pointer/register sized.
+    // Result as bytes + size (None for void).
     let (result_bytes, result_size) = match result {
         CallValue::Void => return Ok(None),
         CallValue::Pointer(ptr) => (ptr.to_ne_bytes().to_vec(), size_of::<usize>()),
         CallValue::Scalar(bytes) | CallValue::Aggregate(bytes) => (bytes.clone(), bytes.len()),
     };
 
-    // Integer view of the return register, for the fallback branches below.
+    // Integer view of the result, for the fallback branches below. They call
+    // functions that return a C int.
     let result_word: usize = match result {
         CallValue::Pointer(ptr) => *ptr,
-        CallValue::Scalar(bytes) | CallValue::Aggregate(bytes) => {
-            let mut word = [0u8; size_of::<usize>()];
-            let n = bytes.len().min(word.len());
-            word[..n].copy_from_slice(&bytes[..n]);
-            usize::from_ne_bytes(word)
-        }
-        CallValue::Void => 0,
+        CallValue::Scalar(bytes) => bytes
+            .first_chunk()
+            .map_or(0, |bytes| c_int::from_ne_bytes(*bytes) as usize),
+        CallValue::Aggregate(_) | CallValue::Void => 0,
     };
 
     // 1. No restype → return as int

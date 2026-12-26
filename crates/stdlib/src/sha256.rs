@@ -1,7 +1,9 @@
 #[pymodule]
 mod _sha256 {
-    use crate::hashlib::_hashlib::{HashArgs, openssl_sha224, openssl_sha256};
-    use crate::vm::{Py, PyPayload, PyResult, VirtualMachine, builtins::PyModule};
+    use crate::hashlib::_hashlib::{HashArgs, PyHasher, openssl_sha224, openssl_sha256};
+    use crate::vm::{
+        Py, PyPayload, PyResult, VirtualMachine, builtins::PyModule, class::PyClassImpl,
+    };
 
     #[pyfunction]
     fn sha224(args: HashArgs, vm: &VirtualMachine) -> PyResult {
@@ -15,7 +17,8 @@ mod _sha256 {
 
     #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
     pub(crate) fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
-        let _ = vm.import("_hashlib", 0);
+        // The hash type belongs to _hashlib, which may be blocked.
+        let _ = PyHasher::make_static_type();
         __module_exec(vm, module);
         Ok(())
     }

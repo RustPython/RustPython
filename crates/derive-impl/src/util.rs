@@ -25,6 +25,43 @@ pub(crate) const ALL_ALLOWED_NAMES: &[&str] = &[
     "pymember",
 ];
 
+/// The name of an attribute on an item in a `#[pyclass]` or `#[pymodule]` body.
+/// `None` is a path that belongs to someone else, such as `#[rustfmt::skip]`.
+///
+/// A macro runs before names are resolved, so it cannot tell whether `vm` in
+/// `#[vm::pymethod]` is `rustpython_vm`. Such a path is an error, because
+/// skipping it would leave the item out of the class or module.
+pub(crate) fn item_attr_name(attr: &Attribute) -> Result<Option<String>> {
+    let path = attr.path();
+    if let Some(ident) = path.get_ident() {
+        return Ok(Some(ident.to_string()));
+    }
+    let Some(last) = path.segments.last() else {
+        return Ok(None);
+    };
+    let name = last.ident.to_string();
+    // A nested `#[pymodule]` is not handled as an item attribute, but it is
+    // also found by its plain name.
+    if name == "pymodule" || ALL_ALLOWED_NAMES.contains(&name.as_str()) {
+        bail_span!(
+            path,
+            "use #[{name}] instead of #[{leading_colon}{path}]. \
+             A path is not supported here because macros cannot resolve it",
+            leading_colon = if path.leading_colon.is_some() {
+                "::"
+            } else {
+                ""
+            },
+            path = path
+                .segments
+                .iter()
+                .map(|segment| &segment.ident)
+                .format("::"),
+        );
+    }
+    Ok(None)
+}
+
 #[derive(Clone)]
 struct NurseryItem {
     attr_name: Ident,

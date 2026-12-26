@@ -1483,13 +1483,19 @@ impl VirtualMachine {
         // set __spec__, __loader__, etc. attributes. No interpreter owns it
         // until `init_core_modules` tracks it.
         let new_module = |def| {
-            let dict =
-                PyRef::new_ref_untracked(PyDict::default(), ctx.types.dict_type.to_owned(), None);
-            PyRef::new_ref_untracked(
-                PyModule::from_def(def),
-                ctx.types.module_type.to_owned(),
-                Some(dict),
-            )
+            // SAFETY: both classes are the ones of their payload types.
+            unsafe {
+                let dict = PyRef::new_ref_untracked(
+                    PyDict::default(),
+                    ctx.types.dict_type.to_owned(),
+                    None,
+                );
+                PyRef::new_ref_untracked(
+                    PyModule::from_def(def),
+                    ctx.types.module_type.to_owned(),
+                    Some(dict),
+                )
+            }
         };
 
         // Hard-core modules:
