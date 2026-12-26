@@ -208,6 +208,20 @@ impl From<CodePoint> for PyStr {
     }
 }
 
+impl PyStr {
+    /// The payload of a `str` object that is itself a `static`.
+    ///
+    /// # Safety
+    ///
+    /// As for [`StrData::new_static`], the result must never be dropped.
+    pub(crate) const unsafe fn new_static(s: &'static str) -> Self {
+        Self {
+            data: unsafe { StrData::new_static(s) },
+            hash: <PyAtomic<hash::PyHash>>::new(hash::SENTINEL),
+        }
+    }
+}
+
 impl From<StrData> for PyStr {
     fn from(data: StrData) -> Self {
         Self {

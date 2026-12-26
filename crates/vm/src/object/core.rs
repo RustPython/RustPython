@@ -1579,6 +1579,49 @@ impl<T: PyPayload + core::fmt::Debug> Py<T> {
     }
 }
 
+/// An object that is a `static` itself, header and payload, instead of an
+/// allocation: CPython's `_PyRuntime.static_objects`.
+///
+/// It is immortal from the start and never dropped. Everything in it is a
+/// compile-time constant but its class, which RustPython allocates at startup,
+/// so [`Self::init`] has to fill that in before the object can be used.
+#[repr(transparent)]
+pub(crate) struct StaticObject<T>(ManuallyDrop<Py<T>>);
+
+impl<T: PyPayload + MaybeTraverse + fmt::Debug> StaticObject<T> {
+    pub(crate) const fn new(payload: T) -> Self {
+        Self(ManuallyDrop::new(Py {
+            ref_count: RefCount::new_immortal(),
+            vtable: PyObjVTable::of::<T>(),
+            gc_bits: <PyAtomic<u8>>::new(0),
+            gc_generation: <PyAtomic<u8>>::new(GC_UNTRACKED),
+            gc_owner: <PyAtomic<GcOwner>>::new(GC_NO_OWNER),
+            gc_refs: <PyAtomic<u32>>::new(0),
+            gc_pointers: Pointers::new(),
+            typ: PyAtomicRef::new_uninit(),
+            payload,
+        }))
+    }
+
+    /// Complete the object. This is called once, before the object is shared.
+    ///
+    /// # Safety
+    ///
+    /// `typ` must be the class that `T` is the payload of.
+    pub(crate) unsafe fn init(&'static self, typ: PyTypeRef) -> &'static Py<T> {
+        // There is no room in front of the object for what these flags ask for.
+        let flags = &typ.slots.flags;
+        assert!(
+            !flags.has_feature(crate::types::PyTypeFlags::HAS_DICT)
+                && !flags.has_feature(crate::types::PyTypeFlags::HAS_WEAKREF)
+                && typ.slots.member_count == 0,
+            "a static object has no dict, weak references or slots"
+        );
+        self.0.typ.init(typ);
+        &self.0
+    }
+}
+
 /// Thread-local freelist storage for reusing object allocations.
 ///
 /// Wraps a `Vec<*mut PyObject>`. On thread teardown, `Drop` frees raw

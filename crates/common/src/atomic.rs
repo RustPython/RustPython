@@ -92,9 +92,9 @@ impl<T> Default for OncePtr<T> {
 impl<T> OncePtr<T> {
     #[inline]
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            inner: Radium::new(ptr::null_mut()),
+            inner: <PyAtomic<*mut T>>::new(ptr::null_mut()),
         }
     }
 
