@@ -1305,8 +1305,16 @@ impl FormatSpec {
                 magnitude if magnitude.is_nan() => Ok("nan".to_owned()),
                 magnitude if magnitude.is_infinite() => Ok("inf".to_owned()),
                 _ if self.precision.is_some() => Ok(general(Case::Lower)),
-                magnitude if magnitude.fract() == 0.0 => Ok(magnitude.trunc().to_string()),
-                magnitude => Ok(magnitude.to_string()),
+                magnitude => {
+                    // The repr of the part, which keeps ".0" only as "." for "#".
+                    let repr = float::to_string(magnitude);
+                    Ok(match (repr.strip_suffix(".0"), self.alternate_form) {
+                        (Some(integer), true) => format!("{integer}."),
+                        (Some(integer), false) => integer.to_owned(),
+                        (None, true) if !repr.contains('.') => repr.replacen('e', ".e", 1),
+                        (None, _) => repr,
+                    })
+                }
             },
         }?;
         let magnitude_str = match &self.grouping_option {
