@@ -329,6 +329,24 @@ impl<T: PyPayload> Deref for PyAtomicRef<T> {
 }
 
 impl<T: PyPayload> PyAtomicRef<T> {
+    /// A cell that holds no reference yet. Only [`Self::init`] makes it one
+    /// that may be dereferenced.
+    pub(super) const fn new_uninit() -> Self {
+        Self {
+            inner: <PyAtomic<*mut u8>>::new(null_mut()),
+            _phantom: PhantomData,
+        }
+    }
+
+    /// Give a cell made by [`Self::new_uninit`] its reference.
+    pub(super) fn init(&self, pyref: PyRef<T>) {
+        let ptr = pyref.into_non_null().as_ptr().cast::<u8>();
+        // As in `From<PyRef<T>>`.
+        ptr.expose_provenance();
+        let old = Radium::swap(&self.inner, ptr, Ordering::Release);
+        debug_assert!(old.is_null());
+    }
+
     /// Move a reference into an atomic pointer without creating a Rust
     /// reference to the pointee. This is only for bootstrap objects whose
     /// allocation is valid but whose payload is still being initialized.

@@ -6,7 +6,8 @@ use crate::wtf8_index::Wtf8Index;
 use alloc::borrow::Cow;
 use ascii::{AsciiChar, AsciiStr, AsciiString};
 use core::fmt;
-use core::ops::{Bound, RangeBounds};
+use core::ops::{Bound, Deref, RangeBounds};
+use core::ptr::NonNull;
 use core::sync::atomic::Ordering::Relaxed;
 
 #[allow(non_camel_case_types)]
@@ -126,10 +127,67 @@ const MAX_WALK_TO_INDEX: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct StrData {
-    data: Box<Wtf8>,
+    data: StrBuffer,
     kind: StrKind,
     len: StrLen,
     index: Wtf8IndexSlot,
+}
+
+/// The buffer of a [`StrData`]: a `Box<Wtf8>`, except that
+/// [`StrData::new_static`] can point it at static memory.
+///
+/// A `Box` cannot do that, even one that is never dropped, because it asserts
+/// unique access to memory that came from the allocator.
+struct StrBuffer(NonNull<Wtf8>);
+
+// SAFETY: a `StrBuffer` owns its text like a `Box<Wtf8>` does, or shares static
+// text that nothing writes to.
+unsafe impl Send for StrBuffer {}
+unsafe impl Sync for StrBuffer {}
+
+impl StrBuffer {
+    #[inline(always)]
+    const fn as_wtf8(&self) -> &Wtf8 {
+        // SAFETY: the text lives until `self` is dropped.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl From<Box<Wtf8>> for StrBuffer {
+    #[inline(always)]
+    fn from(data: Box<Wtf8>) -> Self {
+        Self(NonNull::from(Box::leak(data)))
+    }
+}
+
+impl Drop for StrBuffer {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: the text came from a `Box`, since a buffer that
+        // `StrData::new_static` made is never dropped.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
+}
+
+impl Deref for StrBuffer {
+    type Target = Wtf8;
+
+    #[inline(always)]
+    fn deref(&self) -> &Wtf8 {
+        self.as_wtf8()
+    }
+}
+
+impl Clone for StrBuffer {
+    fn clone(&self) -> Self {
+        Box::<Wtf8>::from(self.as_wtf8()).into()
+    }
+}
+
+impl fmt::Debug for StrBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_wtf8().fmt(f)
+    }
 }
 
 /// A [`Wtf8Index`] built on first use.
@@ -141,7 +199,7 @@ struct Wtf8IndexSlot(OncePtr<Wtf8Index>);
 
 impl Wtf8IndexSlot {
     #[inline(always)]
-    fn new() -> Self {
+    const fn new() -> Self {
         Self(OncePtr::new())
     }
 
@@ -221,7 +279,7 @@ impl Clone for StrLen {
 impl Default for StrData {
     fn default() -> Self {
         Self {
-            data: <Box<Wtf8>>::default(),
+            data: <Box<Wtf8>>::default().into(),
             kind: StrKind::Ascii,
             len: StrLen::zero(),
             index: Wtf8IndexSlot::new(),
@@ -253,7 +311,7 @@ impl From<Box<AsciiStr>> for StrData {
     fn from(value: Box<AsciiStr>) -> Self {
         Self {
             len: value.len().into(),
-            data: value.into(),
+            data: <Box<Wtf8>>::from(value).into(),
             kind: StrKind::Ascii,
             index: Wtf8IndexSlot::new(),
         }
@@ -272,7 +330,7 @@ impl From<char> for StrData {
             ch.into()
         } else {
             Self {
-                data: ch.to_string().into(),
+                data: <Box<Wtf8>>::from(ch.to_string()).into(),
                 kind: StrKind::Utf8,
                 len: 1.into(),
                 index: Wtf8IndexSlot::new(),
@@ -287,7 +345,7 @@ impl From<CodePoint> for StrData {
             ch.into()
         } else {
             Self {
-                data: Wtf8Buf::from(ch).into(),
+                data: Wtf8Buf::from(ch).into_box().into(),
                 kind: StrKind::Wtf8,
                 len: 1.into(),
                 index: Wtf8IndexSlot::new(),
@@ -297,6 +355,30 @@ impl From<CodePoint> for StrData {
 }
 
 impl StrData {
+    /// A string over static text, for an object that is itself a `static`.
+    ///
+    /// # Safety
+    ///
+    /// The result must never be dropped, since its text is not the allocator's.
+    #[must_use]
+    pub const unsafe fn new_static(data: &'static str) -> Self {
+        let (kind, len) = if data.is_ascii() {
+            (StrKind::Ascii, data.len())
+        } else {
+            // Left for `char_len` to compute.
+            (StrKind::Utf8, usize::MAX)
+        };
+        Self {
+            // SAFETY: UTF-8 is valid WTF-8.
+            data: StrBuffer(NonNull::from_ref(unsafe {
+                Wtf8::from_bytes_unchecked(data.as_bytes())
+            })),
+            kind,
+            len: StrLen(<PyAtomic<usize>>::new(len)),
+            index: Wtf8IndexSlot::new(),
+        }
+    }
+
     /// # Safety
     ///
     /// Given `bytes` must be valid data for given `kind`
@@ -307,7 +389,7 @@ impl StrData {
             _ => StrLen::uncomputed(),
         };
         Self {
-            data,
+            data: data.into(),
             kind,
             len,
             index: Wtf8IndexSlot::new(),
@@ -320,7 +402,7 @@ impl StrData {
     #[must_use]
     pub unsafe fn new_with_char_len(data: Box<Wtf8>, kind: StrKind, char_len: usize) -> Self {
         Self {
-            data,
+            data: data.into(),
             kind,
             len: char_len.into(),
             index: Wtf8IndexSlot::new(),
@@ -329,7 +411,7 @@ impl StrData {
 
     #[inline]
     pub const fn as_wtf8(&self) -> &Wtf8 {
-        &self.data
+        self.data.as_wtf8()
     }
 
     // TODO: rename to to_str
@@ -847,6 +929,28 @@ pub fn transform_decimal_and_space_to_ascii(s: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_static_points_at_the_text() {
+        const TEXTS: [(&str, StrKind, usize); 3] = [
+            ("", StrKind::Ascii, 0),
+            ("ascii", StrKind::Ascii, 5),
+            ("h\u{e9}llo \u{ac00}", StrKind::Utf8, 7),
+        ];
+        for (text, kind, char_len) in TEXTS {
+            // SAFETY: it is never dropped.
+            let data = core::mem::ManuallyDrop::new(unsafe { StrData::new_static(text) });
+            assert_eq!(data.kind(), kind);
+            assert_eq!(data.char_len(), char_len);
+            assert!(core::ptr::eq(data.as_wtf8(), Wtf8::new(text)));
+
+            // A clone owns a copy, so it can be dropped.
+            let clone = StrData::clone(&data);
+            assert!(text.is_empty() || !core::ptr::eq(clone.as_wtf8(), data.as_wtf8()));
+            drop(clone);
+            assert_eq!(data.as_str(), Some(text));
+        }
+    }
 
     #[test]
     fn char_to_decimal_values() {
