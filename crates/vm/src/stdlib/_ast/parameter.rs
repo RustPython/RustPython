@@ -69,7 +69,7 @@ impl Node for ast::Parameters {
         let args =
             PositionalParameters::ast_from_field(vm, source_file, &object, "args", "arguments")?;
         let vararg = get_node_field_opt(vm, &object, "vararg")?
-            .map(|obj| Node::ast_from_object(vm, source_file, obj))
+            .map(|obj| variadic_parameter_from_object(vm, source_file, obj))
             .transpose()?;
         let kwonlyargs =
             KeywordParameters::ast_from_field(vm, source_file, &object, "kwonlyargs", "arguments")?;
@@ -81,7 +81,7 @@ impl Node for ast::Parameters {
             "arguments",
         )?;
         let kwarg = get_node_field_opt(vm, &object, "kwarg")?
-            .map(|obj| Node::ast_from_object(vm, source_file, obj))
+            .map(|obj| variadic_parameter_from_object(vm, source_file, obj))
             .transpose()?;
         let defaults = ParameterDefaults::ast_from_field_preserve_none(
             vm,
@@ -189,27 +189,51 @@ impl Node for ast::Parameter {
         source_file: &AstSourceContext,
         _object: PyObjectRef,
     ) -> PyResult<Self> {
-        let mut name: ast::Identifier =
-            get_required_identifier_field(vm, source_file, &_object, "arg", "arg")?;
-        let annotation = get_node_field_opt(vm, &_object, "annotation")?
-            .map(|obj| Node::ast_from_object(vm, source_file, obj))
-            .transpose()?;
-        let type_comment = get_ast_string_field_opt(vm, &_object, "type_comment")?;
-        let (runtime_type_comment, runtime_type_comment_bytes) = type_comment
-            .map_or((None, None), |type_comment| {
-                super::constant::runtime_string_from_pyobject(vm, &type_comment)
-            });
-        let range = range_from_object(vm, source_file, &_object, "arg")?;
-        name.range = range.range;
-        Ok(Self {
-            node_index: range.node_index(),
-            name,
-            annotation,
-            range: range.range,
-            runtime_type_comment,
-            runtime_type_comment_bytes,
-        })
+        parameter_from_object::<true>(vm, source_file, _object)
     }
+}
+
+fn variadic_parameter_from_object(
+    vm: &VirtualMachine,
+    source_file: &AstSourceContext,
+    object: PyObjectRef,
+) -> PyResult<Box<ast::Parameter>> {
+    // Preserve the boxed-node traversal guard. CPython validate_arguments
+    // visits variadic annotations but does not call validate_args for them.
+    vm.with_recursion(" while traversing AST node", || {
+        parameter_from_object::<false>(vm, source_file, object).map(Box::new)
+    })
+}
+
+fn parameter_from_object<const VALIDATE: bool>(
+    vm: &VirtualMachine,
+    source_file: &AstSourceContext,
+    object: PyObjectRef,
+) -> PyResult<ast::Parameter> {
+    let mut name: ast::Identifier =
+        get_required_identifier_field(vm, source_file, &object, "arg", "arg")?;
+    let annotation = get_node_field_opt(vm, &object, "annotation")?
+        .map(|obj| Node::ast_from_object(vm, source_file, obj))
+        .transpose()?;
+    let type_comment = get_ast_string_field_opt(vm, &object, "type_comment")?;
+    let (runtime_type_comment, runtime_type_comment_bytes) = type_comment
+        .map_or((None, None), |type_comment| {
+            super::constant::runtime_string_from_pyobject(vm, &type_comment)
+        });
+    let range = if VALIDATE {
+        range_from_object(vm, source_file, &object, "arg")?
+    } else {
+        range_from_object_unvalidated(vm, source_file, &object, "arg")?
+    };
+    name.range = range.range;
+    Ok(ast::Parameter {
+        node_index: range.node_index(),
+        name,
+        annotation,
+        range: range.range,
+        runtime_type_comment,
+        runtime_type_comment_bytes,
+    })
 }
 
 // product
@@ -241,7 +265,7 @@ impl Node for ast::Keyword {
             .map(|obj| Node::ast_from_object(vm, source_file, obj))
             .transpose()?;
         let value = get_required_node_field(vm, source_file, &_object, "value", "keyword")?;
-        let range = range_from_object(vm, source_file, &_object, "keyword")?;
+        let range = range_from_object_unvalidated(vm, source_file, &_object, "keyword")?;
         Ok(Self {
             node_index: range.node_index(),
             arg,
