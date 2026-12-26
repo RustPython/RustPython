@@ -76,17 +76,6 @@ pub const fn version() -> &'static str {
     }
 }
 
-const fn z_size_to_u64(value: core::ffi::c_ulong) -> u64 {
-    #[cfg(all(target_pointer_width = "64", not(windows)))]
-    {
-        value
-    }
-    #[cfg(any(target_pointer_width = "32", windows))]
-    {
-        value as u64
-    }
-}
-
 const fn z_checksum_length(value: ChecksumLength) -> libz_rs_sys::z_off64_t {
     #[cfg(any(
         all(windows, not(target_env = "gnu")),
@@ -206,6 +195,23 @@ fn stream_message(stream: &z_stream) -> Option<&str> {
     }
 }
 
+// zlib's lifetime totals use unsigned long, which is only 32 bits on
+// Windows even in a 64-bit process. Use the per-call buffer counters as
+// CPython does, rather than deriving buffer offsets from those totals.
+struct Progress {
+    consumed: usize,
+    produced: usize,
+}
+
+impl Progress {
+    fn from_remaining(stream: &z_stream, available_in: u32, available_out: u32) -> Self {
+        Self {
+            consumed: (available_in - stream.avail_in) as usize,
+            produced: (available_out - stream.avail_out) as usize,
+        }
+    }
+}
+
 /// The public `zlib_rs::Deflate` wrapper exposes only the common constructor.
 /// Python's streaming API needs the full zlib configuration and exact native
 /// state copies, so the engine owns the crate's low-level `z_stream` instead.
@@ -228,27 +234,21 @@ impl RawDeflate {
         }
     }
 
-    fn total_in(&self) -> u64 {
-        z_size_to_u64(self.stream.total_in)
-    }
-
-    fn total_out(&self) -> u64 {
-        z_size_to_u64(self.stream.total_out)
-    }
-
     fn compress(
         &mut self,
         input: &[u8],
         output: &mut [u8],
         flush: DeflateFlush,
-    ) -> Result<Status, DeflateError> {
-        self.stream.avail_in = input.len().min(u32::MAX as usize) as u32;
-        self.stream.avail_out = output.len().min(u32::MAX as usize) as u32;
+    ) -> (Result<Status, DeflateError>, Progress) {
+        let available_in = input.len().min(CHUNKSIZE) as u32;
+        let available_out = output.len().min(CHUNKSIZE) as u32;
+        self.stream.avail_in = available_in;
+        self.stream.avail_out = available_out;
         self.stream.next_in = input.as_ptr();
         self.stream.next_out = output.as_mut_ptr();
         let stream = unsafe { DeflateStream::from_stream_mut(&mut self.stream) }
             .expect("initialized deflate stream");
-        match deflate::deflate(stream, flush) {
+        let result = match deflate::deflate(stream, flush) {
             ReturnCode::Ok => Ok(Status::Ok),
             ReturnCode::StreamEnd => Ok(Status::StreamEnd),
             ReturnCode::BufError => Ok(Status::BufError),
@@ -259,7 +259,11 @@ impl RawDeflate {
             ReturnCode::ErrNo | ReturnCode::VersionError => {
                 unreachable!("pure-Rust deflate returned an unsupported status")
             }
-        }
+        };
+        (
+            result,
+            Progress::from_remaining(&self.stream, available_in, available_out),
+        )
     }
 
     fn set_dictionary(&mut self, dictionary: &[u8]) -> Result<(), DeflateError> {
@@ -325,14 +329,6 @@ impl RawInflate {
         }
     }
 
-    fn total_in(&self) -> u64 {
-        z_size_to_u64(self.stream.total_in)
-    }
-
-    fn total_out(&self) -> u64 {
-        z_size_to_u64(self.stream.total_out)
-    }
-
     fn error_message(&self) -> Option<&str> {
         stream_message(&self.stream)
     }
@@ -342,14 +338,16 @@ impl RawInflate {
         input: &[u8],
         output: &mut [u8],
         flush: InflateFlush,
-    ) -> Result<Status, InflateError> {
-        self.stream.avail_in = input.len().min(u32::MAX as usize) as u32;
-        self.stream.avail_out = output.len().min(u32::MAX as usize) as u32;
+    ) -> (Result<Status, InflateError>, Progress) {
+        let available_in = input.len().min(CHUNKSIZE) as u32;
+        let available_out = output.len().min(CHUNKSIZE) as u32;
+        self.stream.avail_in = available_in;
+        self.stream.avail_out = available_out;
         self.stream.next_in = input.as_ptr();
         self.stream.next_out = output.as_mut_ptr();
         let stream = unsafe { InflateStream::from_stream_mut(&mut self.stream) }
             .expect("initialized inflate stream");
-        match unsafe { inflate::inflate(stream, flush) } {
+        let result = match unsafe { inflate::inflate(stream, flush) } {
             ReturnCode::Ok => Ok(Status::Ok),
             ReturnCode::StreamEnd => Ok(Status::StreamEnd),
             ReturnCode::BufError => Ok(Status::BufError),
@@ -362,7 +360,11 @@ impl RawInflate {
             ReturnCode::ErrNo | ReturnCode::VersionError => {
                 unreachable!("pure-Rust inflate returned an unsupported status")
             }
-        }
+        };
+        (
+            result,
+            Progress::from_remaining(&self.stream, available_in, available_out),
+        )
     }
 
     fn set_dictionary(&mut self, dictionary: &[u8]) -> Result<(), InflateError> {
@@ -421,14 +423,9 @@ fn decompress_chunks(
             }
             let mut output = try_zeroed(additional).ok_or(DecompressError::Memory)?;
 
-            let prev_in = d.total_in();
-            let prev_out = d.total_out();
-            let res = d.decompress(chunk, &mut output, flush);
-            let consumed = d.total_in() - prev_in;
-            let produced = (d.total_out() - prev_out) as usize;
+            let (res, Progress { consumed, produced }) = d.decompress(chunk, &mut output, flush);
             buf.extend_from_slice(&output[..produced]);
-
-            data.advance(consumed as usize);
+            data.advance(consumed);
 
             match res {
                 Ok(status) => {
@@ -557,13 +554,9 @@ impl Compressor {
         for mut chunk in data.chunks(CHUNKSIZE) {
             while !chunk.is_empty() {
                 let mut output = [0; DEF_BUF_SIZE];
-                let prev_in = compressor.total_in();
-                let prev_out = compressor.total_out();
-                compressor
-                    .compress(chunk, &mut output, DeflateFlush::NoFlush)
-                    .map_err(|e| e.as_str().to_owned())?;
-                let consumed = (compressor.total_in() - prev_in) as usize;
-                let produced = (compressor.total_out() - prev_out) as usize;
+                let (result, Progress { consumed, produced }) =
+                    compressor.compress(chunk, &mut output, DeflateFlush::NoFlush);
+                result.map_err(|e| e.as_str().to_owned())?;
                 buf.extend_from_slice(&output[..produced]);
                 chunk = &chunk[consumed..];
             }
@@ -591,11 +584,9 @@ impl Compressor {
         let mut buf = Vec::new();
         let status = loop {
             let mut output = [0; DEF_BUF_SIZE];
-            let prev_out = compressor.total_out();
-            let status = compressor
-                .compress(&[], &mut output, flush)
-                .map_err(|e| e.as_str().to_owned())?;
-            let produced = (compressor.total_out() - prev_out) as usize;
+            let (result, progress) = compressor.compress(&[], &mut output, flush);
+            let status = result.map_err(|e| e.as_str().to_owned())?;
+            let produced = progress.produced;
             buf.extend_from_slice(&output[..produced]);
             if produced != output.len() || status == Status::StreamEnd {
                 break status;
@@ -711,7 +702,7 @@ impl Decompressor {
             return Err(DecompressError::Zlib(USE_AFTER_FINISH_ERR.to_owned()));
         };
 
-        let prev_in = d.total_in();
+        let mut chunks = Chunker::new(data);
         let res = if is_flush {
             // ignore zdict on a flush, finish on the final chunk
             let calc_flush = |final_chunk| {
@@ -721,17 +712,22 @@ impl Decompressor {
                     InflateFlush::NoFlush
                 }
             };
-            decompress_all(data, d, None, bufsize, max_length, calc_flush)
+            decompress_chunks(&mut chunks, d, None, bufsize, max_length, calc_flush)
         } else {
-            decompress_all(data, d, zdict.as_deref(), bufsize, max_length, |_| {
-                InflateFlush::SyncFlush
-            })
+            decompress_chunks(
+                &mut chunks,
+                d,
+                zdict.as_deref(),
+                bufsize,
+                max_length,
+                |_| InflateFlush::SyncFlush,
+            )
         };
         let (ret, stream_end) = match res {
             Ok((buf, stream_end)) => (Ok(buf), stream_end),
             Err(err) => (Err(err), false),
         };
-        let consumed = (d.total_in() - prev_in) as usize;
+        let consumed = data.len() - chunks.len();
 
         // save unused input: past the end of the stream it is unused_data and
         // unconsumed_tail is emptied, otherwise it is the new unconsumed_tail
@@ -1049,6 +1045,27 @@ mod tests {
         }
         assert_eq!(out, b"streamed content ".repeat(100));
         assert!(d.eof());
+    }
+
+    #[test]
+    fn streaming_dictionary_preserves_trailing_input() {
+        let dictionary = b"shared-prefix: shared-prefix: ";
+        let data = b"shared-prefix: payload";
+        let mut compressor = Compressor::new(6, 8, MAX_WBITS, 8, 0, Some(dictionary)).unwrap();
+        let mut compressed = compressor.compress(data).unwrap();
+        compressed.extend(compressor.flush(Z_FINISH).unwrap());
+        compressed.extend_from_slice(b"trailer");
+
+        let mut inflater = Decompressor::new(MAX_WBITS, Some(dictionary.to_vec())).unwrap();
+        let mut decoded = inflater.decompress(&compressed, Some(5)).unwrap();
+        assert_eq!(decoded, data[..5]);
+        assert!(!inflater.eof());
+        let tail = inflater.unconsumed_tail().to_vec();
+        decoded.extend(inflater.decompress(&tail, None).unwrap());
+        assert_eq!(decoded, data);
+        assert!(inflater.eof());
+        assert_eq!(inflater.unused_data(), b"trailer");
+        assert!(inflater.unconsumed_tail().is_empty());
     }
 
     #[test]
