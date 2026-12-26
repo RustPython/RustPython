@@ -4161,7 +4161,8 @@ impl ExecutingFrame<'_> {
                         // Check if the exception already has traceback entries before
                         // we add ours. If it does, it was propagated from a callee
                         // function and we should not re-contextualize it.
-                        let had_prior_traceback = exception.traceback().is_some();
+                        let next = exception.traceback();
+                        let had_prior_traceback = next.is_some();
 
                         // PyTraceBack_Here always adds a new entry without
                         // checking for duplicates. Each time an exception passes through
@@ -4170,8 +4171,6 @@ impl ExecutingFrame<'_> {
                         if complete_frame
                             && let Some((loc, _end_loc)) = frame.code.locations.get(idx)
                         {
-                            let next = exception.traceback();
-
                             let new_traceback = PyTraceback::new(
                                 next,
                                 frame.frame_object(vm),
@@ -6005,6 +6004,12 @@ impl ExecutingFrame<'_> {
                 // Stack: [exc, type] -> [exc, bool]
                 let exc_type = self.pop_value();
                 let exc = self.top_value();
+
+                // An exception's own class is a valid match.
+                if exc.class().is(&exc_type) {
+                    self.push_value(vm.ctx.new_bool(true).into());
+                    return Ok(None);
+                }
 
                 // Validate that exc_type inherits from BaseException
                 if let Some(tuple_of_exceptions) = exc_type.downcast_ref::<PyTuple>() {

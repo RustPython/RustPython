@@ -323,11 +323,13 @@ impl VirtualMachine {
     }
 
     pub fn new_no_attribute_error(&self, obj: PyObjectRef, name: PyStrRef) -> PyBaseExceptionRef {
-        let msg = format!(
-            "'{}' object has no attribute '{}'",
-            obj.class().slot_name(),
-            name
-        );
+        let class = obj.class().slot_name();
+        let msg = match name.to_str() {
+            // One allocation, and none of the machinery of `format!`.
+            Some(name) => ["'", &class, "' object has no attribute '", name, "'"].concat(),
+            None => format!("'{class}' object has no attribute '{name}'"),
+        };
+        drop(class);
         let attribute_error = self.new_attribute_error(msg);
 
         // Use existing set_attribute_error_context function
