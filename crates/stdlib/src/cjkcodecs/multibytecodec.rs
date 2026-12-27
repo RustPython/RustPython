@@ -14,7 +14,7 @@ mod _multibytecodec {
         class::PyClassImpl,
         function::{ArgBytesLike, FuncArgs, OptionalArg, PySetterValue},
         protocol::PySequence,
-        types::{Constructor, Initializer},
+        types::Constructor,
     };
     use rustpython_bigint::{BigInt, Sign};
 
@@ -720,18 +720,16 @@ mod _multibytecodec {
         }
     }
 
-    /// `mbiencoder_init` and friends: `__new__` did the work, so the
-    /// pure-Python `__init__` further along the MRO must not run.
-    impl Initializer for MultibyteIncrementalEncoder {
-        type Args = FuncArgs;
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+    #[pyclass(with(Constructor), flags(BASETYPE))]
+    impl MultibyteIncrementalEncoder {
+        // mbiencoder_init and friends: `__new__` did the work, so the
+        // pure-Python `__init__` further along the MRO must not run.
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        #[pyslot]
+        fn slot_init(_zelf: &PyObject, _args: FuncArgs, _vm: &VirtualMachine) -> PyResult<()> {
             Ok(())
         }
-    }
 
-    #[pyclass(with(Constructor, Initializer), flags(BASETYPE))]
-    impl MultibyteIncrementalEncoder {
         #[pygetset]
         fn errors(zelf: &Py<Self>, vm: &VirtualMachine) -> PyStrRef {
             zelf.inner.lock().errors.name(vm)
@@ -851,18 +849,16 @@ mod _multibytecodec {
         }
     }
 
-    /// `mbiencoder_init` and friends: `__new__` did the work, so the
-    /// pure-Python `__init__` further along the MRO must not run.
-    impl Initializer for MultibyteIncrementalDecoder {
-        type Args = FuncArgs;
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+    #[pyclass(with(Constructor), flags(BASETYPE))]
+    impl MultibyteIncrementalDecoder {
+        // mbiencoder_init and friends: `__new__` did the work, so the
+        // pure-Python `__init__` further along the MRO must not run.
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        #[pyslot]
+        fn slot_init(_zelf: &PyObject, _args: FuncArgs, _vm: &VirtualMachine) -> PyResult<()> {
             Ok(())
         }
-    }
 
-    #[pyclass(with(Constructor, Initializer), flags(BASETYPE))]
-    impl MultibyteIncrementalDecoder {
         #[pygetset]
         fn errors(zelf: &Py<Self>, vm: &VirtualMachine) -> PyStrRef {
             zelf.inner.lock().errors.name(vm)
@@ -999,18 +995,16 @@ mod _multibytecodec {
         }
     }
 
-    /// `mbiencoder_init` and friends: `__new__` did the work, so the
-    /// pure-Python `__init__` further along the MRO must not run.
-    impl Initializer for MultibyteStreamReader {
-        type Args = FuncArgs;
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+    #[pyclass(with(Constructor), flags(BASETYPE))]
+    impl MultibyteStreamReader {
+        // mbiencoder_init and friends: `__new__` did the work, so the
+        // pure-Python `__init__` further along the MRO must not run.
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        #[pyslot]
+        fn slot_init(_zelf: &PyObject, _args: FuncArgs, _vm: &VirtualMachine) -> PyResult<()> {
             Ok(())
         }
-    }
 
-    #[pyclass(with(Constructor, Initializer), flags(BASETYPE))]
-    impl MultibyteStreamReader {
         #[pygetset]
         fn errors(zelf: &Py<Self>, vm: &VirtualMachine) -> PyStrRef {
             zelf.inner.lock().errors.name(vm)
@@ -1159,18 +1153,16 @@ mod _multibytecodec {
         }
     }
 
-    /// `mbiencoder_init` and friends: `__new__` did the work, so the
-    /// pure-Python `__init__` further along the MRO must not run.
-    impl Initializer for MultibyteStreamWriter {
-        type Args = FuncArgs;
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
+    #[pyclass(with(Constructor), flags(BASETYPE))]
+    impl MultibyteStreamWriter {
+        // mbiencoder_init and friends: `__new__` did the work, so the
+        // pure-Python `__init__` further along the MRO must not run.
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        #[pyslot]
+        fn slot_init(_zelf: &PyObject, _args: FuncArgs, _vm: &VirtualMachine) -> PyResult<()> {
             Ok(())
         }
-    }
 
-    #[pyclass(with(Constructor, Initializer), flags(BASETYPE))]
-    impl MultibyteStreamWriter {
         #[pygetset]
         fn errors(zelf: &Py<Self>, vm: &VirtualMachine) -> PyStrRef {
             zelf.inner.lock().errors.name(vm)

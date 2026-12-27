@@ -27,8 +27,8 @@ mod _collections {
         recursion::ReprGuard,
         sliceable::SequenceIndexOp,
         types::{
-            AsMapping, AsNumber, AsSequence, Comparable, Constructor, GetDescriptor, Initializer,
-            IterNext, Iterable, PyComparisonOp, SelfIter,
+            AsMapping, AsNumber, AsSequence, Comparable, Constructor, GetDescriptor, IterNext,
+            Iterable, PyComparisonOp, SelfIter,
         },
         utils::collection_repr,
         vm::{MAX_MEMORY_SIZE, thread::PyOperation},
@@ -498,9 +498,55 @@ mod _collections {
 
     #[pyclass(
         flags(BASETYPE, HAS_WEAKREF),
-        with(Constructor, Initializer, AsNumber, AsSequence, Comparable, Iterable)
+        with(Constructor, AsNumber, AsSequence, Comparable, Iterable)
     )]
     impl Py<PyDeque> {
+        #[pymethod]
+        fn __init__(
+            zelf: &Self,
+            PyDequeOptions { iterable, maxlen }: PyDequeOptions,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            zelf.operation.with(vm, || {
+                // TODO: This is _basically_ pyobject_to_opt_usize in itertools.rs
+                // need to move that function elsewhere and refactor usages.
+                let maxlen = if let Some(obj) = maxlen.into_option() {
+                    if !vm.is_none(&obj) {
+                        let maxlen: isize = obj
+                            .downcast_ref::<PyInt>()
+                            .ok_or_else(|| vm.new_type_error("an integer is required."))?
+                            .try_to_primitive(vm)?;
+
+                        if maxlen.is_negative() {
+                            return Err(vm.new_value_error("maxlen must be non-negative."));
+                        }
+                        Some(maxlen as usize)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let removed = {
+                    let mut data = zelf.data.write();
+                    data.maxlen = maxlen;
+                    let removed = core::mem::take(&mut data.items);
+                    if !removed.is_empty() {
+                        zelf.state.fetch_add(1);
+                    }
+                    removed
+                };
+                // Release old elements before iterating; their finalizers can add new ones.
+                drop(removed);
+
+                let Some(iterable) = iterable.into_option() else {
+                    return Ok(());
+                };
+                zelf.extend_inner(&iterable, false, vm)
+            })
+        }
+
         #[pymethod]
         #[inline]
         fn __repr__(
@@ -797,55 +843,6 @@ mod _collections {
 
         fn py_new(_cls: &Py<PyType>, _args: Self::Args, vm: &VirtualMachine) -> PyResult<Self> {
             Ok(Self::new(vm))
-        }
-    }
-
-    impl Initializer for PyDeque {
-        type Args = PyDequeOptions;
-
-        fn init(
-            zelf: &Py<Self>,
-            PyDequeOptions { iterable, maxlen }: Self::Args,
-            vm: &VirtualMachine,
-        ) -> PyResult<()> {
-            zelf.operation.with(vm, || {
-                // TODO: This is _basically_ pyobject_to_opt_usize in itertools.rs
-                // need to move that function elsewhere and refactor usages.
-                let maxlen = if let Some(obj) = maxlen.into_option() {
-                    if !vm.is_none(&obj) {
-                        let maxlen: isize = obj
-                            .downcast_ref::<PyInt>()
-                            .ok_or_else(|| vm.new_type_error("an integer is required."))?
-                            .try_to_primitive(vm)?;
-
-                        if maxlen.is_negative() {
-                            return Err(vm.new_value_error("maxlen must be non-negative."));
-                        }
-                        Some(maxlen as usize)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                let removed = {
-                    let mut data = zelf.data.write();
-                    data.maxlen = maxlen;
-                    let removed = core::mem::take(&mut data.items);
-                    if !removed.is_empty() {
-                        zelf.state.fetch_add(1);
-                    }
-                    removed
-                };
-                // Release old elements before iterating; their finalizers can add new ones.
-                drop(removed);
-
-                let Some(iterable) = iterable.into_option() else {
-                    return Ok(());
-                };
-                zelf.extend_inner(&iterable, false, vm)
-            })
         }
     }
 
@@ -1313,11 +1310,34 @@ mod _collections {
         }
     }
 
-    #[pyclass(
-        with(AsMapping, AsNumber, Initializer),
-        flags(BASETYPE, MAPPING, HAS_DICT)
-    )]
+    #[pyclass(with(AsMapping, AsNumber), flags(BASETYPE, MAPPING, HAS_DICT))]
     impl Py<PyDefaultDict> {
+        #[pyslot]
+        fn slot_init(zelf: &PyObject, mut args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            let zelf: &Self = zelf.try_to_ref(vm)?;
+            let default_factory = args.take_positional().map_or(Ok(None), |factory| {
+                let is_none = factory.is(&vm.ctx.none());
+
+                if !is_none && !factory.is_callable() {
+                    Err(vm.new_type_error("first argument must be callable or None"))
+                } else if is_none {
+                    Ok(None)
+                } else {
+                    Ok(Some(factory))
+                }
+            })?;
+
+            zelf.default_factory.store(default_factory);
+
+            zelf.dict.update(
+                OptionalArg::from_option(args.take_positional()),
+                args.kwargs,
+                vm,
+            )?;
+
+            Ok(())
+        }
+
         #[pyslot]
         fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
             PyDefaultDict::default()
@@ -1429,34 +1449,6 @@ mod _collections {
                 .ok_or_else(|| vm.new_system_error("bad argument to internal function"))?;
             dict.merge_object(rhs, vm)?;
             Ok(new)
-        }
-    }
-
-    impl Initializer for PyDefaultDict {
-        type Args = FuncArgs;
-
-        fn init(zelf: &Py<Self>, mut args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            let default_factory = args.take_positional().map_or(Ok(None), |factory| {
-                let is_none = factory.is(&vm.ctx.none());
-
-                if !is_none && !factory.is_callable() {
-                    Err(vm.new_type_error("first argument must be callable or None"))
-                } else if is_none {
-                    Ok(None)
-                } else {
-                    Ok(Some(factory))
-                }
-            })?;
-
-            zelf.default_factory.store(default_factory);
-
-            zelf.dict.update(
-                OptionalArg::from_option(args.take_positional()),
-                args.kwargs,
-                vm,
-            )?;
-
-            Ok(())
         }
     }
 

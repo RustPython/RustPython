@@ -185,7 +185,7 @@ impl<'a> TryFromBorrowedObject<'a> for PyBytesInner {
 }
 
 #[derive(FromArgs)]
-pub struct ByteInnerNewOptions {
+pub(crate) struct ByteInnerNewOptions {
     #[pyarg(any, optional)]
     pub source: OptionalArg<PyObjectRef>,
     #[pyarg(any, optional)]
@@ -245,7 +245,11 @@ impl ByteInnerNewOptions {
     /// `from_object` is how a source that is neither a size nor a string is
     /// read: `bytes()` and `bytearray()` differ in whether they ask it how long
     /// it is.
-    pub fn get_inner(self, from_object: FromObject, vm: &VirtualMachine) -> PyResult<PyBytesInner> {
+    pub(crate) fn get_inner(
+        self,
+        from_object: FromObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyBytesInner> {
         self.get_inner_with_zero_count(from_object, vm)
             .map(|(inner, _)| inner)
     }

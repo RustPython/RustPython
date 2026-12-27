@@ -20,8 +20,8 @@ pub(crate) mod ordered_dict {
         protocol::{PyIter, PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
         recursion::ReprGuard,
         types::{
-            AsMapping, AsNumber, AsSequence, Comparable, Initializer, IterNext, Iterable,
-            PyComparisonOp, SelfIter,
+            AsMapping, AsNumber, AsSequence, Comparable, IterNext, Iterable, PyComparisonOp,
+            SelfIter,
         },
     };
     use std::collections::HashMap;
@@ -343,10 +343,19 @@ pub(crate) mod ordered_dict {
     }
 
     #[pyclass(
-        with(AsMapping, AsNumber, AsSequence, Comparable, Initializer, Iterable),
+        with(AsMapping, AsNumber, AsSequence, Comparable, Iterable),
         flags(BASETYPE, MAPPING, HAS_DICT, HAS_WEAKREF)
     )]
     impl Py<PyOrderedDict> {
+        #[pymethod]
+        fn __init__(
+            zelf: &Self,
+            (other, kwargs): (OptionalArg<PyObjectRef>, KwArgs),
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            Self::update(zelf.to_owned(), other, kwargs, vm)
+        }
+
         #[pyslot]
         fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
             PyOrderedDict::default()
@@ -624,14 +633,6 @@ pub(crate) mod ordered_dict {
             vm: &VirtualMachine,
         ) -> PyResult<PyGenericAlias> {
             PyGenericAlias::from_args(cls, args, vm)
-        }
-    }
-
-    impl Initializer for PyOrderedDict {
-        type Args = (OptionalArg<PyObjectRef>, KwArgs);
-
-        fn init(zelf: &Py<Self>, (other, kwargs): Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            Py::<Self>::update(zelf.to_owned(), other, kwargs, vm)
         }
     }
 

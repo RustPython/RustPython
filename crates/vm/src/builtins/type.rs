@@ -26,8 +26,8 @@ use crate::{
     object::{Traverse, TraverseFn},
     protocol::{PyIterReturn, PyNumberMethods},
     types::{
-        AsNumber, CSlots, Callable, Constructor, GetAttr, Initializer, OwnedCSlots, PyTypeFlags,
-        PyTypeSlots, SLOT_DEFS, SetAttr, TypeDataRef, TypeDataRefMut, TypeDataSlot, VectorCallFunc,
+        AsNumber, CSlots, Callable, Constructor, GetAttr, OwnedCSlots, PyTypeFlags, PyTypeSlots,
+        SLOT_DEFS, SetAttr, TypeDataRef, TypeDataRefMut, TypeDataSlot, VectorCallFunc,
     },
     vm::SegmentedTable,
 };
@@ -2393,7 +2393,6 @@ impl Py<PyType> {
     with(
         Py,
         Constructor,
-        Initializer,
         GetAttr,
         SetAttr,
         Callable,
@@ -2403,6 +2402,19 @@ impl Py<PyType> {
     flags(BASETYPE, HAS_DICT, HAS_WEAKREF, TYPE_SUBCLASS)
 )]
 impl PyType {
+    // type_init
+    #[pyslot]
+    fn slot_init(_zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        // type.__init__() takes 1 or 3 arguments
+        if args.args.len() == 1 && !args.kwargs.is_empty() {
+            return Err(vm.new_type_error("type.__init__() takes no keyword arguments"));
+        }
+        if args.args.len() != 1 && args.args.len() != 3 {
+            return Err(vm.new_type_error("type.__init__() takes 1 or 3 arguments"));
+        }
+        Ok(())
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
@@ -3077,26 +3089,6 @@ pub(crate) fn rendered_item_doc(name: &str, doc: ItemDoc) -> Option<&'static str
     }
     doc.text
         .and_then(|text| get_doc_from_internal_doc(name, text))
-}
-
-impl Initializer for PyType {
-    type Args = FuncArgs;
-
-    // type_init
-    fn slot_init(_zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-        // type.__init__() takes 1 or 3 arguments
-        if args.args.len() == 1 && !args.kwargs.is_empty() {
-            return Err(vm.new_type_error("type.__init__() takes no keyword arguments"));
-        }
-        if args.args.len() != 1 && args.args.len() != 3 {
-            return Err(vm.new_type_error("type.__init__() takes 1 or 3 arguments"));
-        }
-        Ok(())
-    }
-
-    fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-        unreachable!("slot_init is defined")
-    }
 }
 
 impl GetAttr for PyType {

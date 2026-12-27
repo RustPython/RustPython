@@ -19,15 +19,15 @@ use crate::{
     convert::{ToPyResult, TransmuteFromObject},
     dict_inner::{self, DictSize},
     function::{
-        ArgIterable, FuncArgs, NameOthers, OptionalArg, PosArgs, PyArithmeticValue,
-        PyComparisonValue,
+        ArgIterable, FuncArgs, NameOthers, OptionalArg, PosArgs, PositionalIterable,
+        PyArithmeticValue, PyComparisonValue,
     },
     object::{Traverse, TraverseFn},
     protocol::{PyIterReturn, PyNumberMethods, PySequenceMethods},
     recursion::ReprGuard,
     types::AsNumber,
     types::{
-        AsSequence, Comparable, Constructor, DefaultConstructor, Initializer, IterNext, Iterable,
+        AsSequence, Comparable, Constructor, DefaultConstructor, IterNext, Iterable,
         PyComparisonOp, SelfIter,
     },
     utils::collection_repr,
@@ -928,10 +928,19 @@ impl PySet {
 }
 
 #[pyclass(
-    with(Constructor, Initializer, AsSequence, Comparable, Iterable, AsNumber),
+    with(Constructor, AsSequence, Comparable, Iterable, AsNumber),
     flags(BASETYPE, _MATCH_SELF, HAS_WEAKREF)
 )]
 impl Py<PySet> {
+    #[pymethod]
+    fn __init__(zelf: &Self, args: PositionalIterable, vm: &VirtualMachine) -> PyResult<()> {
+        zelf.clear();
+        if let OptionalArg::Present(it) = args.iterable {
+            zelf.update(PosArgs::<PyObjectRef, NameOthers>::named(vec![it]), vm)?;
+        }
+        Ok(())
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(
@@ -1095,18 +1104,6 @@ impl Py<PySet> {
 }
 
 impl DefaultConstructor for PySet {}
-
-impl Initializer for PySet {
-    type Args = crate::function::PositionalIterable;
-
-    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-        zelf.clear();
-        if let OptionalArg::Present(it) = args.iterable {
-            zelf.update(PosArgs::<PyObjectRef, NameOthers>::named(vec![it]), vm)?;
-        }
-        Ok(())
-    }
-}
 
 impl AsSequence for PySet {
     fn as_sequence() -> &'static PySequenceMethods {
@@ -1911,7 +1908,8 @@ fn vectorcall_set(
     let zelf: &Py<PyType> = zelf_obj.downcast_ref().unwrap();
     let obj = PySet::default().into_ref_with_type(vm, zelf.to_owned())?;
     let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
-    PySet::slot_init(obj.as_object(), func_args, vm)?;
+    let args: PositionalIterable = func_args.bind_for(vm, "set")?;
+    Py::<PySet>::__init__(&obj, args, vm)?;
     Ok(obj.into())
 }
 
