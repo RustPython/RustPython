@@ -269,3 +269,48 @@ def check_deep_calls_through_new_closures():
 
 
 check_deep_calls_through_new_closures()
+
+
+# While a callee runs, `f_lasti` of its caller names the CALL.
+def check_caller_lasti_during_call():
+    import dis
+    import sys
+
+    def observe(fail):
+        lasti = sys._getframe(2).f_lasti
+        if fail:
+            raise ValueError(lasti)
+        return lasti
+
+    def make_function():
+        def callee(fail):
+            return observe(fail)
+
+        return callee
+
+    def make_method():
+        class Owner:
+            def method(self, fail):
+                return observe(fail)
+
+        return Owner().method
+
+    def caller(func, fail):
+        return func(fail)
+
+    (call,) = [i.offset for i in dis.get_instructions(caller) if i.opname == "CALL"]
+    for make in (make_function, make_method):
+        warm = make()
+        assert {caller(warm, False) for _ in range(100)} == {call}
+        for func in (warm, make()):
+            assert caller(func, False) == call
+            try:
+                caller(func, True)
+            except ValueError as exc:
+                assert exc.args == (call,)
+                assert exc.__traceback__.tb_next.tb_frame.f_lasti == call
+            else:
+                assert False, "ValueError expected"
+
+
+check_caller_lasti_during_call()

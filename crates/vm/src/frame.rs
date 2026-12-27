@@ -2894,6 +2894,24 @@ pub(crate) fn trampoline_handle_exception(
     }
 }
 
+/// Put a caller suspended by a `TailCall` back at its CALL. The run loop has
+/// already moved it past the inline cache, but `f_lasti` must name the CALL
+/// until the callee returns.
+#[inline]
+pub(crate) fn park_at_call(iframe: &mut InterpreterFrame, call_index: u32) {
+    iframe.lasti.store(call_index + 1, Relaxed);
+}
+
+/// Skip the inline cache of the CALL a caller was parked at, now that the
+/// callee has returned a value. This is CPython's `return_offset`.
+#[inline]
+pub(crate) fn skip_call_cache(iframe: &mut InterpreterFrame, call_index: u32) {
+    const CACHES: u32 = Opcode::Call.cache_entries() as u32;
+    // Nothing moves a suspended caller: assigning its `f_lineno` is an error.
+    debug_assert_eq!(iframe.lasti.load(Relaxed), call_index + 1);
+    iframe.lasti.store(call_index + 1 + CACHES, Relaxed);
+}
+
 /// Borrow an `InterpreterFrame` as an `ExecutingFrame`.
 #[inline(always)]
 fn exec_iframe<'a>(
@@ -4189,6 +4207,12 @@ impl ExecutingFrame<'_> {
                 }
                 // Instruction raised an exception
                 Err(exception) => {
+                    // A failed instruction does not get past its inline cache:
+                    // tracers and callbacks see it in `f_lasti`.
+                    // RERAISE has no cache, and may have restored an earlier one.
+                    if caches > 0 {
+                        lasti_cell.store(lasti_before, Relaxed);
+                    }
                     #[cold]
                     fn prepare_exception(
                         frame: &ExecutingFrame<'_>,
@@ -8681,7 +8705,7 @@ impl ExecutingFrame<'_> {
                     self.execute_instruction(original_op, arg, do_extend_arg, vm)
                 };
                 let orig_caches = original_op.to_base().unwrap_or(original_op).cache_entries();
-                if orig_caches > 0 && self.lasti() == lasti_before_dispatch {
+                if orig_caches > 0 && result.is_ok() && self.lasti() == lasti_before_dispatch {
                     self.update_lasti(|i| *i += orig_caches as u32);
                 }
                 result

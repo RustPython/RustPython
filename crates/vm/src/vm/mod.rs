@@ -2485,7 +2485,7 @@ impl VirtualMachine {
         // A finished entry frame returns out of the trampoline.
         macro_rules! dispatch {
             ($iframe:expr, $kind:expr, $result:expr) => {{
-                let iframe = $iframe;
+                let mut iframe = $iframe;
                 let kind = $kind;
                 match $result {
                     Ok(ExecutionResult::TailCall) => {
@@ -2494,6 +2494,8 @@ impl VirtualMachine {
                         // thread's data stack; this is the first handle.
                         let pending = self.take_pending_tailcall();
                         let callee = unsafe { TrampolineIFrame::from_ptr(pending.callee.as_ptr()) };
+                        // The caller stays at its CALL while the callee runs.
+                        crate::frame::park_at_call(iframe.as_mut(), pending.call_index);
                         self.trampoline_push(SuspendedFrame {
                             iframe,
                             kind,
@@ -2652,6 +2654,9 @@ impl VirtualMachine {
                         }
                         Outcome::Value(value) => {
                             iframe.as_mut().localsplus.push_stack(value);
+                            if let Some(call_index) = call_index {
+                                crate::frame::skip_call_cache(iframe.as_mut(), call_index);
+                            }
                             let result = self.trampoline_run(iframe.as_mut(), &kind);
                             dispatch!(iframe, kind, result)
                         }
