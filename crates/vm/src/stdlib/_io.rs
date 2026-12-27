@@ -178,9 +178,9 @@ mod _io {
         convert::ToPyObject,
         exceptions::nul_char_error,
         function::{
-            ArgBytesLike, ArgContiguousBytesLike, ArgIntoBool, ArgIterable, ArgMemoryBuffer,
-            ArgNulFreeStr, ArgumentError, Either, FromArgs, FsPath, FuncArgs, IntoFuncArgs,
-            OptionalArg, OptionalOption, Param, PySetterValue, PySsize,
+            ArgBytesLike, ArgCInt, ArgContiguousBytesLike, ArgIntoBool, ArgIterable,
+            ArgMemoryBuffer, ArgNulFreeStr, ArgumentError, Either, FromArgs, FsPath, FuncArgs,
+            IntoFuncArgs, OptionalArg, OptionalOption, Param, PySetterValue, PySsize,
         },
         protocol::{
             BufferDescriptor, BufferMethods, BufferResizeGuard, PyBuffer, PyIterReturn, VecBuffer,
@@ -6581,15 +6581,38 @@ mod _io {
     #[derive(FromArgs)]
     struct IoOpenArgs {
         file: PyObjectRef,
-        #[pyarg(any, default = "r")]
-        mode: PyUtf8StrRef,
-        #[pyarg(flatten)]
-        opts: OpenArgs,
+        #[pyarg(any, optional, py_default = "'r'")]
+        mode: OptionalArg<ArgNulFreeStr>,
+        #[pyarg(any, default = ArgCInt::from(-1), py_default = "-1")]
+        buffering: ArgCInt,
+        #[pyarg(any, optional)]
+        encoding: Option<ArgNulFreeStr>,
+        #[pyarg(any, optional)]
+        errors: Option<ArgNulFreeStr>,
+        #[pyarg(any, optional)]
+        newline: Option<ArgNulFreeStr>,
+        #[pyarg(any, default = true)]
+        closefd: ArgIntoBool,
+        #[pyarg(any, optional)]
+        opener: Option<PyObjectRef>,
     }
 
     #[pyfunction]
     fn open(args: IoOpenArgs, vm: &VirtualMachine) -> PyResult {
-        io_open(args.file, Some(args.mode.as_str()), args.opts, vm)
+        let mode = args.mode.into_option();
+        io_open(
+            args.file,
+            mode.as_ref().map(|s| s.as_str()),
+            OpenArgs {
+                buffering: args.buffering.value as isize,
+                encoding: args.encoding.map(ArgNulFreeStr::into_utf8_ref),
+                errors: args.errors.map(ArgNulFreeStr::into_utf8_ref),
+                newline: args.newline.map(ArgNulFreeStr::into_utf8_ref),
+                closefd: args.closefd.into(),
+                opener: args.opener,
+            },
+            vm,
+        )
     }
 
     #[derive(FromArgs)]
@@ -6729,6 +6752,16 @@ mod _io {
             }
         }
 
+        // Warn if line buffering is requested in binary mode
+        if opts.buffering == 1 && matches!(mode.encode, EncodeMode::Bytes) {
+            crate::stdlib::_warnings::warn(
+                vm.ctx.exceptions.runtime_warning,
+                "line buffering (buffering=1) isn't supported in binary mode, the default buffer size will be used".to_owned(),
+                1,
+                vm,
+            )?;
+        }
+
         // Construct a RawIO (subclass of RawIOBase)
         // On Windows, use _WindowsConsoleIO for console handles.
         // This is subsequently consumed by a Buffered Class.
@@ -6777,16 +6810,6 @@ mod _io {
                 _ => isatty()?,
             }
         };
-
-        // Warn if line buffering is requested in binary mode
-        if opts.buffering == 1 && matches!(mode.encode, EncodeMode::Bytes) {
-            crate::stdlib::_warnings::warn(
-                vm.ctx.exceptions.runtime_warning,
-                "line buffering (buffering=1) isn't supported in binary mode, the default buffer size will be used".to_owned(),
-                1,
-                vm,
-            )?;
-        }
 
         let line_buffering = opts.buffering == 1 || isatty;
 
