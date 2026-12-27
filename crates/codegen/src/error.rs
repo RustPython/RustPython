@@ -1,6 +1,6 @@
-use alloc::fmt;
+use alloc::{boxed::Box, fmt};
 use core::fmt::Display;
-use rustpython_compiler_core::SourceLocation;
+use rustpython_compiler_core::{SourceLocation, SourceLocationRange};
 use thiserror::Error;
 
 // pub type CodegenError = rustpython_parser_core::source_code::LocatedError<CodegenErrorType>;
@@ -15,6 +15,16 @@ pub struct CodegenError {
 }
 
 impl CodegenError {
+    /// Signed coordinates from an AST object when OneIndexed cannot represent them.
+    #[must_use]
+    pub fn ast_syntax_location(&self) -> Option<SourceLocationRange> {
+        if let CodegenErrorType::AstSyntaxDiagnostic { location, .. } = &self.error {
+            Some(*location)
+        } else {
+            None
+        }
+    }
+
     /// _PyCompile_Error constructs SyntaxError with a location tuple. The
     /// symbol table and future-feature scanner add location attributes later.
     #[must_use]
@@ -79,6 +89,10 @@ pub enum CodegenErrorType {
     /// Invalid delete
     Delete(&'static str),
     SyntaxError(String),
+    AstSyntaxDiagnostic {
+        error: Box<Self>,
+        location: SourceLocationRange,
+    },
     SymbolTable(String),
     /// Multiple `*` detected
     MultipleStarArgs,
@@ -144,6 +158,7 @@ impl fmt::Display for CodegenErrorType {
             Self::Assign(target) => write!(f, "cannot assign to {target}"),
             Self::Delete(target) => write!(f, "cannot delete {target}"),
             Self::SyntaxError(err) | Self::SymbolTable(err) => write!(f, "{}", err.as_str()),
+            Self::AstSyntaxDiagnostic { error, .. } => error.fmt(f),
             Self::MultipleStarArgs => {
                 write!(f, "multiple starred expressions in assignment")
             }

@@ -2216,22 +2216,54 @@ pub trait Initializer: PyPayload {
     #[inline]
     #[pyslot]
     fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-        let zelf = match zelf.try_to_ref::<Self>(vm) {
-            Ok(zelf) => zelf,
-            Err(err) => {
-                debug_assert!(
-                    !zelf.fast_isinstance(Self::class(&vm.ctx)),
-                    "This type `{}` doesn't seem to support `init`. Override `slot_init` instead",
-                    zelf.class().name()
-                );
-                return Err(err);
-            }
-        };
-        let args: Self::Args = args.bind_for(vm, Callee::of::<Self>(vm))?;
-        Self::init(zelf, args, vm)
+        invoke_typed_initializer::<Self, Self::Args, false>(zelf, args, vm, Self::init)
     }
 
     fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()>;
+}
+
+// Shared by the trait and by the typed #[pymethod] slot wrapper.
+// Extra keywords are ignored when DROP_KWARGS_WHEN_NEW_OVERRIDDEN is set and a
+// subclass replaced tp_new. Removed kwargs stay alive until init returns.
+#[doc(hidden)]
+#[inline]
+pub fn invoke_typed_initializer<
+    T: PyPayload,
+    A: FromArgs,
+    const DROP_KWARGS_WHEN_NEW_OVERRIDDEN: bool,
+>(
+    zelf: &PyObject,
+    args: FuncArgs,
+    vm: &VirtualMachine,
+    init: impl FnOnce(&Py<T>, A, &VirtualMachine) -> PyResult<()>,
+) -> PyResult<()> {
+    let zelf = match zelf.try_to_ref::<T>(vm) {
+        Ok(zelf) => zelf,
+        Err(err) => {
+            debug_assert!(
+                !zelf.fast_isinstance(T::class(&vm.ctx)),
+                "This type `{}` doesn't seem to support `init`. Override `slot_init` instead",
+                zelf.class().name()
+            );
+            return Err(err);
+        }
+    };
+    let (args, _dropped_kwargs) = if DROP_KWARGS_WHEN_NEW_OVERRIDDEN && !args.kwargs.is_empty() {
+        let cls = zelf.class();
+        let base = T::class(&vm.ctx);
+        if !cls.is(base) && cls.slots.new.load().map(fn_addr) != base.slots.new.load().map(fn_addr)
+        {
+            let mut args = args;
+            let dropped_kwargs = core::mem::take(&mut args.kwargs);
+            (args, Some(dropped_kwargs))
+        } else {
+            (args, None)
+        }
+    } else {
+        (args, None)
+    };
+    let args: A = args.bind_for(vm, Callee::of::<T>(vm))?;
+    init(zelf, args, vm)
 }
 
 #[pyclass]
@@ -2297,27 +2329,6 @@ pub trait GetDescriptor: PyPayload {
         let zelf = Self::_as_pyref(zelf, vm)?;
         let obj = obj.unwrap_or_else(|| vm.ctx.none.as_object());
         Ok((zelf, obj))
-    }
-
-    #[inline]
-    fn _check<'a, 'b>(
-        zelf: &'a PyObject,
-        obj: Option<&'b PyObject>,
-        vm: &VirtualMachine,
-    ) -> Option<(&'a Py<Self>, &'b PyObject)> {
-        // CPython descr_check
-        let obj = obj?;
-        // if (!PyObject_TypeCheck(obj, descr->d_type)) {
-        //     PyErr_Format(PyExc_TypeError,
-        //                  "descriptor '%V' for '%.100s' objects "
-        //                  "doesn't apply to a '%.100s' object",
-        //                  descr_name((PyDescrObject *)descr), "?",
-        //                  descr->d_type->slot_name,
-        //                  obj->ob_type->slot_name);
-        //     *pres = NULL;
-        //     return 1;
-        // } else {
-        Some((Self::_as_pyref(zelf, vm).unwrap(), obj))
     }
 
     #[inline]

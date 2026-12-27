@@ -1086,6 +1086,58 @@ finally:
     _interpreters.destroy(interp)
 
 
+# A finalizer that runs in the last collection still gets the exception types that
+# it kept from before. A warning filter may never be collected.
+for keep, expected in (
+    ("struct.error.late = late", {b"same."}),
+    (
+        "warnings.simplefilter('ignore', type('W', (Warning,), {'late': late}))",
+        {b"same.", b"."},
+    ),
+):
+    reader, writer = os.pipe()
+    try:
+        interp = _interpreters.create()
+        try:
+            res = _interpreters.exec(
+                interp,
+                f"""
+import os
+import struct
+import warnings
+
+class Late:
+    def __del__(
+        self,
+        unpack=struct.Struct("i").unpack,
+        error=struct.error,
+        any_error=BaseException,
+        write=os.write,
+    ):
+        try:
+            unpack(b"")
+        except error:
+            write({writer}, b"same")
+        except any_error:
+            write({writer}, b"different")
+
+late = Late()
+late.cycle = late
+{keep}
+del late
+""",
+            )
+            assert res is None, res
+        finally:
+            _interpreters.destroy(interp)
+        os.write(writer, b".")
+        data = os.read(reader, 100)
+        assert data in expected, (keep, data)
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+
 # A finalizer that runs when `sys` is cleared can still use every codec function.
 reader, writer = os.pipe()
 try:

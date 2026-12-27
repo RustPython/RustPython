@@ -428,23 +428,10 @@ pub struct PosixSpawnConfig<'a> {
     pub scheduler: Option<PosixSpawnScheduler>,
 }
 
+pub use crate::fcntl::set_inheritable_raw;
+
 pub fn set_inheritable(fd: BorrowedFd<'_>, inheritable: bool) -> std::io::Result<()> {
     set_inheritable_raw(fd.as_raw_fd(), inheritable)
-}
-
-/// Set inheritance for an integer descriptor without asserting that it is open.
-pub fn set_inheritable_raw(fd: i32, inheritable: bool) -> std::io::Result<()> {
-    use nix::fcntl;
-
-    let flags = fcntl::FdFlag::from_bits_truncate(nix::errno::Errno::result(unsafe {
-        libc::fcntl(fd, libc::F_GETFD)
-    })?);
-    let mut new_flags = flags;
-    new_flags.set(fcntl::FdFlag::FD_CLOEXEC, !inheritable);
-    if flags != new_flags {
-        nix::errno::Errno::result(unsafe { libc::fcntl(fd, libc::F_SETFD, new_flags.bits()) })?;
-    }
-    Ok(())
 }
 
 pub fn is_session_leader() -> bool {
@@ -732,24 +719,6 @@ pub fn write_fd_raw(fd: i32, buf: &[u8]) -> std::io::Result<usize> {
         .map_err(std::io::Error::from)
 }
 
-pub fn pread(fd: i32, buf: &mut [u8], offset: libc::off_t) -> std::io::Result<usize> {
-    let ret = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), offset) };
-    if ret == -1 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(ret as usize)
-    }
-}
-
-pub fn pwrite(fd: i32, buf: &[u8], offset: libc::off_t) -> std::io::Result<usize> {
-    let ret = unsafe { libc::pwrite(fd, buf.as_ptr().cast(), buf.len(), offset) };
-    if ret == -1 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(ret as usize)
-    }
-}
-
 pub fn fchownat(
     dir_fd: BorrowedFd<'_>,
     path: &OsStr,
@@ -870,6 +839,29 @@ pub fn utimes(
 }
 
 #[cfg(all(any(target_os = "wasi", unix), not(target_os = "redox")))]
+const fn timespec(time: crate::os::FileTime) -> libc::timespec {
+    libc::timespec {
+        tv_sec: time.seconds,
+        tv_nsec: time.nanoseconds as _,
+    }
+}
+
+#[cfg(all(any(target_os = "wasi", unix), not(target_os = "redox")))]
+pub fn set_file_times(
+    fd: i32,
+    access: crate::os::FileTime,
+    modified: crate::os::FileTime,
+) -> std::io::Result<()> {
+    let times = [timespec(access), timespec(modified)];
+    let ret = unsafe { libc::futimens(fd, times.as_ptr()) };
+    if ret < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(all(any(target_os = "wasi", unix), not(target_os = "redox")))]
 pub fn set_file_times_at(
     dir_fd: i32,
     path: &CStr,
@@ -877,11 +869,7 @@ pub fn set_file_times_at(
     modified: crate::os::FileTime,
     follow_symlinks: bool,
 ) -> std::io::Result<()> {
-    let ts = |time: crate::os::FileTime| libc::timespec {
-        tv_sec: time.seconds,
-        tv_nsec: time.nanoseconds as _,
-    };
-    let times = [ts(access), ts(modified)];
+    let times = [timespec(access), timespec(modified)];
     let ret = unsafe {
         libc::utimensat(
             dir_fd,
@@ -1280,7 +1268,10 @@ pub fn setpgid_if_needed(pgid_to_set: libc::pid_t) -> nix::Result<()> {
     Ok(())
 }
 
-pub fn setgroups_if_needed(groups: Option<&[u32]>) -> nix::Result<()> {
+pub fn setgroups_if_needed(
+    #[cfg_attr(any(target_os = "ios", target_os = "redox"), expect(unused_variables))]
+    groups: Option<&[u32]>,
+) -> nix::Result<()> {
     #[cfg(not(any(target_os = "ios", target_os = "redox")))]
     if let Some(groups) = groups {
         // The caller prepares this array before fork.  Call libc directly so

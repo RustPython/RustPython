@@ -15,11 +15,11 @@
 //! With a directory source, an explicit module name prefixes the frozen entries.
 
 use crate::Diagnostic;
+use alloc::collections::BTreeMap;
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use rustpython_compiler_core::{Mode, bytecode::CodeObject, frozen};
 use std::{
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -91,7 +91,7 @@ impl CompilationSource {
         mode: Mode,
         module_name: Option<&str>,
         compiler: &dyn Compiler,
-    ) -> Result<HashMap<String, CompiledModule>, Diagnostic> {
+    ) -> Result<BTreeMap<String, CompiledModule>, Diagnostic> {
         match &self.kind {
             CompilationSourceKind::Dir { base, rel_path } => {
                 // An explicit name treats this directory as a package root.
@@ -149,8 +149,10 @@ impl CompilationSource {
         parent: &str,
         mode: Mode,
         compiler: &dyn Compiler,
-    ) -> Result<HashMap<String, CompiledModule>, Diagnostic> {
-        let mut code_map = HashMap::new();
+    ) -> Result<BTreeMap<String, CompiledModule>, Diagnostic> {
+        // Sorted by module name, so that every build of the same source freezes
+        // the same bytes. `read_dir` has no fixed order.
+        let mut code_map = BTreeMap::new();
         let paths = fs::read_dir(path)
             .or_else(|e| {
                 // Without symlink support git checks a symlink out as a text file

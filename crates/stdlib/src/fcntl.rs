@@ -336,6 +336,7 @@ mod fcntl {
         Ok(())
     }
 
+    #[cfg(not(target_os = "wasi"))]
     #[derive(FromArgs)]
     struct LockfArgs {
         #[pyarg(positional, default = 0)]

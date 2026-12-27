@@ -46,7 +46,7 @@ pub mod crt_fd;
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 pub mod fileutils;
 pub mod fs;
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, target_os = "wasi"))]
 pub mod locale;
 #[cfg(feature = "native-certs")]
 pub mod native_certs;

@@ -1694,6 +1694,18 @@ match value:
     }
 
     #[test]
+    fn match_value_preprocessing_keeps_unrecognized_binary_shapes() {
+        for source in ["1 + 2", "1.0 + 2.0"] {
+            let mut expr = ruff_python_parser::parse_expression(source)
+                .unwrap()
+                .into_syntax()
+                .body;
+            fold_match_value_constant_expr(&mut expr);
+            assert!(matches!(*expr, ast::Expr::BinOp(_)));
+        }
+    }
+
+    #[test]
     fn folds_match_value_complex_complex_binop_in_preprocess() {
         let left = ast::Expr::NumberLiteral(ast::ExprNumberLiteral {
             node_index: AtomicNodeIndex::NONE,

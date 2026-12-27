@@ -144,6 +144,7 @@ pub fn duration_since_system_now() -> Result<Duration, SystemTimeError> {
 }
 
 #[cfg(any(unix, target_os = "wasi"))]
+#[cfg_attr(target_env = "musl", allow(deprecated))]
 pub type TimeT = libc::time_t;
 
 #[cfg(windows)]

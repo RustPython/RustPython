@@ -1,10 +1,15 @@
 import codecs
+import errno
+import gc
 import io
 import os
 import sys
+import threading
 from io import (
     BufferedIOBase,
+    BufferedRandom,
     BufferedReader,
+    BufferedWriter,
     BytesIO,
     FileIO,
     IncrementalNewlineDecoder,
@@ -15,6 +20,35 @@ from io import (
 from tempfile import TemporaryDirectory
 
 from testutils import assert_raises
+
+
+# TextIOWrapper validates an embedded NUL unconditionally. A regular build
+# looks up a handler only when a codec needs it; -X dev checks at construction.
+def test_textio_initial_error_handler():
+    with assert_raises(ValueError):
+        TextIOWrapper(BytesIO(), encoding="ascii", errors="strict\0")
+
+    # The development-mode check is covered by test_io.test_general.
+    if sys.flags.dev_mode or hasattr(sys, "gettotalrefcount"):
+        return
+
+    handler = "rustpython_test_textio_late_handler"
+    with TextIOWrapper(BytesIO(b"a\xff"), encoding="ascii", errors=handler) as stream:
+        assert stream.errors == handler
+        with assert_raises(LookupError):
+            stream.read()
+
+    data = BytesIO()
+    with TextIOWrapper(data, encoding="ascii", errors=handler) as stream:
+        assert stream.write("a") == 1
+        codecs.register_error(handler, lambda exc: ("?", exc.end))
+        assert stream.write("\xe9") == 1
+        stream.flush()
+        assert data.getvalue() == b"a?"
+
+
+test_textio_initial_error_handler()
+
 
 # The limit counts from the current position, not from the start of the chunk.
 text = TextIOWrapper(BytesIO(b"aaa\nb\nccccc\n"))
@@ -306,6 +340,75 @@ def test_textio_reconfigure():
         stream.reconfigure()
         assert stream.flush_count == 1
 
+    class FlushError(Exception):
+        pass
+
+    class FailingFlush(RecordingFlush):
+        fail = True
+
+        def flush(self):
+            if self.fail:
+                raise FlushError
+            return super().flush()
+
+    for name in ("encoding", "errors"):
+        options = {name: "\udcfe"}
+        with RecordingFlush(BytesIO(b"abc"), encoding="ascii") as stream:
+            assert stream.read(1) == "a"
+            with assert_raises(UnsupportedOperation):
+                stream.reconfigure(**options)
+            assert stream.flush_count == 0
+
+        stream = FailingFlush(BytesIO(), encoding="ascii")
+        try:
+            with assert_raises(FlushError):
+                stream.reconfigure(**options)
+        finally:
+            stream.fail = False
+            stream.close()
+
+    with RecordingFlush(BytesIO(), encoding="ascii") as stream:
+        errors = "\udcff"
+        encoding = "\udcfe"
+        try:
+            stream.reconfigure(encoding=encoding, errors=errors)
+        except UnicodeEncodeError as error:
+            assert error.object == encoding
+        else:
+            raise AssertionError("expected UnicodeEncodeError")
+        assert stream.flush_count == 1
+
+    for encoding in ("locale\0", "no-such-codec"):
+        with RecordingFlush(BytesIO(), encoding="ascii") as stream:
+            with assert_raises(UnicodeEncodeError) as caught:
+                stream.reconfigure(encoding=encoding, errors="\udcff")
+            assert caught.exception.object == "\udcff"
+            assert stream.flush_count == 1
+            assert stream.encoding == "ascii"
+
+    # Codec calls see C-string prefixes, but the wrapper exposes the
+    # original Python strings. Exact "locale" is a separate sentinel.
+    with TextIOWrapper(BytesIO(b"a\xffb"), encoding="ascii") as stream:
+        stream.reconfigure(encoding="ascii\0suffix", errors="ignore\0suffix")
+        assert stream.encoding == "ascii\0suffix"
+        assert stream.errors == "ignore\0suffix"
+        assert stream.read() == "ab"
+
+    with TextIOWrapper(BytesIO(), encoding="utf-8") as stream:
+        for encoding, prefix in (
+            ("locale\0suffix", "locale"),
+            ("badcodec\0suffix", "badcodec"),
+        ):
+            with assert_raises(LookupError, _msg=f"unknown encoding: {prefix}"):
+                stream.reconfigure(encoding=encoding)
+        assert stream.encoding == "utf-8"
+
+    with TextIOWrapper(BytesIO(b"\xff"), encoding="ascii") as stream:
+        stream.reconfigure(errors="rustpython-no-such-handler")
+        assert stream.errors == "rustpython-no-such-handler"
+        with assert_raises(LookupError):
+            stream.read()
+
     class WideIndex:
         def __index__(self):
             return 1 << 32
@@ -586,6 +689,35 @@ for _bad in (
         _textio.tell()
 
 
+def test_delegated_io_results():
+    flush_result = object()
+    close_result = object()
+
+    class ResultBuffer(BytesIO):
+        def flush(self):
+            super().flush()
+            return flush_result
+
+        def close(self):
+            super().close()
+            return close_result
+
+    reader = BufferedReader(ResultBuffer())
+    assert reader.flush() is flush_result
+    reader.close()
+
+    text = TextIOWrapper(ResultBuffer(), encoding="utf-8")
+    assert text.close() is close_result
+    assert text.close() is None
+
+    # IOBase.__exit__ forwards close's result, including its truth value.
+    with BufferedReader(ResultBuffer()):
+        raise RuntimeError("close returns a truthy value")
+
+
+test_delegated_io_results()
+
+
 # Reinitialization releases arguments after unlocking the stream.
 for _type, _content in ((BytesIO, b"hello"), (StringIO, "hello")):
     _stream = _type(_content)
@@ -658,6 +790,67 @@ def test_text_iteration_readline_contract():
                 operation()
             assert str(error.exception) == "underlying buffer has been detached"
         assert calls == []
+
+
+def test_text_codec_factory_order():
+    events = []
+    fail_decoder = False
+
+    class Binary(BytesIO):
+        def readable(self):
+            events.append("readable")
+            return super().readable()
+
+        def writable(self):
+            events.append("writable")
+            return super().writable()
+
+    class DecoderError(Exception):
+        pass
+
+    def decoder(errors):
+        events.append("decoder")
+        if fail_decoder:
+            raise DecoderError
+        return codecs.getincrementaldecoder("ascii")(errors)
+
+    def encoder(errors):
+        events.append("encoder")
+        return codecs.getincrementalencoder("ascii")(errors)
+
+    name = "rustpython_test_io_codec_order"
+
+    def search(encoding):
+        if encoding == name:
+            return codecs.CodecInfo(
+                codecs.ascii_encode,
+                codecs.ascii_decode,
+                incrementalencoder=encoder,
+                incrementaldecoder=decoder,
+                name=name,
+            )
+
+    codecs.register(search)
+    try:
+        with TextIOWrapper(Binary(), encoding=name) as text:
+            assert events == ["readable", "decoder", "writable", "encoder"]
+            events.clear()
+            text.reconfigure(encoding=name)
+            assert events == ["readable", "decoder", "writable", "encoder"]
+            events.clear()
+            fail_decoder = True
+            with assert_raises(DecoderError):
+                text.reconfigure(encoding=name)
+            assert events == ["readable", "decoder"]
+        events.clear()
+        with assert_raises(DecoderError):
+            TextIOWrapper(Binary(), encoding=name)
+        assert events == ["readable", "decoder"]
+    finally:
+        codecs.unregister(search)
+
+
+test_text_codec_factory_order()
 
 
 def test_text_chunk_interruption():
@@ -794,6 +987,68 @@ def test_iobase_line_callbacks():
 test_iobase_line_callbacks()
 
 
+def test_buffered_seekable_and_fileno_from_raw_callback():
+    from _io import BufferedRandom, BufferedReader, BufferedWriter
+
+    seekable_result, fileno_result = object(), object()
+
+    class Raw(BytesIO):
+        wrapper = None
+
+        def seekable(self):
+            return True if self.wrapper is None else seekable_result
+
+        def fileno(self):
+            return fileno_result
+
+        def check_wrapper(self):
+            assert self.wrapper.seekable() is seekable_result
+            assert self.wrapper.fileno() is fileno_result
+
+        def readinto(self, buffer):
+            self.check_wrapper()
+            return super().readinto(buffer)
+
+        def write(self, data):
+            self.check_wrapper()
+            return super().write(data)
+
+    for cls in (BufferedReader, BufferedRandom):
+        raw = Raw(b"abc")
+        with cls(raw, 4) as stream:
+            raw.wrapper = stream
+            assert stream.read(1) == b"a"
+
+    raw = Raw()
+    with BufferedWriter(raw, 4) as stream:
+        raw.wrapper = stream
+        assert stream.write(b"abc") == 3
+        stream.flush()
+        assert raw.getvalue() == b"abc"
+
+    error = LookupError("raw callback failed")
+
+    class FailingRaw(BytesIO):
+        def fileno(self):
+            raise error
+
+    with BufferedReader(FailingRaw()) as stream:
+        with assert_raises(LookupError) as raised:
+            stream.fileno()
+        assert raised.exception is error
+
+    with Raw() as raw:
+        stream = BufferedReader(raw)
+        assert stream.detach() is raw
+        for operation in (stream.seekable, stream.fileno):
+            with assert_raises(ValueError) as raised:
+                operation()
+            assert str(raised.exception) == "raw stream has been detached"
+
+
+test_buffered_seekable_and_fileno_from_raw_callback()
+
+
 def test_buffered_stream_capabilities():
     from _io import BufferedRandom, BufferedReader, BufferedRWPair, BufferedWriter
 
@@ -862,6 +1117,40 @@ def test_buffered_stream_capabilities():
             assert str(error.exception) == "raw stream has been detached"
 
 
+def test_buffered_initial_raw_position():
+    from io import BufferedRandom, BufferedReader, BufferedWriter
+
+    class Raw(BytesIO):
+        def __init__(self, fail_tell=False):
+            super().__init__(b"0123456789abcdef")
+            self.seek(8)
+            self.fail_tell = fail_tell
+            self.tell_calls = 0
+
+        def tell(self):
+            self.tell_calls += 1
+            if self.fail_tell:
+                raise OSError("position unavailable")
+            return super().tell()
+
+    for cls in (BufferedReader, BufferedRandom):
+        with cls(Raw(), 4) as stream:
+            assert stream.read(1) == b"8"
+            assert stream.seek(1) == 1
+            assert stream.read(1) == b"1"
+            assert stream.raw.tell_calls == 1
+
+    for cls in (BufferedReader, BufferedWriter, BufferedRandom):
+        raw = Raw(fail_tell=True)
+        with cls(raw, 4) as stream:
+            assert raw.tell_calls == 1
+            raw.fail_tell = False
+            assert stream.tell() == 8
+
+
+test_buffered_initial_raw_position()
+
+
 def test_buffered_constructor_capabilities():
     from io import BufferedRandom, BufferedRWPair, BufferedWriter, UnsupportedOperation
 
@@ -928,6 +1217,45 @@ def test_buffered_constructor_capabilities():
 
 
 test_buffered_constructor_capabilities()
+
+
+def test_buffered_seek_checks_allow_queries():
+    from io import BufferedReader
+
+    calls = []
+
+    class Raw(BytesIO):
+        stream = None
+
+        @property
+        def closed(self):
+            if self.stream is not None:
+                calls.append(("closed", self.stream.tell()))
+            return super().closed
+
+        def seekable(self):
+            if self.stream is not None:
+                calls.append(("seekable", self.stream.tell()))
+            return super().seekable()
+
+    class Offset:
+        def __index__(self):
+            calls.append(("offset", stream.tell()))
+            return 1
+
+    raw = Raw(b"abcdef")
+    with BufferedReader(raw, 4) as stream:
+        assert stream.read(2) == b"ab"
+        raw.stream = stream
+        try:
+            assert stream.seek(Offset()) == 1
+        finally:
+            raw.stream = None
+        assert calls == [("closed", 2), ("seekable", 2), ("offset", 2)]
+        assert stream.read(1) == b"b"
+
+
+test_buffered_seek_checks_allow_queries()
 
 
 def test_buffered_pair_isatty_forwarding():
@@ -1215,3 +1543,494 @@ with TemporaryDirectory() as directory:
         file.write(b"XX")
     with open(path, "rb") as file:
         assert file.read() == b"01234XX789"
+
+
+def check_textio_init_argument_binding():
+    class BinderError(Exception):
+        pass
+
+    for field, value, exception in (
+        ("unexpected", None, TypeError),
+        ("encoding", 1, TypeError),
+        ("encoding", "\udcff", UnicodeEncodeError),
+        ("encoding", "ascii\0", ValueError),
+        ("newline", 1, TypeError),
+        ("newline", "\udcff", UnicodeEncodeError),
+        ("newline", "\n\0", ValueError),
+    ):
+        old = BytesIO(b"old")
+        stream = TextIOWrapper(old, encoding="ascii")
+        with assert_raises(exception):
+            stream.__init__(BytesIO(), **{field: value})
+        assert stream.buffer is old
+        assert stream.read() == "old"
+        stream.close()
+
+    for failure in ("line", "through", None):
+        old = BytesIO(b"old")
+        stream = TextIOWrapper(old, encoding="ascii")
+        calls = []
+
+        class Buffer(BytesIO):
+            def seekable(self):
+                calls.append("seekable")
+                return super().seekable()
+
+        class Truth:
+            def __init__(self, label):
+                self.label = label
+
+            def __bool__(self):
+                calls.append(self.label)
+                assert stream.buffer is old
+                assert stream.read(0) == ""
+                if self.label == failure:
+                    raise BinderError
+                return True
+
+        new = Buffer(b"new")
+        options = {
+            "encoding": "ascii",
+            "line_buffering": Truth("line"),
+            "write_through": Truth("through"),
+        }
+        if failure is None:
+            stream.__init__(new, **options)
+            assert calls[:2] == ["line", "through"]
+            assert "seekable" in calls[2:]
+            assert stream.line_buffering and stream.write_through
+            assert stream.buffer is new
+            assert stream.read() == "new"
+            assert not old.closed
+        else:
+            with assert_raises(BinderError):
+                stream.__init__(new, **options)
+            assert calls == (["line"] if failure == "line" else ["line", "through"])
+            assert stream.buffer is old
+            assert stream.read() == "old"
+        stream.close()
+        old.close()
+
+    for field, value, exception in (
+        ("newline", "invalid", ValueError),
+        ("errors", 1, TypeError),
+        ("errors", "\udcff", UnicodeEncodeError),
+        ("errors", "strict\0", ValueError),
+    ):
+        with TextIOWrapper(BytesIO(), encoding="ascii") as stream:
+            calls = []
+
+            class Truth:
+                def __bool__(self):
+                    calls.append(stream.read(0))
+                    return True
+
+            with assert_raises(exception):
+                stream.__init__(BytesIO(), line_buffering=Truth(), **{field: value})
+            assert calls == [""]
+            with assert_raises(ValueError):
+                stream.read(0)
+            stream.__init__(BytesIO(), encoding="ascii")
+
+
+check_textio_init_argument_binding()
+
+
+def check_buffered_detach_before_flush():
+    for base in (io.BufferedReader, io.BufferedWriter, io.BufferedRandom):
+        calls = []
+
+        class Recorder(base):
+            def flush(self):
+                calls.append("flush")
+
+        uninitialized = Recorder.__new__(Recorder)
+        with assert_raises(ValueError) as error:
+            uninitialized.detach()
+        assert str(error.exception) == "I/O operation on uninitialized object"
+        assert not calls, calls
+
+        raw = BytesIO()
+        buffer = Recorder(raw)
+        assert buffer.detach() is raw
+        assert calls == ["flush"], calls
+
+        calls.clear()
+        with assert_raises(ValueError) as error:
+            buffer.detach()
+        assert str(error.exception) == "raw stream has been detached"
+        assert not calls, calls
+
+
+check_buffered_detach_before_flush()
+
+
+# The pair probes both capabilities before constructing its two buffers.
+# If the writer then fails construction, the reader is released as well.
+class FailsWriterConstruction(BytesIO):
+    def __init__(self):
+        super().__init__()
+        self.probes = 0
+
+    def writable(self):
+        self.probes += 1
+        return self.probes == 1
+
+
+for initialized in (False, True):
+    pair = io.BufferedRWPair.__new__(io.BufferedRWPair)
+    if initialized:
+        pair.__init__(BytesIO(b"old"), BytesIO())
+    reader = BytesIO(b"new")
+    writer = FailsWriterConstruction()
+    with assert_raises(io.UnsupportedOperation):
+        pair.__init__(reader, writer)
+    assert writer.probes == 2
+    assert reader.closed
+    with assert_raises(RuntimeError):
+        pair.closed
+    with assert_raises(ValueError):
+        pair.read(1)
+    with assert_raises(ValueError):
+        pair.write(b"x")
+
+    pair.__init__(BytesIO(b"ok"), BytesIO())
+    assert pair.read() == b"ok"
+    pair.close()
+
+
+def check_fileio_name_initialization_failure():
+    class RejectName(io.FileIO):
+        def __setattr__(self, name, value):
+            if name == "name" and self.reject_name:
+                raise RuntimeError("reject name")
+            super().__setattr__(name, value)
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "data")
+        with open(path, "wb") as file:
+            file.write(b"x")
+
+        for initialized in (False, True):
+            for use_descriptor in (False, True):
+                raw = RejectName.__new__(RejectName)
+                try:
+                    raw.reject_name = False
+                    if initialized:
+                        raw.__init__(path)
+                    raw.reject_name = True
+                    with open(path, "rb", buffering=0) as supplied:
+                        source = supplied.fileno() if use_descriptor else path
+                        with assert_raises(RuntimeError) as error:
+                            raw.__init__(source)
+                        assert str(error.exception) == "reject name"
+                        assert raw.closed
+                        assert supplied.read() == b"x"
+                    raw.reject_name = False
+                    raw.__init__(path)
+                    assert raw.read() == b"x"
+                finally:
+                    raw.close()
+
+
+check_fileio_name_initialization_failure()
+
+
+def check_fileio_temporary_pathname_lifetime():
+    with TemporaryDirectory() as directory:
+        first = os.path.join(directory, "first")
+        second = os.path.join(directory, "second")
+        with open(first, "wb") as stream:
+            stream.write(b"first")
+        with open(second, "wb") as stream:
+            stream.write(b"second")
+
+        events = []
+
+        class TemporaryPath:
+            def __fspath__(self):
+                return first
+
+            def __del__(self):
+                events.append(("finalizer", raw.closed))
+                raw.__init__(second)
+
+        class RejectName(FileIO):
+            def __setattr__(self, name, value):
+                if name == "name" and isinstance(value, TemporaryPath):
+                    events.append(("reject", self.closed))
+                    del value
+                    raise RuntimeError("reject name")
+                super().__setattr__(name, value)
+
+        for bound in (False, True):
+            events.clear()
+            raw = RejectName.__new__(RejectName)
+            try:
+                with assert_raises(RuntimeError) as error:
+                    if bound:
+                        raw.__init__(TemporaryPath())
+                    else:
+                        FileIO.__init__(raw, TemporaryPath())
+                assert str(error.exception) == "reject name"
+                assert events == [("reject", False), ("finalizer", True)]
+                assert not raw.closed
+                assert raw.read() == b"second"
+            finally:
+                raw.close()
+
+
+check_fileio_temporary_pathname_lifetime()
+
+
+def check_fileio_initialization_close_error_context():
+    class CloseAndRejectName(io.FileIO):
+        def __setattr__(self, name, value):
+            if name == "name":
+                os.close(self.fileno())
+                raise RuntimeError("reject name")
+            super().__setattr__(name, value)
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "data")
+        raw = CloseAndRejectName.__new__(CloseAndRejectName)
+        try:
+            try:
+                raise ValueError("outer")
+            except ValueError as outer:
+                with assert_raises(OSError) as caught:
+                    raw.__init__(path, "w")
+                error = caught.exception
+                assert error.errno == errno.EBADF
+                name_error = error.__context__
+                assert type(name_error) is RuntimeError
+                assert str(name_error) == "reject name"
+                assert name_error.__context__ is outer
+            assert raw.closed
+        finally:
+            raw.close()
+
+
+# The Windows CRT can invoke its invalid-parameter handler on a double close.
+if sys.platform in ("linux", "darwin"):
+    check_fileio_initialization_close_error_context()
+
+
+def check_fileio_directory_initialization_failure():
+    with TemporaryDirectory() as directory:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            for source in (directory, fd):
+                raw = FileIO.__new__(FileIO)
+                try:
+                    with assert_raises(IsADirectoryError) as error:
+                        raw.__init__(source)
+                    assert error.exception.filename == source
+                    assert raw.closed
+                finally:
+                    raw.close()
+            assert os.fstat(fd).st_ino == os.stat(directory).st_ino
+        finally:
+            os.close(fd)
+
+        opened = os.open(directory, os.O_RDONLY)
+        raw = FileIO.__new__(FileIO)
+        try:
+            with assert_raises(IsADirectoryError):
+                raw.__init__(directory, opener=lambda path, flags: opened)
+            assert raw.closed
+            with assert_raises(OSError) as error:
+                os.fstat(opened)
+            assert error.exception.errno == errno.EBADF
+        finally:
+            raw.close()
+
+
+if sys.platform in ("linux", "darwin"):
+    check_fileio_directory_initialization_failure()
+
+
+def check_buffered_pair_argument_forwarding():
+    for method in ("read", "read1", "peek", "readinto", "readinto1", "write"):
+        # Track raw writes without consulting the disposed child after reinitialization.
+        writes = []
+        conversions = []
+        target = bytearray(b"XYZ")
+        pair = io.BufferedRWPair.__new__(io.BufferedRWPair)
+        replacement = BytesIO(b"BBB")
+
+        class Writer(BytesIO):
+            def write(self, data):
+                writes.append(bytes(data))
+                return super().write(data)
+
+        class Index:
+            def __index__(self):
+                conversions.append("index")
+                pair.__init__(replacement, BytesIO(), 1)
+                return 1
+
+        class Buffer:
+            def __buffer__(self, flags):
+                conversions.append("buffer")
+                pair.__init__(replacement, BytesIO(), 1)
+                return memoryview(target)
+
+        forwarded = getattr(pair, method)
+        use_index = method in ("read", "read1", "peek")
+        arg = Index() if use_index else Buffer()
+        with assert_raises(TypeError):
+            forwarded(argument=arg)
+        for args in ((), (arg,), (arg, arg)):
+            with assert_raises(ValueError):
+                forwarded(*args)
+        assert not conversions
+
+        pair.__init__(BytesIO(b"AAA"), Writer(), 1)
+        with assert_raises(TypeError):
+            forwarded(arg, arg)
+        assert not conversions
+        result = forwarded(arg)
+        if use_index:
+            assert result == b"A", (method, result)
+            assert conversions == ["index"]
+        else:
+            assert result == 3, (method, result)
+            assert conversions == ["buffer"]
+            if method == "write":
+                assert writes == [b"XYZ"]
+            else:
+                assert target == b"AAA"
+        assert pair.read(1) == b"B", method
+        pair.close()
+
+
+check_buffered_pair_argument_forwarding()
+
+
+# A flush that fails inside BufferedRandom.readline() consumes nothing.
+# CPython loses the bytes it had already taken from the buffer.
+class FailsOnce(BytesIO):
+    fail = False
+
+    def write(self, data):
+        if self.fail:
+            self.fail = False
+            raise OSError("write failed")
+        return super().write(data)
+
+
+raw = FailsOnce(b"a\nbbbbbbbbbb\nlast\n")
+random = BufferedRandom(raw, 8)
+assert random.readline() == b"a\n"
+assert random.write(b"X") == 1
+raw.fail = True
+with assert_raises(OSError):
+    random.readline()
+if sys.implementation.name == "rustpython":
+    assert random.readline() == b"bbbbbbbbb\n"
+else:
+    random.readline()
+assert random.readline() == b"last\n"
+
+
+# In RustPython write() waits for a close() in progress. The wait must let the
+# closing thread stop the world, or both threads hang.
+def check_write_waiting_for_close():
+    closing = threading.Event()
+    writing = threading.Event()
+    overlapped = []
+
+    class CollectsOnClose(BufferedWriter):
+        def flush(self):
+            if threading.current_thread() is closer:
+                closing.set()
+                overlapped.append(writing.wait(30))
+                # The writer may need a moment to get from `Data` to its wait.
+                for _ in range(20):
+                    gc.collect()
+            return super().flush()
+
+    class Data:
+        # Runs inside write(), just before it waits.
+        def __buffer__(self, flags):
+            writing.set()
+            return memoryview(b"x")
+
+    with TemporaryDirectory() as directory:
+        # An exact FileIO: a subclass would run Python code during the wait.
+        writer = CollectsOnClose(FileIO(os.path.join(directory, "file"), "w"))
+        closer = threading.Thread(target=writer.close)
+        closer.start()
+        assert closing.wait(30)
+        with assert_raises(ValueError):
+            writer.write(Data())
+        closer.join()
+    assert overlapped == [True]
+
+
+if sys.implementation.name == "rustpython":
+    check_write_waiting_for_close()
+
+
+def test_buffered_iteration_uses_bytes_payload():
+    class Line(bytes):
+        def __bool__(self):
+            raise AssertionError("iteration called __bool__")
+
+        def __len__(self):
+            raise AssertionError("iteration called __len__")
+
+    for base in (io.BufferedReader, io.BufferedRandom):
+        seen = []
+
+        class Buffered(base):
+            def readline(self):
+                seen.append("readline")
+                return line
+
+        stream = Buffered(io.BytesIO())
+        for line in ("bad", bytearray()):
+            with assert_raises(OSError) as caught:
+                next(stream)
+            assert str(caught.exception) == (
+                f"readline() should have returned a bytes object, not '{type(line).__name__}'"
+            )
+
+        line = Line(b"data")
+        assert next(stream) is line
+        line = Line(b"")
+        with assert_raises(StopIteration):
+            next(stream)
+        assert seen == ["readline"] * 4
+
+        seen.clear()
+        with assert_raises(ValueError):
+            next(Buffered.__new__(Buffered))
+        stream.detach()
+        with assert_raises(ValueError):
+            next(stream)
+        assert seen == []
+
+        # An initialized but closed buffer still dispatches its override.
+        with Buffered(io.BytesIO()) as closed:
+            pass
+        line = b"closed"
+        assert next(closed) is line
+
+        class Reentrant(base):
+            def readline(self):
+                return self.read(1)
+
+        assert list(Reentrant(io.BytesIO(b"ab"))) == [b"a", b"b"]
+        assert list(base(io.BytesIO(b"a\nb"))) == [b"a\n", b"b"]
+
+    class Generic(io.IOBase):
+        def readline(self):
+            return "not bytes"
+
+    assert next(Generic()) == "not bytes"
+    assert list(io.BufferedRWPair(io.BytesIO(b"a\nb"), io.BytesIO())) == [b"a\n", b"b"]
+
+
+test_buffered_iteration_uses_bytes_payload()

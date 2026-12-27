@@ -91,7 +91,7 @@ impl Node for ast::Alias {
         let asname = get_node_field_opt(vm, &object, "asname")?
             .map(|obj| Node::ast_from_object(vm, source_file, obj))
             .transpose()?;
-        let range = range_from_object(vm, source_file, &object, "alias")?;
+        let range = range_from_object_unvalidated(vm, source_file, &object, "alias")?;
         Ok(Self {
             node_index: range.node_index(),
             name,

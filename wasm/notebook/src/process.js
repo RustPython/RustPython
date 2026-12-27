@@ -1,6 +1,6 @@
 // MarkedJs: renders Markdown
 // https://github.com/markedjs/marked
-import marked from 'marked';
+import { marked } from 'marked';
 
 // KaTex: renders Math
 // https://github.com/KaTeX/KaTeX
@@ -10,11 +10,7 @@ import 'katex/dist/katex.min.css';
 // Render Markdown with imported marked compiler
 function renderMarkdown(md) {
     // TODO: add error handling and output sanitization
-    let settings = {
-        headerIds: true,
-        breaks: true,
-    };
-    return marked(md, settings);
+    return marked.parse(md, { breaks: true });
 }
 
 // Render Math with Katex
@@ -40,6 +36,11 @@ function handlePythonError(errorElem, err) {
     errorElem.textContent = err;
 }
 
+// The style element of the css editor. CodeMirror adds elements of its own.
+function getStyle() {
+    return document.querySelector('style[data-status]');
+}
+
 function addCSS(code) {
     let style = document.createElement('style');
     style.type = 'text/css';
@@ -50,7 +51,7 @@ function addCSS(code) {
 }
 
 function checkCssStatus() {
-    let style = document.getElementsByTagName('style')[0];
+    let style = getStyle();
     if (!style) {
         return 'none';
     } else {
@@ -85,5 +86,6 @@ export {
     renderMarkdown,
     renderMath,
     addCSS,
+    getStyle,
     checkCssStatus,
 };

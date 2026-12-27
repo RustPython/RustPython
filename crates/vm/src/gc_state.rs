@@ -9,6 +9,7 @@ use crate::common::lock::{OnceCell, PyMutex, PyRwLock};
 use crate::object::{GC_NO_OWNER, GC_PERMANENT, GC_REACHABLE, GC_UNTRACKED, GcLink, GcOwner};
 #[cfg(feature = "threading")]
 use crate::protocol::PyBuffer;
+use crate::vm::InterpreterCells;
 #[cfg(feature = "threading")]
 use crate::vm::stop_the_world::StopTheWorldGroup;
 use crate::{AsObject, PyObject, PyObjectRef};
@@ -614,13 +615,14 @@ impl GcInterpreterState {
     }
 
     fn collect_inner(&self, generation: usize, force: bool) -> CollectResult {
-        self.collect_with_callbacks(generation, force, || {}, |_| {})
+        self.collect_with_callbacks(generation, force, None, || {}, |_| {})
     }
 
     fn collect_with_callbacks(
         &self,
         generation: usize,
         force: bool,
+        last_cells: Option<&InterpreterCells>,
         before: impl FnOnce(),
         after: impl FnOnce(&CollectResult),
     ) -> CollectResult {
@@ -644,7 +646,7 @@ impl GcInterpreterState {
         before();
         // Drop the body's generation locks, STW guards and temporary roots
         // before Python callbacks run, but retain the collecting lock.
-        let result = self.collect_locked(generation);
+        let result = self.collect_locked(generation, last_cells);
         after(&result);
         result
     }
@@ -665,7 +667,13 @@ impl GcInterpreterState {
         }
     }
 
-    fn collect_locked(&self, generation: usize) -> CollectResult {
+    /// `last_cells` are the cells of this interpreter in its last collection,
+    /// which does not count them as roots.
+    fn collect_locked(
+        &self,
+        generation: usize,
+        last_cells: Option<&InterpreterCells>,
+    ) -> CollectResult {
         let lists = self.lists;
         let start_time = cfg_select! {
             target_arch = "wasm32" => (),
@@ -812,6 +820,14 @@ impl GcInterpreterState {
         let mut referent_ptrs: Vec<NonNull<PyObject>> = Vec::new();
         let mut referent_ranges: GcMap<GcPtr, (usize, usize)> = GcMap::default();
 
+        let subtract_ref = |child: &PyObject| {
+            if child.gc_owner() == lists.owner && child.is_gc_collecting() {
+                child.subtract_gc_ref();
+            }
+        };
+        if let Some(cells) = last_cells {
+            cells.traverse(&mut |child| subtract_ref(child));
+        }
         for &ptr in &candidate_ptrs {
             let obj = unsafe { ptr.0.as_ref() };
             if obj.strong_count() == 0 {
@@ -823,10 +839,7 @@ impl GcInterpreterState {
             for &child_ptr in &referent_ptrs[start..end] {
                 // SAFETY: the referents came from `traverse`, which handed out
                 // live references to them, and the world is stopped.
-                let child = unsafe { child_ptr.as_ref() };
-                if child.gc_owner() == lists.owner && child.is_gc_collecting() {
-                    child.subtract_gc_ref();
-                }
+                subtract_ref(unsafe { child_ptr.as_ref() });
             }
             referent_ranges.insert(ptr, (start, end));
         }
@@ -1151,6 +1164,7 @@ impl GcInterpreterState {
             // thread could obtain a strong reference via gc.get_objects()
             // and access the cleared payload.
             let mut late_resurrected: GcSet<GcPtr> = GcSet::default();
+            let mut dead_cells = Vec::new();
             if !save_all {
                 let mut expected_counts: GcMap<GcPtr, usize> = GcMap::default();
                 for obj_ref in &truly_dead {
@@ -1175,6 +1189,13 @@ impl GcInterpreterState {
                         }
                     }
                     referents.insert(GcPtr(NonNull::from(obj_ref.as_ref())), referent_ptrs);
+                }
+                if let Some(cells) = last_cells {
+                    cells.traverse(&mut |child| {
+                        if let Some(n) = expected_counts.get_mut(&GcPtr(NonNull::from(child))) {
+                            *n += 1;
+                        }
+                    });
                 }
                 let mut worklist: Vec<GcPtr> = Vec::new();
                 for obj_ref in &truly_dead {
@@ -1207,6 +1228,14 @@ impl GcInterpreterState {
                 for &ptr in &late_resurrected {
                     unsafe { lists.track_object(ptr.0) };
                 }
+                // Finalizers could still use the cells. Nothing may find what
+                // tp_clear leaves of their values.
+                if let Some(cells) = last_cells {
+                    dead_cells = cells.take_dead(|obj| {
+                        let ptr = GcPtr(NonNull::from(obj));
+                        expected_counts.contains_key(&ptr) && !late_resurrected.contains(&ptr)
+                    });
+                }
             }
             // Clear every weakref in or pointing to objects that will be
             // cleared, including weakrefs created by finalizers. Do not run
@@ -1224,6 +1253,7 @@ impl GcInterpreterState {
             clear_stw.restart();
             untrack_failures.iter().for_each(UntrackFailure::write);
             rustpython_common::refcount::with_deferred_drops(|| {
+                drop(dead_cells);
                 if !save_all {
                     for obj_ref in &truly_dead {
                         let obj = obj_ref.as_ref();
@@ -1606,6 +1636,13 @@ impl GcInterpreterState {
         self.collect_inner(generation, true)
     }
 
+    /// The last collection of an interpreter with these `cells`. Their values
+    /// are collected if nothing else uses them, but stay in place until every
+    /// finalizer has run, so that finalizers get the same ones as before.
+    pub(crate) fn collect_last(&self, cells: &InterpreterCells) -> CollectResult {
+        self.collect_with_callbacks(2, true, Some(cells), || {}, |_| {})
+    }
+
     /// Keep the existing collector exclusion active through Python callbacks.
     pub(crate) fn collect_force_with_callbacks(
         &self,
@@ -1613,7 +1650,7 @@ impl GcInterpreterState {
         before: impl FnOnce(),
         after: impl FnOnce(&CollectResult),
     ) -> CollectResult {
-        self.collect_with_callbacks(generation, true, before, after)
+        self.collect_with_callbacks(generation, true, None, before, after)
     }
 
     /// Get the number of objects this interpreter tracks per generation.

@@ -166,11 +166,14 @@ mod _pyexpat {
     use crate::vm::{
         AsObject, Context, Py, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
         VirtualMachine,
-        builtins::{PyException, PyInt, PyModule, PyStr, PyStrRef, PyType, PyUtf8StrRef},
+        builtins::{
+            PyByteArray, PyBytes, PyException, PyInt, PyModule, PyStr, PyStrRef, PyType,
+            PyUtf8StrRef,
+        },
         extend_module,
         function::{
-            ArgBytesLike, ArgIndex, ArgIntoBool, ArgStrOrBytesLike, IntoFuncArgs, OptionalArg,
-            OptionalOption, PySetterValue,
+            ArgIndex, ArgIntoBool, ArgStrOrBytesLike, IntoFuncArgs, OptionalArg, OptionalOption,
+            PySetterValue,
         },
         types::Constructor,
     };
@@ -2680,14 +2683,42 @@ mod _pyexpat {
             let read = vm
                 .get_attribute_opt(&file, "read")?
                 .ok_or_else(|| vm.new_type_error("argument must have 'read' attribute"))?;
-            zelf.check_parse_state(vm)?;
-            let read_res = read.call((), vm)?;
-            let bytes_like = ArgBytesLike::try_from_object(vm, read_res)?;
-            let buf = bytes_like.borrow_buf().to_vec();
-            // `file.read()` with no argument reads to EOF, so this chunk is
-            // always the last one.
-            zelf.feed(vm, &buf, true, false)?;
-            Ok(1)
+            // CPython's ParseFile reads fixed-size blocks until an empty read.
+            const READ_SIZE: usize = 2048;
+            let size = vm.ctx.new_int(READ_SIZE);
+            let mut buffer = [0; READ_SIZE];
+            loop {
+                zelf.check_parse_state(vm)?;
+                let len = {
+                    let result = read.call((size.clone(),), vm)?;
+                    let borrowed;
+                    let bytes = if let Some(bytes) = result.downcast_ref::<PyBytes>() {
+                        bytes.as_bytes()
+                    } else if let Some(array) = result.downcast_ref::<PyByteArray>() {
+                        borrowed = array.borrow_buf();
+                        &borrowed
+                    } else {
+                        return Err(vm.new_type_error(format!(
+                            "read() did not return a bytes object (type={})",
+                            result.class().name()
+                        )));
+                    };
+                    let len = bytes.len();
+                    let chunk = buffer.get_mut(..len).ok_or_else(|| {
+                        vm.new_value_error(format!(
+                            "read() returned too much data: {READ_SIZE} bytes requested, {len} returned"
+                        ))
+                    })?;
+                    chunk.copy_from_slice(bytes);
+                    len
+                };
+                // Release the file result and any bytearray borrow before callbacks.
+                let eof = len == 0;
+                zelf.feed(vm, &buffer[..len], eof, false)?;
+                if eof {
+                    return Ok(1);
+                }
+            }
         }
     }
 

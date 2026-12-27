@@ -134,6 +134,77 @@ class WasiFsTests(unittest.TestCase):
                 self.assertIn(name, guest)
                 self.assertIn(name, wasi)
 
+    @unittest.skipUnless(
+        WASMER_MODE and not SNIPPET_CAPABLE, "requires the wasm32-wasip1 build"
+    )
+    def test_inheritable_descriptor_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_snippet(
+                """
+import os
+import _pyio
+
+with _pyio.FileIO('file', 'w+') as stream:
+    assert stream.write(b'WASI') == 4
+    assert stream.seek(0) == 0
+    assert stream.read() == b'WASI'
+    fd = stream.fileno()
+    assert os.get_inheritable(fd) is False
+    os.set_inheritable(fd, True)
+    assert os.get_inheritable(fd) is False
+    os.set_inheritable(fd, False)
+    assert os.get_inheritable(fd) is False
+""",
+                dirs=[(directory, "/")],
+            )
+
+    @unittest.skipUnless(
+        WASMER_MODE and not SNIPPET_CAPABLE, "requires the wasm32-wasip1 build"
+    )
+    def test_blocking_descriptor_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_snippet(
+                """
+import errno
+import os
+
+class Blocking:
+    def __init__(self, value):
+        self.value = value
+        self.calls = 0
+
+    def __bool__(self):
+        self.calls += 1
+        return self.value
+
+with open('file', 'ab') as stream:
+    fd = stream.fileno()
+    assert os.get_blocking(fd) is True
+    for value in (False, True):
+        blocking = Blocking(value)
+        assert os.set_blocking(fd, blocking) is None
+        assert os.get_blocking(fd) is value
+        assert blocking.calls == 1
+    blocking = Blocking(False)
+    try:
+        os.set_blocking(fd, blocking=blocking)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('set_blocking accepted a keyword')
+    assert blocking.calls == 0
+
+for func, args in ((os.get_blocking, (-1,)), (os.set_blocking, (-1, True))):
+    try:
+        func(*args)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF
+    else:
+        raise AssertionError('negative descriptor accepted')
+""",
+                dirs=[(directory, "/")],
+            )
+
     def test_errno_exception_classes(self):
         with tempfile.TemporaryDirectory() as directory:
             self.run_snippet(
@@ -151,6 +222,82 @@ for name, cls in (
     assert type(OSError(value, 'contract')) is cls, name
     assert getattr(errno, errno.errorcode[value]) == value, name
 assert errno.EAGAIN == errno.EWOULDBLOCK
+""",
+                dirs=[(directory, "/")],
+            )
+
+    @unittest.skipUnless(
+        WASMER_MODE and not SNIPPET_CAPABLE, "requires the wasm32-wasip1 build"
+    )
+    def test_positioned_file_io(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_snippet(
+                """
+import errno
+import os
+
+with open('file', 'w+b', buffering=0) as stream:
+    assert stream.write(b'abcdef') == 6
+    fd = stream.fileno()
+    assert os.lseek(fd, 4, os.SEEK_SET) == 4
+    assert os.pread(fd, 2, 1) == b'bc'
+    assert os.pread(fd, 8, 5) == b'f'
+    assert os.pread(fd, 2, (1 << 32) + 1) == b''
+    assert os.pwrite(fd, memoryview(bytearray(b'XY')), 1) == 2
+    assert os.lseek(fd, 0, os.SEEK_CUR) == 4
+    assert os.pread(fd, 6, 0) == b'aXYdef'
+    for call in (lambda: os.pread(fd, 1, -1), lambda: os.pwrite(fd, b'a', -1)):
+        try:
+            call()
+        except OSError as exc:
+            assert exc.errno == errno.EINVAL
+        else:
+            raise AssertionError('negative offset accepted')
+    for call in (lambda: os.pread(fd, 1, offset=0), lambda: os.pwrite(fd, b'a', offset=0)):
+        try:
+            call()
+        except TypeError:
+            pass
+        else:
+            raise AssertionError('keyword offset accepted')
+
+for func, args in ((os.pread, (-1, 1, 0)), (os.pwrite, (-1, b'a', 0))):
+    try:
+        func(*args)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF
+    else:
+        raise AssertionError('invalid descriptor accepted')
+""",
+                dirs=[(directory, "/")],
+            )
+
+    @unittest.skipUnless(
+        WASMER_MODE and not SNIPPET_CAPABLE, "requires the wasm32-wasip1 build"
+    )
+    def test_descriptor_data_sync(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_snippet(
+                """
+import errno
+import os
+from _pyio import FileIO
+
+with FileIO('file', 'w+') as stream:
+    fd = stream.fileno()
+    assert stream.write(b'synced') == 6
+    assert os.fdatasync(fd=stream) is None
+    assert os.fdatasync(fd) is None
+    assert stream.tell() == 6
+    assert stream.seek(0) == 0
+    assert stream.read() == b'synced'
+
+try:
+    os.fdatasync(fd)
+except OSError as exc:
+    assert exc.errno == errno.EBADF, exc
+else:
+    raise AssertionError("fdatasync accepted a closed descriptor")
 """,
                 dirs=[(directory, "/")],
             )

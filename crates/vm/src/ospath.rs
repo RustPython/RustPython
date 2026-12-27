@@ -8,7 +8,7 @@ use core::hint::cold_path;
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "host_env")]
-pub(crate) use crate::ospath_fd::OsPathOrFd;
+pub(crate) use crate::ospath_fd::{OsPathOrFd, OsPathOrFdIf};
 
 /// path_converter
 #[derive(Clone, Copy, Default)]

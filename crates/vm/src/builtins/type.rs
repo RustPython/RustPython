@@ -457,6 +457,12 @@ unsafe impl crate::object::Traverse for PyType {
         self.subclasses.traverse(tracer_fn);
         self.attributes.traverse(tracer_fn);
         if let Some(ext) = self.heaptype_ext.as_ref() {
+            // Names can be str subclasses that refer back to the class.
+            ext.name.traverse(tracer_fn);
+            ext.qualname.traverse(tracer_fn);
+            if let Some(slots) = &ext.slots {
+                tracer_fn(slots.as_untyped().as_object());
+            }
             ext.specialization_cache.traverse(tracer_fn);
             ext.type_data.traverse(tracer_fn);
         }

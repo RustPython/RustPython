@@ -332,6 +332,29 @@ impl StrData {
         &self.data
     }
 
+    /// Append `other`, growing the buffer in place where the allocator can.
+    ///
+    /// Only `other` is scanned: what is known about the existing contents
+    /// still holds for them.
+    pub fn push_wtf8(&mut self, other: &Wtf8) {
+        let other_kind = other.str_kind();
+        let char_len = match self.len.0.load(Relaxed) {
+            usize::MAX => StrLen::uncomputed(),
+            len if other_kind.is_ascii() => (len + other.len()).into(),
+            len => (len + other.code_points().count()).into(),
+        };
+        let mut data = Wtf8Buf::from_box(core::mem::take(&mut self.data));
+        // Exact, so that boxing the result does not reallocate it again.
+        data.reserve_exact(other.len());
+        data.push_wtf8(other);
+        *self = Self {
+            data: data.into_box(),
+            kind: self.kind | other_kind,
+            len: char_len,
+            index: Wtf8IndexSlot::new(),
+        };
+    }
+
     // TODO: rename to to_str
     #[inline]
     pub fn as_str(&self) -> Option<&str> {
@@ -847,6 +870,28 @@ pub fn transform_decimal_and_space_to_ascii(s: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_wtf8_keeps_kind_length_and_index() {
+        let surrogate = Wtf8Buf::from(CodePoint::from_u32(0xd800).unwrap());
+        let parts = ["ab".as_ref(), "é".as_ref(), &*surrogate, "z".as_ref()];
+        for ask_length in [false, true] {
+            let mut data = StrData::default();
+            let mut expected = Wtf8Buf::new();
+            for part in parts {
+                if ask_length {
+                    data.char_index_to_byte(1);
+                }
+                data.push_wtf8(part);
+                expected.push_wtf8(part);
+                let fresh = StrData::from(expected.clone().into_box());
+                assert_eq!(data.as_wtf8(), fresh.as_wtf8());
+                assert_eq!(data.kind(), fresh.kind());
+                assert_eq!(data.char_len(), fresh.char_len());
+                assert_eq!(data.char_index_to_byte(2), fresh.char_index_to_byte(2));
+            }
+        }
+    }
 
     #[test]
     fn char_to_decimal_values() {

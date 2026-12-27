@@ -14,7 +14,6 @@ mod resource {
     use rustpython_host_env::resource as host_resource;
     use std::io;
 
-    #[cfg_attr(target_os = "android", expect(deprecated))]
     const RLIM_NLIMITS: i32 = cfg_select! {
         target_os = "android" => host_resource::RLIM_NLIMITS,
         _ => {

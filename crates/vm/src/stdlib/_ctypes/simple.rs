@@ -167,7 +167,7 @@ impl PyCSimpleType {
                 obj: keep.unwrap_or_else(|| vm.ctx.none()),
                 keep: hidden,
                 size: 0,
-                offset: 0,
+                byref_offset: None,
             }
             .to_pyobject(vm))
         };
@@ -185,7 +185,7 @@ impl PyCSimpleType {
                         obj: value.clone(),
                         keep: Some(kept_alive),
                         size: 0,
-                        offset: 0,
+                        byref_offset: None,
                     }
                     .to_pyobject(vm));
                 }
@@ -215,7 +215,7 @@ impl PyCSimpleType {
                         obj: value.clone(),
                         keep: Some(holder),
                         size: 0,
-                        offset: 0,
+                        byref_offset: None,
                     }
                     .to_pyobject(vm));
                 }
@@ -249,7 +249,7 @@ impl PyCSimpleType {
                         obj: value.clone(),
                         keep: Some(kept_alive),
                         size: 0,
-                        offset: 0,
+                        byref_offset: None,
                     }
                     .to_pyobject(vm));
                 }
@@ -262,7 +262,7 @@ impl PyCSimpleType {
                         obj: value.clone(),
                         keep: Some(holder),
                         size: 0,
-                        offset: 0,
+                        byref_offset: None,
                     }
                     .to_pyobject(vm));
                 }
@@ -290,7 +290,7 @@ impl PyCSimpleType {
                         obj: value.clone(),
                         keep: None,
                         size: 0,
-                        offset: 0,
+                        byref_offset: None,
                     }
                     .to_pyobject(vm));
                 }
@@ -308,7 +308,7 @@ impl PyCSimpleType {
                             obj: value.clone(),
                             keep: None,
                             size: 0,
-                            offset: 0,
+                            byref_offset: None,
                         }
                         .to_pyobject(vm));
                     }
