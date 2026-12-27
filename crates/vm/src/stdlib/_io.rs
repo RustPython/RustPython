@@ -3368,10 +3368,22 @@ mod _io {
         ) -> PyResult<()> {
             zelf.clear_for_init(vm)?;
 
+            let errors = match args.errors {
+                Some(errors) => {
+                    Self::check_error_name(&errors, vm)?;
+                    // CPython's io_check_errors validates registered handlers
+                    // at construction only in development mode.
+                    if vm.state.config.settings.dev_mode
+                        && vm.state.filesystem_codec_ready.load(Ordering::Acquire)
+                        && !vm.state.finalizing.load(Ordering::Acquire)
+                    {
+                        vm.state.codec_registry.lookup_error(errors.as_str(), vm)?;
+                    }
+                    errors
+                }
+                None => identifier_utf8!(vm, strict).to_owned(),
+            };
             let encoding = Self::resolve_encoding(args.encoding, vm)?;
-
-            let errors = args.errors.unwrap_or_else(|| vm.ctx.new_utf8_str("strict"));
-            Self::validate_errors(&errors, vm)?;
 
             let has_read1 = vm.get_attribute_opt(&buffer, "read1")?.is_some();
             let seekable = vm.call_method(&buffer, "seekable", ())?.try_to_bool(vm)?;
@@ -3657,11 +3669,16 @@ mod _io {
             Ok(nbytes == 0 && char_len == 0)
         }
 
-        fn validate_errors(errors: &Py<PyUtf8Str>, vm: &VirtualMachine) -> PyResult<()> {
+        fn check_error_name(errors: &Py<PyUtf8Str>, vm: &VirtualMachine) -> PyResult<()> {
             if errors.as_pystr().contains_nuls() {
                 cold_path();
                 return Err(nul_char_error(vm));
             }
+            Ok(())
+        }
+
+        fn validate_errors(errors: &Py<PyUtf8Str>, vm: &VirtualMachine) -> PyResult<()> {
+            Self::check_error_name(errors, vm)?;
             vm.state
                 .codec_registry
                 .lookup_error(errors.as_str(), vm)
