@@ -1517,3 +1517,61 @@ for initialized in (False, True):
     pair.__init__(BytesIO(b"ok"), BytesIO())
     assert pair.read() == b"ok"
     pair.close()
+
+
+def check_buffered_pair_argument_forwarding():
+    for method in ("read", "read1", "peek", "readinto", "readinto1", "write"):
+        # Track raw writes without consulting the disposed child after reinitialization.
+        writes = []
+        conversions = []
+        target = bytearray(b"XYZ")
+        pair = io.BufferedRWPair.__new__(io.BufferedRWPair)
+        replacement = BytesIO(b"BBB")
+
+        class Writer(BytesIO):
+            def write(self, data):
+                writes.append(bytes(data))
+                return super().write(data)
+
+        class Index:
+            def __index__(self):
+                conversions.append("index")
+                pair.__init__(replacement, BytesIO(), 1)
+                return 1
+
+        class Buffer:
+            def __buffer__(self, flags):
+                conversions.append("buffer")
+                pair.__init__(replacement, BytesIO(), 1)
+                return memoryview(target)
+
+        forwarded = getattr(pair, method)
+        use_index = method in ("read", "read1", "peek")
+        arg = Index() if use_index else Buffer()
+        with assert_raises(TypeError):
+            forwarded(argument=arg)
+        for args in ((), (arg,), (arg, arg)):
+            with assert_raises(ValueError):
+                forwarded(*args)
+        assert not conversions
+
+        pair.__init__(BytesIO(b"AAA"), Writer(), 1)
+        with assert_raises(TypeError):
+            forwarded(arg, arg)
+        assert not conversions
+        result = forwarded(arg)
+        if use_index:
+            assert result == b"A", (method, result)
+            assert conversions == ["index"]
+        else:
+            assert result == 3, (method, result)
+            assert conversions == ["buffer"]
+            if method == "write":
+                assert writes == [b"XYZ"]
+            else:
+                assert target == b"AAA"
+        assert pair.read(1) == b"B", method
+        pair.close()
+
+
+check_buffered_pair_argument_forwarding()

@@ -176,8 +176,8 @@ mod _io {
         exceptions::nul_char_error,
         function::{
             ArgBytesLike, ArgContiguousBytesLike, ArgIntoBool, ArgIterable, ArgMemoryBuffer,
-            Either, FsPath, FuncArgs, IntoFuncArgs, OptionalArg, OptionalOption, PySetterValue,
-            PySsize,
+            ArgumentError, Either, FromArgs, FsPath, FuncArgs, IntoFuncArgs, OptionalArg,
+            OptionalOption, Param, PySetterValue, PySsize,
         },
         protocol::{
             BufferDescriptor, BufferMethods, BufferResizeGuard, PyBuffer, PyIterReturn, VecBuffer,
@@ -2683,6 +2683,27 @@ mod _io {
         }
     }
 
+    // BufferedRWPair exposes positional METH_VARARGS forwarders. The child
+    // must be held before binding arguments: conversions can reinitialize
+    // the pair via __index__ or __buffer__.
+    struct PairForwardArgs<T>(FuncArgs, core::marker::PhantomData<T>);
+
+    impl<T: FromArgs> FromArgs for PairForwardArgs<T> {
+        const PARAMS: Option<&'static [Param]> = T::PARAMS;
+        const BINDING_PARAMS: Option<&'static [Param]> = None;
+        const TAKES_NO_KEYWORDS: bool = true;
+
+        fn from_args(_vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
+            Ok(Self(core::mem::take(args), core::marker::PhantomData))
+        }
+    }
+
+    impl<T: FromArgs> PairForwardArgs<T> {
+        fn bind(self, method: &'static str, vm: &VirtualMachine) -> PyResult<T> {
+            self.0.bind_for(vm, method)
+        }
+    }
+
     #[pyattr]
     #[pyclass(name = "BufferedRWPair", base = _BufferedIOBase)]
     #[derive(Debug)]
@@ -2759,41 +2780,59 @@ mod _io {
     )]
     impl Py<BufferedRWPair> {
         #[pymethod]
-        fn read(&self, size: OptionalSize, vm: &VirtualMachine) -> PyResult<Option<PyBytesRef>> {
-            BufferedReadable::read(&*self.reader(vm)?, size, vm)
+        fn read(
+            &self,
+            size: PairForwardArgs<OptionalSize>,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<PyBytesRef>> {
+            let reader = self.reader(vm)?;
+            BufferedReadable::read(&*reader, size.bind("read", vm)?, vm)
         }
 
         #[pymethod]
-        fn peek(&self, size: PeekSize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-            BufferedReadable::peek(&*self.reader(vm)?, size, vm)
+        fn peek(&self, size: PairForwardArgs<PeekSize>, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+            let reader = self.reader(vm)?;
+            BufferedReadable::peek(&*reader, size.bind("peek", vm)?, vm)
         }
 
         #[pymethod]
-        fn read1(&self, size: Read1Size, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-            BufferedReadable::read1(&*self.reader(vm)?, size, vm)
+        fn read1(
+            &self,
+            size: PairForwardArgs<Read1Size>,
+            vm: &VirtualMachine,
+        ) -> PyResult<Vec<u8>> {
+            let reader = self.reader(vm)?;
+            BufferedReadable::read1(&*reader, size.bind("read1", vm)?, vm)
         }
 
         #[pymethod]
         fn readinto(
             &self,
-            buffer: ArgMemoryBuffer,
+            buffer: PairForwardArgs<ArgMemoryBuffer>,
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
-            BufferedReadable::readinto(&*self.reader(vm)?, buffer, vm)
+            let reader = self.reader(vm)?;
+            BufferedReadable::readinto(&*reader, buffer.bind("readinto", vm)?, vm)
         }
 
         #[pymethod]
         fn readinto1(
             &self,
-            buffer: ArgMemoryBuffer,
+            buffer: PairForwardArgs<ArgMemoryBuffer>,
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
-            BufferedReadable::readinto1(&*self.reader(vm)?, buffer, vm)
+            let reader = self.reader(vm)?;
+            BufferedReadable::readinto1(&*reader, buffer.bind("readinto1", vm)?, vm)
         }
 
         #[pymethod]
-        fn write(&self, buffer: ArgBytesLike, vm: &VirtualMachine) -> PyResult<usize> {
-            BufferedWritable::write(&*self.writer(vm)?, buffer, vm)
+        fn write(
+            &self,
+            buffer: PairForwardArgs<ArgBytesLike>,
+            vm: &VirtualMachine,
+        ) -> PyResult<usize> {
+            let writer = self.writer(vm)?;
+            BufferedWritable::write(&*writer, buffer.bind("write", vm)?, vm)
         }
 
         #[pymethod]
