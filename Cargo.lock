@@ -3744,7 +3744,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "codspeed-criterion-compat",
  "dirs",
@@ -3771,7 +3771,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-bigint"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "malachite-base",
  "malachite-bigint",
@@ -3784,7 +3784,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-capi"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "bitflags 2.13.2",
  "itertools 0.15.0",
@@ -3800,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-codegen"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "bitflags 2.13.2",
  "indexmap",
@@ -3823,7 +3823,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-common"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ascii",
  "bitflags 2.13.2",
@@ -3859,7 +3859,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-compiler"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "rustpython-codegen",
  "rustpython-compiler-core",
@@ -3873,7 +3873,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-compiler-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "bitflags 2.13.2",
  "bitflagset",
@@ -3888,7 +3888,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-derive"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "rustpython-compiler",
  "rustpython-derive-impl",
@@ -3897,7 +3897,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-derive-impl"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "indexmap",
  "itertools 0.15.0",
@@ -3911,14 +3911,14 @@ dependencies = [
 
 [[package]]
 name = "rustpython-doc"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "xz",
 ]
 
 [[package]]
 name = "rustpython-host_env"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "bitflags 2.13.2",
  "bitflagset",
@@ -3961,7 +3961,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-jit"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "approx",
  "cranelift",
@@ -3976,7 +3976,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-literal"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "hexf-parse",
  "is-macro",
@@ -3990,7 +3990,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-pylib"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "glob",
  "rustpython-compiler-core",
@@ -4077,7 +4077,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-sre_engine"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "bitflags 2.13.2",
  "codspeed-criterion-compat",
@@ -4089,7 +4089,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-stdlib"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "adler32",
  "ascii",
@@ -4144,7 +4144,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-unicode"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "icu_casemap",
  "icu_locale",
@@ -4158,11 +4158,11 @@ dependencies = [
 
 [[package]]
 name = "rustpython-venvlauncher"
-version = "0.6.1"
+version = "0.7.0"
 
 [[package]]
 name = "rustpython-vm"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ascii",
  "bitflags 2.13.2",
@@ -4224,7 +4224,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-wasi-host"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "cap-std",
  "libc",
@@ -4232,7 +4232,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython-wtf8"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "ascii",
  "bstr",
@@ -4242,7 +4242,7 @@ dependencies = [
 
 [[package]]
 name = "rustpython_wasm"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "console_error_panic_hook",
  "getrandom 0.2.17",
