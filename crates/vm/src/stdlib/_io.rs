@@ -4508,7 +4508,21 @@ mod _io {
             let decoder_getstate = || {
                 let decoder = current_decoder()?;
                 let state = vm.call_method(&decoder, "getstate", ())?;
-                parse_decoder_state(state, vm)
+                let (buffer, flags) = unpack_decoder_state(&state, vm)?;
+                // DECODER_GETSTATE parses "Oi" before checking the buffer type.
+                let flags = flags.try_index(vm)?;
+                let flags = flags.as_bigint();
+                let flags = i32::try_from(flags).map_err(|_| {
+                    let message = if core::ffi::c_long::try_from(flags).is_err() {
+                        "Python int too large to convert to C long"
+                    } else if flags.sign() == rustpython_bigint::Sign::Minus {
+                        "signed integer is less than minimum"
+                    } else {
+                        "signed integer is greater than maximum"
+                    };
+                    vm.new_overflow_error(message)
+                })?;
+                Ok((decoder_state_buffer(buffer, vm)?, flags))
             };
             let decoder_decode = |b: &[u8]| {
                 let decoder = current_decoder()?;
@@ -4518,77 +4532,91 @@ mod _io {
                 Ok(Utf8size::len_pystr(&decoded))
             };
             let saved_state = vm.call_method(current_decoder()?.as_object(), "getstate", ())?;
-            let b2cratio = zelf.lock(vm)?.b2cratio;
-            let mut num_to_skip = decoded_chars_used;
-            // The ratio can come from a longer chunk than the current input.
-            let mut skip_bytes = ((b2cratio * num_to_skip.chars as f64) as isize)
-                .min(next_input.as_bytes().len() as isize);
-            let mut skip_back = 1;
-            while skip_bytes > 0 {
-                cookie.set_decoder_state(current_decoder()?.as_object(), vm)?;
-                let input = &next_input.as_bytes()[..skip_bytes as usize];
-                let n_decoded = decoder_decode(input)?;
-                if n_decoded.chars <= num_to_skip.chars {
-                    let (dec_buffer, dec_flags) = decoder_getstate()?;
-                    if dec_buffer.as_bytes().is_empty() {
-                        cookie.dec_flags = dec_flags;
-                        num_to_skip -= n_decoded;
-                        break;
+            let replay = {
+                let next_input = next_input;
+                (|| -> PyResult<()> {
+                    let b2cratio = zelf.lock(vm)?.b2cratio;
+                    let mut num_to_skip = decoded_chars_used;
+                    // The ratio can come from a longer chunk than the current input.
+                    let mut skip_bytes = ((b2cratio * num_to_skip.chars as f64) as isize)
+                        .min(next_input.as_bytes().len() as isize);
+                    let mut skip_back = 1;
+                    while skip_bytes > 0 {
+                        cookie.set_decoder_state(current_decoder()?.as_object(), vm)?;
+                        let input = &next_input.as_bytes()[..skip_bytes as usize];
+                        let n_decoded = decoder_decode(input)?;
+                        if n_decoded.chars <= num_to_skip.chars {
+                            let (dec_buffer, dec_flags) = decoder_getstate()?;
+                            if dec_buffer.as_bytes().is_empty() {
+                                cookie.dec_flags = dec_flags;
+                                num_to_skip -= n_decoded;
+                                break;
+                            }
+                            skip_bytes -= dec_buffer.as_bytes().len() as isize;
+                            skip_back = 1;
+                        } else {
+                            skip_bytes -= skip_back;
+                            skip_back *= 2;
+                        }
                     }
-                    skip_bytes -= dec_buffer.as_bytes().len() as isize;
-                    skip_back = 1;
-                } else {
-                    skip_bytes -= skip_back;
-                    skip_back *= 2;
-                }
-            }
-            if skip_bytes <= 0 {
-                skip_bytes = 0;
-                cookie.set_decoder_state(current_decoder()?.as_object(), vm)?;
-            }
-            let skip_bytes = skip_bytes as usize;
+                    if skip_bytes <= 0 {
+                        skip_bytes = 0;
+                        cookie.set_decoder_state(current_decoder()?.as_object(), vm)?;
+                    }
+                    let skip_bytes = skip_bytes as usize;
 
-            cookie.start_pos += skip_bytes as Offset;
-            cookie.set_num_to_skip(num_to_skip);
+                    cookie.start_pos += skip_bytes as Offset;
+                    cookie.set_num_to_skip(num_to_skip);
 
-            if num_to_skip.chars != 0 {
-                let mut n_decoded = Utf8size::default();
-                let mut input = next_input.as_bytes();
-                input = &input[skip_bytes..];
-                while !input.is_empty() {
-                    let (byte1, rest) = input.split_at(1);
-                    let n = decoder_decode(byte1)?;
-                    n_decoded += n;
-                    cookie.bytes_to_feed += 1;
-                    let (dec_buffer, dec_flags) = decoder_getstate()?;
-                    if dec_buffer.as_bytes().is_empty() && n_decoded.chars <= num_to_skip.chars {
-                        cookie.start_pos += cookie.bytes_to_feed as Offset;
-                        num_to_skip -= n_decoded;
-                        cookie.dec_flags = dec_flags;
-                        cookie.bytes_to_feed = 0;
-                        n_decoded = Utf8size::default();
+                    if num_to_skip.chars != 0 {
+                        let mut n_decoded = Utf8size::default();
+                        let mut input = next_input.as_bytes();
+                        input = &input[skip_bytes..];
+                        while !input.is_empty() {
+                            let (byte1, rest) = input.split_at(1);
+                            let n = decoder_decode(byte1)?;
+                            n_decoded += n;
+                            cookie.bytes_to_feed += 1;
+                            let (dec_buffer, dec_flags) = decoder_getstate()?;
+                            if dec_buffer.as_bytes().is_empty()
+                                && n_decoded.chars <= num_to_skip.chars
+                            {
+                                cookie.start_pos += cookie.bytes_to_feed as Offset;
+                                num_to_skip -= n_decoded;
+                                cookie.dec_flags = dec_flags;
+                                cookie.bytes_to_feed = 0;
+                                n_decoded = Utf8size::default();
+                            }
+                            if n_decoded.chars >= num_to_skip.chars {
+                                break;
+                            }
+                            input = rest;
+                        }
+                        if input.is_empty() {
+                            let decoded = vm.call_method(
+                                current_decoder()?.as_object(),
+                                "decode",
+                                (vm.ctx.new_bytes(vec![]), true),
+                            )?;
+                            let decoded = check_decoded(decoded, vm)?;
+                            let final_decoded_chars = n_decoded.chars + decoded.char_len();
+                            cookie.need_eof = true;
+                            if final_decoded_chars < num_to_skip.chars {
+                                return Err(
+                                    vm.new_os_error("can't reconstruct logical file position")
+                                );
+                            }
+                        }
                     }
-                    if n_decoded.chars >= num_to_skip.chars {
-                        break;
-                    }
-                    input = rest;
-                }
-                if input.is_empty() {
-                    let decoded = vm.call_method(
-                        current_decoder()?.as_object(),
-                        "decode",
-                        (vm.ctx.new_bytes(vec![]), true),
-                    )?;
-                    let decoded = check_decoded(decoded, vm)?;
-                    let final_decoded_chars = n_decoded.chars + decoded.char_len();
-                    cookie.need_eof = true;
-                    if final_decoded_chars < num_to_skip.chars {
-                        return Err(vm.new_os_error("can't reconstruct logical file position"));
-                    }
-                }
-            }
-            vm.call_method(current_decoder()?.as_object(), "setstate", (saved_state,))?;
-            cookie.set_num_to_skip(num_to_skip);
+                    cookie.set_num_to_skip(num_to_skip);
+                    Ok(())
+                })()
+            };
+            // Restore the live decoder even if replay failed. A failed
+            // restoration takes precedence, with the replay error as context.
+            let restore = current_decoder()
+                .and_then(|decoder| vm.call_method(&decoder, "setstate", (saved_state,)));
+            exception_chain(replay, restore)?;
             Ok(cookie.build().to_pyobject(vm))
         }
 
@@ -5087,24 +5115,36 @@ mod _io {
         }
     }
 
-    fn parse_decoder_state(state: PyObjectRef, vm: &VirtualMachine) -> PyResult<(PyBytesRef, i32)> {
-        use crate::builtins::{PyTuple, int};
+    fn unpack_decoder_state<'a>(
+        state: &'a PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<(&'a PyObjectRef, &'a PyObjectRef)> {
         let state_err = || vm.new_type_error("illegal decoder state");
-        let state = state.downcast::<PyTuple>().map_err(|_| state_err())?;
+        let state = state
+            .downcast_ref::<crate::builtins::PyTuple>()
+            .ok_or_else(state_err)?;
         match state.as_slice() {
-            [buf, flags] => {
-                let buf = buf.clone().downcast::<PyBytes>().map_err(|obj| {
-                    vm.new_type_error(format!(
-                        "illegal decoder state: the first item should be a bytes object, not '{}'",
-                        obj.class().name()
-                    ))
-                })?;
-                let flags = flags.downcast_ref::<int::PyInt>().ok_or_else(state_err)?;
-                let flags = flags.try_to_primitive(vm)?;
-                Ok((buf, flags))
-            }
+            [buffer, flags] => Ok((buffer, flags)),
             _ => Err(state_err()),
         }
+    }
+
+    fn decoder_state_buffer(buffer: &PyObjectRef, vm: &VirtualMachine) -> PyResult<PyBytesRef> {
+        buffer.clone().downcast::<PyBytes>().map_err(|obj| {
+            vm.new_type_error(format!(
+                "illegal decoder state: the first item should be a bytes object, not '{}'",
+                obj.class().name()
+            ))
+        })
+    }
+
+    fn parse_decoder_state(state: PyObjectRef, vm: &VirtualMachine) -> PyResult<(PyBytesRef, i32)> {
+        let (buffer, flags) = unpack_decoder_state(&state, vm)?;
+        let buffer = decoder_state_buffer(buffer, vm)?;
+        let flags = flags
+            .downcast_ref::<crate::builtins::PyInt>()
+            .ok_or_else(|| vm.new_type_error("illegal decoder state"))?;
+        Ok((buffer, flags.try_to_primitive(vm)?))
     }
 
     impl TextIOData {
