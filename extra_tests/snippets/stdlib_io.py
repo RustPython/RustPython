@@ -1482,6 +1482,53 @@ def check_fileio_name_initialization_failure():
 check_fileio_name_initialization_failure()
 
 
+def check_fileio_temporary_pathname_lifetime():
+    with TemporaryDirectory() as directory:
+        first = os.path.join(directory, "first")
+        second = os.path.join(directory, "second")
+        with open(first, "wb") as stream:
+            stream.write(b"first")
+        with open(second, "wb") as stream:
+            stream.write(b"second")
+
+        events = []
+
+        class TemporaryPath:
+            def __fspath__(self):
+                return first
+
+            def __del__(self):
+                events.append(("finalizer", raw.closed))
+                raw.__init__(second)
+
+        class RejectName(FileIO):
+            def __setattr__(self, name, value):
+                if name == "name" and isinstance(value, TemporaryPath):
+                    events.append(("reject", self.closed))
+                    del value
+                    raise RuntimeError("reject name")
+                super().__setattr__(name, value)
+
+        for bound in (False, True):
+            events.clear()
+            raw = RejectName.__new__(RejectName)
+            try:
+                with assert_raises(RuntimeError) as error:
+                    if bound:
+                        raw.__init__(TemporaryPath())
+                    else:
+                        FileIO.__init__(raw, TemporaryPath())
+                assert str(error.exception) == "reject name"
+                assert events == [("reject", False), ("finalizer", True)]
+                assert not raw.closed
+                assert raw.read() == b"second"
+            finally:
+                raw.close()
+
+
+check_fileio_temporary_pathname_lifetime()
+
+
 def check_fileio_initialization_close_error_context():
     class CloseAndRejectName(io.FileIO):
         def __setattr__(self, name, value):

@@ -7006,8 +7006,12 @@ mod fileio {
 
             #[cfg(all(windows, not(native_host_io)))]
             crate::host_env::msvcrt::setmode_binary(fd);
-            if let Err(name_error) = zelf.as_object().set_attr("name", name, vm) {
-                return Err(zelf.cleanup_init_error(name_error, fd_is_own, vm));
+            // The pathname can run a finalizer that reinitializes this stream.
+            // Keep it alive through descriptor cleanup, as the Clinic args do.
+            if let Err(name_error) = zelf.as_object().set_attr("name", name.clone(), vm) {
+                let error = zelf.cleanup_init_error(name_error, fd_is_own, vm);
+                drop(name);
+                return Err(error);
             }
 
             if mode.is_superset(&host_io::FileMode::APPENDING) {
