@@ -16,6 +16,35 @@ from tempfile import TemporaryDirectory
 
 from testutils import assert_raises
 
+
+# TextIOWrapper validates an embedded NUL unconditionally. A regular build
+# looks up a handler only when a codec needs it; -X dev checks at construction.
+def test_textio_initial_error_handler():
+    with assert_raises(ValueError):
+        TextIOWrapper(BytesIO(), encoding="ascii", errors="strict\0")
+
+    # The development-mode check is covered by test_io.test_general.
+    if sys.flags.dev_mode or hasattr(sys, "gettotalrefcount"):
+        return
+
+    handler = "rustpython_test_textio_late_handler"
+    with TextIOWrapper(BytesIO(b"a\xff"), encoding="ascii", errors=handler) as stream:
+        assert stream.errors == handler
+        with assert_raises(LookupError):
+            stream.read()
+
+    data = BytesIO()
+    with TextIOWrapper(data, encoding="ascii", errors=handler) as stream:
+        assert stream.write("a") == 1
+        codecs.register_error(handler, lambda exc: ("?", exc.end))
+        assert stream.write("\xe9") == 1
+        stream.flush()
+        assert data.getvalue() == b"a?"
+
+
+test_textio_initial_error_handler()
+
+
 # The limit counts from the current position, not from the start of the chunk.
 text = TextIOWrapper(BytesIO(b"aaa\nb\nccccc\n"))
 assert [text.readline(3) for _ in range(7)] == [
