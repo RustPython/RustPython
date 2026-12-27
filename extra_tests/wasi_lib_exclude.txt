@@ -17,13 +17,11 @@ test_httplib # Socket construction is not available in the CI WASI build.
 test_httpservers # Socket construction is not available in the CI WASI build.
 test_imaplib # Socket construction is not available in the CI WASI build.
 test_importlib # InspectLoader failure cases do not raise ImportError.
-test_io.test_bufferedio # os.set_inheritable is not available.
-test_io.test_file # os.set_inheritable is not available.
-test_io.test_fileio # os.set_inheritable is not available.
-test_io.test_general # os.set_inheritable is not available.
+test_io.test_bufferedio # Intermittent failures in the isolated Wasmer suite.
+test_io.test_fileio # Wasmer reports /dev/tty as seekable.
+test_io.test_general # Wasmer can report an incorrect end offset after sparse-file writes.
 test_io.test_largefile # Socket construction is not available in the CI WASI build.
-test_io.test_textio # os.set_inheritable is not available.
-test_io.test_univnewlines # os.set_inheritable is not available.
+test_io.test_textio # Wasmer append can use a stale file size after reopening a truncated file.
 test_logging # Socket construction is not available in the CI WASI build.
 test_mailbox # Socket construction is not available in the CI WASI build.
 test_marshal # Wasmer traps on guest stack exhaustion.
