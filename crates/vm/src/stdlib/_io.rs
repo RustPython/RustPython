@@ -166,7 +166,7 @@ mod _io {
             PyBaseExceptionRef, PyBool, PyByteArray, PyBytes, PyBytesRef, PyDict, PyMemoryView,
             PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str, PyUtf8StrRef,
         },
-        class::{PyClassDef, StaticType},
+        class::StaticType,
         common::lock::{
             PyMappedThreadMutexGuard, PyRwLock, PyRwLockReadGuard, PyRwLockWriteGuard,
             PyThreadMutex, PyThreadMutexGuard,
@@ -176,8 +176,8 @@ mod _io {
         exceptions::nul_char_error,
         function::{
             ArgBytesLike, ArgContiguousBytesLike, ArgIntoBool, ArgIterable, ArgMemoryBuffer,
-            Either, FsPath, FuncArgs, IntoFuncArgs, OptionalArg, OptionalOption, PySetterValue,
-            PySsize,
+            ArgNulFreeStr, Either, FsPath, FuncArgs, IntoFuncArgs, OptionalArg, OptionalOption,
+            PySetterValue, PySsize,
         },
         protocol::{
             BufferDescriptor, BufferMethods, BufferResizeGuard, PyBuffer, PyIterReturn, VecBuffer,
@@ -2857,18 +2857,17 @@ mod _io {
     #[derive(FromArgs)]
     struct TextIOWrapperArgs {
         #[pyarg(any, optional)]
-        encoding: Option<PyUtf8StrRef>,
+        encoding: Option<ArgNulFreeStr>,
+        // Clinic passes errors through as an object for the implementation to validate.
         #[pyarg(any, optional)]
-        errors: Option<PyUtf8StrRef>,
-        // None means universal newlines.
+        errors: Option<PyObjectRef>,
+        // Decode and reject NULs in the binder, but validate the value after binding.
         #[pyarg(any, optional)]
-        newline: Option<Newlines>,
-        // None is false.
-        #[pyarg(any, optional, py_default = "False")]
-        line_buffering: Option<PyObjectRef>,
-        // None is false.
-        #[pyarg(any, optional, py_default = "False")]
-        write_through: Option<PyObjectRef>,
+        newline: Option<ArgNulFreeStr>,
+        #[pyarg(any, default = ArgIntoBool::FALSE, py_default = "False")]
+        line_buffering: ArgIntoBool,
+        #[pyarg(any, default = ArgIntoBool::FALSE, py_default = "False")]
+        write_through: ArgIntoBool,
     }
 
     #[derive(FromArgs)]
@@ -2961,15 +2960,21 @@ mod _io {
                     return Err(vm.new_value_error(format!("illegal newline value: {repr}")));
                 }
                 let s_str = wtf8.as_str().expect("checked utf8");
-                match s_str {
-                    "" => Self::Passthrough,
-                    "\n" => Self::Lf,
-                    "\r" => Self::Cr,
-                    "\r\n" => Self::Crlf,
-                    _ => return Err(vm.new_value_error(format!("illegal newline value: {s}"))),
-                }
+                Self::from_utf8(s_str, vm)?
             };
             Ok(nl)
+        }
+    }
+
+    impl Newlines {
+        fn from_utf8(s: &str, vm: &VirtualMachine) -> PyResult<Self> {
+            match s {
+                "" => Ok(Self::Passthrough),
+                "\n" => Ok(Self::Lf),
+                "\r" => Ok(Self::Cr),
+                "\r\n" => Ok(Self::Crlf),
+                _ => Err(vm.new_value_error(format!("illegal newline value: {s}"))),
+            }
         }
     }
 
@@ -3366,10 +3371,19 @@ mod _io {
             TextIOWrapperInitArgs { buffer, args }: Self::Args,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
+            // Clinic argument binding, including both truth conversions, has
+            // completed before invalidating and releasing the previous state.
             zelf.clear_for_init(vm)?;
 
             let errors = match args.errors {
                 Some(errors) => {
+                    let errors = errors.downcast::<PyStr>().map_err(|errors| {
+                        vm.new_type_error(format!(
+                            "TextIOWrapper() argument 'errors' must be str or None, not {}",
+                            errors.class().slot_name()
+                        ))
+                    })?;
+                    let errors = errors.into_object().try_into_value::<PyUtf8StrRef>(vm)?;
                     Self::check_error_name(&errors, vm)?;
                     // CPython's io_check_errors validates registered handlers
                     // at construction only in development mode.
@@ -3383,30 +3397,27 @@ mod _io {
                 }
                 None => identifier_utf8!(vm, strict).to_owned(),
             };
-            let encoding = Self::resolve_encoding(args.encoding, vm)?;
+            let newline = match args.newline {
+                Some(newline) => Newlines::from_utf8(newline.as_str(), vm)?,
+                None => Newlines::default(),
+            };
+            let encoding =
+                Self::resolve_encoding(args.encoding.map(ArgNulFreeStr::into_utf8_ref), vm)?;
 
             let has_read1 = vm.get_attribute_opt(&buffer, "read1")?.is_some();
             let seekable = vm.call_method(&buffer, "seekable", ())?.try_to_bool(vm)?;
 
-            let newline = args.newline.unwrap_or_default();
             let (encoder, decoder) =
                 Self::find_coder(&buffer, encoding.as_str(), &errors, newline, vm)?;
             if let Some((encoder, None)) = &encoder {
                 Self::adjust_encoder_state_for_bom(encoder, &buffer, vm)?;
             }
 
-            let line_buffering = match args.line_buffering {
-                Some(value) => value.try_to_bool(vm)?,
-                None => false,
-            };
-            let write_through = match args.write_through {
-                Some(value) => value.try_to_bool(vm)?,
-                None => false,
-            };
-
             zelf.encoding.store(Some(encoding.into()));
-            zelf.line_buffering.store(line_buffering, Ordering::Relaxed);
-            zelf.write_through.store(write_through, Ordering::Relaxed);
+            zelf.line_buffering
+                .store(args.line_buffering.into_bool(), Ordering::Relaxed);
+            zelf.write_through
+                .store(args.write_through.into_bool(), Ordering::Relaxed);
 
             let new_data = TextIOData {
                 encoder,
@@ -3438,13 +3449,6 @@ mod _io {
             }
 
             Ok(())
-        }
-
-        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            let zelf_ref: &Py<Self> = zelf.try_to_ref(vm)?;
-            zelf_ref.clear_for_init(vm)?;
-            let parsed = args.bind_for(vm, Self::NAME)?;
-            Self::init(zelf_ref, parsed, vm)
         }
     }
 
