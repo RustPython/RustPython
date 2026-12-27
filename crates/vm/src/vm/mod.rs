@@ -71,6 +71,7 @@ use core::{
 use crossbeam_utils::atomic::AtomicCell;
 #[cfg(feature = "threading")]
 use parking_lot::lock_api::{RawMutex as _, RawRwLock as _};
+use rustpython_common::atomic::Radium;
 #[cfg(feature = "threading")]
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -2504,9 +2505,10 @@ impl VirtualMachine {
                         // Resume from after the inline caches only once it returns.
                         let mut iframe = iframe;
                         let caller_lasti = &iframe.as_mut().lasti;
-                        let resume_index = NonZeroU32::new(caller_lasti.load(Ordering::Relaxed))
-                            .expect("a CALL has a nonzero resume index");
-                        caller_lasti.store(pending.call_index + 1, Ordering::Relaxed);
+                        let resume_index =
+                            NonZeroU32::new(Radium::load(caller_lasti, Ordering::Relaxed))
+                                .expect("a CALL has a nonzero resume index");
+                        Radium::store(caller_lasti, pending.call_index + 1, Ordering::Relaxed);
                         self.trampoline_push(SuspendedFrame {
                             iframe,
                             kind,
@@ -2669,9 +2671,11 @@ impl VirtualMachine {
                         Outcome::Value(value) => {
                             let caller = iframe.as_mut();
                             if let Some(call) = call {
-                                caller
-                                    .lasti
-                                    .store(call.resume_index.get(), Ordering::Relaxed);
+                                Radium::store(
+                                    &caller.lasti,
+                                    call.resume_index.get(),
+                                    Ordering::Relaxed,
+                                );
                             }
                             caller.localsplus.push_stack(value);
                             let result = self.trampoline_run(iframe.as_mut(), &kind);
