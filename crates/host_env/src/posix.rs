@@ -428,23 +428,10 @@ pub struct PosixSpawnConfig<'a> {
     pub scheduler: Option<PosixSpawnScheduler>,
 }
 
+pub use crate::fcntl::set_inheritable_raw;
+
 pub fn set_inheritable(fd: BorrowedFd<'_>, inheritable: bool) -> std::io::Result<()> {
     set_inheritable_raw(fd.as_raw_fd(), inheritable)
-}
-
-/// Set inheritance for an integer descriptor without asserting that it is open.
-pub fn set_inheritable_raw(fd: i32, inheritable: bool) -> std::io::Result<()> {
-    use nix::fcntl;
-
-    let flags = fcntl::FdFlag::from_bits_truncate(nix::errno::Errno::result(unsafe {
-        libc::fcntl(fd, libc::F_GETFD)
-    })?);
-    let mut new_flags = flags;
-    new_flags.set(fcntl::FdFlag::FD_CLOEXEC, !inheritable);
-    if flags != new_flags {
-        nix::errno::Errno::result(unsafe { libc::fcntl(fd, libc::F_SETFD, new_flags.bits()) })?;
-    }
-    Ok(())
 }
 
 pub fn is_session_leader() -> bool {

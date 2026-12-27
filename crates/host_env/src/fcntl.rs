@@ -83,10 +83,26 @@ pub fn get_inheritable(fd: BorrowedFd<'_>) -> io::Result<bool> {
     get_inheritable_raw(fd.as_raw_fd())
 }
 
-#[cfg(unix)]
 pub fn get_inheritable_raw(fd: libc::c_int) -> io::Result<bool> {
-    let flags = unsafe { libc::fcntl(fd, F_GETFD) }.check_libc_neg()?;
+    let flags = fcntl_int(fd, F_GETFD, 0)?;
     Ok(flags & FD_CLOEXEC == 0)
+}
+
+/// Set inheritance without taking ownership or constructing a borrowed descriptor.
+///
+/// On WASI, wasi-libc supplies the same close-on-exec semantics as CPython:
+/// descriptors report FD_CLOEXEC, and clearing it does not enable inheritance.
+pub fn set_inheritable_raw(fd: libc::c_int, inheritable: bool) -> io::Result<()> {
+    let flags = fcntl_int(fd, F_GETFD, 0)?;
+    let new_flags = if inheritable {
+        flags & !FD_CLOEXEC
+    } else {
+        flags | FD_CLOEXEC
+    };
+    if flags != new_flags {
+        fcntl_int(fd, F_SETFD, new_flags)?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -94,9 +110,8 @@ pub fn get_blocking(fd: BorrowedFd<'_>) -> io::Result<bool> {
     get_blocking_raw(fd.as_raw_fd())
 }
 
-#[cfg(unix)]
 pub fn get_blocking_raw(fd: libc::c_int) -> io::Result<bool> {
-    let flags = unsafe { libc::fcntl(fd, F_GETFL) }.check_libc_neg()?;
+    let flags = fcntl_int(fd, F_GETFL, 0)?;
     Ok(flags & libc::O_NONBLOCK == 0)
 }
 
@@ -105,16 +120,17 @@ pub fn set_blocking(fd: BorrowedFd<'_>, blocking: bool) -> io::Result<()> {
     set_blocking_raw(fd.as_raw_fd(), blocking)
 }
 
-#[cfg(unix)]
 pub fn set_blocking_raw(fd: libc::c_int, blocking: bool) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, F_GETFL) }.check_libc_neg()?;
+    let flags = fcntl_int(fd, F_GETFL, 0)?;
     let new_flags = if blocking {
         flags & !libc::O_NONBLOCK
     } else {
         flags | libc::O_NONBLOCK
     };
-    if flags != new_flags {
-        unsafe { libc::fcntl(fd, F_SETFL, new_flags) }.check_libc_neg()?;
+    // CPython's WASI fcntl fallback issues F_SETFL even for an unchanged mode.
+    // The runtime may permit reading the flags but reject updating them.
+    if cfg!(target_os = "wasi") || flags != new_flags {
+        fcntl_int(fd, F_SETFL, new_flags)?;
     }
     Ok(())
 }

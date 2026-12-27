@@ -818,6 +818,41 @@ impl<T: Clone> Dict<T> {
         };
     }
 
+    /// Fill an empty dict with a copy of `source`'s table, so that no key has
+    /// to be looked up again. Returns whether it did: a dict that already has
+    /// keys, or a source with holes or oversized storage, is left to the caller.
+    pub(crate) fn clone_into_empty(&self, source: &Self) -> bool
+    where
+        T: Clone,
+    {
+        if core::ptr::eq(self, source) || self.read().used != 0 {
+            return false;
+        }
+        let mut replacement = {
+            let source = source.read();
+            if source.used == 0
+                || source.used != source.entries.len()
+                || (source.indices.len() > 8 && source.used < source.indices.len() / 4)
+            {
+                return false;
+            }
+            source.clone()
+        };
+        let _removed = {
+            let mut inner = self.write();
+            // Another thread may have stored a key since the check above.
+            if inner.used != 0 {
+                drop(inner);
+                return false;
+            }
+            self.invalidate_keys_version();
+            // Relocation history belongs to this dict, not the copied table.
+            replacement.relocation_epoch = inner.relocation_epoch;
+            core::mem::replace(&mut *inner, replacement)
+        };
+        true
+    }
+
     /// Install an owned table, releasing the old entries after unlocking.
     pub(crate) fn replace_contents(&self, other: Self) {
         let mut replacement = other.inner.into_inner();
@@ -2778,6 +2813,40 @@ mod tests {
             let hash2 = value2.key_hash(vm).expect("Hash should not fail.");
             assert_eq!(hash1, hash2);
         })
+    }
+
+    #[test]
+    fn clone_into_empty_copies_only_into_an_empty_dict() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let fill = |keys: core::ops::Range<usize>| {
+                let dict = Dict::default();
+                for key in keys {
+                    dict.insert(vm, &key, hash_key(vm, &key), key).unwrap();
+                }
+                dict
+            };
+            let source = fill(0..100);
+            let target = fill(200..201);
+            assert!(!target.clone_into_empty(&source));
+
+            target
+                .delete(vm, &200usize, hash_key(vm, &200usize))
+                .unwrap();
+            assert_ne!(target.assign_keys_version(), 0);
+            assert!(target.clone_into_empty(&source));
+            assert_eq!(target.keys_version(), 0);
+            for key in 0..101usize {
+                let hash = hash_key(vm, &key);
+                assert_eq!(
+                    target.get(vm, &key, hash).unwrap(),
+                    source.get(vm, &key, hash).unwrap()
+                );
+            }
+
+            // A source with a hole is merged key by key instead.
+            source.delete(vm, &50usize, hash_key(vm, &50usize)).unwrap();
+            assert!(!fill(0..0).clone_into_empty(&source));
+        });
     }
 
     #[test]
