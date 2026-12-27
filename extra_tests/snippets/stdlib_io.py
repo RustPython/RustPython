@@ -1572,6 +1572,76 @@ assert decoder.decode("a\r", None) == "a"
 assert decoder.decode("\nb", "yes") == "\nb"
 
 
+def test_newline_decoder_state_protocol():
+    import warnings
+
+    sentinel = object()
+
+    class Inner:
+        state = (b"x", 0)
+
+        def getstate(self):
+            return self.state
+
+        def setstate(self, state):
+            self.state = state
+            return sentinel
+
+        def reset(self):
+            self.state = (b"", 0)
+            return sentinel
+
+        def decode(self, data, final=False):
+            return data
+
+    inner = Inner()
+    decoder = io.IncrementalNewlineDecoder(inner, False)
+    mask = (1 << 64) - 1
+    saved_cr = 0
+    for flag in (0, -1, -(1 << 63), mask, -(1 << 63) - 1, 1 << 64):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            inner.state = (b"x", flag)
+            assert decoder.getstate() == (b"x", ((flag << 1) & mask) | saved_cr)
+            assert decoder.setstate((b"x", flag)) is sentinel
+            saved_cr = flag & 1
+            assert inner.state == (b"x", (flag & mask) >> 1)
+        if -(1 << 63) <= flag <= mask:
+            assert not caught
+        else:
+            assert len(caught) == 2
+            assert all(w.category is DeprecationWarning for w in caught)
+            assert all(str(w.message) == "integer value out of range" for w in caught)
+
+    class ReentrantIndex:
+        def __index__(self):
+            assert decoder.newlines is None
+            return -1
+
+    assert decoder.setstate((b"x", ReentrantIndex())) is sentinel
+    assert decoder.decode("") == ""
+    assert decoder.decode("\n") == "\r\n"
+    assert decoder.newlines == "\r\n"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        before = inner.state
+        with assert_raises(DeprecationWarning):
+            decoder.setstate((b"new", 1 << 64))
+        assert inner.state is before
+
+    assert decoder.reset() is sentinel
+    assert decoder.newlines is None
+    assert decoder.getstate() == (b"", 0)
+    uninitialized = io.IncrementalNewlineDecoder.__new__(io.IncrementalNewlineDecoder)
+    with assert_raises(ValueError) as caught:
+        uninitialized.setstate([])
+    assert str(caught.exception) == "IncrementalNewlineDecoder.__init__() not called"
+
+
+test_newline_decoder_state_protocol()
+
+
 # A BOM belongs at the start of the stream only, whichever spelling of the
 # encoding is used.
 for encoding, bom, encoded in (
