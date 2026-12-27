@@ -3796,10 +3796,22 @@ mod _io {
                 }
                 core::mem::take(&mut data.pending)
             };
-            let pending = pending.into_bytes(vm);
-            let buffer = text_buffer(&self.buffer, vm)?;
-            vm.call_method(&buffer, "write", (pending,))?;
-            Ok(())
+            self.write_pending_bytes(pending, vm)
+        }
+
+        fn write_pending_bytes(&self, pending: PendingWrites, vm: &VirtualMachine) -> PyResult<()> {
+            let bytes = pending.into_bytes(vm);
+            // Retain only the in-flight bytes across retries: buffer.write()
+            // can reenter the wrapper and queue separate pending writes.
+            loop {
+                let result = {
+                    let buffer = text_buffer(&self.buffer, vm)?;
+                    vm.call_method(&buffer, "write", (bytes.clone(),))
+                };
+                if trap_eintr(result, vm)?.is_some() {
+                    return Ok(());
+                }
+            }
         }
 
         fn read_chunk_retry(&self, size_hint: usize, vm: &VirtualMachine) -> PyResult<bool> {
@@ -4614,9 +4626,7 @@ mod _io {
             if textio.pending.num_bytes > 0 {
                 let pending = core::mem::take(&mut textio.pending);
                 drop(textio);
-                let pending = pending.into_bytes(vm);
-                let buffer = text_buffer(&self.buffer, vm)?;
-                vm.call_method(&buffer, "write", (pending,))?;
+                self.write_pending_bytes(pending, vm)?;
                 textio = self.lock(vm)?;
             }
 
@@ -4757,20 +4767,12 @@ mod _io {
             {
                 let pending = core::mem::take(&mut textio.pending);
                 drop(textio);
-                {
-                    let pending = pending.into_bytes(vm);
-                    let buffer = text_buffer(&self.buffer, vm)?;
-                    vm.call_method(&buffer, "write", (pending,))?;
-                }
+                self.write_pending_bytes(pending, vm)?;
                 textio = self.lock(vm)?;
                 if textio.pending.num_bytes > 0 {
                     let pending = core::mem::take(&mut textio.pending);
                     drop(textio);
-                    {
-                        let pending = pending.into_bytes(vm);
-                        let buffer = text_buffer(&self.buffer, vm)?;
-                        vm.call_method(&buffer, "write", (pending,))?;
-                    }
+                    self.write_pending_bytes(pending, vm)?;
                     textio = self.lock(vm)?;
                 }
             }
@@ -4786,9 +4788,7 @@ mod _io {
             };
             drop(textio);
             if let Some(pending) = pending {
-                let pending = pending.into_bytes(vm);
-                let buffer = text_buffer(&self.buffer, vm)?;
-                vm.call_method(&buffer, "write", (pending,))?;
+                self.write_pending_bytes(pending, vm)?;
             }
             if flush {
                 let buffer = text_buffer(&self.buffer, vm)?;
@@ -4841,9 +4841,7 @@ mod _io {
             if textio.pending.num_bytes > 0 {
                 let pending = core::mem::take(&mut textio.pending);
                 drop(textio);
-                let pending = pending.into_bytes(vm);
-                let buffer = text_buffer(&self.buffer, vm)?;
-                vm.call_method(&buffer, "write", (pending,))?;
+                self.write_pending_bytes(pending, vm)?;
                 textio = self.lock(vm)?;
             }
 
