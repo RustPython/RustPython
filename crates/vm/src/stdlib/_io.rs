@@ -3219,25 +3219,76 @@ mod _io {
         }
     }
 
-    // TODO: implement legit fast-paths for other encodings
-    type EncodeFunc = fn(PyStrRef, &Py<PyUtf8Str>, &VirtualMachine) -> PyResult<PendingWrite>;
-    fn textio_encode_utf8(
-        text: PyStrRef,
-        errors: &Py<PyUtf8Str>,
-        vm: &VirtualMachine,
-    ) -> PyResult<PendingWrite> {
-        use crate::codecs::{ErrorsHandler, PyEncodeContext};
-        use crate::common::encodings::utf8;
-
-        let context = PyEncodeContext::new(utf8::ENCODING_NAME, &text, vm);
-        let errors = ErrorsHandler::new(Some(errors), vm);
-        let bytes = utf8::encode(context, &errors)?;
-        Ok(PendingWrite::Bytes(vm.ctx.new_bytes(bytes)))
+    #[derive(Clone, Copy, Debug)]
+    enum NativeTextEncoder {
+        Utf8,
+        Utf16,
+        Utf32,
     }
+
+    impl NativeTextEncoder {
+        fn encode(
+            self,
+            text: PyStrRef,
+            errors: &Py<PyUtf8Str>,
+            start_of_stream: bool,
+            vm: &VirtualMachine,
+        ) -> PyResult<PendingWrite> {
+            use crate::codecs::{ErrorsHandler, PyEncodeContext};
+            use crate::common::encodings::{utf8, utf16, utf32};
+
+            let (wide_name, le_name, be_name) = match self {
+                Self::Utf8 => {
+                    let context = PyEncodeContext::new(utf8::ENCODING_NAME, &text, vm);
+                    let errors = ErrorsHandler::new(Some(errors), vm);
+                    let bytes = utf8::encode(context, &errors)?;
+                    return Ok(PendingWrite::Bytes(vm.ctx.new_bytes(bytes)));
+                }
+                Self::Utf16 => (
+                    utf16::ENCODING_NAME,
+                    utf16::ENCODING_NAME_LE,
+                    utf16::ENCODING_NAME_BE,
+                ),
+                Self::Utf32 => (
+                    utf32::ENCODING_NAME,
+                    utf32::ENCODING_NAME_LE,
+                    utf32::ENCODING_NAME_BE,
+                ),
+            };
+            let name = if start_of_stream {
+                wide_name
+            } else if cfg!(target_endian = "little") {
+                le_name
+            } else {
+                be_name
+            };
+            let context = PyEncodeContext::new(name, &text, vm);
+            // reconfigure() preserves the Python name but passes a C string
+            // to the encoder, so the suffix after a NUL is not part of it.
+            let prefix = errors
+                .as_str()
+                .split_once('\0')
+                .map(|(name, _)| vm.ctx.new_utf8_str(name));
+            let errors = ErrorsHandler::new(Some(prefix.as_deref().unwrap_or(errors)), vm);
+            let bytes = match self {
+                Self::Utf16 => {
+                    utf16::encode(context, &errors, utf16::ByteOrder::Native, start_of_stream)?
+                }
+                Self::Utf32 => {
+                    utf32::encode(context, &errors, utf32::ByteOrder::Native, start_of_stream)?
+                }
+                Self::Utf8 => unreachable!(),
+            };
+            Ok(PendingWrite::Bytes(vm.ctx.new_bytes(bytes)))
+        }
+    }
+
+    type TextEncoder = (PyObjectRef, Option<NativeTextEncoder>);
 
     #[derive(Debug)]
     struct TextIOData {
-        encoder: Option<(PyObjectRef, Option<EncodeFunc>)>,
+        encoder: Option<TextEncoder>,
+        encoding_start_of_stream: bool,
         decoder: Option<PyObjectRef>,
         errors: PyUtf8StrRef,
         newline: Newlines,
@@ -3575,9 +3626,12 @@ mod _io {
 
             let (encoder, decoder) =
                 Self::find_coder(&buffer, encoding.as_str(), &errors, newline, vm)?;
-            if let Some((encoder, None)) = &encoder {
-                Self::adjust_encoder_state_for_bom(encoder, &buffer, vm)?;
-            }
+            let encoding_start_of_stream = TextIOWrapper::adjust_encoder_state_for_bom(
+                encoder.as_ref(),
+                &buffer,
+                seekable,
+                vm,
+            )?;
 
             zelf.encoding.store(Some(encoding.into()));
             zelf.line_buffering
@@ -3587,6 +3641,7 @@ mod _io {
 
             let new_data = TextIOData {
                 encoder,
+                encoding_start_of_stream,
                 decoder,
                 errors,
                 newline,
@@ -3901,41 +3956,39 @@ mod _io {
             Ok(encoding)
         }
 
-        /// Keep an encoder that is not at the start of the stream from writing
-        /// a BOM. Every encoder is told, whatever its encoding is spelled,
-        /// except the native UTF-8 one, which has no state.
+        /// Determine whether a native wide encoder should emit the BOM.
+        /// Incremental encoders also need their own state reset when appending.
         fn adjust_encoder_state_for_bom(
-            encoder: &PyObject,
+            encoder: Option<&TextEncoder>,
             buffer: &PyObject,
+            seekable: bool,
             vm: &VirtualMachine,
-        ) -> PyResult<()> {
-            let seekable = vm.call_method(buffer, "seekable", ())?.try_to_bool(vm)?;
-            if !seekable {
-                return Ok(());
+        ) -> PyResult<bool> {
+            let Some((encoder, native)) = encoder else {
+                return Ok(false);
+            };
+            if !seekable || matches!(native, Some(NativeTextEncoder::Utf8)) {
+                return Ok(false);
             }
             let pos = vm.call_method(buffer, "tell", ())?;
             if vm.bool_eq(&pos, vm.ctx.new_int(0).as_ref())? {
-                return Ok(());
+                return Ok(true);
             }
             if let Err(err) = vm.call_method(encoder, "setstate", (0,))
                 && !err.fast_isinstance(vm.ctx.exceptions.attribute_error)
             {
                 return Err(err);
             }
-            Ok(())
+            Ok(false)
         }
 
-        #[expect(clippy::type_complexity, reason = "ignore warning for now")]
         fn find_coder(
             buffer: &PyObject,
             encoding: &str,
             errors: &Py<PyUtf8Str>,
             newline: Newlines,
             vm: &VirtualMachine,
-        ) -> PyResult<(
-            Option<(PyObjectRef, Option<EncodeFunc>)>,
-            Option<PyObjectRef>,
-        )> {
+        ) -> PyResult<(Option<TextEncoder>, Option<PyObjectRef>)> {
             let codec = vm.state.codec_registry.lookup(encoding, vm)?;
             if !codec.is_text_codec(vm)? {
                 return Err(vm.new_lookup_error(format!(
@@ -4005,7 +4058,9 @@ mod _io {
                 let encode_func = encoding_name.and_then(|name| {
                     let name = name.downcast_ref::<PyStr>()?;
                     match name.to_str()? {
-                        "utf-8" => Some(textio_encode_utf8 as EncodeFunc),
+                        "utf-8" => Some(NativeTextEncoder::Utf8),
+                        "utf-16" => Some(NativeTextEncoder::Utf16),
+                        "utf-32" => Some(NativeTextEncoder::Utf32),
                         _ => None,
                     }
                 });
@@ -4171,10 +4226,17 @@ mod _io {
                 };
                 self.set_decoded_chars(None, vm)?;
                 self.set_snapshot(None, vm)?;
-                let encoder = self.lock(vm)?.encoder.clone();
-                if let Some((encoder, None)) = encoder {
-                    TextIOWrapper::adjust_encoder_state_for_bom(&encoder, &buffer, vm)?;
-                }
+                let (encoder, seekable) = {
+                    let data = self.lock(vm)?;
+                    (data.encoder.clone(), data.seekable)
+                };
+                let start = TextIOWrapper::adjust_encoder_state_for_bom(
+                    encoder.as_ref(),
+                    &buffer,
+                    seekable,
+                    vm,
+                )?;
+                self.lock(vm)?.encoding_start_of_stream = start;
             }
 
             self.line_buffering.store(line_buffering, Ordering::Relaxed);
@@ -4285,11 +4347,15 @@ mod _io {
             let how = whence.whence;
 
             let reset_encoder = |encoder, start_of_stream| {
-                if start_of_stream {
+                let result = if start_of_stream {
                     vm.call_method(encoder, "reset", ())
                 } else {
                     vm.call_method(encoder, "setstate", (0,))
+                };
+                if let Ok(mut data) = zelf.lock(vm) {
+                    data.encoding_start_of_stream = start_of_stream;
                 }
+                result
             };
 
             zelf.check_position_open(vm)?;
@@ -4676,16 +4742,24 @@ mod _io {
             let chunk = if let Some(encode_func) = *encode_func {
                 // UTF-8 is ASCII-compatible, so short ASCII text can be retained
                 // directly. All other text uses the native codec with errors.
-                if chunk.kind().is_ascii() && chunk.char_len() <= textio.chunk_size {
+                if matches!(encode_func, NativeTextEncoder::Utf8)
+                    && chunk.kind().is_ascii()
+                    && chunk.char_len() <= textio.chunk_size
+                {
                     PendingWrite::Utf8(chunk)
                 } else {
-                    let encoded = {
-                        let errors = textio.errors.clone();
-                        // Registered error handlers may reenter or reinitialize us.
-                        drop(textio);
-                        encode_func(chunk, &errors, vm)?
-                    };
-                    textio = self.lock(vm)?;
+                    let errors = textio.errors.clone();
+                    let start = textio.encoding_start_of_stream;
+                    // Registered error handlers may reenter or reinitialize us.
+                    drop(textio);
+                    let encoded = encode_func.encode(chunk, &errors, start, vm);
+                    let mut current = self.lock(vm);
+                    // CPython consumes the native BOM state even when encode fails.
+                    if let Ok(data) = &mut current {
+                        data.encoding_start_of_stream = false;
+                    }
+                    let encoded = encoded?;
+                    textio = current?;
                     encoded
                 }
             } else {

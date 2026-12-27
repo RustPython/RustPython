@@ -1819,3 +1819,81 @@ def check_write_waiting_for_close():
 
 if sys.implementation.name == "rustpython":
     check_write_waiting_for_close()
+
+
+def test_textio_native_wide_encoder_bom():
+    import codecs
+
+    class NonSeekable(io.BytesIO):
+        def seekable(self):
+            return False
+
+    suffix = "le" if sys.byteorder == "little" else "be"
+    for encoding in ("utf-16", "utf-32"):
+        native = f"{encoding}-{suffix}"
+        bom = "".encode(encoding)
+
+        for factory, prefix in ((io.BytesIO, bom), (NonSeekable, b"")):
+            raw = factory()
+            stream = io.TextIOWrapper(raw, encoding=encoding)
+            assert stream.write("a") == 1
+            assert stream.write("b") == 1
+            stream.flush()
+            assert raw.getvalue() == prefix + "ab".encode(native)
+
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding=encoding)
+        with assert_raises(UnicodeEncodeError) as first:
+            stream.write(chr(0xD800))
+        with assert_raises(UnicodeEncodeError) as second:
+            stream.write(chr(0xD800))
+        assert first.exception.encoding == encoding
+        assert second.exception.encoding == native
+        stream.write("a")
+        stream.flush()
+        assert raw.getvalue() == "a".encode(native)
+        stream.seek(0)
+        stream.write("b")
+        stream.flush()
+        assert raw.getvalue() == "b".encode(encoding)
+        stream.seek(0, io.SEEK_END)
+        stream.write("c")
+        stream.flush()
+        assert raw.getvalue() == "bc".encode(encoding)
+
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii")
+        stream.reconfigure(encoding=encoding)
+        stream.write("")
+        stream.flush()
+        assert raw.getvalue() == bom
+        stream.reconfigure(encoding=encoding)
+        stream.write("a")
+        stream.flush()
+        assert raw.getvalue() == "a".encode(encoding)
+
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii")
+        stream.reconfigure(encoding=encoding, errors="ignore\0suffix")
+        assert stream.write(chr(0xD800)) == 1
+        stream.flush()
+        assert raw.getvalue() == bom
+
+        def replace(exc):
+            stream.write("in")
+            return ("out", exc.end)
+
+        codecs.register_error("textio_wide_reentrant_bom", replace)
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(
+            raw, encoding=encoding, errors="textio_wide_reentrant_bom"
+        )
+        stream.write(chr(0xD800))
+        stream.write("end")
+        stream.flush()
+        assert raw.getvalue() == "in".encode(encoding) + "out".encode(
+            encoding
+        ) + "end".encode(native)
+
+
+test_textio_native_wide_encoder_bom()
