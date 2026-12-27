@@ -2061,13 +2061,6 @@ impl<'warnings> Compiler<'warnings> {
             freevar_cache.insert(name.into());
         }
 
-        // The `__conditional_annotations__` cell an annotation scope reads is
-        // cooked up here rather than carried by the symbol table, so it lands
-        // after the names the symbol table did supply.
-        if scope_type == CompilerScope::Annotation && ste.has_conditional_annotations {
-            freevar_cache.insert("__conditional_annotations__".to_string());
-        }
-
         // Initialize u_metadata fields
         let (mut flags, posonlyarg_count, arg_count, kwonlyarg_count) = match scope_type {
             CompilerScope::Module => (bytecode::CodeFlags::empty(), 0, 0, 0),
@@ -5390,6 +5383,8 @@ impl<'warnings> Compiler<'warnings> {
                     value: index.into(),
                 })?;
                 if parent_scope_type == CompilerScope::Class {
+                    // Like codegen_deferred_annotations_body(), introduce the
+                    // free variable only when an annotation guard uses it.
                     let idx = self.get_free_var_index("__conditional_annotations__")?;
                     emit!(self, Instruction::LoadDeref { i: idx })?;
                 } else {
@@ -31197,6 +31192,35 @@ e: 'after'
     }
 
     #[test]
+    fn class_annotation_thunk_does_not_capture_an_unused_conditional_cell() {
+        let code = compile_exec(
+            "\
+class C:
+    x: int
+    if flag:
+        (ignored): str
+    z: float
+",
+        );
+        let class_code = find_code(&code, "C").expect("missing class code");
+        assert!(
+            class_code
+                .cellvars
+                .iter()
+                .any(|name| name.as_str() == "__conditional_annotations__")
+        );
+        let annotate = find_code(class_code, "__annotate__").expect("missing __annotate__ code");
+        assert_eq!(
+            annotate
+                .freevars
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>(),
+            ["__classdict__"]
+        );
+    }
+
+    #[test]
     fn class_deferred_annotations_guard_only_conditional_entries_like_cpython() {
         let code = compile_exec(
             "\
@@ -31241,6 +31265,14 @@ class C:
         );
 
         let annotate = find_code(class_code, "__annotate__").expect("missing __annotate__ code");
+        assert_eq!(
+            annotate
+                .freevars
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>(),
+            ["__classdict__", "__conditional_annotations__"]
+        );
         let annotate_ops: Vec<_> = annotate
             .instructions
             .iter()
