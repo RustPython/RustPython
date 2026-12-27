@@ -1372,17 +1372,11 @@ impl SymbolTableBuilder<'_> {
 
     /// Enter annotation scope (PEP 649)
     /// Creates or reuses the annotation block for the current scope
-    fn enter_annotation_scope(
-        &mut self,
-        line_number: u32,
-        include_classdict_with_future: bool,
-        include_conditional_annotations: bool,
-    ) {
-        let (can_see_class_scope, has_conditional, is_nested, needs_annotation_block) = {
+    fn enter_annotation_scope(&mut self, line_number: u32) {
+        let (can_see_class_scope, is_nested, needs_annotation_block) = {
             let current = self.tables.last().unwrap();
             (
                 current.typ == CompilerScope::Class || current.can_see_class_scope,
-                current.has_conditional_annotations,
                 current.is_nested || Self::is_function_like_scope(current.typ),
                 current.annotation_block.is_none(),
             )
@@ -1415,13 +1409,8 @@ impl SymbolTableBuilder<'_> {
             .unwrap();
         self.tables.push(*annotation_table);
 
-        if can_see_class_scope && (include_classdict_with_future || !self.future_annotations) {
+        if can_see_class_scope && !self.future_annotations {
             self.add_classdict_freevar();
-            // The `__conditional_annotations__` cell is cooked up by the compiler,
-            // so the block only records that it reads one.
-            if include_conditional_annotations && has_conditional {
-                self.tables.last_mut().unwrap().has_conditional_annotations = true;
-            }
         }
     }
 
@@ -1629,7 +1618,7 @@ impl SymbolTableBuilder<'_> {
 
         // Create annotation scope for deferred evaluation
         let line_number = self.line_index_start(annotation.range());
-        self.enter_annotation_scope(line_number, false, true);
+        self.enter_annotation_scope(line_number);
 
         // PEP 649: scan expression for symbol references
         // Class annotations are evaluated in class locals (not module globals)
