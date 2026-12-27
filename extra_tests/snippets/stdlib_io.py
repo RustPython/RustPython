@@ -2066,6 +2066,30 @@ def test_textio_native_wide_encoder_bom():
             encoding
         ) + "end".encode(native)
 
+    for encoding in ("utf-8", "utf-16", "utf-32"):
+        seen = []
+
+        class ErrorName(str):
+            def __del__(self):
+                try:
+                    seen.append(stream.write("in"))
+                except Exception as exc:
+                    seen.append(type(exc).__name__)
+
+        def replace_and_reconfigure(exc):
+            stream.reconfigure(errors="strict")
+            return ("out", exc.end)
+
+        codecs.register_error("textio_wide_error_name", replace_and_reconfigure)
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(
+            raw, encoding=encoding, errors=ErrorName("textio_wide_error_name")
+        )
+        assert stream.write(chr(0xD800)) == 1
+        stream.flush()
+        assert seen == [2]
+        assert raw.getvalue() == "in".encode(encoding) + "out".encode(encoding)
+
 
 test_textio_native_wide_encoder_bom()
 
