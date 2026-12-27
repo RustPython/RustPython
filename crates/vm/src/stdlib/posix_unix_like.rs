@@ -5,10 +5,27 @@ pub(crate) mod _posix_unix_like {
     use crate::{
         PyObjectRef, PyResult, VirtualMachine,
         builtins::PyDictRef,
+        convert::IntoPyException,
         exceptions::OSErrorBuilder,
+        function::ArgCInt,
         ospath::OsPath,
         stdlib::os::{_os, DirFd},
     };
+
+    #[pyfunction]
+    fn get_inheritable(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {
+        rustpython_host_env::fcntl::get_inheritable_raw(fd.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
+    }
+
+    #[pyfunction]
+    fn set_inheritable(fd: ArgCInt, inheritable: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
+        rustpython_host_env::fcntl::set_inheritable_raw(
+            fd.into_primitive(),
+            inheritable.into_primitive() != 0,
+        )
+        .map_err(|err| err.into_pyexception(vm))
+    }
 
     #[pyattr]
     fn environ(vm: &VirtualMachine) -> PyDictRef {

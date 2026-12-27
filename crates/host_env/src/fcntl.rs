@@ -83,10 +83,26 @@ pub fn get_inheritable(fd: BorrowedFd<'_>) -> io::Result<bool> {
     get_inheritable_raw(fd.as_raw_fd())
 }
 
-#[cfg(unix)]
 pub fn get_inheritable_raw(fd: libc::c_int) -> io::Result<bool> {
-    let flags = unsafe { libc::fcntl(fd, F_GETFD) }.check_libc_neg()?;
+    let flags = fcntl_int(fd, F_GETFD, 0)?;
     Ok(flags & FD_CLOEXEC == 0)
+}
+
+/// Set inheritance without taking ownership or constructing a borrowed descriptor.
+///
+/// On WASI, wasi-libc supplies the same close-on-exec semantics as CPython:
+/// descriptors report FD_CLOEXEC, and clearing it does not enable inheritance.
+pub fn set_inheritable_raw(fd: libc::c_int, inheritable: bool) -> io::Result<()> {
+    let flags = fcntl_int(fd, F_GETFD, 0)?;
+    let new_flags = if inheritable {
+        flags & !FD_CLOEXEC
+    } else {
+        flags | FD_CLOEXEC
+    };
+    if flags != new_flags {
+        fcntl_int(fd, F_SETFD, new_flags)?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

@@ -1244,21 +1244,6 @@ pub mod module {
     }
 
     #[pyfunction]
-    fn get_inheritable(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {
-        rustpython_host_env::fcntl::get_inheritable_raw(fd.into_primitive())
-            .map_err(|err| err.into_pyexception(vm))
-    }
-
-    #[pyfunction]
-    fn set_inheritable(fd: ArgCInt, inheritable: ArgCInt, vm: &VirtualMachine) -> PyResult<()> {
-        rustpython_host_env::posix::set_inheritable_raw(
-            fd.into_primitive(),
-            inheritable.into_primitive() != 0,
-        )
-        .map_err(|err| err.into_pyexception(vm))
-    }
-
-    #[pyfunction]
     fn get_blocking(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {
         rustpython_host_env::fcntl::get_blocking_raw(fd.into_primitive())
             .map_err(|err| err.into_pyexception(vm))

@@ -134,6 +134,30 @@ class WasiFsTests(unittest.TestCase):
                 self.assertIn(name, guest)
                 self.assertIn(name, wasi)
 
+    @unittest.skipUnless(
+        WASMER_MODE and not SNIPPET_CAPABLE, "requires the wasm32-wasip1 build"
+    )
+    def test_inheritable_descriptor_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_snippet(
+                """
+import os
+import _pyio
+
+with _pyio.FileIO('file', 'w+') as stream:
+    assert stream.write(b'WASI') == 4
+    assert stream.seek(0) == 0
+    assert stream.read() == b'WASI'
+    fd = stream.fileno()
+    assert os.get_inheritable(fd) is False
+    os.set_inheritable(fd, True)
+    assert os.get_inheritable(fd) is False
+    os.set_inheritable(fd, False)
+    assert os.get_inheritable(fd) is False
+""",
+                dirs=[(directory, "/")],
+            )
+
     def test_errno_exception_classes(self):
         with tempfile.TemporaryDirectory() as directory:
             self.run_snippet(
