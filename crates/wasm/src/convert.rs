@@ -21,6 +21,13 @@ pub(crate) fn js_string_to_wtf8(value: &JsString) -> Wtf8Buf {
     Wtf8Buf::from_wide(&value.iter().collect::<Vec<_>>())
 }
 
+pub(crate) fn py_str_to_js_string(value: &Py<PyStr>) -> JsString {
+    match value.to_str() {
+        Some(value) => value.into(),
+        None => wtf8_to_js_string(value.as_wtf8()),
+    }
+}
+
 fn wtf8_to_js_string(value: &Wtf8) -> JsString {
     const CHUNK_SIZE: usize = 8192;
 

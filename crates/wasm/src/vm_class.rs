@@ -11,8 +11,8 @@ use core::{
 use js_sys::{Object, TypeError};
 use ruff_text_size::Ranged;
 use rustpython_vm::{
-    Interpreter, PyObjectRef, PyRef, PyResult, Settings, VirtualMachine,
-    builtins::PyWeak,
+    Interpreter, Py, PyObjectRef, PyRef, PyResult, Settings, VirtualMachine,
+    builtins::{PyStr, PyWeak},
     bytecode::CodeFlags,
     common::rc::PyRc,
     compiler::{self, Mode},
@@ -398,7 +398,7 @@ impl WASMVirtualMachine {
         attr: &'static str,
         class_name: &'static str,
         stream: JsValue,
-        console_write: fn(&str, &VirtualMachine) -> PyResult<()>,
+        console_write: fn(&Py<PyStr>, &VirtualMachine) -> PyResult<()>,
     ) -> Result<(), JsValue> {
         self.with_vm(|vm, _| {
             fn error(attr: &str) -> JsValue {
@@ -416,7 +416,7 @@ impl WASMVirtualMachine {
             } else if stream.is_function() {
                 let func = js_sys::Function::from(stream);
                 make_stdstream_object(vm, class_name, move |data, vm| {
-                    func.call1(&JsValue::UNDEFINED, &data.into())
+                    func.call1(&JsValue::UNDEFINED, &convert::py_str_to_js_string(data))
                         .map_err(|err| convert::js_py_typeerror(vm, err))?;
                     Ok(())
                 })
