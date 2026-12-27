@@ -3526,7 +3526,15 @@ impl VirtualMachine {
         frame: &Py<FrameObject>,
         f: F,
     ) -> PyResult<R> {
-        self.trace_frame_unwind(f(frame))
+        // 'call' is PY_START / PY_RESUME, fired from RESUME once lasti is
+        // the resume unit. Wrapping the body would report lasti=0 (and
+        // trace RETURN_GENERATOR on async-def construction).
+        let result = f(frame);
+
+        // PY_RETURN / PY_YIELD are fired from RETURN_VALUE / YIELD_VALUE.
+        // PY_UNWIND fires PyTrace_RETURN with arg=None when the exception
+        // leaves this frame.
+        self.trace_frame_unwind(result)
     }
 
     /// PY_UNWIND reports a legacy return event with a None argument while

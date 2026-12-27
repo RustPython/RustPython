@@ -245,6 +245,7 @@ def check_deep_calls_through_new_closures():
     if sys.platform == "wasi":
         return  # no threads
 
+    depth = sys.getrecursionlimit() - 100
     results = []
 
     def run():
@@ -254,7 +255,7 @@ def check_deep_calls_through_new_closures():
                 first(3, first)
             second = make()
             try:
-                results.append(second(900, second))
+                results.append(second(depth, second))
             except RecursionError as exc:
                 results.append(exc)
 
@@ -265,7 +266,7 @@ def check_deep_calls_through_new_closures():
         thread.join()
     finally:
         threading.stack_size(old_size)
-    assert results == [900, 900], results
+    assert results == [depth, depth], results
 
 
 check_deep_calls_through_new_closures()
