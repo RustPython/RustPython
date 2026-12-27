@@ -819,15 +819,7 @@ mod _io {
 
     impl IterNext for _IOBase {
         fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-            // An exact type cannot have overridden readline().
-            let size = OptionalSize { size: None };
-            let line = if let Some(reader) = zelf.downcast_ref_if_exact::<BufferedReader>(vm) {
-                buffered_readline(reader, size, vm)?.to_pyobject(vm)
-            } else if let Some(random) = zelf.downcast_ref_if_exact::<BufferedRandom>(vm) {
-                buffered_readline(random, size, vm)?.to_pyobject(vm)
-            } else {
-                vm.call_method(zelf, "readline", ())?
-            };
+            let line = vm.call_method(zelf, "readline", ())?;
             Ok(if !line.try_to_bool(vm)? {
                 PyIterReturn::StopIteration(None)
             } else {
@@ -2447,6 +2439,45 @@ mod _io {
         data.read_line(raw_cell, size.to_usize(), vm)
     }
 
+    fn buffered_iternext<T: BufferedReadable>(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyIterReturn> {
+        let buffered = zelf.downcast_ref::<T>().unwrap();
+        if zelf.class().is(T::class(&vm.ctx)) {
+            let line = buffered_readline(buffered, OptionalSize { size: None }, vm)?;
+            return Ok(if line.is_empty() {
+                PyIterReturn::StopIteration(None)
+            } else {
+                PyIterReturn::Return(line.to_pyobject(vm))
+            });
+        }
+
+        // Check initialization without keeping the buffer locked across an
+        // overridden readline() call. The raw pointer is never dereferenced.
+        let reader = buffered.reader();
+        let raw = reader.raw_cell();
+        if raw.load_ptr().is_null() {
+            reader.lock(vm)?.check_init(raw, vm)?;
+        }
+        let line = vm.call_method(zelf, "readline", ())?;
+        let bytes = line.downcast::<PyBytes>().map_err(|object| {
+            let class = object.class();
+            let name = class.slot_name();
+            let end = name.floor_char_boundary(200.min(name.len()));
+            vm.new_os_error(format!(
+                "readline() should have returned a bytes object, not '{}'",
+                &name[..end],
+            ))
+        })?;
+
+        Ok(if bytes.as_bytes().is_empty() {
+            PyIterReturn::StopIteration(None)
+        } else {
+            PyIterReturn::Return(bytes.into())
+        })
+    }
+
     fn exception_chain<T>(e1: PyResult<()>, e2: PyResult<T>) -> PyResult<T> {
         match (e1, e2) {
             (Err(e1), Err(e)) => {
@@ -2517,6 +2548,11 @@ mod _io {
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
     )]
     impl BufferedReader {
+        #[pyslot]
+        fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            buffered_iternext::<Self>(zelf, vm)
+        }
+
         #[pymethod]
         fn readline(zelf: &Py<Self>, size: OptionalSize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
             buffered_readline(zelf, size, vm)
@@ -2773,6 +2809,11 @@ mod _io {
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
     )]
     impl BufferedRandom {
+        #[pyslot]
+        fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            buffered_iternext::<Self>(zelf, vm)
+        }
+
         #[pymethod]
         fn readline(zelf: &Py<Self>, size: OptionalSize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
             buffered_readline(zelf, size, vm)

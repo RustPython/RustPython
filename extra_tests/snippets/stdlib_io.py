@@ -1971,3 +1971,66 @@ def check_write_waiting_for_close():
 
 if sys.implementation.name == "rustpython":
     check_write_waiting_for_close()
+
+
+def test_buffered_iteration_uses_bytes_payload():
+    class Line(bytes):
+        def __bool__(self):
+            raise AssertionError("iteration called __bool__")
+
+        def __len__(self):
+            raise AssertionError("iteration called __len__")
+
+    for base in (io.BufferedReader, io.BufferedRandom):
+        seen = []
+
+        class Buffered(base):
+            def readline(self):
+                seen.append("readline")
+                return line
+
+        stream = Buffered(io.BytesIO())
+        for line in ("bad", bytearray()):
+            with assert_raises(OSError) as caught:
+                next(stream)
+            assert str(caught.exception) == (
+                f"readline() should have returned a bytes object, not '{type(line).__name__}'"
+            )
+
+        line = Line(b"data")
+        assert next(stream) is line
+        line = Line(b"")
+        with assert_raises(StopIteration):
+            next(stream)
+        assert seen == ["readline"] * 4
+
+        seen.clear()
+        with assert_raises(ValueError):
+            next(Buffered.__new__(Buffered))
+        stream.detach()
+        with assert_raises(ValueError):
+            next(stream)
+        assert seen == []
+
+        # An initialized but closed buffer still dispatches its override.
+        with Buffered(io.BytesIO()) as closed:
+            pass
+        line = b"closed"
+        assert next(closed) is line
+
+        class Reentrant(base):
+            def readline(self):
+                return self.read(1)
+
+        assert list(Reentrant(io.BytesIO(b"ab"))) == [b"a", b"b"]
+        assert list(base(io.BytesIO(b"a\nb"))) == [b"a\n", b"b"]
+
+    class Generic(io.IOBase):
+        def readline(self):
+            return "not bytes"
+
+    assert next(Generic()) == "not bytes"
+    assert list(io.BufferedRWPair(io.BytesIO(b"a\nb"), io.BytesIO())) == [b"a\n", b"b"]
+
+
+test_buffered_iteration_uses_bytes_payload()
