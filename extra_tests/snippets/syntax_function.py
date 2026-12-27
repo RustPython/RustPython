@@ -221,3 +221,32 @@ def check_trampoline_tracer_cleanup():
 
 
 check_trampoline_tracer_cleanup()
+
+
+def check_suspended_call_position():
+    import dis
+    import sys
+
+    def make_leaf(observe):
+        def leaf():
+            if observe:
+                return sys._getframe(1).f_lasti
+            return -1
+
+        return leaf
+
+    def caller(f):
+        return f()
+
+    warm = make_leaf(False)
+    for _ in range(1000):
+        assert next(map(caller, (warm,))) == -1
+    call_offset, = (
+        ins.offset for ins in dis.get_instructions(caller) if ins.opname == "CALL"
+    )
+    fresh = make_leaf(True)
+    assert next(map(caller, (fresh,))) == call_offset
+    assert next(map(caller, (fresh,))) == call_offset
+
+
+check_suspended_call_position()

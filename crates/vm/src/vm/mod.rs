@@ -65,6 +65,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::AtomicUsize;
 use core::{
     cell::{Cell, RefCell},
+    num::NonZeroU32,
     sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
 };
 use crossbeam_utils::atomic::AtomicCell;
@@ -1302,6 +1303,12 @@ impl TrampolineIFrame {
     }
 }
 
+struct SuspendedCall {
+    opcode_index: u32,
+    /// Next instruction after the call and its inline caches.
+    resume_index: NonZeroU32,
+}
+
 /// Caller frame suspended by a TailCall in the trampoline.
 struct SuspendedFrame {
     iframe: TrampolineIFrame,
@@ -1316,8 +1323,7 @@ struct SuspendedFrame {
     /// `GenCont::NONE` for an ordinary call, whose return value is simply
     /// pushed.
     cont: crate::frame::GenCont,
-    /// Original CALL opcode, independent of the post-cache resume location.
-    call_index: Option<u32>,
+    call: Option<SuspendedCall>,
 }
 
 // SAFETY: the VM is per-thread, and a suspended-frame record is pushed, read
@@ -2412,7 +2418,7 @@ impl VirtualMachine {
                         kind: FrameKind::Gen(state),
                         callee_owner: None,
                         cont,
-                        call_index: None,
+                        call: None,
                     });
                     jen = delegate;
                     value = sent;
@@ -2494,12 +2500,22 @@ impl VirtualMachine {
                         // thread's data stack; this is the first handle.
                         let pending = self.take_pending_tailcall();
                         let callee = unsafe { TrampolineIFrame::from_ptr(pending.callee.as_ptr()) };
+                        // A running callee observes the CALL opcode in the caller.
+                        // Resume from after the inline caches only once it returns.
+                        let mut iframe = iframe;
+                        let caller_lasti = &iframe.as_mut().lasti;
+                        let resume_index = NonZeroU32::new(caller_lasti.load(Ordering::Relaxed))
+                            .expect("a CALL has a nonzero resume index");
+                        caller_lasti.store(pending.call_index + 1, Ordering::Relaxed);
                         self.trampoline_push(SuspendedFrame {
                             iframe,
                             kind,
                             callee_owner: Some(callee_owner),
                             cont: crate::frame::GenCont::NONE,
-                            call_index: Some(pending.call_index),
+                            call: Some(SuspendedCall {
+                                opcode_index: pending.call_index,
+                                resume_index,
+                            }),
                         });
                         Action::EnterCallee(callee)
                     }
@@ -2512,7 +2528,7 @@ impl VirtualMachine {
                             kind,
                             callee_owner: None,
                             cont,
-                            call_index: None,
+                            call: None,
                         });
                         Action::ResumeGen { jen, value }
                     }
@@ -2569,7 +2585,7 @@ impl VirtualMachine {
                     kind,
                     callee_owner: None,
                     cont,
-                    call_index: None,
+                    call: None,
                 });
                 Action::ResumeGen {
                     jen: delegate,
@@ -2615,7 +2631,7 @@ impl VirtualMachine {
                         kind,
                         callee_owner,
                         cont,
-                        call_index,
+                        call,
                     } = self
                         .trampoline_pop(base)
                         .expect("trampoline outcome with no frame to deliver it to");
@@ -2651,7 +2667,13 @@ impl VirtualMachine {
                             }
                         }
                         Outcome::Value(value) => {
-                            iframe.as_mut().localsplus.push_stack(value);
+                            let caller = iframe.as_mut();
+                            if let Some(call) = call {
+                                caller
+                                    .lasti
+                                    .store(call.resume_index.get(), Ordering::Relaxed);
+                            }
+                            caller.localsplus.push_stack(value);
                             let result = self.trampoline_run(iframe.as_mut(), &kind);
                             dispatch!(iframe, kind, result)
                         }
@@ -2675,7 +2697,7 @@ impl VirtualMachine {
                             let result = match crate::frame::trampoline_handle_exception(
                                 iframe.as_mut(),
                                 &exc,
-                                call_index,
+                                call.map(|call| call.opcode_index),
                                 self,
                             ) {
                                 // Handler found — resume the caller's loop.
