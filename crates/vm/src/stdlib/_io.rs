@@ -4406,9 +4406,15 @@ mod _io {
                 );
             }
             vm.call_method(zelf.as_object(), "flush", ())?;
-            let cookie_obj = crate::builtins::PyIntRef::try_from_object(vm, cookie)?;
-            let cookie = TextIOCookie::parse(cookie_obj.as_bigint())
-                .ok_or_else(|| vm.new_value_error("invalid cookie"))?;
+            let cookie_obj = cookie;
+            let cookie = {
+                let value = cookie_obj.try_int(vm)?;
+                if value.as_bigint().sign() == rustpython_bigint::Sign::Minus {
+                    return Err(vm.new_overflow_error("can't convert negative int to unsigned"));
+                }
+                TextIOCookie::parse(value.as_bigint())
+                    .ok_or_else(|| vm.new_overflow_error("int too big to convert"))?
+            };
             let buffer = text_buffer(&zelf.buffer, vm)?;
             vm.call_method(&buffer, "seek", (cookie.start_pos,))?;
             let decoder = {
@@ -4459,7 +4465,7 @@ mod _io {
                 let start_of_stream = cookie.start_pos == 0 && cookie.dec_flags == 0;
                 reset_encoder(&encoder, start_of_stream)?;
             }
-            Ok(cookie_obj.into())
+            Ok(cookie_obj)
         }
 
         #[pymethod]
