@@ -381,6 +381,29 @@ def test_textio_reconfigure():
             assert stream.flush_count == 1
             assert stream.encoding == "ascii"
 
+    # Codec calls see C-string prefixes, but the wrapper exposes the
+    # original Python strings. Exact "locale" is a separate sentinel.
+    with TextIOWrapper(BytesIO(b"a\xffb"), encoding="ascii") as stream:
+        stream.reconfigure(encoding="ascii\0suffix", errors="ignore\0suffix")
+        assert stream.encoding == "ascii\0suffix"
+        assert stream.errors == "ignore\0suffix"
+        assert stream.read() == "ab"
+
+    with TextIOWrapper(BytesIO(), encoding="utf-8") as stream:
+        for encoding, prefix in (
+            ("locale\0suffix", "locale"),
+            ("badcodec\0suffix", "badcodec"),
+        ):
+            with assert_raises(LookupError, _msg=f"unknown encoding: {prefix}"):
+                stream.reconfigure(encoding=encoding)
+        assert stream.encoding == "utf-8"
+
+    with TextIOWrapper(BytesIO(b"\xff"), encoding="ascii") as stream:
+        stream.reconfigure(errors="rustpython-no-such-handler")
+        assert stream.errors == "rustpython-no-such-handler"
+        with assert_raises(LookupError):
+            stream.read()
+
     class WideIndex:
         def __index__(self):
             return 1 << 32

@@ -3677,14 +3677,6 @@ mod _io {
             Ok(())
         }
 
-        fn validate_errors(errors: &Py<PyUtf8Str>, vm: &VirtualMachine) -> PyResult<()> {
-            Self::check_error_name(errors, vm)?;
-            vm.state
-                .codec_registry
-                .lookup_error(errors.as_str(), vm)
-                .map(drop)
-        }
-
         fn bool_from_index(value: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
             let int = value.try_index(vm)?;
             let value: core::ffi::c_long = int
@@ -3959,27 +3951,39 @@ mod _io {
                     .transpose()?;
                 let has_encoding = encoding.is_some();
                 let encoding = match encoding {
-                    Some(enc) => {
-                        if enc.as_pystr().contains_nuls() && enc.as_str().starts_with("locale") {
-                            cold_path();
-                            return Err(vm.new_lookup_error(format!("unknown encoding: {enc}")));
-                        }
+                    Some(enc) if enc.as_str() == "locale" => {
                         TextIOWrapper::resolve_encoding(Some(enc), vm)?
                     }
+                    Some(enc) => enc,
                     None => textio_encoding(&self.encoding, vm)?,
                 };
-                let errors = match errors {
-                    Some(errs) => {
-                        TextIOWrapper::validate_errors(&errs, vm)?;
-                        errs
+                let errors = errors.unwrap_or_else(|| {
+                    if has_encoding {
+                        identifier_utf8!(vm, strict).to_owned()
+                    } else {
+                        current_errors
                     }
-                    None if has_encoding => identifier_utf8!(vm, strict).to_owned(),
-                    None => current_errors,
-                };
+                });
                 let newline = newline.unwrap_or(current_newline);
                 let buffer = text_buffer(&self.buffer, vm)?;
-                let (encoder, decoder) =
-                    TextIOWrapper::find_coder(&buffer, encoding.as_str(), &errors, newline, vm)?;
+                // CPython retains the full Python strings for the public
+                // properties, but passes their UTF-8 C strings to codecs.
+                // The codec, not reconfigure(), resolves the error handler.
+                let encoding_name = encoding
+                    .as_str()
+                    .split_once('\0')
+                    .map_or(encoding.as_str(), |(name, _)| name);
+                let codec_errors = errors
+                    .as_str()
+                    .split_once('\0')
+                    .map(|(name, _)| vm.ctx.new_utf8_str(name));
+                let (encoder, decoder) = TextIOWrapper::find_coder(
+                    &buffer,
+                    encoding_name,
+                    codec_errors.as_deref().unwrap_or(&errors),
+                    newline,
+                    vm,
+                )?;
                 self.encoding.store(Some(encoding.clone().into()));
                 let _ = {
                     let mut data = self.lock(vm)?;
