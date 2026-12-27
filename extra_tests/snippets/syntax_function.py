@@ -315,3 +315,41 @@ def check_caller_lasti_during_call():
 
 
 check_caller_lasti_during_call()
+
+
+# A running frame keeps its code when `__code__` is assigned.
+def check_code_assignment_during_call():
+    import types
+
+    # Compiled one by one, so that only the function owns the code it runs.
+    def new_code(tag):
+        source = f"""
+def target(arg):
+    values = [arg]
+    swap()
+    for i in range({tag}):
+        values.append(i)
+    return {tag}, len(values)
+"""
+        module = compile(source, "<target>", "exec")
+        return next(c for c in module.co_consts if isinstance(c, types.CodeType))
+
+    def swap():
+        if pending:
+            target.__code__ = pending.pop()
+
+    def call(count):
+        return [target(None) for _ in range(count)]
+
+    pending = []
+    target = types.FunctionType(new_code(1000), {"swap": swap})
+    call(100)
+    for tags in (range(30), range(30)):
+        pending = [new_code(tag) for tag in tags]
+        results = call(40)
+        for (tag, length), after in zip(results[1:], [*reversed(tags), *[0] * 10]):
+            assert (tag, length) == (after, after + 1), results
+        assert results[0][1] == results[0][0] + 1, results
+
+
+check_code_assignment_during_call()

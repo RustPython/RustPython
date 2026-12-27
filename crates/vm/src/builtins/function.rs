@@ -19,6 +19,8 @@ use crate::{
     scope::Scope,
     types::{Callable, Comparable, Constructor, GetAttr, GetDescriptor, PyComparisonOp},
 };
+#[cfg(feature = "jit")]
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use itertools::Itertools;
 #[cfg(feature = "jit")]
@@ -62,6 +64,10 @@ fn format_missing_args(
 #[derive(Debug)]
 pub struct PyFunction {
     pub(crate) code: PyAtomicRef<PyCode>,
+    /// Codes that `__code__` was assigned away from. A running frame borrows its
+    /// code from the function, and borrowing it is what keeps a call free of
+    /// atomic reference counting, so no code is released before the function is.
+    retired_code: PyMutex<Vec<PyRef<PyCode>>>,
     #[pymember(name = "__globals__")]
     pub(crate) globals: PyRef<PyAnyDict>,
     #[pymember(name = "__builtins__")]
@@ -81,6 +87,9 @@ pub struct PyFunction {
     func_version: AtomicU32,
     #[cfg(feature = "jit")]
     jitted_code: PyMutex<Option<CompiledCode>>,
+    /// Whether `jitted_code` is set, readable without its lock on every call.
+    #[cfg(feature = "jit")]
+    is_jitted: AtomicBool,
 }
 
 static FUNC_VERSION_COUNTER: AtomicU32 = AtomicU32::new(1);
@@ -96,6 +105,7 @@ pub(super) fn next_func_version() -> u32 {
 unsafe impl Traverse for PyFunction {
     fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
         self.code.traverse(tracer_fn);
+        self.retired_code.lock().traverse(tracer_fn);
         self.globals.traverse(tracer_fn);
         self.builtins.traverse(tracer_fn);
         if let Some(closure) = self.closure.as_ref() {
@@ -210,6 +220,7 @@ impl PyFunction {
         let qualname = code.co_qualname();
         let func = Self {
             code: PyAtomicRef::from(code),
+            retired_code: PyMutex::new(Vec::new()),
             globals,
             builtins,
             closure: None,
@@ -224,6 +235,8 @@ impl PyFunction {
             func_version: AtomicU32::new(0),
             #[cfg(feature = "jit")]
             jitted_code: PyMutex::new(None),
+            #[cfg(feature = "jit")]
+            is_jitted: AtomicBool::new(false),
         };
         Ok(func)
     }
@@ -589,7 +602,7 @@ impl Py<PyFunction> {
     pub(crate) fn is_jitted(&self) -> bool {
         #[cfg(feature = "jit")]
         {
-            self.jitted_code.lock().is_some()
+            self.is_jitted.load(Relaxed)
         }
         #[cfg(not(feature = "jit"))]
         {
@@ -618,7 +631,7 @@ impl Py<PyFunction> {
             }
         }
 
-        let code = self.code.load_owned();
+        let code: &Py<PyCode> = &self.code;
 
         let is_gen = code.flags.contains(bytecode::CodeFlags::GENERATOR);
         let is_coro = code.flags.contains(bytecode::CodeFlags::COROUTINE);
@@ -639,7 +652,7 @@ impl Py<PyFunction> {
             };
             let use_datastack = !is_gen && !is_coro && !is_async_gen;
             let frame = FrameObject::new_ref(
-                code,
+                code.to_owned(),
                 Scope::new(locals, self.globals.clone()),
                 self.builtins.clone(),
                 self.closure.as_ref().map_or(&[], |c| c.as_slice()),
@@ -676,8 +689,8 @@ impl Py<PyFunction> {
         // Use self.as_object() as raw pointer — no refcount inc/dec.
         // The function is alive on the caller's stack for the call duration.
         let iframe = unsafe {
-            // SAFETY: `self` is borrowed for this call; its immutable
-            // fields and the function object outlive `iframe`.
+            // SAFETY: `self` is borrowed for this call; its code, globals,
+            // builtins, and the function object outlive `iframe`.
             crate::frame::InterpreterFrame::new_on_datastack(
                 code,
                 &self.globals,
@@ -804,7 +817,7 @@ impl Py<PyFunction> {
 
     fn prepare_exact_args_frame(
         &self,
-        code: PyRef<PyCode>,
+        code: &Py<PyCode>,
         args: impl ExactSizeIterator<Item = PyObjectRef>,
         vm: &VirtualMachine,
     ) -> FrameObjectRef {
@@ -829,7 +842,7 @@ impl Py<PyFunction> {
         };
 
         let frame = FrameObject::new_ref(
-            code,
+            code.to_owned(),
             Scope::new(locals, self.globals.clone()),
             self.builtins.clone(),
             self.closure.as_ref().map_or(&[], |c| c.as_slice()),
@@ -860,7 +873,7 @@ impl Py<PyFunction> {
     /// is never built.
     fn make_generator_exact_args(
         &self,
-        code: PyRef<PyCode>,
+        code: &Py<PyCode>,
         args: impl ExactSizeIterator<Item = PyObjectRef>,
         vm: &VirtualMachine,
     ) -> PyResult {
@@ -886,7 +899,7 @@ impl Py<PyFunction> {
 
         // Heap-backed: the frame outlives the call that made it.
         let frame = FrameObject::new_ref(
-            code,
+            code.to_owned(),
             Scope::new(locals, self.globals.clone()),
             self.builtins.clone(),
             self.closure.as_ref().map_or(&[], |c| c.as_slice()),
@@ -912,9 +925,9 @@ impl Py<PyFunction> {
         args: impl ExactSizeIterator<Item = PyObjectRef>,
         vm: &VirtualMachine,
     ) -> PyResult {
-        let code = self.code.load_owned();
-        if !Self::code_accepts_exact_args(&code, args.len() as u32)
-            || datastack_frame_size_bytes_for_code(&code).is_none()
+        let code: &Py<PyCode> = &self.code;
+        if !Self::code_accepts_exact_args(code, args.len() as u32)
+            || datastack_frame_size_bytes_for_code(code).is_none()
         {
             return self.invoke(FuncArgs::from(args.collect::<Vec<_>>()), vm);
         }
@@ -923,7 +936,7 @@ impl Py<PyFunction> {
 
     fn invoke_prepared_exact_args_with_code(
         &self,
-        code: PyRef<PyCode>,
+        code: &Py<PyCode>,
         args: impl ExactSizeIterator<Item = PyObjectRef>,
         vm: &VirtualMachine,
     ) -> PyResult {
@@ -936,8 +949,8 @@ impl Py<PyFunction> {
         };
 
         let iframe = unsafe {
-            // SAFETY: `self` is borrowed for this call; its immutable
-            // fields and the function object outlive `iframe`.
+            // SAFETY: `self` is borrowed for this call; its code, globals,
+            // builtins, and the function object outlive `iframe`.
             crate::frame::InterpreterFrame::new_on_datastack(
                 code,
                 &self.globals,
@@ -971,8 +984,8 @@ impl Py<PyFunction> {
     /// Only valid when: CO_OPTIMIZED, no VARARGS, no VARKEYWORDS, no kwonlyargs,
     /// and nargs == co_argcount.
     pub fn invoke_exact_args(&self, args: Vec<PyObjectRef>, vm: &VirtualMachine) -> PyResult {
-        let code = self.code.load_owned();
-        let exact = Self::code_accepts_exact_args(&code, args.len() as u32);
+        let code: &Py<PyCode> = &self.code;
+        let exact = Self::code_accepts_exact_args(code, args.len() as u32);
 
         // Generator/coroutine code objects are SIMPLE_FUNCTION in call
         // specialization classification, but calling one produces a
@@ -980,7 +993,7 @@ impl Py<PyFunction> {
         if !exact {
             return self.invoke(FuncArgs::from(args), vm);
         }
-        if datastack_frame_size_bytes_for_code(&code).is_none() {
+        if datastack_frame_size_bytes_for_code(code).is_none() {
             return self.make_generator_exact_args(code, args.into_iter(), vm);
         }
         self.invoke_prepared_exact_args_with_code(code, args.into_iter(), vm)
@@ -994,8 +1007,8 @@ impl Py<PyFunction> {
         args: &mut [Option<PyObjectRef>],
         vm: &VirtualMachine,
     ) -> PyResult {
-        let code = self.code.load_owned();
-        let exact = Self::code_accepts_exact_args(&code, args.len() as u32);
+        let code: &Py<PyCode> = &self.code;
+        let exact = Self::code_accepts_exact_args(code, args.len() as u32);
 
         let taken = args
             .iter_mut()
@@ -1006,7 +1019,7 @@ impl Py<PyFunction> {
         if !exact {
             return self.invoke(FuncArgs::from(taken.collect::<Vec<_>>()), vm);
         }
-        if datastack_frame_size_bytes_for_code(&code).is_none() {
+        if datastack_frame_size_bytes_for_code(code).is_none() {
             return self.make_generator_exact_args(code, taken, vm);
         }
         self.invoke_prepared_exact_args_with_code(code, taken, vm)
@@ -1090,16 +1103,20 @@ impl Py<PyFunction> {
         }
         #[cfg(feature = "jit")]
         let mut jit_guard = self.jitted_code.lock();
-        // Retire the previous code through the atomic cell's owned-reader
-        // protocol. Keep the temporary frame ref for existing borrowed readers.
-        if let Some(old) = self.code.store(code)
-            && let Some(frame) = vm.current_frame()
-        {
-            frame.iframe().cold().temporary_refs.lock().push(old.into());
+        // Held across the swap, so that a code assigned back and forth is
+        // retired once.
+        let mut retired = self.retired_code.lock();
+        // SAFETY: the previous code moves to `retired_code`, which outlives
+        // every borrow of it.
+        let old = unsafe { self.code.swap(code) };
+        if !retired.iter().any(|code| code.is(&old)) {
+            retired.push(old);
         }
+        drop(retired);
         #[cfg(feature = "jit")]
         {
             *jit_guard = None;
+            self.is_jitted.store(false, Relaxed);
         }
         self.func_version.store(0, Relaxed);
         crate::stdlib::_testinternalcapi::note_func_modification();
@@ -1354,6 +1371,7 @@ impl Py<PyFunction> {
         let compiled = rustpython_jit::compile(&code.code, &arg_types, ret_type)
             .map_err(|err| jit::new_jit_error(err.to_string(), vm))?;
         *jit_guard = Some(compiled);
+        zelf.is_jitted.store(true, Relaxed);
         Ok(())
     }
 }
@@ -1944,7 +1962,7 @@ pub(crate) fn vectorcall_function(
 
     // Positional-only signature that a call can fill exactly, whether or not
     // the body is a generator: the two differ only in what the frame is for.
-    let code = zelf.code.load_owned();
+    let code: &Py<PyCode> = &zelf.code;
     let positional_only = code.flags.contains(bytecode::CodeFlags::OPTIMIZED)
         && !code.flags.contains(bytecode::CodeFlags::VARARGS)
         && !code.flags.contains(bytecode::CodeFlags::VARKEYWORDS)
@@ -1989,7 +2007,7 @@ pub(crate) fn vectorcall_function(
         // parameter filled exactly by this call. Reorder into positional
         // order with no IndexMap/Wtf8Buf allocation; any mismatch falls
         // through to the slow path below with `args` untouched.
-        match try_reorder_simple_kwargs(&code, args, nargs, kwnames) {
+        match try_reorder_simple_kwargs(code, args, nargs, kwnames) {
             Ok(ordered) => {
                 let frame = zelf.prepare_exact_args_frame(code, ordered.into_iter(), vm);
                 let result = vm.run_frame(&frame);
