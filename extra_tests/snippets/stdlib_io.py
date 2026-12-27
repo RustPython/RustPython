@@ -764,6 +764,67 @@ def test_text_iteration_readline_contract():
         assert calls == []
 
 
+def test_text_codec_factory_order():
+    events = []
+    fail_decoder = False
+
+    class Binary(BytesIO):
+        def readable(self):
+            events.append("readable")
+            return super().readable()
+
+        def writable(self):
+            events.append("writable")
+            return super().writable()
+
+    class DecoderError(Exception):
+        pass
+
+    def decoder(errors):
+        events.append("decoder")
+        if fail_decoder:
+            raise DecoderError
+        return codecs.getincrementaldecoder("ascii")(errors)
+
+    def encoder(errors):
+        events.append("encoder")
+        return codecs.getincrementalencoder("ascii")(errors)
+
+    name = "rustpython_test_io_codec_order"
+
+    def search(encoding):
+        if encoding == name:
+            return codecs.CodecInfo(
+                codecs.ascii_encode,
+                codecs.ascii_decode,
+                incrementalencoder=encoder,
+                incrementaldecoder=decoder,
+                name=name,
+            )
+
+    codecs.register(search)
+    try:
+        with TextIOWrapper(Binary(), encoding=name) as text:
+            assert events == ["readable", "decoder", "writable", "encoder"]
+            events.clear()
+            text.reconfigure(encoding=name)
+            assert events == ["readable", "decoder", "writable", "encoder"]
+            events.clear()
+            fail_decoder = True
+            with assert_raises(DecoderError):
+                text.reconfigure(encoding=name)
+            assert events == ["readable", "decoder"]
+        events.clear()
+        with assert_raises(DecoderError):
+            TextIOWrapper(Binary(), encoding=name)
+        assert events == ["readable", "decoder"]
+    finally:
+        codecs.unregister(search)
+
+
+test_text_codec_factory_order()
+
+
 def test_text_chunk_interruption():
     from errno import EINTR, EIO
 

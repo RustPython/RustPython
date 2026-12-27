@@ -3822,40 +3822,8 @@ mod _io {
             }
             let errors = errors.to_owned().into_wtf8();
 
-            let encoder = if vm.call_method(buffer, "writable", ())?.try_to_bool(vm)? {
-                let incremental_encoder =
-                    match codec.get_incremental_encoder(Some(errors.clone()), vm) {
-                        Ok(encoder) => encoder,
-                        Err(err)
-                            if err.fast_isinstance(vm.ctx.exceptions.type_error)
-                                || err.fast_isinstance(vm.ctx.exceptions.attribute_error) =>
-                        {
-                            let name = vm
-                                .get_attribute_opt(codec.as_tuple().as_object(), "name")?
-                                .and_then(|obj| obj.downcast::<PyStr>().ok());
-                            StatelessIncrementalEncoder {
-                                encode: codec.get_encode_func().to_owned(),
-                                errors: Some(errors.clone()),
-                                name,
-                            }
-                            .into_ref(&vm.ctx)
-                            .into()
-                        }
-                        Err(err) => return Err(err),
-                    };
-                let encoding_name = vm.get_attribute_opt(codec.as_tuple().as_object(), "name")?;
-                let encode_func = encoding_name.and_then(|name| {
-                    let name = name.downcast_ref::<PyStr>()?;
-                    match name.to_str()? {
-                        "utf-8" => Some(textio_encode_utf8 as EncodeFunc),
-                        _ => None,
-                    }
-                });
-                Some((incremental_encoder, encode_func))
-            } else {
-                None
-            };
-
+            // CPython builds the decoder first: both capability checks and
+            // codec factories can call Python code.
             let decoder = if vm.call_method(buffer, "readable", ())?.try_to_bool(vm)? {
                 let decoder = match codec.get_incremental_decoder(Some(errors.clone()), vm) {
                     Ok(decoder) => decoder,
@@ -3865,7 +3833,7 @@ mod _io {
                     {
                         StatelessIncrementalDecoder {
                             decode: codec.get_decode_func().to_owned(),
-                            errors: Some(errors),
+                            errors: Some(errors.clone()),
                         }
                         .into_ref(&vm.ctx)
                         .into()
@@ -3886,6 +3854,40 @@ mod _io {
                 } else {
                     Some(decoder)
                 }
+            } else {
+                None
+            };
+
+            let encoder = if vm.call_method(buffer, "writable", ())?.try_to_bool(vm)? {
+                let incremental_encoder =
+                    match codec.get_incremental_encoder(Some(errors.clone()), vm) {
+                        Ok(encoder) => encoder,
+                        Err(err)
+                            if err.fast_isinstance(vm.ctx.exceptions.type_error)
+                                || err.fast_isinstance(vm.ctx.exceptions.attribute_error) =>
+                        {
+                            let name = vm
+                                .get_attribute_opt(codec.as_tuple().as_object(), "name")?
+                                .and_then(|obj| obj.downcast::<PyStr>().ok());
+                            StatelessIncrementalEncoder {
+                                encode: codec.get_encode_func().to_owned(),
+                                errors: Some(errors),
+                                name,
+                            }
+                            .into_ref(&vm.ctx)
+                            .into()
+                        }
+                        Err(err) => return Err(err),
+                    };
+                let encoding_name = vm.get_attribute_opt(codec.as_tuple().as_object(), "name")?;
+                let encode_func = encoding_name.and_then(|name| {
+                    let name = name.downcast_ref::<PyStr>()?;
+                    match name.to_str()? {
+                        "utf-8" => Some(textio_encode_utf8 as EncodeFunc),
+                        _ => None,
+                    }
+                });
+                Some((incremental_encoder, encode_func))
             } else {
                 None
             };
