@@ -776,6 +776,8 @@ impl PyBaseException {
             cause: PyRwLock::new(None),
             context: PyRwLock::new(None),
             suppress_context: AtomicBool::new(false),
+            #[cfg(feature = "host_io")]
+            context_prepared: AtomicBool::new(false),
             args: PyRwLock::new(PyTuple::new_ref(args, &vm.ctx)),
         }
     }
@@ -816,6 +818,19 @@ impl PyBaseException {
 
     pub fn set_context(&self, context: Option<PyRef<Self>>) {
         let _old = core::mem::replace(&mut *self.context.write(), context);
+    }
+
+    /// Chain a native cleanup error before it enters a Python frame.
+    #[cfg(feature = "host_io")]
+    pub(crate) fn chain_native_cleanup_error(&self, original: PyRef<Self>) {
+        self.set_context(Some(original));
+        self.context_prepared.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "host_io")]
+    pub(crate) fn take_prepared_context(&self) -> bool {
+        self.context_prepared.load(Ordering::Relaxed)
+            && self.context_prepared.swap(false, Ordering::Relaxed)
     }
 
     fn set_args_tuple(&self, args: PyTupleRef) {
@@ -2016,6 +2031,8 @@ pub(super) mod types {
         pub(super) context: PyRwLock<Option<PyRef<Self>>>,
         #[pymember(name = "__suppress_context__", writable)]
         pub(super) suppress_context: AtomicBool,
+        #[cfg(feature = "host_io")]
+        pub(super) context_prepared: AtomicBool,
         pub(super) args: PyRwLock<PyTupleRef>,
     }
 

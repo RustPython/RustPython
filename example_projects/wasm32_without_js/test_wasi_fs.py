@@ -275,6 +275,36 @@ for func, args in ((os.pread, (-1, 1, 0)), (os.pwrite, (-1, b'a', 0))):
     @unittest.skipUnless(
         WASMER_MODE and not SNIPPET_CAPABLE, "requires the wasm32-wasip1 build"
     )
+    def test_descriptor_data_sync(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_snippet(
+                """
+import errno
+import os
+from _pyio import FileIO
+
+with FileIO('file', 'w+') as stream:
+    fd = stream.fileno()
+    assert stream.write(b'synced') == 6
+    assert os.fdatasync(fd=stream) is None
+    assert os.fdatasync(fd) is None
+    assert stream.tell() == 6
+    assert stream.seek(0) == 0
+    assert stream.read() == b'synced'
+
+try:
+    os.fdatasync(fd)
+except OSError as exc:
+    assert exc.errno == errno.EBADF, exc
+else:
+    raise AssertionError("fdatasync accepted a closed descriptor")
+""",
+                dirs=[(directory, "/")],
+            )
+
+    @unittest.skipUnless(
+        WASMER_MODE and not SNIPPET_CAPABLE, "requires the wasm32-wasip1 build"
+    )
     def test_access(self):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "lent file").touch()

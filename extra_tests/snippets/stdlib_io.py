@@ -1,4 +1,5 @@
 import codecs
+import errno
 import gc
 import io
 import os
@@ -1698,6 +1699,157 @@ for initialized in (False, True):
     pair.close()
 
 
+def check_fileio_name_initialization_failure():
+    class RejectName(io.FileIO):
+        def __setattr__(self, name, value):
+            if name == "name" and self.reject_name:
+                raise RuntimeError("reject name")
+            super().__setattr__(name, value)
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "data")
+        with open(path, "wb") as file:
+            file.write(b"x")
+
+        for initialized in (False, True):
+            for use_descriptor in (False, True):
+                raw = RejectName.__new__(RejectName)
+                try:
+                    raw.reject_name = False
+                    if initialized:
+                        raw.__init__(path)
+                    raw.reject_name = True
+                    with open(path, "rb", buffering=0) as supplied:
+                        source = supplied.fileno() if use_descriptor else path
+                        with assert_raises(RuntimeError) as error:
+                            raw.__init__(source)
+                        assert str(error.exception) == "reject name"
+                        assert raw.closed
+                        assert supplied.read() == b"x"
+                    raw.reject_name = False
+                    raw.__init__(path)
+                    assert raw.read() == b"x"
+                finally:
+                    raw.close()
+
+
+check_fileio_name_initialization_failure()
+
+
+def check_fileio_temporary_pathname_lifetime():
+    with TemporaryDirectory() as directory:
+        first = os.path.join(directory, "first")
+        second = os.path.join(directory, "second")
+        with open(first, "wb") as stream:
+            stream.write(b"first")
+        with open(second, "wb") as stream:
+            stream.write(b"second")
+
+        events = []
+
+        class TemporaryPath:
+            def __fspath__(self):
+                return first
+
+            def __del__(self):
+                events.append(("finalizer", raw.closed))
+                raw.__init__(second)
+
+        class RejectName(FileIO):
+            def __setattr__(self, name, value):
+                if name == "name" and isinstance(value, TemporaryPath):
+                    events.append(("reject", self.closed))
+                    del value
+                    raise RuntimeError("reject name")
+                super().__setattr__(name, value)
+
+        for bound in (False, True):
+            events.clear()
+            raw = RejectName.__new__(RejectName)
+            try:
+                with assert_raises(RuntimeError) as error:
+                    if bound:
+                        raw.__init__(TemporaryPath())
+                    else:
+                        FileIO.__init__(raw, TemporaryPath())
+                assert str(error.exception) == "reject name"
+                assert events == [("reject", False), ("finalizer", True)]
+                assert not raw.closed
+                assert raw.read() == b"second"
+            finally:
+                raw.close()
+
+
+check_fileio_temporary_pathname_lifetime()
+
+
+def check_fileio_initialization_close_error_context():
+    class CloseAndRejectName(io.FileIO):
+        def __setattr__(self, name, value):
+            if name == "name":
+                os.close(self.fileno())
+                raise RuntimeError("reject name")
+            super().__setattr__(name, value)
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "data")
+        raw = CloseAndRejectName.__new__(CloseAndRejectName)
+        try:
+            try:
+                raise ValueError("outer")
+            except ValueError as outer:
+                with assert_raises(OSError) as caught:
+                    raw.__init__(path, "w")
+                error = caught.exception
+                assert error.errno == errno.EBADF
+                name_error = error.__context__
+                assert type(name_error) is RuntimeError
+                assert str(name_error) == "reject name"
+                assert name_error.__context__ is outer
+            assert raw.closed
+        finally:
+            raw.close()
+
+
+# The Windows CRT can invoke its invalid-parameter handler on a double close.
+if sys.platform in ("linux", "darwin"):
+    check_fileio_initialization_close_error_context()
+
+
+def check_fileio_directory_initialization_failure():
+    with TemporaryDirectory() as directory:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            for source in (directory, fd):
+                raw = FileIO.__new__(FileIO)
+                try:
+                    with assert_raises(IsADirectoryError) as error:
+                        raw.__init__(source)
+                    assert error.exception.filename == source
+                    assert raw.closed
+                finally:
+                    raw.close()
+            assert os.fstat(fd).st_ino == os.stat(directory).st_ino
+        finally:
+            os.close(fd)
+
+        opened = os.open(directory, os.O_RDONLY)
+        raw = FileIO.__new__(FileIO)
+        try:
+            with assert_raises(IsADirectoryError):
+                raw.__init__(directory, opener=lambda path, flags: opened)
+            assert raw.closed
+            with assert_raises(OSError) as error:
+                os.fstat(opened)
+            assert error.exception.errno == errno.EBADF
+        finally:
+            raw.close()
+
+
+if sys.platform in ("linux", "darwin"):
+    check_fileio_directory_initialization_failure()
+
+
 def check_buffered_pair_argument_forwarding():
     for method in ("read", "read1", "peek", "readinto", "readinto1", "write"):
         # Track raw writes without consulting the disposed child after reinitialization.
@@ -1897,3 +2049,66 @@ def test_textio_native_wide_encoder_bom():
 
 
 test_textio_native_wide_encoder_bom()
+
+
+def test_buffered_iteration_uses_bytes_payload():
+    class Line(bytes):
+        def __bool__(self):
+            raise AssertionError("iteration called __bool__")
+
+        def __len__(self):
+            raise AssertionError("iteration called __len__")
+
+    for base in (io.BufferedReader, io.BufferedRandom):
+        seen = []
+
+        class Buffered(base):
+            def readline(self):
+                seen.append("readline")
+                return line
+
+        stream = Buffered(io.BytesIO())
+        for line in ("bad", bytearray()):
+            with assert_raises(OSError) as caught:
+                next(stream)
+            assert str(caught.exception) == (
+                f"readline() should have returned a bytes object, not '{type(line).__name__}'"
+            )
+
+        line = Line(b"data")
+        assert next(stream) is line
+        line = Line(b"")
+        with assert_raises(StopIteration):
+            next(stream)
+        assert seen == ["readline"] * 4
+
+        seen.clear()
+        with assert_raises(ValueError):
+            next(Buffered.__new__(Buffered))
+        stream.detach()
+        with assert_raises(ValueError):
+            next(stream)
+        assert seen == []
+
+        # An initialized but closed buffer still dispatches its override.
+        with Buffered(io.BytesIO()) as closed:
+            pass
+        line = b"closed"
+        assert next(closed) is line
+
+        class Reentrant(base):
+            def readline(self):
+                return self.read(1)
+
+        assert list(Reentrant(io.BytesIO(b"ab"))) == [b"a", b"b"]
+        assert list(base(io.BytesIO(b"a\nb"))) == [b"a\n", b"b"]
+
+    class Generic(io.IOBase):
+        def readline(self):
+            return "not bytes"
+
+    assert next(Generic()) == "not bytes"
+    assert list(io.BufferedRWPair(io.BytesIO(b"a\nb"), io.BytesIO())) == [b"a\n", b"b"]
+
+
+test_buffered_iteration_uses_bytes_payload()
