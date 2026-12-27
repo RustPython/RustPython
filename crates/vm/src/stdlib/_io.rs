@@ -6986,12 +6986,12 @@ mod fileio {
     #[cfg(not(native_host_io))]
     use crate::host_env::crt_fd;
     use crate::host_env::{
-        errno::errors::{EBADF, EINTR},
+        errno::errors::{EBADF, EINTR, EISDIR},
         os::ErrorExt,
     };
     use crate::{
         AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, TryFromObject, VirtualMachine,
-        builtins::{PyUtf8Str, PyUtf8StrRef},
+        builtins::{PyBaseExceptionRef, PyUtf8Str, PyUtf8StrRef},
         convert::{IntoPyException, ToPyException},
         exceptions::ToOSErrorBuilder,
         function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer},
@@ -7191,25 +7191,30 @@ mod fileio {
                     if host_io::should_forget_fd_after_inspect_error(&err, fd_is_own) {
                         zelf.forget_fd();
                     }
-                    if err.posix_errno() == EBADF {
+                    let errno = err.posix_errno();
+                    if errno == EBADF {
                         return Err(err.to_pyexception(vm));
                     }
                     // Keep the original name alive through error construction and local cleanup.
-                    return Err(err
+                    let error = err
                         .to_os_error_builder(vm)
                         .filename(name.as_object().to_owned())
-                        .into_pyexception(vm));
+                        .into_pyexception(vm);
+                    if errno == EISDIR && fd_is_own {
+                        return Err(zelf.cleanup_init_error(error, fd_is_own, vm));
+                    }
+                    return Err(error);
                 }
             }
 
             #[cfg(all(windows, not(native_host_io)))]
             crate::host_env::msvcrt::setmode_binary(fd);
-            if let Err(e) = zelf.as_object().set_attr("name", name, vm) {
-                // If fd was passed by user, don't close it on error
-                if !fd_is_own {
-                    zelf.forget_fd();
-                }
-                return Err(e);
+            // The pathname can run a finalizer that reinitializes this stream.
+            // Keep it alive through descriptor cleanup, as the Clinic args do.
+            if let Err(name_error) = zelf.as_object().set_attr("name", name.clone(), vm) {
+                let error = zelf.cleanup_init_error(name_error, fd_is_own, vm);
+                drop(name);
+                return Err(error);
             }
 
             if mode.is_superset(&host_io::FileMode::APPENDING) {
@@ -7245,6 +7250,27 @@ mod fileio {
     }
 
     impl FileIO {
+        fn cleanup_init_error(
+            &self,
+            error: PyBaseExceptionRef,
+            fd_is_own: bool,
+            vm: &VirtualMachine,
+        ) -> PyBaseExceptionRef {
+            // CPython uses ownership of the original argument, even if assigning
+            // name reinitialized the stream with a different descriptor.
+            if fd_is_own {
+                if let Err(err) = self.internal_close() {
+                    let close_error = err.to_pyexception(vm);
+                    close_error.chain_native_cleanup_error(error);
+                    return close_error;
+                }
+            } else {
+                // Forget a descriptor supplied by the caller without closing it.
+                self.forget_fd();
+            }
+            error
+        }
+
         fn closefd_value(&self) -> bool {
             #[cfg(native_host_io)]
             {
