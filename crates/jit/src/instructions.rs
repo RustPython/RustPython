@@ -1,5 +1,5 @@
 // spell-checker: disable
-use super::{JitCompileError, JitSig, JitType};
+use super::{JitCompileError, JitSig, JitType, bailout::BailTable};
 use alloc::collections::BTreeSet;
 use cranelift::codegen::ir::{BlockArg, FuncRef};
 use cranelift::prelude::*;
@@ -90,6 +90,9 @@ pub(crate) struct FunctionCompiler<'a, 'b> {
     variables: Box<[Option<Local>]>,
     labeled_blocks: HashMap<Label, LabeledBlock>,
     pub(crate) sig: JitSig,
+    /// The `BailContext`, the function's last parameter.
+    bail_ctx: Value,
+    pub(crate) bails: BailTable,
 }
 
 impl<'a, 'b> FunctionCompiler<'a, 'b> {
@@ -100,6 +103,10 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         ret_type: Option<JitType>,
         entry_block: Block,
     ) -> Self {
+        let params = builder.func.dfg.block_params(entry_block).to_vec();
+        let (&bail_ctx, params) = params
+            .split_last()
+            .expect("the last parameter is the bail context");
         let mut compiler = Self {
             builder,
             stack: Vec::new(),
@@ -109,9 +116,10 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                 args: arg_types.to_vec(),
                 ret: ret_type,
             },
+            bail_ctx,
+            bails: BailTable::default(),
         };
-        let params = compiler.builder.func.dfg.block_params(entry_block).to_vec();
-        for (i, (ty, val)) in arg_types.iter().zip(params).enumerate() {
+        for (i, (ty, &val)) in arg_types.iter().zip(params).enumerate() {
             compiler
                 .store_variable(
                     (i as u32).into(),
@@ -602,6 +610,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                     }
                     args.push(arg.into_value().ok_or(JitCompileError::NotSupported)?);
                 }
+                args.push(self.bail_ctx);
 
                 // Pop self_or_null (should be Null for JIT-compiled recursive calls)
                 let self_or_null = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;

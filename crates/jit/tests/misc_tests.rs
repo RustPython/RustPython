@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
-    use rustpython_jit::{AbiValue, JitArgumentError, JitCompileError};
+    use crate::common::no_resume;
+    use rustpython_jit::{AbiValue, JitArgumentError, JitCompileError, Outcome};
 
     #[test]
     fn no_return_value() {
@@ -20,20 +21,23 @@ mod tests {
     "## };
 
         assert_eq!(
-            func.invoke(&[AbiValue::Int(1)]),
+            func.invoke(&[AbiValue::Int(1)], &mut no_resume),
             Err(JitArgumentError::WrongNumberOfArguments)
         );
         assert_eq!(
-            func.invoke(&[AbiValue::Int(1), AbiValue::Float(2.0), AbiValue::Int(0)]),
+            func.invoke(
+                &[AbiValue::Int(1), AbiValue::Float(2.0), AbiValue::Int(0)],
+                &mut no_resume
+            ),
             Err(JitArgumentError::WrongNumberOfArguments)
         );
         assert_eq!(
-            func.invoke(&[AbiValue::Int(1), AbiValue::Int(1)]),
+            func.invoke(&[AbiValue::Int(1), AbiValue::Int(1)], &mut no_resume),
             Err(JitArgumentError::ArgumentTypeMismatch)
         );
         assert_eq!(
-            func.invoke(&[AbiValue::Int(1), AbiValue::Float(2.0)]),
-            Ok(Some(AbiValue::Int(1)))
+            func.invoke(&[AbiValue::Int(1), AbiValue::Float(2.0)], &mut no_resume),
+            Ok(Outcome::Returned(Some(AbiValue::Int(1))))
         );
     }
 
@@ -64,7 +68,10 @@ mod tests {
 
         let args = args_builder.into_args();
         assert!(args.is_some());
-        assert_eq!(args.unwrap().invoke(), Some(AbiValue::Int(1)));
+        assert_eq!(
+            args.unwrap().invoke(&mut no_resume),
+            Outcome::Returned(Some(AbiValue::Int(1)))
+        );
     }
 
     #[test]
