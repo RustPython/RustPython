@@ -4187,7 +4187,10 @@ impl ExecutingFrame<'_> {
                         // - It's an explicit raise (raise/raise from)
                         // - It originated here and native code did not already chain it
                         if is_new_raise || !had_prior_traceback {
+                            #[cfg(feature = "host_io")]
                             let context_prepared = exception.take_prepared_context();
+                            #[cfg(not(feature = "host_io"))]
+                            let context_prepared = false;
                             if is_new_raise || !context_prepared {
                                 vm.contextualize_exception(exception);
                             }
