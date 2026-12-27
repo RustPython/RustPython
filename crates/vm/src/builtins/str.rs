@@ -1584,7 +1584,17 @@ impl Py<PyStr> {
     pub fn translate(&self, table: PyObjectRef, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         let dict = table.downcast_ref_if_exact::<PyDict>(vm);
         let mut translated = Wtf8Buf::with_capacity(self.as_wtf8().len());
+        // What an exact dict answered for each ASCII character. Like CPython's
+        // unicode_fast_translate(), reuse the answers only while both text and
+        // replacements are single ASCII characters: a lookup may run a key's
+        // `__eq__`, which can change the table.
+        let mut reuse = dict.is_some() && self.kind() == StrKind::Ascii;
+        let mut ascii: [Option<Translated>; 128] = [const { None }; 128];
         for cp in self.as_wtf8().code_points() {
+            if reuse && let Some(known) = &ascii[cp.to_u32() as usize] {
+                known.push_to(&mut translated);
+                continue;
+            }
             let key = cp.to_u32().to_pyobject(vm);
             // `charmaptranslate_lookup`: a missing key or any `LookupError` leaves `cp` unchanged.
             let value = match dict {
@@ -1595,23 +1605,15 @@ impl Py<PyStr> {
                     Err(e) => return Err(e),
                 },
             };
-            let Some(value) = value else {
-                translated.push(cp);
-                continue;
+            let result = if let Some(value) = value {
+                Translated::from_value(value, vm)?
+            } else {
+                Translated::Char(cp)
             };
-            if let Some(text) = value.downcast_ref::<PyStr>() {
-                translated.push_wtf8(text.as_wtf8());
-            } else if let Some(bigint) = value.downcast_ref::<PyInt>() {
-                let mapped = bigint
-                    .as_bigint()
-                    .to_u32()
-                    .and_then(CodePoint::from_u32)
-                    .ok_or_else(|| {
-                        vm.new_value_error("character mapping must be in range(0x110000)")
-                    })?;
-                translated.push(mapped);
-            } else if !vm.is_none(&value) {
-                return Err(vm.new_type_error("character mapping must return integer, None or str"));
+            result.push_to(&mut translated);
+            reuse = reuse && result.is_single_ascii_or_deleted();
+            if reuse {
+                ascii[cp.to_u32() as usize] = Some(result);
             }
         }
         Ok(translated)
@@ -1717,6 +1719,52 @@ impl Py<PyStr> {
     }
 }
 
+/// What a `str.translate()` table maps one character to.
+enum Translated {
+    Char(CodePoint),
+    Text(PyStrRef),
+    Deleted,
+}
+
+impl Translated {
+    fn from_value(value: PyObjectRef, vm: &VirtualMachine) -> PyResult<Self> {
+        let value = match value.downcast::<PyStr>() {
+            Ok(text) => return Ok(Self::Text(text)),
+            Err(value) => value,
+        };
+        if let Some(bigint) = value.downcast_ref::<PyInt>() {
+            let mapped = bigint
+                .as_bigint()
+                .to_u32()
+                .and_then(CodePoint::from_u32)
+                .ok_or_else(|| {
+                    vm.new_value_error("character mapping must be in range(0x110000)")
+                })?;
+            Ok(Self::Char(mapped))
+        } else if vm.is_none(&value) {
+            Ok(Self::Deleted)
+        } else {
+            Err(vm.new_type_error("character mapping must return integer, None or str"))
+        }
+    }
+
+    fn is_single_ascii_or_deleted(&self) -> bool {
+        match self {
+            Self::Char(ch) => ch.to_u32() < 128,
+            Self::Text(text) => text.byte_len() == 1,
+            Self::Deleted => true,
+        }
+    }
+
+    fn push_to(&self, out: &mut Wtf8Buf) {
+        match self {
+            Self::Char(ch) => out.push(*ch),
+            Self::Text(text) => out.push_wtf8(text.as_wtf8()),
+            Self::Deleted => {}
+        }
+    }
+}
+
 impl PyRef<PyStr> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -1727,20 +1775,20 @@ impl PyRef<PyStr> {
         if other.is_empty() {
             return;
         }
-        let mut s = Wtf8Buf::with_capacity(self.byte_len() + other.len());
-        s.push_wtf8(self.as_ref());
-        s.push_wtf8(other);
         if self.as_object().strong_count() == 1 {
             // SAFETY: strong_count()==1 guarantees unique ownership of this PyStr.
             // Mutating payload in place preserves semantics while avoiding PyObject reallocation.
             unsafe {
                 let payload = self.payload() as *const PyStr as *mut PyStr;
-                (*payload).data = PyStr::from(s).data;
+                (*payload).data.push_wtf8(other);
                 (*payload)
                     .hash
                     .store(hash::SENTINEL, atomic::Ordering::Relaxed);
             }
         } else {
+            let mut s = Wtf8Buf::with_capacity(self.byte_len() + other.len());
+            s.push_wtf8(self.as_ref());
+            s.push_wtf8(other);
             *self = PyStr::from(s).into_ref(&vm.ctx);
         }
     }
