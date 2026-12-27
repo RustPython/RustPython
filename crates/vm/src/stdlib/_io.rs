@@ -3626,12 +3626,8 @@ mod _io {
 
             let (encoder, decoder) =
                 Self::find_coder(&buffer, encoding.as_str(), &errors, newline, vm)?;
-            let encoding_start_of_stream = TextIOWrapper::adjust_encoder_state_for_bom(
-                encoder.as_ref(),
-                &buffer,
-                seekable,
-                vm,
-            )?;
+            let encoding_start_of_stream =
+                Self::adjust_encoder_state_for_bom(encoder.as_ref(), &buffer, seekable, vm)?;
 
             zelf.encoding.store(Some(encoding.into()));
             zelf.line_buffering
