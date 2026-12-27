@@ -6992,6 +6992,7 @@ mod fileio {
                     if errno == EBADF {
                         return Err(err.to_pyexception(vm));
                     }
+                    // Keep the original name alive through error construction and local cleanup.
                     let error = err
                         .to_os_error_builder(vm)
                         .filename(name.as_object().to_owned())
@@ -7048,10 +7049,12 @@ mod fileio {
             fd_is_own: bool,
             vm: &VirtualMachine,
         ) -> PyBaseExceptionRef {
+            // CPython uses ownership of the original argument, even if assigning
+            // name reinitialized the stream with a different descriptor.
             if fd_is_own {
                 if let Err(err) = self.internal_close() {
                     let close_error = err.to_pyexception(vm);
-                    close_error.set_context(Some(error));
+                    close_error.chain_native_cleanup_error(error);
                     return close_error;
                 }
             } else {

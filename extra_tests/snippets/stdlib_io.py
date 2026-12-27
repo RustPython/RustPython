@@ -1482,6 +1482,39 @@ def check_fileio_name_initialization_failure():
 check_fileio_name_initialization_failure()
 
 
+def check_fileio_initialization_close_error_context():
+    class CloseAndRejectName(io.FileIO):
+        def __setattr__(self, name, value):
+            if name == "name":
+                os.close(self.fileno())
+                raise RuntimeError("reject name")
+            super().__setattr__(name, value)
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "data")
+        raw = CloseAndRejectName.__new__(CloseAndRejectName)
+        try:
+            try:
+                raise ValueError("outer")
+            except ValueError as outer:
+                with assert_raises(OSError) as caught:
+                    raw.__init__(path, "w")
+                error = caught.exception
+                assert error.errno == errno.EBADF
+                name_error = error.__context__
+                assert type(name_error) is RuntimeError
+                assert str(name_error) == "reject name"
+                assert name_error.__context__ is outer
+            assert raw.closed
+        finally:
+            raw.close()
+
+
+# The Windows CRT can invoke its invalid-parameter handler on a double close.
+if sys.platform in ("linux", "darwin"):
+    check_fileio_initialization_close_error_context()
+
+
 def check_fileio_directory_initialization_failure():
     with TemporaryDirectory() as directory:
         fd = os.open(directory, os.O_RDONLY)

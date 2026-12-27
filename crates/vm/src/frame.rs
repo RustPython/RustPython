@@ -4185,9 +4185,12 @@ impl ExecutingFrame<'_> {
                         // is first raised. When an exception propagates through frames,
                         // __context__ must not be overwritten. We contextualize when:
                         // - It's an explicit raise (raise/raise from)
-                        // - The exception had no prior traceback (originated here)
+                        // - It originated here and native code did not already chain it
                         if is_new_raise || !had_prior_traceback {
-                            vm.contextualize_exception(exception);
+                            let context_prepared = exception.take_prepared_context();
+                            if is_new_raise || !context_prepared {
+                                vm.contextualize_exception(exception);
+                            }
                         }
                     }
 
