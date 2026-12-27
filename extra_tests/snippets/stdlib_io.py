@@ -1985,13 +1985,32 @@ def test_textio_native_wide_encoder_bom():
         native = f"{encoding}-{suffix}"
         bom = "".encode(encoding)
 
-        for factory, prefix in ((io.BytesIO, bom), (NonSeekable, b"")):
-            raw = factory()
-            stream = io.TextIOWrapper(raw, encoding=encoding)
-            assert stream.write("a") == 1
-            assert stream.write("b") == 1
+        raw = NonSeekable()
+        stream = io.TextIOWrapper(raw, encoding=encoding)
+        assert stream.write("a") == 1
+        assert stream.write("b") == 1
+        stream.flush()
+        assert raw.getvalue() == "ab".encode(native)
+
+        class TellFails(io.BytesIO):
+            fail = False
+
+            def tell(self):
+                if self.fail:
+                    raise LookupError("tell")
+                return super().tell()
+
+        for prefix in (b"", b"x"):
+            raw = TellFails(prefix)
+            raw.seek(0, io.SEEK_END)
+            stream = io.TextIOWrapper(raw, encoding="ascii")
+            raw.fail = True
+            with assert_raises(LookupError):
+                stream.reconfigure(encoding=encoding)
+            assert stream.encoding == encoding
+            stream.write("a")
             stream.flush()
-            assert raw.getvalue() == prefix + "ab".encode(native)
+            assert raw.getvalue() == prefix + "a".encode(encoding)
 
         raw = io.BytesIO()
         stream = io.TextIOWrapper(raw, encoding=encoding)

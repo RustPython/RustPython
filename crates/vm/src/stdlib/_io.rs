@@ -3667,8 +3667,11 @@ mod _io {
 
             let (encoder, decoder) =
                 Self::find_coder(&buffer, encoding.as_str(), &errors, newline, vm)?;
-            let encoding_start_of_stream =
-                Self::adjust_encoder_state_for_bom(encoder.as_ref(), &buffer, seekable, vm)?;
+            let mut encoding_start_of_stream = false;
+            Self::adjust_encoder_state_for_bom(encoder.as_ref(), &buffer, seekable, vm, |start| {
+                encoding_start_of_stream = start;
+                Ok(())
+            })?;
 
             zelf.encoding.store(Some(encoding.into()));
             zelf.line_buffering
@@ -3993,30 +3996,33 @@ mod _io {
             Ok(encoding)
         }
 
-        /// Determine whether a native wide encoder should emit the BOM.
-        /// Incremental encoders also need their own state reset when appending.
+        /// Initialize the stream-start flag before invoking Python callbacks,
+        /// as _textiowrapper_fix_encoder_state does in CPython.
         fn adjust_encoder_state_for_bom(
             encoder: Option<&TextEncoder>,
             buffer: &PyObject,
             seekable: bool,
             vm: &VirtualMachine,
-        ) -> PyResult<bool> {
+            mut set_start: impl FnMut(bool) -> PyResult<()>,
+        ) -> PyResult<()> {
             let Some((encoder, native)) = encoder else {
-                return Ok(false);
+                return set_start(false);
             };
             if !seekable || matches!(native, Some(NativeTextEncoder::Utf8)) {
-                return Ok(false);
+                return set_start(false);
             }
+            set_start(true)?;
             let pos = vm.call_method(buffer, "tell", ())?;
             if vm.bool_eq(&pos, vm.ctx.new_int(0).as_ref())? {
-                return Ok(true);
+                return Ok(());
             }
+            set_start(false)?;
             if let Err(err) = vm.call_method(encoder, "setstate", (0,))
                 && !err.fast_isinstance(vm.ctx.exceptions.attribute_error)
             {
                 return Err(err);
             }
-            Ok(false)
+            Ok(())
         }
 
         fn find_coder(
@@ -4267,13 +4273,16 @@ mod _io {
                     let data = self.lock(vm)?;
                     (data.encoder.clone(), data.seekable)
                 };
-                let start = TextIOWrapper::adjust_encoder_state_for_bom(
+                TextIOWrapper::adjust_encoder_state_for_bom(
                     encoder.as_ref(),
                     &buffer,
                     seekable,
                     vm,
+                    |start| {
+                        self.lock(vm)?.encoding_start_of_stream = start;
+                        Ok(())
+                    },
                 )?;
-                self.lock(vm)?.encoding_start_of_stream = start;
             }
 
             self.line_buffering.store(line_buffering, Ordering::Relaxed);
@@ -4785,11 +4794,14 @@ mod _io {
                 {
                     PendingWrite::Utf8(chunk)
                 } else {
-                    let errors = textio.errors.clone();
-                    let start = textio.encoding_start_of_stream;
-                    // Registered error handlers may reenter or reinitialize us.
-                    drop(textio);
-                    let encoded = encode_func.encode(chunk, &errors, start, vm);
+                    let encoded = {
+                        let errors = textio.errors.clone();
+                        let start = textio.encoding_start_of_stream;
+                        // Registered error handlers and the saved error name's
+                        // finalizer may reenter or reinitialize the stream.
+                        drop(textio);
+                        encode_func.encode(chunk, &errors, start, vm)
+                    };
                     let mut current = self.lock(vm);
                     // CPython consumes the native BOM state even when encode fails.
                     if let Ok(data) = &mut current {
