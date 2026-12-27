@@ -2739,16 +2739,16 @@ mod _io {
 
     impl DefaultConstructor for BufferedRWPair {}
 
-    impl Initializer for BufferedRWPair {
-        type Args = BufferedRWPairArgs;
-
-        fn init(
-            zelf: &Py<Self>,
+    #[pyclass(with(Constructor, Destructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
+    impl Py<BufferedRWPair> {
+        #[pymethod(drop_kwargs_when_new_overridden)]
+        fn __init__(
+            &self,
             BufferedRWPairArgs {
                 reader,
                 writer,
                 buffer_size,
-            }: Self::Args,
+            }: BufferedRWPairArgs,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             check_stream_capability(&reader, "readable", vm)?;
@@ -2757,28 +2757,22 @@ mod _io {
 
             let read = BufferedReader::default();
             if let Err(error) = read.init(reader, size.clone(), vm) {
-                let _ = zelf.read.store(None);
+                let _ = self.read.store(None);
                 return Err(error);
             }
-            let _ = zelf.read.store(Some(read.into_ref(&vm.ctx)));
+            let _ = self.read.store(Some(read.into_ref(&vm.ctx)));
 
             let write = BufferedWriter::default();
             if let Err(error) = write.init(writer, size, vm) {
-                let _ = zelf.write.store(None);
+                let _ = self.write.store(None);
                 // Match CPython: a failed writer does not leave a readable half-pair.
-                let _ = zelf.read.store(None);
+                let _ = self.read.store(None);
                 return Err(error);
             }
-            let _ = zelf.write.store(Some(write.into_ref(&vm.ctx)));
+            let _ = self.write.store(Some(write.into_ref(&vm.ctx)));
             Ok(())
         }
-    }
 
-    #[pyclass(
-        with(Constructor, Initializer, Destructor),
-        flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
-    )]
-    impl Py<BufferedRWPair> {
         #[pymethod]
         fn read(
             &self,

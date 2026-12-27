@@ -2542,10 +2542,7 @@ mod _sqlite3 {
         column: Option<PyObjectRef>,
     }
 
-    #[pyclass(
-        with(Constructor, Initializer, IterNext, Iterable),
-        flags(BASETYPE, HAS_WEAKREF)
-    )]
+    #[pyclass(with(Constructor, IterNext, Iterable), flags(BASETYPE, HAS_WEAKREF))]
     impl Cursor {
         fn new(
             connection: PyRef<Connection>,
@@ -2631,6 +2628,29 @@ mod _sqlite3 {
         fn check_cursor_valid(&self, vm: &VirtualMachine) -> PyResult<()> {
             let guard = self.inner.lock();
             Self::check_cursor_state(guard.as_ref(), vm)
+        }
+
+        #[pymethod(drop_kwargs_when_new_overridden)]
+        fn __init__(
+            zelf: &Py<Self>,
+            _connection: PyRef<Connection>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            zelf.check_locked(vm)?;
+            let mut guard = zelf.inner.lock();
+            if guard.is_some() {
+                // Already initialized (e.g., from a call to super().__init__)
+                return Ok(());
+            }
+            *guard = Some(CursorInner {
+                description: None,
+                row_cast_map: vec![],
+                lastrowid: -1,
+                rowcount: -1,
+                statement: None,
+                closed: false,
+            });
+            Ok(())
         }
 
         #[pymethod]
@@ -3053,28 +3073,6 @@ mod _sqlite3 {
             vm: &VirtualMachine,
         ) -> PyResult<Self> {
             Ok(Self::new_uninitialized(connection, vm))
-        }
-    }
-
-    impl Initializer for Cursor {
-        type Args = PyRef<Connection>;
-
-        fn init(zelf: &Py<Self>, _connection: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            zelf.check_locked(vm)?;
-            let mut guard = zelf.inner.lock();
-            if guard.is_some() {
-                // Already initialized (e.g., from a call to super().__init__)
-                return Ok(());
-            }
-            *guard = Some(CursorInner {
-                description: None,
-                row_cast_map: vec![],
-                lastrowid: -1,
-                rowcount: -1,
-                statement: None,
-                closed: false,
-            });
-            Ok(())
         }
     }
 
