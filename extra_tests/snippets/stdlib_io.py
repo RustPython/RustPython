@@ -344,6 +344,14 @@ def test_textio_reconfigure():
             raise AssertionError("expected UnicodeEncodeError")
         assert stream.flush_count == 1
 
+    for encoding in ("locale\0", "no-such-codec"):
+        with RecordingFlush(BytesIO(), encoding="ascii") as stream:
+            with assert_raises(UnicodeEncodeError) as caught:
+                stream.reconfigure(encoding=encoding, errors="\udcff")
+            assert caught.exception.object == "\udcff"
+            assert stream.flush_count == 1
+            assert stream.encoding == "ascii"
+
     class WideIndex:
         def __index__(self):
             return 1 << 32

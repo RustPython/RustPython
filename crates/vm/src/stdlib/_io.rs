@@ -3932,10 +3932,17 @@ mod _io {
                 };
                 // CPython validates Unicode types before checking the read buffer, but
                 // does not convert either name to UTF-8 until after flushing.
-                let has_encoding = args.encoding.is_some();
-                let encoding = match args.encoding {
+                let encoding: Option<PyUtf8StrRef> = args
+                    .encoding
+                    .map(|enc| enc.into_object().try_into_value(vm))
+                    .transpose()?;
+                let errors: Option<PyUtf8StrRef> = args
+                    .errors
+                    .map(|errs| errs.into_object().try_into_value(vm))
+                    .transpose()?;
+                let has_encoding = encoding.is_some();
+                let encoding = match encoding {
                     Some(enc) => {
-                        let enc: PyUtf8StrRef = enc.into_object().try_into_value(vm)?;
                         if enc.as_pystr().contains_nuls() && enc.as_str().starts_with("locale") {
                             cold_path();
                             return Err(vm.new_lookup_error(format!("unknown encoding: {enc}")));
@@ -3944,9 +3951,8 @@ mod _io {
                     }
                     None => textio_encoding(&self.encoding, vm)?,
                 };
-                let errors = match args.errors {
+                let errors = match errors {
                     Some(errs) => {
-                        let errs: PyUtf8StrRef = errs.into_object().try_into_value(vm)?;
                         TextIOWrapper::validate_errors(&errs, vm)?;
                         errs
                     }
