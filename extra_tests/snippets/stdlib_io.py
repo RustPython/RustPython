@@ -1544,6 +1544,97 @@ with TemporaryDirectory() as directory:
         assert file.read() == b"01234XX789"
 
 
+def check_textio_init_argument_binding():
+    class BinderError(Exception):
+        pass
+
+    for field, value, exception in (
+        ("unexpected", None, TypeError),
+        ("encoding", 1, TypeError),
+        ("encoding", "\udcff", UnicodeEncodeError),
+        ("encoding", "ascii\0", ValueError),
+        ("newline", 1, TypeError),
+        ("newline", "\udcff", UnicodeEncodeError),
+        ("newline", "\n\0", ValueError),
+    ):
+        old = BytesIO(b"old")
+        stream = TextIOWrapper(old, encoding="ascii")
+        with assert_raises(exception):
+            stream.__init__(BytesIO(), **{field: value})
+        assert stream.buffer is old
+        assert stream.read() == "old"
+        stream.close()
+
+    for failure in ("line", "through", None):
+        old = BytesIO(b"old")
+        stream = TextIOWrapper(old, encoding="ascii")
+        calls = []
+
+        class Buffer(BytesIO):
+            def seekable(self):
+                calls.append("seekable")
+                return super().seekable()
+
+        class Truth:
+            def __init__(self, label):
+                self.label = label
+
+            def __bool__(self):
+                calls.append(self.label)
+                assert stream.buffer is old
+                assert stream.read(0) == ""
+                if self.label == failure:
+                    raise BinderError
+                return True
+
+        new = Buffer(b"new")
+        options = {
+            "encoding": "ascii",
+            "line_buffering": Truth("line"),
+            "write_through": Truth("through"),
+        }
+        if failure is None:
+            stream.__init__(new, **options)
+            assert calls[:2] == ["line", "through"]
+            assert "seekable" in calls[2:]
+            assert stream.line_buffering and stream.write_through
+            assert stream.buffer is new
+            assert stream.read() == "new"
+            assert not old.closed
+        else:
+            with assert_raises(BinderError):
+                stream.__init__(new, **options)
+            assert calls == (["line"] if failure == "line" else ["line", "through"])
+            assert stream.buffer is old
+            assert stream.read() == "old"
+        stream.close()
+        old.close()
+
+    for field, value, exception in (
+        ("newline", "invalid", ValueError),
+        ("errors", 1, TypeError),
+        ("errors", "\udcff", UnicodeEncodeError),
+        ("errors", "strict\0", ValueError),
+    ):
+        with TextIOWrapper(BytesIO(), encoding="ascii") as stream:
+            calls = []
+
+            class Truth:
+                def __bool__(self):
+                    calls.append(stream.read(0))
+                    return True
+
+            with assert_raises(exception):
+                stream.__init__(BytesIO(), line_buffering=Truth(), **{field: value})
+            assert calls == [""]
+            with assert_raises(ValueError):
+                stream.read(0)
+            stream.__init__(BytesIO(), encoding="ascii")
+
+
+check_textio_init_argument_binding()
+
+
 def check_buffered_detach_before_flush():
     for base in (io.BufferedReader, io.BufferedWriter, io.BufferedRandom):
         calls = []
