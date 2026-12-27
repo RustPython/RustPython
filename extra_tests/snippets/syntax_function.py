@@ -320,6 +320,7 @@ check_caller_lasti_during_call()
 # A running frame keeps its code when `__code__` is assigned.
 def check_code_assignment_during_call():
     import gc
+    import sys
     import types
     import weakref
 
@@ -363,6 +364,19 @@ def target(arg):
         assert call(3) == [(tag, tag + 1)] * 3
     gc.collect()
     assert sum(ref() is not None for ref in replaced) == 1
+
+    # A running call holds on to its code once, however often it is replaced.
+    def swap():
+        for _ in range(100):
+            target.__code__ = second
+            target.__code__ = first
+        counts.append(sys.getrefcount(first))
+
+    first, second = new_code(1), new_code(2)
+    target = types.FunctionType(first, {"swap": swap})
+    counts = [sys.getrefcount(first)]
+    assert call(3) == [(1, 2)] * 3
+    assert max(counts) < counts[0] + 10, counts
 
 
 check_code_assignment_during_call()

@@ -2821,11 +2821,10 @@ pub(crate) fn retain_code_in_running_frames(
                 && core::ptr::eq(iframe.func_obj, func)
                 && core::ptr::eq(iframe.code, &raw const **code)
             {
-                iframe
-                    .cold()
-                    .temporary_refs
-                    .lock()
-                    .push(code.clone().into());
+                let mut refs = iframe.cold().temporary_refs.lock();
+                if !refs.iter().any(|held| held.is(code)) {
+                    refs.push(code.clone().into());
+                }
             }
             cur = iframe.previous();
         }
