@@ -7,10 +7,22 @@ pub(crate) mod _posix_unix_like {
         builtins::PyDictRef,
         convert::IntoPyException,
         exceptions::OSErrorBuilder,
-        function::ArgCInt,
+        function::{ArgCInt, ArgIntoBool},
         ospath::OsPath,
         stdlib::os::{_os, DirFd},
     };
+
+    #[pyfunction]
+    fn get_blocking(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {
+        rustpython_host_env::fcntl::get_blocking_raw(fd.into_primitive())
+            .map_err(|err| err.into_pyexception(vm))
+    }
+
+    #[pyfunction]
+    fn set_blocking(fd: ArgCInt, blocking: ArgIntoBool, vm: &VirtualMachine) -> PyResult<()> {
+        rustpython_host_env::fcntl::set_blocking_raw(fd.into_primitive(), blocking.into_bool())
+            .map_err(|err| err.into_pyexception(vm))
+    }
 
     #[pyfunction]
     fn get_inheritable(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {

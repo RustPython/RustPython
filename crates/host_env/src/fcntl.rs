@@ -110,9 +110,8 @@ pub fn get_blocking(fd: BorrowedFd<'_>) -> io::Result<bool> {
     get_blocking_raw(fd.as_raw_fd())
 }
 
-#[cfg(unix)]
 pub fn get_blocking_raw(fd: libc::c_int) -> io::Result<bool> {
-    let flags = unsafe { libc::fcntl(fd, F_GETFL) }.check_libc_neg()?;
+    let flags = fcntl_int(fd, F_GETFL, 0)?;
     Ok(flags & libc::O_NONBLOCK == 0)
 }
 
@@ -121,16 +120,17 @@ pub fn set_blocking(fd: BorrowedFd<'_>, blocking: bool) -> io::Result<()> {
     set_blocking_raw(fd.as_raw_fd(), blocking)
 }
 
-#[cfg(unix)]
 pub fn set_blocking_raw(fd: libc::c_int, blocking: bool) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, F_GETFL) }.check_libc_neg()?;
+    let flags = fcntl_int(fd, F_GETFL, 0)?;
     let new_flags = if blocking {
         flags & !libc::O_NONBLOCK
     } else {
         flags | libc::O_NONBLOCK
     };
-    if flags != new_flags {
-        unsafe { libc::fcntl(fd, F_SETFL, new_flags) }.check_libc_neg()?;
+    // CPython's WASI fcntl fallback issues F_SETFL even for an unchanged mode.
+    // The runtime may permit reading the flags but reject updating them.
+    if cfg!(target_os = "wasi") || flags != new_flags {
+        fcntl_int(fd, F_SETFL, new_flags)?;
     }
     Ok(())
 }
