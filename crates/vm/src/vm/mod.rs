@@ -2665,12 +2665,16 @@ impl VirtualMachine {
                             dispatch!(iframe, kind, result)
                         }
                         Outcome::Raise(exc) => {
-                            let result = match crate::frame::trampoline_handle_exception(
+                            let handled = crate::frame::trampoline_handle_exception(
                                 iframe.as_mut(),
                                 &exc,
                                 at_call,
                                 self,
-                            ) {
+                            );
+                            // The caller owns the exception now. Held here, it
+                            // would outlive its handler until the next call.
+                            drop(exc);
+                            let result = match handled {
                                 // Handler found — resume the caller's loop.
                                 Ok(None) => self.trampoline_run(iframe.as_mut(), &kind),
                                 Ok(Some(result)) => Ok(result),
@@ -3249,7 +3253,10 @@ impl VirtualMachine {
         &self,
         iframe: &mut crate::frame::InterpreterFrame,
     ) -> PyResult<IframeEntryState> {
-        self.check_recursive_call("")?;
+        if let Err(exc) = self.check_recursive_call("") {
+            iframe.end_preparing(crate::vm::thread::get_current_frame());
+            return Err(exc);
+        }
 
         // The C stack is checked by `enter_iframe_unchecked` below.
         self.enter_iframe_unchecked(iframe)
@@ -3265,6 +3272,7 @@ impl VirtualMachine {
         iframe: &mut crate::frame::InterpreterFrame,
     ) -> PyResult<IframeEntryState> {
         if self.check_c_stack_overflow() {
+            iframe.end_preparing(crate::vm::thread::get_current_frame());
             return Err(self.new_recursion_depth_error(""));
         }
 
@@ -3272,6 +3280,7 @@ impl VirtualMachine {
 
         let iframe_ptr = iframe as *const crate::frame::InterpreterFrame;
         let old_chain = crate::vm::thread::set_current_frame(iframe_ptr);
+        iframe.end_preparing(old_chain);
         {
             #[allow(unused_imports)]
             use rustpython_common::atomic::Radium;

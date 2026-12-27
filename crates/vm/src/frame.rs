@@ -1027,6 +1027,11 @@ pub struct InterpreterFrame {
     /// Linked-list pointer to the previous frame in the call chain.
     /// Stores a `*const FrameObject` as `usize`.
     pub(crate) previous: PyAtomic<usize>,
+    /// Newest data stack frame that is being prepared for a call from this frame
+    /// and is not linked yet, as a `*const InterpreterFrame`. Until it is linked,
+    /// its `previous` is the one being prepared before it. More than one happens
+    /// when binding the arguments of a call runs Python.
+    pub(crate) preparing: PyAtomic<usize>,
     /// Who owns this frame. Mirrors `_PyInterpreterFrame.owner`.
     /// Used by `frame.clear()` to reject clearing an executing frame,
     /// even when called from a different thread.
@@ -1158,6 +1163,7 @@ impl InterpreterFrame {
             prev_line: core::cell::Cell::new(prev_line),
             generator: PyAtomicBorrow::new(),
             previous: Radium::new(0),
+            preparing: Radium::new(0),
             owner: atomic::AtomicI8::new(owner as i8),
             datastack_base: core::ptr::null_mut(),
             materialized: Radium::new(0),
@@ -1247,6 +1253,7 @@ impl InterpreterFrame {
                 prev_line: core::cell::Cell::new(0),
                 generator: PyAtomicBorrow::new(),
                 previous: Radium::new(0),
+                preparing: Radium::new(0),
                 owner: atomic::AtomicI8::new(FrameOwner::Thread as i8),
                 datastack_base: base,
                 materialized: Radium::new(0),
@@ -1254,6 +1261,7 @@ impl InterpreterFrame {
             });
             &mut *iframe_ptr
         };
+        iframe.begin_preparing(code);
         if nfrees > 0 {
             // As in `new`: locals() works before COPY_FREE_VARS runs.
             let fastlocals = iframe.localsplus.fastlocals_mut();
@@ -1299,6 +1307,40 @@ impl InterpreterFrame {
             core::ptr::drop_in_place(&mut self.cold);
         }
         Some((base, total_bytes))
+    }
+
+    /// Register a new data stack frame with the frame that is making the call, so
+    /// that `retain_code_in_running_frames` finds it before it is linked.
+    #[inline(always)]
+    fn begin_preparing(&self, code: &Py<PyCode>) {
+        // SAFETY: the current frame is linked, so it is alive.
+        if let Some(caller) = unsafe { crate::vm::thread::get_current_frame().as_ref() } {
+            self.previous.store(caller.preparing.load(Relaxed), Relaxed);
+            caller
+                .preparing
+                .store(core::ptr::from_ref(self) as usize, Relaxed);
+        } else {
+            self.cold()
+                .temporary_refs
+                .lock()
+                .push(code.to_owned().into());
+        }
+    }
+
+    /// Undo `begin_preparing` for a frame that is about to be linked to `caller`,
+    /// or that will not run.
+    #[inline(always)]
+    pub(crate) fn end_preparing(&self, caller: *const Self) {
+        // SAFETY: `caller` is null or the frame that is making the call.
+        if let Some(caller) = unsafe { caller.as_ref() } {
+            debug_assert_eq!(
+                caller.preparing.load(Relaxed),
+                core::ptr::from_ref(self) as usize,
+                "frames are prepared in LIFO order"
+            );
+            caller.preparing.store(self.previous.load(Relaxed), Relaxed);
+        }
+        self.previous.store(0, Relaxed);
     }
 
     /// `_PyFrame_IsIncomplete`. A generator frame is complete even before its
@@ -1441,6 +1483,7 @@ impl InterpreterFrame {
             // that become dangling after their call returns. The f_back chain
             // is resolved through the TLS CURRENT_FRAME chain instead.
             previous: Radium::new(0),
+            preparing: Radium::new(0),
             // Always FrameObject-owned. If we copied Thread from the source
             // iframe, frame.clear() would reject the frame with "cannot clear
             // an executing frame"; `attached_tid` carries the "still running"
@@ -2803,28 +2846,37 @@ fn adopt_for_owner(fo: &Py<FrameObject>, owner_tid: u64) {
     }
 }
 
-/// Give every running frame that borrows `code` from `func` a reference of its
-/// own, which it drops when it is released. `func` must already hold another code.
+/// Give every frame that borrows `code` from `func` a reference of its own, which
+/// it drops when it is released. `func` must already hold another code.
 ///
-/// A frame borrows its code between reading it from the function and linking
-/// itself into its thread's chain, too. No thread can be stopped there, and no
-/// Python code runs there, so every borrower is in a chain by now.
+/// A borrower is linked into its thread's chain or is being prepared by a frame
+/// that is. Only between reading the code and creating the frame it is neither,
+/// and there no Python code runs and no thread can be stopped.
 pub(crate) fn retain_code_in_running_frames(
     func: &PyObject,
     code: &PyRef<PyCode>,
     vm: &VirtualMachine,
 ) {
+    let retain = |iframe: &InterpreterFrame| {
+        if !iframe.datastack_base.is_null()
+            && core::ptr::eq(iframe.func_obj, func)
+            && core::ptr::eq(iframe.code, &raw const **code)
+        {
+            let mut refs = iframe.cold().temporary_refs.lock();
+            if !refs.iter().any(|held| held.is(code)) {
+                refs.push(code.clone().into());
+            }
+        }
+    };
     let retain_in_chain = |mut cur: *const InterpreterFrame| {
-        // SAFETY: the frame is linked, and its thread is this one or stopped.
+        // SAFETY: the frames are linked or being prepared, and their thread is
+        // this one or stopped.
         while let Some(iframe) = unsafe { cur.as_ref() } {
-            if !iframe.datastack_base.is_null()
-                && core::ptr::eq(iframe.func_obj, func)
-                && core::ptr::eq(iframe.code, &raw const **code)
-            {
-                let mut refs = iframe.cold().temporary_refs.lock();
-                if !refs.iter().any(|held| held.is(code)) {
-                    refs.push(code.clone().into());
-                }
+            retain(iframe);
+            let mut prepared = iframe.preparing.load(Relaxed) as *const InterpreterFrame;
+            while let Some(callee) = unsafe { prepared.as_ref() } {
+                retain(callee);
+                prepared = callee.previous();
             }
             cur = iframe.previous();
         }

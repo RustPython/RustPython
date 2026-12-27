@@ -63,9 +63,9 @@ fn format_missing_args(
 #[pyclass(module = false, name = "function", traverse = "manual")]
 #[derive(Debug)]
 pub struct PyFunction {
-    /// Data stack frames of this function borrow the code. `__code__` hands the
-    /// code it replaces to the frames that still run it. So whoever borrows it
-    /// must link the frame, or stop using the code, before running any Python;
+    /// Data stack frames of this function borrow the code. `__code__` gives the
+    /// code it replaces to the frames that still use it. So whoever borrows it
+    /// must create the frame, or stop using the code, before running any Python;
     /// where that is not possible, take a reference.
     pub(crate) code: PyAtomicRef<PyCode>,
     #[pymember(name = "__globals__")]
@@ -631,16 +631,6 @@ impl Py<PyFunction> {
         }
 
         let code: &Py<PyCode> = &self.code;
-        // Binding the arguments can run Python code before the frame is linked:
-        // comparing keyword names, dropping replaced defaults, or a collection
-        // where there is no safepoint to put it off to. Moving positional
-        // arguments that fill every parameter cannot.
-        let binds_without_python = cfg!(feature = "threading")
-            && func_args.kwargs.is_empty()
-            && code.kwonlyarg_count == 0
-            && func_args.args.len() >= code.arg_count as usize;
-        let owned_code = (!binds_without_python).then(|| code.to_owned());
-        let code = owned_code.as_deref().unwrap_or(code);
 
         let is_gen = code.flags.contains(bytecode::CodeFlags::GENERATOR);
         let is_coro = code.flags.contains(bytecode::CodeFlags::COROUTINE);
@@ -710,9 +700,13 @@ impl Py<PyFunction> {
                 vm,
             )
         };
-        let result = self
-            .fill_locals_from_args_iframe(code, iframe, func_args, vm)
-            .and_then(|()| vm.run_frame_fast(iframe));
+        let result = match self.fill_locals_from_args_iframe(code, iframe, func_args, vm) {
+            Ok(()) => vm.run_frame_fast(iframe),
+            Err(exc) => {
+                iframe.end_preparing(crate::vm::thread::get_current_frame());
+                Err(exc)
+            }
+        };
         // Release data stack memory — must happen on both success and error.
         unsafe {
             if let Some((base, size)) = iframe.release_datastack_frame() {

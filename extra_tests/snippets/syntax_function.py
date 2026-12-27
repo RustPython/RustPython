@@ -379,4 +379,79 @@ def target(arg):
     assert max(counts) < counts[0] + 10, counts
 
 
+def check_code_assignment_while_preparing_call():
+    import types
+
+    def new_code(tag, parameters="arg"):
+        source = f"""
+def target({parameters}):
+    value = {chr(ord("a") + tag % 26) * 300!r}
+    values = [value] * 3
+    return value, len(values)
+"""
+        module = compile(source, "<target>", "exec")
+        return next(c for c in module.co_consts if isinstance(c, types.CodeType))
+
+    def check(parameters, call):
+        replaced = 0
+
+        def replace():
+            nonlocal replaced
+            replaced += 1
+            target.__code__ = new_code(replaced, parameters)
+            [bytes(size) for size in range(100, 2000, 100)]
+
+        class Finalized:
+            def __del__(self):
+                replace()
+
+        target = types.FunctionType(new_code(0, parameters), {})
+        for _ in range(100):
+            value, length = call(target, Finalized)
+            assert (len(value), len(set(value)), length) == (300, 1, 3)
+        assert replaced
+
+    def after_exception(target, Finalized):
+        def fail():
+            local = Finalized()
+            raise ValueError
+
+        try:
+            fail()
+        except ValueError:
+            pass
+        return target(1)
+
+    check("arg", after_exception)
+    check("arg", lambda target, Finalized: target(Finalized()))
+    check("a, b", lambda target, Finalized: target(b=Finalized(), a=1))
+    check("a, *, b", lambda target, Finalized: target(1, b=Finalized()))
+    check("**kwargs", lambda target, Finalized: target(b=Finalized()))
+
+
+def check_exception_released_after_handler():
+    events = []
+
+    class Finalized:
+        def __del__(self):
+            events.append("finalized")
+
+    def fail():
+        local = Finalized()
+        raise ValueError
+
+    def handle():
+        try:
+            fail()
+        except ValueError:
+            pass
+        events.append("handled")
+
+    for _ in range(100):
+        handle()
+    assert events == ["finalized", "handled"] * 100, events[:4]
+
+
 check_code_assignment_during_call()
+check_code_assignment_while_preparing_call()
+check_exception_released_after_handler()
