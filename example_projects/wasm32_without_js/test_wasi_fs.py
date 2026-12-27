@@ -134,6 +134,77 @@ class WasiFsTests(unittest.TestCase):
                 self.assertIn(name, guest)
                 self.assertIn(name, wasi)
 
+    @unittest.skipUnless(
+        WASMER_MODE and not SNIPPET_CAPABLE, "requires the wasm32-wasip1 build"
+    )
+    def test_inheritable_descriptor_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_snippet(
+                """
+import os
+import _pyio
+
+with _pyio.FileIO('file', 'w+') as stream:
+    assert stream.write(b'WASI') == 4
+    assert stream.seek(0) == 0
+    assert stream.read() == b'WASI'
+    fd = stream.fileno()
+    assert os.get_inheritable(fd) is False
+    os.set_inheritable(fd, True)
+    assert os.get_inheritable(fd) is False
+    os.set_inheritable(fd, False)
+    assert os.get_inheritable(fd) is False
+""",
+                dirs=[(directory, "/")],
+            )
+
+    @unittest.skipUnless(
+        WASMER_MODE and not SNIPPET_CAPABLE, "requires the wasm32-wasip1 build"
+    )
+    def test_blocking_descriptor_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_snippet(
+                """
+import errno
+import os
+
+class Blocking:
+    def __init__(self, value):
+        self.value = value
+        self.calls = 0
+
+    def __bool__(self):
+        self.calls += 1
+        return self.value
+
+with open('file', 'ab') as stream:
+    fd = stream.fileno()
+    assert os.get_blocking(fd) is True
+    for value in (False, True):
+        blocking = Blocking(value)
+        assert os.set_blocking(fd, blocking) is None
+        assert os.get_blocking(fd) is value
+        assert blocking.calls == 1
+    blocking = Blocking(False)
+    try:
+        os.set_blocking(fd, blocking=blocking)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('set_blocking accepted a keyword')
+    assert blocking.calls == 0
+
+for func, args in ((os.get_blocking, (-1,)), (os.set_blocking, (-1, True))):
+    try:
+        func(*args)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF
+    else:
+        raise AssertionError('negative descriptor accepted')
+""",
+                dirs=[(directory, "/")],
+            )
+
     def test_errno_exception_classes(self):
         with tempfile.TemporaryDirectory() as directory:
             self.run_snippet(

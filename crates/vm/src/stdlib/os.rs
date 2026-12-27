@@ -5,7 +5,7 @@ use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, TryFromObject, VirtualMachine,
     builtins::{PyModule, PySet},
     convert::{IntoPyException, ToPyException, ToPyObject},
-    function::{ArgCInt, ArgIntoBool, ArgumentError, FromArgs, FuncArgs, Param},
+    function::{ArgIntoBool, ArgumentError, FromArgs, FuncArgs, Param},
     host_env::{crt_fd, posix::RawMode},
     ospath::{OsPath, PathConverter},
 };
@@ -122,7 +122,9 @@ impl<const AVAILABLE: usize, KW: DirFdKeyword> FromArgs for DirFd<'_, AVAILABLE,
 
 #[derive(FromArgs)]
 pub(crate) struct SymlinkArgs<'fd> {
+    #[cfg_attr(not(any(unix, windows)), expect(unused))]
     pub src: OsPath,
+    #[cfg_attr(not(any(unix, windows)), expect(unused))]
     pub dst: OsPath,
     #[cfg_attr(not(windows), expect(unused))]
     #[pyarg(any, default = ArgIntoBool::FALSE)]
@@ -148,12 +150,14 @@ impl TryFromObject for AccessPath {
     }
 }
 
+#[cfg(any(unix, windows))]
 #[derive(FromArgs)]
 pub(super) struct AccessArgs<'fd> {
     #[pyarg(any)]
     pub(super) path: AccessPath,
     #[pyarg(any)]
-    pub(super) mode: ArgCInt,
+    pub(super) mode: crate::function::ArgCInt,
+    #[cfg_attr(target_os = "android", expect(unused))]
     #[pyarg(flatten)]
     pub(super) dir_fd: DirFd<'fd, { _os::ACCESS_DIR_FD as usize }>,
     #[pyarg(named, default = ArgIntoBool::FALSE)]
@@ -2743,7 +2747,7 @@ pub fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
 
 /// The existing direct-dict path also avoids Python callbacks for os._Environ
 /// after fork, when locks inherited from vanished threads may still be held.
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, target_env = "msvc"))]
 pub(crate) fn envobj_fast_dict(
     env: &crate::function::ArgMapping,
     vm: &VirtualMachine,
@@ -2762,7 +2766,7 @@ pub(crate) fn envobj_fast_dict(
 }
 
 /// Convert a mapping to a plain dict for Windows execve.
-#[cfg(windows)]
+#[cfg(target_env = "msvc")]
 pub(crate) fn envobj_to_dict(
     env: crate::function::ArgMapping,
     vm: &VirtualMachine,

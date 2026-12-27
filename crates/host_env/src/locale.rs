@@ -50,12 +50,18 @@ pub fn byte_toupper(ch: u8) -> u32 {
     }
 }
 
-#[cfg(all(unix, not(any(target_os = "ios", target_os = "redox"))))]
+#[cfg(any(
+    target_os = "wasi",
+    all(unix, not(any(target_os = "ios", target_os = "redox")))
+))]
 pub use libc::LC_MESSAGES;
 
-#[cfg(all(
-    unix,
-    not(any(target_os = "ios", target_os = "android", target_os = "redox"))
+#[cfg(any(
+    target_os = "wasi",
+    all(
+        unix,
+        not(any(target_os = "ios", target_os = "android", target_os = "redox"))
+    )
 ))]
 pub use libc::{
     ABDAY_1, ABDAY_2, ABDAY_3, ABDAY_4, ABDAY_5, ABDAY_6, ABDAY_7, ABMON_1, ABMON_2, ABMON_3,
@@ -93,7 +99,7 @@ unsafe extern "C" {
     fn localeconv() -> *mut RawLconv;
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "wasi"))]
 use libc::localeconv;
 
 #[derive(Debug, Clone)]
@@ -226,10 +232,10 @@ pub fn strxfrm(string: &CStr, _initial_len: usize) -> Vec<u8> {
     buff
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "wasi"))]
 pub use wide_collation::{CollationString, CollationTransformError};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "wasi"))]
 mod wide_collation {
     use rustpython_wtf8::{CodePoint, Wtf8, Wtf8Buf};
     use std::io;
@@ -418,13 +424,88 @@ pub fn decode_ansi_bytes(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&wide))
 }
 
-#[cfg(all(
-    unix,
-    not(any(target_os = "ios", target_os = "android", target_os = "redox"))
+#[cfg(any(
+    target_os = "wasi",
+    all(
+        unix,
+        not(any(target_os = "ios", target_os = "android", target_os = "redox"))
+    )
 ))]
 pub fn nl_langinfo_codeset() -> Option<Vec<u8>> {
     let codeset = unsafe { libc::nl_langinfo(libc::CODESET) };
     (!codeset.is_null()).then(|| unsafe { CStr::from_ptr(codeset) }.to_bytes().to_vec())
+}
+
+#[cfg(target_os = "wasi")]
+pub use libc::{NOSTR, YESSTR};
+
+/// Query one of the string-valued langinfo constants exposed by CPython.
+#[cfg(target_os = "wasi")]
+pub fn wasi_langinfo(item: libc::nl_item) -> Option<Vec<u8>> {
+    const ITEMS: &[libc::nl_item] = &[
+        DAY_1,
+        DAY_2,
+        DAY_3,
+        DAY_4,
+        DAY_5,
+        DAY_6,
+        DAY_7,
+        ABDAY_1,
+        ABDAY_2,
+        ABDAY_3,
+        ABDAY_4,
+        ABDAY_5,
+        ABDAY_6,
+        ABDAY_7,
+        MON_1,
+        MON_2,
+        MON_3,
+        MON_4,
+        MON_5,
+        MON_6,
+        MON_7,
+        MON_8,
+        MON_9,
+        MON_10,
+        MON_11,
+        MON_12,
+        ABMON_1,
+        ABMON_2,
+        ABMON_3,
+        ABMON_4,
+        ABMON_5,
+        ABMON_6,
+        ABMON_7,
+        ABMON_8,
+        ABMON_9,
+        ABMON_10,
+        ABMON_11,
+        ABMON_12,
+        RADIXCHAR,
+        THOUSEP,
+        YESSTR,
+        NOSTR,
+        CRNCYSTR,
+        D_T_FMT,
+        D_FMT,
+        T_FMT,
+        AM_STR,
+        PM_STR,
+        CODESET,
+        T_FMT_AMPM,
+        ERA,
+        ERA_D_FMT,
+        ERA_D_T_FMT,
+        ERA_T_FMT,
+        ALT_DIGITS,
+        YESEXPR,
+        NOEXPR,
+    ];
+    if !ITEMS.contains(&item) {
+        return None;
+    }
+    // Only the supported string-valued items may be read as C strings.
+    Some(copy_cstr(unsafe { libc::nl_langinfo(item) }))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

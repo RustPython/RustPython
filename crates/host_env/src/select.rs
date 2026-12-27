@@ -513,7 +513,7 @@ impl PollTimeout {
         if let Some(nanoseconds) = timeout {
             // CPython validates timespec even for negative (infinite) waits.
             // Floor division matches the normalized signed timespec seconds.
-            libc::time_t::try_from(nanoseconds.div_euclid(1_000_000_000)).ok()?;
+            crate::time::TimeT::try_from(nanoseconds.div_euclid(1_000_000_000)).ok()?;
         }
         Self::from_duration(
             timeout
@@ -712,9 +712,12 @@ pub mod kqueue {
         EV_ADD, EV_CLEAR, EV_DELETE, EV_DISABLE, EV_ENABLE, EV_EOF, EV_ERROR, EV_FLAG1, EV_ONESHOT,
         EV_SYSFLAGS, EVFILT_AIO, EVFILT_PROC, EVFILT_READ, EVFILT_SIGNAL, EVFILT_TIMER,
         EVFILT_VNODE, EVFILT_WRITE, NOTE_ATTRIB, NOTE_CHILD, NOTE_DELETE, NOTE_EXEC, NOTE_EXIT,
-        NOTE_EXTEND, NOTE_FORK, NOTE_LINK, NOTE_LOWAT, NOTE_PCTRLMASK, NOTE_PDATAMASK, NOTE_RENAME,
-        NOTE_REVOKE, NOTE_TRACK, NOTE_TRACKERR, NOTE_WRITE,
+        NOTE_EXTEND, NOTE_FORK, NOTE_LINK, NOTE_LOWAT, NOTE_PDATAMASK, NOTE_RENAME, NOTE_REVOKE,
+        NOTE_TRACK, NOTE_TRACKERR, NOTE_WRITE,
     };
+
+    #[cfg_attr(target_os = "freebsd", allow(deprecated))]
+    pub const NOTE_PCTRLMASK: u32 = libc::NOTE_PCTRLMASK;
 
     // NetBSD widths differ from i16/u16; the cast is a no-op elsewhere.
     #[allow(clippy::unnecessary_cast)]

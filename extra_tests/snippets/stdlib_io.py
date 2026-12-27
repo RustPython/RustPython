@@ -4,7 +4,6 @@ import io
 import os
 import sys
 import threading
-import time
 from io import (
     BufferedIOBase,
     BufferedRandom,
@@ -20,6 +19,35 @@ from io import (
 from tempfile import TemporaryDirectory
 
 from testutils import assert_raises
+
+
+# TextIOWrapper validates an embedded NUL unconditionally. A regular build
+# looks up a handler only when a codec needs it; -X dev checks at construction.
+def test_textio_initial_error_handler():
+    with assert_raises(ValueError):
+        TextIOWrapper(BytesIO(), encoding="ascii", errors="strict\0")
+
+    # The development-mode check is covered by test_io.test_general.
+    if sys.flags.dev_mode or hasattr(sys, "gettotalrefcount"):
+        return
+
+    handler = "rustpython_test_textio_late_handler"
+    with TextIOWrapper(BytesIO(b"a\xff"), encoding="ascii", errors=handler) as stream:
+        assert stream.errors == handler
+        with assert_raises(LookupError):
+            stream.read()
+
+    data = BytesIO()
+    with TextIOWrapper(data, encoding="ascii", errors=handler) as stream:
+        assert stream.write("a") == 1
+        codecs.register_error(handler, lambda exc: ("?", exc.end))
+        assert stream.write("\xe9") == 1
+        stream.flush()
+        assert data.getvalue() == b"a?"
+
+
+test_textio_initial_error_handler()
+
 
 # The limit counts from the current position, not from the start of the chunk.
 text = TextIOWrapper(BytesIO(b"aaa\nb\nccccc\n"))
@@ -310,6 +338,52 @@ def test_textio_reconfigure():
     with RecordingFlush(BytesIO(), encoding="ascii") as stream:
         stream.reconfigure()
         assert stream.flush_count == 1
+
+    class FlushError(Exception):
+        pass
+
+    class FailingFlush(RecordingFlush):
+        fail = True
+
+        def flush(self):
+            if self.fail:
+                raise FlushError
+            return super().flush()
+
+    for name in ("encoding", "errors"):
+        options = {name: "\udcfe"}
+        with RecordingFlush(BytesIO(b"abc"), encoding="ascii") as stream:
+            assert stream.read(1) == "a"
+            with assert_raises(UnsupportedOperation):
+                stream.reconfigure(**options)
+            assert stream.flush_count == 0
+
+        stream = FailingFlush(BytesIO(), encoding="ascii")
+        try:
+            with assert_raises(FlushError):
+                stream.reconfigure(**options)
+        finally:
+            stream.fail = False
+            stream.close()
+
+    with RecordingFlush(BytesIO(), encoding="ascii") as stream:
+        errors = "\udcff"
+        encoding = "\udcfe"
+        try:
+            stream.reconfigure(encoding=encoding, errors=errors)
+        except UnicodeEncodeError as error:
+            assert error.object == encoding
+        else:
+            raise AssertionError("expected UnicodeEncodeError")
+        assert stream.flush_count == 1
+
+    for encoding in ("locale\0", "no-such-codec"):
+        with RecordingFlush(BytesIO(), encoding="ascii") as stream:
+            with assert_raises(UnicodeEncodeError) as caught:
+                stream.reconfigure(encoding=encoding, errors="\udcff")
+            assert caught.exception.object == "\udcff"
+            assert stream.flush_count == 1
+            assert stream.encoding == "ascii"
 
     class WideIndex:
         def __index__(self):
@@ -694,6 +768,67 @@ def test_text_iteration_readline_contract():
         assert calls == []
 
 
+def test_text_codec_factory_order():
+    events = []
+    fail_decoder = False
+
+    class Binary(BytesIO):
+        def readable(self):
+            events.append("readable")
+            return super().readable()
+
+        def writable(self):
+            events.append("writable")
+            return super().writable()
+
+    class DecoderError(Exception):
+        pass
+
+    def decoder(errors):
+        events.append("decoder")
+        if fail_decoder:
+            raise DecoderError
+        return codecs.getincrementaldecoder("ascii")(errors)
+
+    def encoder(errors):
+        events.append("encoder")
+        return codecs.getincrementalencoder("ascii")(errors)
+
+    name = "rustpython_test_io_codec_order"
+
+    def search(encoding):
+        if encoding == name:
+            return codecs.CodecInfo(
+                codecs.ascii_encode,
+                codecs.ascii_decode,
+                incrementalencoder=encoder,
+                incrementaldecoder=decoder,
+                name=name,
+            )
+
+    codecs.register(search)
+    try:
+        with TextIOWrapper(Binary(), encoding=name) as text:
+            assert events == ["readable", "decoder", "writable", "encoder"]
+            events.clear()
+            text.reconfigure(encoding=name)
+            assert events == ["readable", "decoder", "writable", "encoder"]
+            events.clear()
+            fail_decoder = True
+            with assert_raises(DecoderError):
+                text.reconfigure(encoding=name)
+            assert events == ["readable", "decoder"]
+        events.clear()
+        with assert_raises(DecoderError):
+            TextIOWrapper(Binary(), encoding=name)
+        assert events == ["readable", "decoder"]
+    finally:
+        codecs.unregister(search)
+
+
+test_text_codec_factory_order()
+
+
 def test_text_chunk_interruption():
     from errno import EINTR, EIO
 
@@ -956,6 +1091,40 @@ def test_buffered_stream_capabilities():
             with assert_raises(ValueError) as error:
                 operation()
             assert str(error.exception) == "raw stream has been detached"
+
+
+def test_buffered_initial_raw_position():
+    from io import BufferedRandom, BufferedReader, BufferedWriter
+
+    class Raw(BytesIO):
+        def __init__(self, fail_tell=False):
+            super().__init__(b"0123456789abcdef")
+            self.seek(8)
+            self.fail_tell = fail_tell
+            self.tell_calls = 0
+
+        def tell(self):
+            self.tell_calls += 1
+            if self.fail_tell:
+                raise OSError("position unavailable")
+            return super().tell()
+
+    for cls in (BufferedReader, BufferedRandom):
+        with cls(Raw(), 4) as stream:
+            assert stream.read(1) == b"8"
+            assert stream.seek(1) == 1
+            assert stream.read(1) == b"1"
+            assert stream.raw.tell_calls == 1
+
+    for cls in (BufferedReader, BufferedWriter, BufferedRandom):
+        raw = Raw(fail_tell=True)
+        with cls(raw, 4) as stream:
+            assert raw.tell_calls == 1
+            raw.fail_tell = False
+            assert stream.tell() == 8
+
+
+test_buffered_initial_raw_position()
 
 
 def test_buffered_constructor_capabilities():
@@ -1352,6 +1521,127 @@ with TemporaryDirectory() as directory:
         assert file.read() == b"01234XX789"
 
 
+def check_buffered_detach_before_flush():
+    for base in (io.BufferedReader, io.BufferedWriter, io.BufferedRandom):
+        calls = []
+
+        class Recorder(base):
+            def flush(self):
+                calls.append("flush")
+
+        uninitialized = Recorder.__new__(Recorder)
+        with assert_raises(ValueError) as error:
+            uninitialized.detach()
+        assert str(error.exception) == "I/O operation on uninitialized object"
+        assert not calls, calls
+
+        raw = BytesIO()
+        buffer = Recorder(raw)
+        assert buffer.detach() is raw
+        assert calls == ["flush"], calls
+
+        calls.clear()
+        with assert_raises(ValueError) as error:
+            buffer.detach()
+        assert str(error.exception) == "raw stream has been detached"
+        assert not calls, calls
+
+
+check_buffered_detach_before_flush()
+
+
+# The pair probes both capabilities before constructing its two buffers.
+# If the writer then fails construction, the reader is released as well.
+class FailsWriterConstruction(BytesIO):
+    def __init__(self):
+        super().__init__()
+        self.probes = 0
+
+    def writable(self):
+        self.probes += 1
+        return self.probes == 1
+
+
+for initialized in (False, True):
+    pair = io.BufferedRWPair.__new__(io.BufferedRWPair)
+    if initialized:
+        pair.__init__(BytesIO(b"old"), BytesIO())
+    reader = BytesIO(b"new")
+    writer = FailsWriterConstruction()
+    with assert_raises(io.UnsupportedOperation):
+        pair.__init__(reader, writer)
+    assert writer.probes == 2
+    assert reader.closed
+    with assert_raises(RuntimeError):
+        pair.closed
+    with assert_raises(ValueError):
+        pair.read(1)
+    with assert_raises(ValueError):
+        pair.write(b"x")
+
+    pair.__init__(BytesIO(b"ok"), BytesIO())
+    assert pair.read() == b"ok"
+    pair.close()
+
+
+def check_buffered_pair_argument_forwarding():
+    for method in ("read", "read1", "peek", "readinto", "readinto1", "write"):
+        # Track raw writes without consulting the disposed child after reinitialization.
+        writes = []
+        conversions = []
+        target = bytearray(b"XYZ")
+        pair = io.BufferedRWPair.__new__(io.BufferedRWPair)
+        replacement = BytesIO(b"BBB")
+
+        class Writer(BytesIO):
+            def write(self, data):
+                writes.append(bytes(data))
+                return super().write(data)
+
+        class Index:
+            def __index__(self):
+                conversions.append("index")
+                pair.__init__(replacement, BytesIO(), 1)
+                return 1
+
+        class Buffer:
+            def __buffer__(self, flags):
+                conversions.append("buffer")
+                pair.__init__(replacement, BytesIO(), 1)
+                return memoryview(target)
+
+        forwarded = getattr(pair, method)
+        use_index = method in ("read", "read1", "peek")
+        arg = Index() if use_index else Buffer()
+        with assert_raises(TypeError):
+            forwarded(argument=arg)
+        for args in ((), (arg,), (arg, arg)):
+            with assert_raises(ValueError):
+                forwarded(*args)
+        assert not conversions
+
+        pair.__init__(BytesIO(b"AAA"), Writer(), 1)
+        with assert_raises(TypeError):
+            forwarded(arg, arg)
+        assert not conversions
+        result = forwarded(arg)
+        if use_index:
+            assert result == b"A", (method, result)
+            assert conversions == ["index"]
+        else:
+            assert result == 3, (method, result)
+            assert conversions == ["buffer"]
+            if method == "write":
+                assert writes == [b"XYZ"]
+            else:
+                assert target == b"AAA"
+        assert pair.read(1) == b"B", method
+        pair.close()
+
+
+check_buffered_pair_argument_forwarding()
+
+
 # A flush that fails inside BufferedRandom.readline() consumes nothing.
 # CPython loses the bytes it had already taken from the buffer.
 class FailsOnce(BytesIO):
@@ -1378,25 +1668,40 @@ else:
 assert random.readline() == b"last\n"
 
 
-# In RustPython write() waits for a close() in progress. It lets the closing thread stop the world.
-closing = threading.Event()
+# In RustPython write() waits for a close() in progress. The wait must let the
+# closing thread stop the world, or both threads hang.
+def check_write_waiting_for_close():
+    closing = threading.Event()
+    writing = threading.Event()
+    overlapped = []
 
+    class CollectsOnClose(BufferedWriter):
+        def flush(self):
+            if threading.current_thread() is closer:
+                closing.set()
+                overlapped.append(writing.wait(30))
+                # The writer may need a moment to get from `Data` to its wait.
+                for _ in range(20):
+                    gc.collect()
+            return super().flush()
 
-class CollectsOnClose(BufferedWriter):
-    def flush(self):
-        if threading.current_thread() is not threading.main_thread():
-            closing.set()
-            time.sleep(0.1)
-            gc.collect()
-        return super().flush()
+    class Data:
+        # Runs inside write(), just before it waits.
+        def __buffer__(self, flags):
+            writing.set()
+            return memoryview(b"x")
 
-
-with TemporaryDirectory() as directory:
-    writer = CollectsOnClose(FileIO(os.path.join(directory, "file"), "w"))
-    closer = threading.Thread(target=writer.close)
-    closer.start()
-    closing.wait()
-    if sys.implementation.name == "rustpython":
+    with TemporaryDirectory() as directory:
+        # An exact FileIO: a subclass would run Python code during the wait.
+        writer = CollectsOnClose(FileIO(os.path.join(directory, "file"), "w"))
+        closer = threading.Thread(target=writer.close)
+        closer.start()
+        assert closing.wait(30)
         with assert_raises(ValueError):
-            writer.write(b"x")
-    closer.join()
+            writer.write(Data())
+        closer.join()
+    assert overlapped == [True]
+
+
+if sys.implementation.name == "rustpython":
+    check_write_waiting_for_close()

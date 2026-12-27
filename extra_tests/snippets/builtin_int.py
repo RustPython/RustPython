@@ -478,3 +478,10 @@ for _shift in (_max_digits * _digit_bits, 2**128):
         with assert_raises(ValueError) as _error:
             _base << -_shift
         assert str(_error.exception) == "negative shift count"
+
+# Native attributes keep their definition order in the class namespace.
+assert [
+    name
+    for name, value in vars(int).items()
+    if type(value).__name__ == "getset_descriptor"
+] == ["real", "imag", "numerator", "denominator"]

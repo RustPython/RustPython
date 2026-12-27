@@ -874,7 +874,10 @@ where
     /// use this if `cls` is known to have not overridden the base __instancecheck__ magic method.
     #[inline]
     fn fast_isinstance(&self, cls: &Py<PyType>) -> bool {
-        self.class().fast_issubclass(cls)
+        // `PyObject_TypeCheck`: the exact type needs no walk over the MRO, which is
+        // behind a lock.
+        let typ = self.class();
+        typ.is(cls) || typ.fast_issubclass(cls)
     }
 }
 

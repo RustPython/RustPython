@@ -6,7 +6,7 @@ pub(crate) use _locale::module_def;
 mod _locale {
     use alloc::ffi::CString;
     use rustpython_host_env::locale as host_locale;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "wasi"))]
     use rustpython_vm::builtins::{PyStr, PyStrRef};
     use rustpython_vm::{
         PyObjectRef, PyResult, VirtualMachine,
@@ -14,9 +14,12 @@ mod _locale {
         convert::ToPyException,
     };
 
-    #[cfg(all(
-        unix,
-        not(any(target_os = "ios", target_os = "android", target_os = "redox"))
+    #[cfg(any(
+        target_os = "wasi",
+        all(
+            unix,
+            not(any(target_os = "ios", target_os = "android", target_os = "redox"))
+        )
     ))]
     #[pyattr]
     use rustpython_host_env::locale::{
@@ -28,7 +31,10 @@ mod _locale {
         T_FMT_AMPM, THOUSEP, YESEXPR,
     };
 
-    #[cfg(all(unix, not(any(target_os = "ios", target_os = "redox"))))]
+    #[cfg(any(
+        target_os = "wasi",
+        all(unix, not(any(target_os = "ios", target_os = "redox")))
+    ))]
     #[pyattr]
     use rustpython_host_env::locale::LC_MESSAGES;
 
@@ -92,7 +98,7 @@ mod _locale {
         Ok(vm.new_pyobj(host_locale::wcscoll(&w1, &w2)))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "wasi"))]
     fn collation_string(
         string: &PyStr,
         vm: &VirtualMachine,
@@ -101,7 +107,7 @@ mod _locale {
             .ok_or_else(|| vm.new_value_error("embedded null character"))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "wasi"))]
     #[pyfunction]
     fn strcoll(os1: PyStrRef, os2: PyStrRef, vm: &VirtualMachine) -> PyResult {
         // Bind both strings before checking for NULs, as Argument Clinic does.
@@ -110,7 +116,7 @@ mod _locale {
         Ok(vm.new_pyobj(first.compare(&second)))
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "wasi")))]
     #[pyfunction]
     fn strcoll(os1: PyUtf8StrRef, os2: PyUtf8StrRef, vm: &VirtualMachine) -> PyResult {
         let cstr1 = CString::new(os1.as_str()).map_err(|e| e.to_pyexception(vm))?;
@@ -129,7 +135,7 @@ mod _locale {
         Ok(vm.new_pyobj(String::from_utf16_lossy(&transformed)))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "wasi"))]
     #[pyfunction]
     fn strxfrm(string: PyStrRef, vm: &VirtualMachine) -> PyResult {
         let string = collation_string(&string, vm)?;
@@ -140,7 +146,7 @@ mod _locale {
         Ok(vm.ctx.new_str(key).into())
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "wasi")))]
     #[pyfunction]
     fn strxfrm(string: PyUtf8StrRef, vm: &VirtualMachine) -> PyResult {
         // https://github.com/python/cpython/blob/eaae563b6878aa050b4ad406b67728b6b066220e/Modules/_localemodule.c#L390-L442
@@ -277,6 +283,18 @@ mod _locale {
         Ok(pystr_from_bytes(vm, &result))
     }
 
+    #[cfg(target_os = "wasi")]
+    #[pyattr]
+    use rustpython_host_env::locale::{NOSTR, YESSTR};
+
+    #[cfg(target_os = "wasi")]
+    #[pyfunction]
+    fn nl_langinfo(key: rustpython_vm::function::ArgCInt, vm: &VirtualMachine) -> PyResult {
+        let bytes = host_locale::wasi_langinfo(key.into_primitive())
+            .ok_or_else(|| vm.new_value_error("unsupported langinfo constant"))?;
+        Ok(pystr_from_bytes(vm, &bytes))
+    }
+
     #[cfg(windows)]
     #[pyfunction]
     fn getencoding() -> String {
@@ -287,9 +305,12 @@ mod _locale {
     #[cfg(not(windows))]
     #[pyfunction]
     fn getencoding() -> String {
-        #[cfg(all(
-            unix,
-            not(any(target_os = "ios", target_os = "android", target_os = "redox"))
+        #[cfg(any(
+            target_os = "wasi",
+            all(
+                unix,
+                not(any(target_os = "ios", target_os = "android", target_os = "redox"))
+            )
         ))]
         {
             if let Some(codeset) = host_locale::nl_langinfo_codeset()

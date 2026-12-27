@@ -225,6 +225,52 @@ def test_monitored_bound_methods():
 
 test_monitored_bound_methods()
 
+
+def test_monitored_keyword_values():
+    first = object()
+    second = object()
+
+    def keyword_values(*, later, earlier):
+        return later, earlier
+
+    def mixed_values(value, *, option):
+        return value, option
+
+    cases = (
+        (lambda: keyword_values(earlier=first, later=second), keyword_values, ()),
+        (lambda: mixed_values(first, option=second), mixed_values, ()),
+        (lambda: mixed_values(value=first, option=second), mixed_values, ()),
+        (lambda: dict(value=first), dict, ("C_RETURN",)),
+        (lambda: round(number=first), round, ("C_RAISE",)),
+    )
+    seen = []
+
+    monitoring.use_tool_id(2, "keyword-values")
+    try:
+        for name in ("CALL", "C_RETURN", "C_RAISE"):
+
+            def callback(code, offset, func, arg, name=name):
+                seen.append((name, func, arg))
+
+            monitoring.register_callback(2, getattr(monitoring.events, name), callback)
+        for invoke, func, returns in cases:
+            seen.clear()
+            monitoring.set_local_events(2, invoke.__code__, monitoring.events.CALL)
+            try:
+                if returns == ("C_RAISE",):
+                    with assert_raises(TypeError):
+                        invoke()
+                else:
+                    invoke()
+            finally:
+                monitoring.set_local_events(2, invoke.__code__, 0)
+            assert seen == [(name, func, first) for name in ("CALL", *returns)], seen
+    finally:
+        monitoring.free_tool_id(2)
+
+
+test_monitored_keyword_values()
+
 # A loop body large enough to require EXTENDED_ARG on its jump targets.
 namespace = {}
 exec(
@@ -1017,6 +1063,77 @@ def check_profile_callables():
 check_profile_callables()
 
 
+def check_profile_callback_failures():
+    class ProfileFailure(Exception):
+        pass
+
+    for target_event in (
+        "control",
+        "call",
+        "return",
+        "unwind",
+        "c_call",
+        "c_return",
+        "c_exception",
+    ):
+        seen = []
+
+        def leaf():
+            seen.append("body")
+            if target_event == "unwind":
+                raise ValueError("leaf")
+            return 42
+
+        def run():
+            if target_event in ("c_call", "c_return"):
+                return len([0])
+            if target_event == "c_exception":
+                return len(None)
+            return leaf()
+
+        def profiler(frame, event, arg):
+            if frame.f_code is leaf.__code__:
+                if target_event == "control" and event == "call":
+                    seen.append("profile:call")
+                elif target_event == "unwind" and event == "return" and arg is None:
+                    seen.append(("observer", event))
+                    raise ProfileFailure("unwind")
+                elif target_event in ("call", "return") and event == target_event:
+                    seen.append(("observer", event))
+                    raise ProfileFailure(event)
+            elif frame.f_code is run.__code__ and event == target_event:
+                seen.append(("observer", event))
+                raise ProfileFailure(event)
+
+        sys.setprofile(profiler)
+        try:
+            try:
+                result = ("return", run())
+            except (ProfileFailure, ValueError, TypeError) as exc:
+                result = (type(exc).__name__, str(exc), type(exc.__context__).__name__)
+            removed = sys.getprofile() is None
+        finally:
+            sys.setprofile(None)
+        if target_event == "control":
+            assert (seen, result, removed) == (
+                ["profile:call", "body"],
+                ("return", 42),
+                False,
+            ), (seen, result, removed)
+        else:
+            event = "return" if target_event == "unwind" else target_event
+            expected = ["body"] if target_event in ("return", "unwind") else []
+            expected.append(("observer", event))
+            assert (seen, result, removed) == (
+                expected,
+                ("ProfileFailure", target_event, "NoneType"),
+                True,
+            ), (target_event, seen, result, removed)
+
+
+check_profile_callback_failures()
+
+
 def check_bound_ex_monitoring():
     class NativeMethod:
         select = classmethod(max)
@@ -1069,6 +1186,66 @@ def check_bound_ex_monitoring():
 
 
 check_bound_ex_monitoring()
+
+
+def check_ex_keyword_monitoring():
+    def keyword_only():
+        return round(**{"number": 1.25})
+
+    def non_string_key():
+        return round(**{1: 2})
+
+    def non_string_key_with_positional():
+        return round(*(1.25,), **{1: 2})
+
+    def duplicate_key():
+        return round(**{"number": 1.25}, **{"number": 2.5})
+
+    event = monitoring.events
+    missing = monitoring.MISSING
+    monitoring.use_tool_id(2, "unpacked-keywords")
+    try:
+        for func, expected, error in (
+            (keyword_only, [("CALL", missing), ("C_RETURN", missing)], None),
+            (
+                non_string_key,
+                [("CALL", missing), ("C_RAISE", missing)],
+                "keywords must be strings",
+            ),
+            (
+                non_string_key_with_positional,
+                [("CALL", 1.25), ("C_RAISE", 1.25)],
+                "keywords must be strings",
+            ),
+            (duplicate_key, [], "multiple values for keyword argument"),
+        ):
+            events = []
+            for name in ("CALL", "C_RETURN", "C_RAISE"):
+
+                def callback(code, offset, callee, arg, name=name):
+                    if code is func.__code__ and callee is round:
+                        events.append((name, arg))
+
+                monitoring.register_callback(2, getattr(event, name), callback)
+            monitoring.set_local_events(2, func.__code__, event.CALL)
+            try:
+                if error is None:
+                    assert func() == 1
+                else:
+                    try:
+                        func()
+                    except TypeError as exc:
+                        assert error in str(exc), exc
+                    else:
+                        raise AssertionError("call must reject invalid keywords")
+                assert events == expected, (func.__name__, events)
+            finally:
+                monitoring.set_local_events(2, func.__code__, 0)
+    finally:
+        monitoring.free_tool_id(2)
+
+
+check_ex_keyword_monitoring()
 
 
 # setswitchinterval converts its argument like PyFloat_AsDouble

@@ -440,3 +440,76 @@ for xml in (b"<a></b>", b'<a x="1" x="2"/>'):
     else:
         raise AssertionError("parse error reset")
 codecs.unregister(search)
+
+
+def check_parse_file_reads_blocks():
+    class Reader:
+        def __init__(self, chunks):
+            self.chunks = iter(chunks)
+            self.sizes = []
+
+        def read(self, size):
+            self.sizes.append(size)
+            chunk = next(self.chunks)
+            if isinstance(chunk, Exception):
+                raise chunk
+            return chunk
+
+    class BytesChunk(bytes):
+        pass
+
+    class ByteArrayChunk(bytearray):
+        pass
+
+    parser = expat.ParserCreate()
+    tags = []
+    parser.StartElementHandler = lambda name, attrs: tags.append(name)
+    reader = Reader([BytesChunk(b"<ro"), ByteArrayChunk(b"ot/>"), b""])
+    assert parser.ParseFile(reader) == 1
+    assert reader.sizes == [2048, 2048, 2048]
+    assert tags == ["root"]
+    try:
+        parser.ParseFile(reader)
+    except expat.ExpatError as exc:
+        assert expat.ErrorString(exc.code) == expat.errors.XML_ERROR_FINISHED
+    else:
+        raise AssertionError("finished parser read another document")
+    assert reader.sizes == [2048, 2048, 2048]
+
+    for chunk, error_type, message in (
+        (
+            memoryview(b"<root/>"),
+            TypeError,
+            "read() did not return a bytes object (type=memoryview)",
+        ),
+        ("<root/>", TypeError, "read() did not return a bytes object (type=str)"),
+        (
+            b" " * 2049,
+            ValueError,
+            "read() returned too much data: 2048 bytes requested, 2049 returned",
+        ),
+    ):
+        parser = expat.ParserCreate()
+        reader = Reader([chunk])
+        try:
+            parser.ParseFile(reader)
+        except error_type as exc:
+            assert str(exc) == message, str(exc)
+        else:
+            raise AssertionError("invalid read result was accepted")
+        assert reader.sizes == [2048]
+
+    parser = expat.ParserCreate()
+    error = LookupError("read interrupted")
+    reader = Reader([b"<root>", error])
+    try:
+        parser.ParseFile(reader)
+    except LookupError as exc:
+        assert exc is error
+    else:
+        raise AssertionError("read exception was lost")
+    assert reader.sizes == [2048, 2048]
+    assert parser.ParseFile(Reader([b"</root>", b""])) == 1
+
+
+check_parse_file_reads_blocks()

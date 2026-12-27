@@ -428,23 +428,10 @@ pub struct PosixSpawnConfig<'a> {
     pub scheduler: Option<PosixSpawnScheduler>,
 }
 
+pub use crate::fcntl::set_inheritable_raw;
+
 pub fn set_inheritable(fd: BorrowedFd<'_>, inheritable: bool) -> std::io::Result<()> {
     set_inheritable_raw(fd.as_raw_fd(), inheritable)
-}
-
-/// Set inheritance for an integer descriptor without asserting that it is open.
-pub fn set_inheritable_raw(fd: i32, inheritable: bool) -> std::io::Result<()> {
-    use nix::fcntl;
-
-    let flags = fcntl::FdFlag::from_bits_truncate(nix::errno::Errno::result(unsafe {
-        libc::fcntl(fd, libc::F_GETFD)
-    })?);
-    let mut new_flags = flags;
-    new_flags.set(fcntl::FdFlag::FD_CLOEXEC, !inheritable);
-    if flags != new_flags {
-        nix::errno::Errno::result(unsafe { libc::fcntl(fd, libc::F_SETFD, new_flags.bits()) })?;
-    }
-    Ok(())
 }
 
 pub fn is_session_leader() -> bool {
@@ -1299,7 +1286,10 @@ pub fn setpgid_if_needed(pgid_to_set: libc::pid_t) -> nix::Result<()> {
     Ok(())
 }
 
-pub fn setgroups_if_needed(groups: Option<&[u32]>) -> nix::Result<()> {
+pub fn setgroups_if_needed(
+    #[cfg_attr(any(target_os = "ios", target_os = "redox"), expect(unused_variables))]
+    groups: Option<&[u32]>,
+) -> nix::Result<()> {
     #[cfg(not(any(target_os = "ios", target_os = "redox")))]
     if let Some(groups) = groups {
         // The caller prepares this array before fork.  Call libc directly so

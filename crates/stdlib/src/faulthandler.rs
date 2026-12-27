@@ -36,7 +36,7 @@ mod decl {
         all_threads: AtomicBool::new(true),
     };
 
-    #[cfg(feature = "threading")]
+    #[cfg(all(feature = "threading", not(target_arch = "wasm32")))]
     type ThreadFrameSlot = Arc<rustpython_vm::vm::thread::ThreadSlot>;
 
     // Watchdog thread state for dump_traceback_later
@@ -49,7 +49,7 @@ mod decl {
         repeat: bool,
         exit: bool,
         header: String,
-        #[cfg(feature = "threading")]
+        #[cfg(all(feature = "threading", not(target_arch = "wasm32")))]
         thread_frame_slots: Vec<(u64, ThreadFrameSlot)>,
     }
 
@@ -734,7 +734,7 @@ mod decl {
             let fd = guard.fd;
             let max_threads = guard.max_threads;
             let header = guard.header.clone();
-            #[cfg(feature = "threading")]
+            #[cfg(all(feature = "threading", not(target_arch = "wasm32")))]
             let thread_frame_slots = guard.thread_frame_slots.clone();
             drop(guard); // Release lock before I/O
 
@@ -878,7 +878,7 @@ mod decl {
         let header = format_timeout(timeout_us);
 
         // Snapshot thread frame slots so watchdog can dump tracebacks
-        #[cfg(feature = "threading")]
+        #[cfg(all(feature = "threading", not(target_arch = "wasm32")))]
         let thread_frame_slots: Vec<(u64, ThreadFrameSlot)> = {
             let registry = vm.state.thread_frames.lock();
             registry
@@ -900,7 +900,7 @@ mod decl {
             repeat: args.repeat.into_bool(),
             exit: args.exit.into_bool(),
             header,
-            #[cfg(feature = "threading")]
+            #[cfg(all(feature = "threading", not(target_arch = "wasm32")))]
             thread_frame_slots,
         }));
 
@@ -1166,7 +1166,7 @@ mod decl {
                 repeat: false,
                 exit: false,
                 header: String::new(),
-                #[cfg(feature = "threading")]
+                #[cfg(all(feature = "threading", not(target_arch = "wasm32")))]
                 thread_frame_slots: Vec::new(),
             }))
         }

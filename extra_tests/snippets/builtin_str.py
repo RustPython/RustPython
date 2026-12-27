@@ -1718,3 +1718,18 @@ def test_text_decoder_str_subclass():
 
 
 test_text_decoder_str_subclass()
+
+
+# A key of the table can change it while str.translate() looks a character up.
+class ChangesTable(int):
+    __hash__ = int.__hash__
+
+    def __eq__(self, other):
+        table[ord("a")] = "y"
+        return int(self) == other
+
+
+table = {ord("a"): "x", ChangesTable(ord("é")): "z"}
+assert "aéa".translate(table) == "xzy"
+table = {ord("a"): "x", ChangesTable(ord("b")): "zz"}
+assert "aba".translate(table) == "xzzy"

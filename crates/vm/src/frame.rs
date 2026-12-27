@@ -8312,11 +8312,11 @@ impl ExecutingFrame<'_> {
             }
             Instruction::InstrumentedCall => {
                 let args = self.collect_positional_args(u32::from(arg));
-                self.execute_call_instrumented(args, vm)
+                self.execute_call_instrumented(args, None, vm)
             }
             Instruction::InstrumentedCallKw => {
-                let args = self.collect_keyword_args(u32::from(arg), vm)?;
-                self.execute_call_instrumented(args, vm)
+                let (args, first_keyword_value) = self.collect_keyword_args(u32::from(arg), vm)?;
+                self.execute_call_instrumented(args, first_keyword_value, vm)
             }
             Instruction::InstrumentedCallFunctionEx => self.execute_call_ex::<true>(vm),
             Instruction::InstrumentedLoadSuperAttr => {
@@ -8932,11 +8932,22 @@ impl ExecutingFrame<'_> {
         }
     }
 
-    fn collect_keyword_args(&mut self, nargs: u32, vm: &VirtualMachine) -> PyResult<FuncArgs> {
+    fn collect_keyword_args(
+        &mut self,
+        nargs: u32,
+        vm: &VirtualMachine,
+    ) -> PyResult<(FuncArgs, Option<PyObjectRef>)> {
         let kwarg_names = self.pop_value();
         let (kwnames, pos_count) = split_keyword_args(&kwarg_names, nargs as usize, vm)?;
-        let args = self.pop_multiple(nargs as usize).collect();
-        FuncArgs::from_vectorcall_owned(args, pos_count, Some(kwnames), vm)
+        let args: Vec<_> = self.pop_multiple(nargs as usize).collect();
+        // CPython reads args[0] before binding the keyword names.
+        let first_keyword_value = if pos_count == 0 {
+            args.first().cloned()
+        } else {
+            None
+        };
+        let args = FuncArgs::from_vectorcall_owned(args, pos_count, Some(kwnames), vm)?;
+        Ok((args, first_keyword_value))
     }
 
     fn execute_call_ex<const INSTRUMENTED: bool>(&mut self, vm: &VirtualMachine) -> FrameResult {
@@ -8950,14 +8961,22 @@ impl ExecutingFrame<'_> {
                 .is_none();
         let mut kwnames = Vec::new();
         let mut keyword_values = Vec::new();
+        let mut invalid_keyword = false;
         if let Some(kw_obj) = &kwargs_or_null {
             // Stack: [callable, self_or_null, args_tuple]
             let callable = self.nth_value(2);
             Self::iterate_mapping_keys(vm, kw_obj, callable, |key, value| {
                 // `PyStr`, not `PyUtf8Str`: CPython only checks that the key is a
                 // `str`, not that it is valid UTF-8, so surrogate keys are accepted.
-                key.downcast_ref::<PyStr>()
-                    .ok_or_else(|| vm.new_type_error("keywords must be strings"))?;
+                if key.downcast_ref::<PyStr>().is_none() {
+                    if INSTRUMENTED {
+                        // DICT_MERGE already succeeded. CPython fires CALL
+                        // before PyObject_Call rejects a non-string key.
+                        invalid_keyword = true;
+                        return Ok(());
+                    }
+                    return Err(vm.new_type_error("keywords must be strings"));
+                }
                 // Preserve string-subclass identity until the callee binds or merges keywords.
                 kwnames.push(key);
                 keyword_values.push(value);
@@ -9016,6 +9035,9 @@ impl ExecutingFrame<'_> {
             None
         };
         let invoke = || {
+            if INSTRUMENTED && invalid_keyword {
+                return Err(vm.new_type_error("keywords must be strings"));
+            }
             // CPython CALL_FUNCTION_EX profiles the original callable, not the
             // native function wrapped by a method. Bypass only that dispatch's
             // profile events; Python callbacks and their native calls still trace.
@@ -9295,7 +9317,12 @@ impl ExecutingFrame<'_> {
     }
 
     /// Instrumented version of execute_call: fires CALL, C_RETURN, and C_RAISE events.
-    fn execute_call_instrumented(&mut self, args: FuncArgs, vm: &VirtualMachine) -> FrameResult {
+    fn execute_call_instrumented(
+        &mut self,
+        args: FuncArgs,
+        first_keyword_value: Option<PyObjectRef>,
+        vm: &VirtualMachine,
+    ) -> FrameResult {
         let self_or_null = self.pop_value_opt();
         let callable = self.pop_value();
 
@@ -9320,7 +9347,7 @@ impl ExecutingFrame<'_> {
             args
         };
 
-        let arg0 = final_args.args.first().cloned();
+        let arg0 = final_args.args.first().cloned().or(first_keyword_value);
         self.execute_call_instrumented_inner::<false>(
             &callable,
             arg0,

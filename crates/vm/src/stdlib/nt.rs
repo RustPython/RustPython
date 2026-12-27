@@ -6,15 +6,21 @@ pub use module::raw_set_handle_inheritable;
 #[pymodule(name = "nt", with(super::os::_os))]
 pub(crate) mod module {
     use crate::{
-        AsObject, Py, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
+        AsObject, Py, PyObjectRef, PyResult, VirtualMachine,
         builtins::{PyBytes, PyCapsule, PyDictRef, PyListRef, PyStr, PyStrRef, PyTupleRef},
         convert::ToPyException,
-        exceptions::{self, OSErrorBuilder},
-        function::{ArgCInt, ArgIntoBool, ArgMapping, Either, FsPath, OptionalArg},
+        exceptions::OSErrorBuilder,
+        function::{ArgCInt, ArgIntoBool, OptionalArg},
         host_env::crt_fd,
         ospath::{OsPath, OsPathOrFd, PathConverter},
         stdlib::os::{_os, AccessArgs, DirFd, SupportFunc, SymlinkArgs},
     };
+    #[cfg(target_env = "msvc")]
+    use crate::{
+        TryFromObject, exceptions,
+        function::{ArgMapping, Either, FsPath},
+    };
+    #[cfg(target_env = "msvc")]
     use core::hint::cold_path;
     use libc::intptr_t;
     use rustpython_common::wtf8::Wtf8Buf;

@@ -78,7 +78,7 @@ jobs:
           libtool: true
 
       - name: Build RustPython
-        run: cargo build --release --target=${{ matrix.target }} --verbose --no-default-features --features malachite-bigint,stdlib,stdio,importlib,encodings,sqlite,host_env,ssl-rustls-aws-lc,threading,jit,doc
+        run: cargo build --release --target=${{ matrix.target }} --verbose --no-default-features --features malachite-bigint,stdlib,stdio,importlib,encodings,sqlite,host_env,ssl-rustls-aws-lc,threading,jit,doc,ucd_3_2_0
 
       - name: Check required glibc version
         if: matrix.glibc

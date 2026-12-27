@@ -890,3 +890,49 @@ for source, suite_name in (
     )
     suite.reverse()
     assert_ast_validation_error(tree, "exec", "None disallowed in statement list")
+
+
+# CPython validates positions on ordinary arguments, not on *args, **kwargs,
+# keyword products, or import aliases. All still require integer coordinates.
+def check_ast_product_position_validation():
+    for source, select, validated in (
+        ("def f(x, /): pass", lambda t: t.body[0].args.posonlyargs[0], True),
+        ("def f(x): pass", lambda t: t.body[0].args.args[0], True),
+        ("def f(*, x): pass", lambda t: t.body[0].args.kwonlyargs[0], True),
+        ("def f(*xs): pass", lambda t: t.body[0].args.vararg, False),
+        ("def f(**kw): pass", lambda t: t.body[0].args.kwarg, False),
+        ("f(x=1)", lambda t: t.body[0].value.keywords[0], False),
+        ("class C(metaclass=type): pass", lambda t: t.body[0].keywords[0], False),
+        ("import sys as s", lambda t: t.body[0].names[0], False),
+        ("from sys import version as v", lambda t: t.body[0].names[0], False),
+    ):
+        for positions, diagnostic in (
+            ((4, 0, 2, 0), "AST node line range (4, 2) is not valid"),
+            ((1, 8, 1, 2), "line 1, column 8-2 is not a valid range"),
+            (
+                (1, -2, 1, 1),
+                "AST node column range (-2, 1) for line range (1, 1) is not valid",
+            ),
+        ):
+            tree = ast.parse(source)
+            node = select(tree)
+            node.lineno, node.col_offset, node.end_lineno, node.end_col_offset = (
+                positions
+            )
+            try:
+                compile(tree, "products.py", "exec")
+            except ValueError as exc:
+                assert validated and str(exc) == diagnostic, (source, exc)
+            else:
+                assert not validated, (source, positions)
+        tree = ast.parse(source)
+        select(tree).lineno = "not an integer"
+        try:
+            compile(tree, "products.py", "exec")
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError("AST coordinate must be an integer")
+
+
+check_ast_product_position_validation()

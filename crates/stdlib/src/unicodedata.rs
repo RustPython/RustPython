@@ -27,7 +27,7 @@ mod unicodedata {
 
     use super::{normalize_form, unicode_core};
     use crate::vm::{
-        Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
+        AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
         builtins::{PyBytes, PyModule, PyStr, PyStrRef, PyUtf8Str},
         common::lock::PyMutex,
         function::OptionalArg,
@@ -431,12 +431,21 @@ mod unicodedata {
             form: PyStrRef,
             unistr: PyStrRef,
             vm: &VirtualMachine,
-        ) -> PyResult<Wtf8Buf> {
-            if unistr.is_empty() {
-                return Ok(Wtf8Buf::new());
-            }
-            let form = normalize_form(&form, vm)?;
-            Ok(zelf.inner.normalize(form, unistr.as_wtf8()))
+        ) -> PyResult<PyStrRef> {
+            let normalized = if unistr.is_empty() {
+                Wtf8Buf::new()
+            } else {
+                let form = normalize_form(&form, vm)?;
+                // ASCII is unchanged by every form, in every database version.
+                if !unistr.isascii() {
+                    zelf.inner.normalize(form, unistr.as_wtf8())
+                } else if unistr.class().is(vm.ctx.types.str_type) {
+                    return Ok(unistr);
+                } else {
+                    unistr.as_wtf8().to_owned()
+                }
+            };
+            Ok(vm.ctx.new_str(normalized))
         }
 
         #[pymethod]
@@ -450,6 +459,9 @@ mod unicodedata {
                 return Ok(true);
             }
             let form = normalize_form(&form, vm)?;
+            if unistr.isascii() {
+                return Ok(true);
+            }
             Ok(zelf.inner.is_normalized(form, unistr.as_wtf8()))
         }
 
