@@ -306,6 +306,44 @@ def test_textio_reconfigure():
         stream.reconfigure()
         assert stream.flush_count == 1
 
+    class FlushError(Exception):
+        pass
+
+    class FailingFlush(RecordingFlush):
+        fail = True
+
+        def flush(self):
+            if self.fail:
+                raise FlushError
+            return super().flush()
+
+    for name in ("encoding", "errors"):
+        options = {name: "\udcfe"}
+        with RecordingFlush(BytesIO(b"abc"), encoding="ascii") as stream:
+            assert stream.read(1) == "a"
+            with assert_raises(UnsupportedOperation):
+                stream.reconfigure(**options)
+            assert stream.flush_count == 0
+
+        stream = FailingFlush(BytesIO(), encoding="ascii")
+        try:
+            with assert_raises(FlushError):
+                stream.reconfigure(**options)
+        finally:
+            stream.fail = False
+            stream.close()
+
+    with RecordingFlush(BytesIO(), encoding="ascii") as stream:
+        errors = "\udcff"
+        encoding = "\udcfe"
+        try:
+            stream.reconfigure(encoding=encoding, errors=errors)
+        except UnicodeEncodeError as error:
+            assert error.object == encoding
+        else:
+            raise AssertionError("expected UnicodeEncodeError")
+        assert stream.flush_count == 1
+
     class WideIndex:
         def __index__(self):
             return 1 << 32

@@ -2874,9 +2874,9 @@ mod _io {
     #[derive(FromArgs)]
     struct TextIOWrapperReconfigureArgs {
         #[pyarg(named, optional)]
-        encoding: Option<PyUtf8StrRef>,
+        encoding: Option<PyStrRef>,
         #[pyarg(named, optional)]
-        errors: Option<PyUtf8StrRef>,
+        errors: Option<PyStrRef>,
         // Omitted leaves newline unchanged. None selects universal newlines.
         #[pyarg(named, optional, py_default = "None")]
         newline: OptionalOption<PyStrRef>,
@@ -3930,16 +3930,12 @@ mod _io {
                     let data = self.lock(vm)?;
                     (data.errors.clone(), data.newline)
                 };
-                let errors = match args.errors {
-                    Some(errs) => {
-                        TextIOWrapper::validate_errors(&errs, vm)?;
-                        errs
-                    }
-                    None if args.encoding.is_some() => identifier_utf8!(vm, strict).to_owned(),
-                    None => current_errors,
-                };
+                // CPython validates Unicode types before checking the read buffer, but
+                // does not convert either name to UTF-8 until after flushing.
+                let has_encoding = args.encoding.is_some();
                 let encoding = match args.encoding {
                     Some(enc) => {
+                        let enc: PyUtf8StrRef = enc.into_object().try_into_value(vm)?;
                         if enc.as_pystr().contains_nuls() && enc.as_str().starts_with("locale") {
                             cold_path();
                             return Err(vm.new_lookup_error(format!("unknown encoding: {enc}")));
@@ -3947,6 +3943,15 @@ mod _io {
                         TextIOWrapper::resolve_encoding(Some(enc), vm)?
                     }
                     None => textio_encoding(&self.encoding, vm)?,
+                };
+                let errors = match args.errors {
+                    Some(errs) => {
+                        let errs: PyUtf8StrRef = errs.into_object().try_into_value(vm)?;
+                        TextIOWrapper::validate_errors(&errs, vm)?;
+                        errs
+                    }
+                    None if has_encoding => identifier_utf8!(vm, strict).to_owned(),
+                    None => current_errors,
                 };
                 let newline = newline.unwrap_or(current_newline);
                 let buffer = text_buffer(&self.buffer, vm)?;
