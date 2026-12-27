@@ -819,15 +819,7 @@ mod _io {
 
     impl IterNext for _IOBase {
         fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-            // An exact type cannot have overridden readline().
-            let size = OptionalSize { size: None };
-            let line = if let Some(reader) = zelf.downcast_ref_if_exact::<BufferedReader>(vm) {
-                buffered_readline(reader, size, vm)?.to_pyobject(vm)
-            } else if let Some(random) = zelf.downcast_ref_if_exact::<BufferedRandom>(vm) {
-                buffered_readline(random, size, vm)?.to_pyobject(vm)
-            } else {
-                vm.call_method(zelf, "readline", ())?
-            };
+            let line = vm.call_method(zelf, "readline", ())?;
             Ok(if !line.try_to_bool(vm)? {
                 PyIterReturn::StopIteration(None)
             } else {
@@ -2447,6 +2439,45 @@ mod _io {
         data.read_line(raw_cell, size.to_usize(), vm)
     }
 
+    fn buffered_iternext<T: BufferedReadable>(
+        zelf: &PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyIterReturn> {
+        let buffered = zelf.downcast_ref::<T>().unwrap();
+        if zelf.class().is(T::class(&vm.ctx)) {
+            let line = buffered_readline(buffered, OptionalSize { size: None }, vm)?;
+            return Ok(if line.is_empty() {
+                PyIterReturn::StopIteration(None)
+            } else {
+                PyIterReturn::Return(line.to_pyobject(vm))
+            });
+        }
+
+        // Check initialization without keeping the buffer locked across an
+        // overridden readline() call. The raw pointer is never dereferenced.
+        let reader = buffered.reader();
+        let raw = reader.raw_cell();
+        if raw.load_ptr().is_null() {
+            reader.lock(vm)?.check_init(raw, vm)?;
+        }
+        let line = vm.call_method(zelf, "readline", ())?;
+        let bytes = line.downcast::<PyBytes>().map_err(|object| {
+            let class = object.class();
+            let name = class.slot_name();
+            let end = name.floor_char_boundary(200.min(name.len()));
+            vm.new_os_error(format!(
+                "readline() should have returned a bytes object, not '{}'",
+                &name[..end],
+            ))
+        })?;
+
+        Ok(if bytes.as_bytes().is_empty() {
+            PyIterReturn::StopIteration(None)
+        } else {
+            PyIterReturn::Return(bytes.into())
+        })
+    }
+
     fn exception_chain<T>(e1: PyResult<()>, e2: PyResult<T>) -> PyResult<T> {
         match (e1, e2) {
             (Err(e1), Err(e)) => {
@@ -2517,6 +2548,11 @@ mod _io {
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
     )]
     impl BufferedReader {
+        #[pyslot]
+        fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            buffered_iternext::<Self>(zelf, vm)
+        }
+
         #[pymethod]
         fn readline(zelf: &Py<Self>, size: OptionalSize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
             buffered_readline(zelf, size, vm)
@@ -2773,6 +2809,11 @@ mod _io {
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
     )]
     impl BufferedRandom {
+        #[pyslot]
+        fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            buffered_iternext::<Self>(zelf, vm)
+        }
+
         #[pymethod]
         fn readline(zelf: &Py<Self>, size: OptionalSize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
             buffered_readline(zelf, size, vm)
@@ -7009,12 +7050,12 @@ mod fileio {
     #[cfg(not(native_host_io))]
     use crate::host_env::crt_fd;
     use crate::host_env::{
-        errno::errors::{EBADF, EINTR},
+        errno::errors::{EBADF, EINTR, EISDIR},
         os::ErrorExt,
     };
     use crate::{
         AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, TryFromObject, VirtualMachine,
-        builtins::{PyUtf8Str, PyUtf8StrRef},
+        builtins::{PyBaseExceptionRef, PyUtf8Str, PyUtf8StrRef},
         convert::{IntoPyException, ToPyException},
         exceptions::ToOSErrorBuilder,
         function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer},
@@ -7214,25 +7255,30 @@ mod fileio {
                     if host_io::should_forget_fd_after_inspect_error(&err, fd_is_own) {
                         zelf.forget_fd();
                     }
-                    if err.posix_errno() == EBADF {
+                    let errno = err.posix_errno();
+                    if errno == EBADF {
                         return Err(err.to_pyexception(vm));
                     }
                     // Keep the original name alive through error construction and local cleanup.
-                    return Err(err
+                    let error = err
                         .to_os_error_builder(vm)
                         .filename(name.as_object().to_owned())
-                        .into_pyexception(vm));
+                        .into_pyexception(vm);
+                    if errno == EISDIR && fd_is_own {
+                        return Err(zelf.cleanup_init_error(error, fd_is_own, vm));
+                    }
+                    return Err(error);
                 }
             }
 
             #[cfg(all(windows, not(native_host_io)))]
             crate::host_env::msvcrt::setmode_binary(fd);
-            if let Err(e) = zelf.as_object().set_attr("name", name, vm) {
-                // If fd was passed by user, don't close it on error
-                if !fd_is_own {
-                    zelf.forget_fd();
-                }
-                return Err(e);
+            // The pathname can run a finalizer that reinitializes this stream.
+            // Keep it alive through descriptor cleanup, as the Clinic args do.
+            if let Err(name_error) = zelf.as_object().set_attr("name", name.clone(), vm) {
+                let error = zelf.cleanup_init_error(name_error, fd_is_own, vm);
+                drop(name);
+                return Err(error);
             }
 
             if mode.is_superset(&host_io::FileMode::APPENDING) {
@@ -7268,6 +7314,27 @@ mod fileio {
     }
 
     impl FileIO {
+        fn cleanup_init_error(
+            &self,
+            error: PyBaseExceptionRef,
+            fd_is_own: bool,
+            vm: &VirtualMachine,
+        ) -> PyBaseExceptionRef {
+            // CPython uses ownership of the original argument, even if assigning
+            // name reinitialized the stream with a different descriptor.
+            if fd_is_own {
+                if let Err(err) = self.internal_close() {
+                    let close_error = err.to_pyexception(vm);
+                    close_error.chain_native_cleanup_error(error);
+                    return close_error;
+                }
+            } else {
+                // Forget a descriptor supplied by the caller without closing it.
+                self.forget_fd();
+            }
+            error
+        }
+
         fn closefd_value(&self) -> bool {
             #[cfg(native_host_io)]
             {

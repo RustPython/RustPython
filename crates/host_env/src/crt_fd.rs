@@ -350,6 +350,12 @@ pub fn fsync(fd: Borrowed<'_>) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "wasi"))]
+pub fn fdatasync(fd: Borrowed<'_>) -> io::Result<()> {
+    cvt(unsafe { c::fdatasync(fd.as_raw()) })?;
+    Ok(())
+}
+
 fn _close(fd: Raw) -> io::Result<()> {
     cvt(unsafe { suppress_iph!(c::close(fd)) })?;
     Ok(())

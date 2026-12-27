@@ -440,6 +440,25 @@ pub(super) mod _os {
             .map_err(|err| err.into_pyexception(vm))
     }
 
+    #[cfg(any(target_os = "linux", target_os = "wasi"))]
+    #[pyfunction]
+    fn fdatasync(args: FsyncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        use crate::host_env::os::ErrorExt;
+
+        // Keep a descriptor-owning object alive for the duration of the call.
+        let Fildes(fd) = (*args.fd).to_owned().try_into_value(vm)?;
+        // SAFETY: the caller of os.fdatasync() vouches for the descriptor.
+        let fd = unsafe { crt_fd::Borrowed::try_borrow_raw(fd) }
+            .map_err(|err| err.into_pyexception(vm))?;
+        loop {
+            match vm.allow_threads(|| crt_fd::fdatasync(fd)) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.posix_errno() == libc::EINTR => vm.check_signals()?,
+                Err(err) => return Err(err.into_pyexception(vm)),
+            }
+        }
+    }
+
     #[pyfunction]
     fn read(fd: crt_fd::Borrowed<'_>, length: usize, vm: &VirtualMachine) -> PyResult<PyBytesRef> {
         let mut buffer = vm.new_zeroed_bytes(length)?;
