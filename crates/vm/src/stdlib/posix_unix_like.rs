@@ -1,6 +1,12 @@
 #[pymodule(sub, name = "posix")]
 pub(crate) mod _posix_unix_like {
     use rustpython_host_env::os::ffi::OsStringExt;
+    use std::io;
+
+    use crate::{
+        builtins::PyBytesRef,
+        function::{ArgBytesLike, PySsize},
+    };
 
     use crate::{
         PyObjectRef, PyResult, VirtualMachine,
@@ -64,5 +70,55 @@ pub(crate) mod _posix_unix_like {
     fn remove(args: RemoveArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
         rustpython_host_env::posix::unlinkat(args.dir_fd.get_opt(), &args.path)
             .map_err(|err| OSErrorBuilder::with_filename(&err, args.path, vm))
+    }
+
+    #[pyfunction]
+    fn pread(
+        fd: i32,
+        length: PySsize,
+        offset: libc::off_t,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyBytesRef> {
+        let (fd, n, offset) = (fd, length, offset);
+        if n < 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL).into_pyexception(vm));
+        }
+        let mut buffer = vm.new_zeroed_bytes(n as usize)?;
+        loop {
+            match vm.allow_threads(|| rustpython_host_env::posix::pread(fd, &mut buffer, offset)) {
+                Ok(n) => {
+                    buffer.truncate(n);
+                    buffer.shrink_to_fit();
+                    return Ok(vm.ctx.new_bytes(buffer));
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EINTR) => {
+                    vm.check_signals()?;
+                    continue;
+                }
+                Err(err) => return Err(err.into_pyexception(vm)),
+            }
+        }
+    }
+
+    #[pyfunction]
+    fn pwrite(
+        fd: i32,
+        buffer: ArgBytesLike,
+        offset: libc::off_t,
+        vm: &VirtualMachine,
+    ) -> PyResult<usize> {
+        // Avoid holding a buffer lock across blocking I/O,
+        // which can prevent other threads from reaching GC safepoints.
+        let data = buffer.borrow_buf_unlocked(vm)?;
+        loop {
+            match vm.allow_threads(|| rustpython_host_env::posix::pwrite(fd, &data, offset)) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.raw_os_error() == Some(libc::EINTR) => {
+                    vm.check_signals()?;
+                    continue;
+                }
+                Err(err) => return Err(err.into_pyexception(vm)),
+            }
+        }
     }
 }

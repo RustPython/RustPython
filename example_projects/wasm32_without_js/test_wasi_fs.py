@@ -229,6 +229,52 @@ assert errno.EAGAIN == errno.EWOULDBLOCK
     @unittest.skipUnless(
         WASMER_MODE and not SNIPPET_CAPABLE, "requires the wasm32-wasip1 build"
     )
+    def test_positioned_file_io(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_snippet(
+                """
+import errno
+import os
+
+with open('file', 'w+b', buffering=0) as stream:
+    assert stream.write(b'abcdef') == 6
+    fd = stream.fileno()
+    assert os.lseek(fd, 4, os.SEEK_SET) == 4
+    assert os.pread(fd, 2, 1) == b'bc'
+    assert os.pread(fd, 8, 5) == b'f'
+    assert os.pread(fd, 2, (1 << 32) + 1) == b''
+    assert os.pwrite(fd, memoryview(bytearray(b'XY')), 1) == 2
+    assert os.lseek(fd, 0, os.SEEK_CUR) == 4
+    assert os.pread(fd, 6, 0) == b'aXYdef'
+    for call in (lambda: os.pread(fd, 1, -1), lambda: os.pwrite(fd, b'a', -1)):
+        try:
+            call()
+        except OSError as exc:
+            assert exc.errno == errno.EINVAL
+        else:
+            raise AssertionError('negative offset accepted')
+    for call in (lambda: os.pread(fd, 1, offset=0), lambda: os.pwrite(fd, b'a', offset=0)):
+        try:
+            call()
+        except TypeError:
+            pass
+        else:
+            raise AssertionError('keyword offset accepted')
+
+for func, args in ((os.pread, (-1, 1, 0)), (os.pwrite, (-1, b'a', 0))):
+    try:
+        func(*args)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF
+    else:
+        raise AssertionError('invalid descriptor accepted')
+""",
+                dirs=[(directory, "/")],
+            )
+
+    @unittest.skipUnless(
+        WASMER_MODE and not SNIPPET_CAPABLE, "requires the wasm32-wasip1 build"
+    )
     def test_access(self):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "lent file").touch()
