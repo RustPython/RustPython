@@ -884,8 +884,80 @@ def test_text_chunk_interruption():
             assert raw.calls == 1
 
 
+def test_text_pending_write_interruption():
+    from errno import EINTR, EIO
+
+    class Binary(BytesIO):
+        def __init__(self, error):
+            super().__init__()
+            self.error = error
+            self.writes = []
+
+        def write(self, data):
+            self.writes.append(data)
+            if len(self.writes) == 1:
+                raise self.error
+            return super().write(data)
+
+    cases = (
+        ({}, "ab", TextIOWrapper.flush, b"ab"),
+        ({}, "ab", lambda text: text.read(1), b"ab"),
+        ({}, "ab", TextIOWrapper.readline, b"ab"),
+        ({}, "ab", TextIOWrapper.tell, b"ab"),
+        ({}, "ab", lambda text: text.write("cdef"), b"abcdef"),
+        ({}, "", lambda text: text.write("abcd"), b"abcd"),
+        ({"write_through": True}, "", lambda text: text.write("ab"), b"ab"),
+        ({"line_buffering": True}, "", lambda text: text.write("a\n"), b"a\n"),
+    )
+
+    for options, initial, operation, expected in cases:
+        error = InterruptedError(EINTR, "interrupted")
+        raw = Binary(error)
+        with TextIOWrapper(raw, encoding="utf-8", newline="\n", **options) as text:
+            text._CHUNK_SIZE = 4
+            text.write(initial)
+            operation(text)
+            assert raw.writes[0] is raw.writes[1]
+            assert raw.getvalue() == expected
+
+        error = OSError(EIO, "unrelated failure")
+        raw = Binary(error)
+        with TextIOWrapper(raw, encoding="utf-8", newline="\n", **options) as text:
+            text._CHUNK_SIZE = 4
+            text.write(initial)
+            with assert_raises(OSError) as caught:
+                operation(text)
+            assert caught.exception is error
+            assert len(raw.writes) == 1
+            assert raw.getvalue() == b""
+
+    class ReentrantBinary(BytesIO):
+        def __init__(self):
+            super().__init__()
+            self.writes = []
+
+        def write(self, data):
+            self.writes.append(data)
+            if len(self.writes) == 1:
+                text.write("c")
+            if len(self.writes) <= 2:
+                raise InterruptedError(EINTR, "interrupted")
+            return super().write(data)
+
+    raw = ReentrantBinary()
+    with TextIOWrapper(raw, encoding="utf-8", newline="\n") as text:
+        text.write("ab")
+        text.flush()
+        assert raw.writes == [b"ab", b"ab", b"ab"]
+        assert raw.getvalue() == b"ab"
+        text.flush()
+        assert raw.writes == [b"ab", b"ab", b"ab", b"c"]
+        assert raw.getvalue() == b"abc"
+
+
 test_text_iteration_readline_contract()
 test_text_chunk_interruption()
+test_text_pending_write_interruption()
 
 
 # OSError.filename is the original FileIO path argument, including path-like objects.
@@ -1971,6 +2043,70 @@ def check_write_waiting_for_close():
 
 if sys.implementation.name == "rustpython":
     check_write_waiting_for_close()
+
+
+def test_open_clinic_conversion_order():
+    import warnings
+
+    seen = []
+
+    class Filename:
+        def __fspath__(self):
+            seen.append("path")
+            return "unused"
+
+    class Buffering:
+        def __index__(self):
+            seen.append("buffering")
+            return -1
+
+    class Closefd:
+        def __bool__(self):
+            seen.append("closefd")
+            return True
+
+    with assert_raises(ValueError):
+        io.open(Filename(), mode="r\0", buffering=Buffering())
+    assert seen == []
+
+    for name in ("encoding", "errors", "newline"):
+        seen.clear()
+        with assert_raises(ValueError):
+            io.open(
+                Filename(),
+                buffering=Buffering(),
+                closefd=Closefd(),
+                **{name: "value\0tail"},
+            )
+        assert seen == ["buffering"]
+
+    seen.clear()
+    with assert_raises(OverflowError):
+        io.open(Filename(), buffering=1 << 40)
+    assert seen == []
+
+    class StopBeforePath(Exception):
+        pass
+
+    class FailingClosefd:
+        def __bool__(self):
+            seen.append("closefd")
+            raise StopBeforePath
+
+    with assert_raises(StopBeforePath):
+        io.open(Filename(), buffering=Buffering(), closefd=FailingClosefd())
+    assert seen == ["buffering", "closefd"]
+
+    def opener(*args):
+        raise AssertionError("opener ran before the binary buffering warning")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with assert_raises(RuntimeWarning):
+            io.open("unused", "rb", buffering=1, opener=opener)
+
+
+test_open_clinic_conversion_order()
 
 
 def test_textio_native_wide_encoder_bom():

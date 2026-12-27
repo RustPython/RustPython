@@ -4094,6 +4094,17 @@ impl<'warnings> Compiler<'warnings> {
             name,
         )?;
 
+        // Like CPython's compute_code_flags, use the symbol table rather
+        // than the emitted body. An optimized-out assert can contain yield.
+        let table = self.current_symbol_table();
+        let execution_kind = match (table.is_generator, table.is_coroutine) {
+            (true, true) => bytecode::CodeFlags::ASYNC_GENERATOR,
+            (true, false) => bytecode::CodeFlags::GENERATOR,
+            (false, true) => bytecode::CodeFlags::COROUTINE,
+            (false, false) => bytecode::CodeFlags::empty(),
+        };
+        self.current_code_info().flags |= execution_kind;
+
         let args_iter = core::iter::empty()
             .chain(&parameters.posonlyargs)
             .chain(&parameters.args)
@@ -5074,9 +5085,6 @@ impl<'warnings> Compiler<'warnings> {
     ) -> CompileResult<()> {
         // Always enter function scope
         self.enter_function(name, parameters)?;
-        self.current_code_info()
-            .flags
-            .set(bytecode::CodeFlags::COROUTINE, is_async);
 
         // Set up context
         let prev_ctx = self.ctx;
@@ -8842,7 +8850,6 @@ impl<'warnings> Compiler<'warnings> {
                 if !self.ctx.in_func() {
                     return Err(self.error_at_span(CodegenErrorType::InvalidYield, expression_span));
                 }
-                self.mark_generator();
                 match value {
                     Some(expression) => self.compile_expression(expression)?,
                     Option::None => self.emit_load_const(ConstantData::None)?,
@@ -8892,7 +8899,6 @@ impl<'warnings> Compiler<'warnings> {
                     }
                     FunctionContext::Function => {}
                 }
-                self.mark_generator();
                 self.compile_expression(value)?;
                 self.restore_source_span(expression_span);
                 emit!(
@@ -14642,10 +14648,6 @@ match x:
         compiler.symbol_table_stack.push(symbol_table);
         compiler.set_source_range(range);
         compiler.enter_function(name.as_str(), parameters).unwrap();
-        compiler
-            .current_code_info()
-            .flags
-            .set(bytecode::CodeFlags::COROUTINE, is_async);
 
         let prev_ctx = compiler.ctx;
         compiler.ctx = CompileContext {
@@ -17409,6 +17411,43 @@ class C:
             CO_FAST_ARG_POS | CO_FAST_ARG_KW,
             "CPython compute_localsplus_info marks u_argcount slots after posonly as positional-or-keyword"
         );
+    }
+
+    #[test]
+    fn optimized_assert_keeps_function_generator_kind() {
+        let source = r#"
+def gen():
+    assert (yield 1)
+
+def delegating():
+    assert (yield from (1,))
+
+async def async_gen():
+    assert False, (yield 1)
+
+async def coroutine():
+    assert False, "message"
+"#;
+        use bytecode::CodeFlags;
+        let kinds = CodeFlags::GENERATOR | CodeFlags::ASYNC_GENERATOR | CodeFlags::COROUTINE;
+        for optimize in 0..=2 {
+            let code = compile_exec_with_options(
+                source,
+                CompileOpts {
+                    optimize,
+                    ..CompileOpts::default()
+                },
+            );
+            for (name, flag) in [
+                ("gen", CodeFlags::GENERATOR),
+                ("delegating", CodeFlags::GENERATOR),
+                ("async_gen", CodeFlags::ASYNC_GENERATOR),
+                ("coroutine", CodeFlags::COROUTINE),
+            ] {
+                let function = find_code(&code, name).expect("missing function code");
+                assert_eq!(function.flags & kinds, flag, "{name}, optimize={optimize}");
+            }
+        }
     }
 
     #[test]
