@@ -2803,6 +2803,53 @@ fn adopt_for_owner(fo: &Py<FrameObject>, owner_tid: u64) {
     }
 }
 
+/// Give every running frame that borrows `code` from `func` a reference of its
+/// own, which it drops when it is released. `func` must already hold another code.
+///
+/// A frame borrows its code between reading it from the function and linking
+/// itself into its thread's chain, too. No thread can be stopped there, and no
+/// Python code runs there, so every borrower is in a chain by now.
+pub(crate) fn retain_code_in_running_frames(
+    func: &PyObject,
+    code: &PyRef<PyCode>,
+    vm: &VirtualMachine,
+) {
+    let retain_in_chain = |mut cur: *const InterpreterFrame| {
+        // SAFETY: the frame is linked, and its thread is this one or stopped.
+        while let Some(iframe) = unsafe { cur.as_ref() } {
+            if !iframe.datastack_base.is_null()
+                && core::ptr::eq(iframe.func_obj, func)
+                && core::ptr::eq(iframe.code, &raw const **code)
+            {
+                iframe
+                    .cold()
+                    .temporary_refs
+                    .lock()
+                    .push(code.clone().into());
+            }
+            cur = iframe.previous();
+        }
+    };
+
+    retain_in_chain(crate::vm::thread::get_current_frame());
+    #[cfg(feature = "threading")]
+    with_stopped_world(vm, || {
+        let current = current_thread_ident();
+        let registry = vm.state.thread_frames.lock();
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "every thread is visited, in any order"
+        )]
+        for (&id, slot) in registry.iter() {
+            if id != current {
+                retain_in_chain(slot.top_iframe.load(atomic::Ordering::Relaxed) as *const _);
+            }
+        }
+    });
+    #[cfg(not(feature = "threading"))]
+    let _ = vm;
+}
+
 /// Thread whose published chain currently contains `iframe`, or 0.
 ///
 /// The world must be stopped so the chain cannot be popped during the walk.
@@ -7181,13 +7228,10 @@ impl ExecutingFrame<'_> {
                             return self.execute_call_vectorcall(nargs, vm);
                         }
                         if self.flatten == Flatten::CallAndGenResume && !func.is_generator_like() {
+                            self.unpack_bound_method(nargs, bound_function, bound_self);
                             return if !self.specialization_call_recursion_guard(vm)
-                                && self.tailcall_prepare_bound_method_frame(
-                                    nargs,
-                                    bound_function,
-                                    bound_self,
-                                    vm,
-                                ) {
+                                && self.tailcall_prepare_frame(nargs, true, vm)
+                            {
                                 Ok(Some(ExecutionResult::TailCall))
                             } else {
                                 self.execute_call_vectorcall(nargs, vm)
@@ -12126,68 +12170,22 @@ impl ExecutingFrame<'_> {
         true
     }
 
-    /// Prepare a callee frame for a bound method TailCall.
-    /// Pops args, self_or_null (null), and callable from the caller's stack,
-    /// builds the callee InterpreterFrame with bound_self prepended, and
-    /// stores its pointer in `vm.pending_tailcall_frame`.
-    fn tailcall_prepare_bound_method_frame(
-        &mut self,
-        nargs: u32,
-        bound_function: PyObjectRef,
-        bound_self: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> bool {
-        let effective_nargs = nargs as usize + 1; // +1 for bound_self
-
-        let func = bound_function
-            .downcast_ref_if_exact::<PyFunction>(vm)
-            .unwrap();
-        let code: &Py<PyCode> = &func.code;
-        if !Py::<PyFunction>::code_accepts_exact_args(code, effective_nargs as u32)
-            || !crate::builtins::function::datastack_frame_size_bytes_for_code(code)
-                .is_some_and(|size| vm.datastack_has_space(size))
-        {
-            return false;
-        }
-
-        let locals = if code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
-            FrameLocals::lazy()
-        } else {
-            FrameLocals::with_locals(crate::function::ArgMapping::from_anydict_exact(
-                func.globals.clone(),
-            ))
-        };
-
-        let callee_iframe = unsafe {
-            // SAFETY: `bound_function` is held on this stack until the
-            // callee frame is stored as a pending tailcall, and `func`
-            // is borrowed from it.
-            InterpreterFrame::new_on_datastack(
-                code,
-                &func.globals,
-                &func.builtins,
-                Some(func.as_object()),
-                locals,
-                func.closure.as_ref().map_or(&[], |c| c.as_slice()),
-                vm,
-            )
-        };
-
-        // Move args directly from the caller's stack into callee fastlocals.
-        let fastlocals = callee_iframe.localsplus.fastlocals_mut();
-        self.localsplus
-            .move_args_into(&mut fastlocals[1..effective_nargs]);
-        self.pop_stackref_opt(); // null (self_or_null)
-        self.pop_stackref(); // callable (bound method)
-        fastlocals[0] = Some(bound_self);
-
-        // The function owns every field borrowed by the callee frame.
-        // bound_self is owned by fastlocals; the bound-method object itself is
-        // no longer needed and was dropped above, matching the recursive path.
-        vm.set_pending_tailcall_owner(bound_function);
-
-        vm.set_pending_tailcall(callee_iframe);
-        true
+    /// `_INIT_CALL_BOUND_METHOD_EXACT_ARGS`: replace a bound method and the NULL
+    /// above it with its function and its self, below the `nargs` arguments.
+    fn unpack_bound_method(&mut self, nargs: u32, function: PyObjectRef, self_obj: PyObjectRef) {
+        let self_idx = self.localsplus.stack_len() - nargs as usize - 1;
+        let null = self
+            .localsplus
+            .stack_index_mut(self_idx)
+            .replace(PyStackRef::new_owned(self_obj));
+        debug_assert!(null.is_none());
+        let bound_method = self
+            .localsplus
+            .stack_index_mut(self_idx - 1)
+            .replace(PyStackRef::new_owned(function));
+        // This can run a weakref callback, so it comes before the function's code
+        // is looked at.
+        drop(bound_method);
     }
 
     #[inline]

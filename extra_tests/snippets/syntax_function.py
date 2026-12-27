@@ -319,7 +319,9 @@ check_caller_lasti_during_call()
 
 # A running frame keeps its code when `__code__` is assigned.
 def check_code_assignment_during_call():
+    import gc
     import types
+    import weakref
 
     # Compiled one by one, so that only the function owns the code it runs.
     def new_code(tag):
@@ -350,6 +352,17 @@ def target(arg):
         for (tag, length), after in zip(results[1:], [*reversed(tags), *[0] * 10]):
             assert (tag, length) == (after, after + 1), results
         assert results[0][1] == results[0][0] + 1, results
+
+    # A replaced code goes away once nothing runs it.
+    replaced = []
+    for tag in range(100):
+        code = new_code(tag)
+        replaced.append(weakref.ref(code))
+        target.__code__ = code
+        del code
+        assert call(3) == [(tag, tag + 1)] * 3
+    gc.collect()
+    assert sum(ref() is not None for ref in replaced) == 1
 
 
 check_code_assignment_during_call()

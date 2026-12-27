@@ -63,11 +63,11 @@ fn format_missing_args(
 #[pyclass(module = false, name = "function", traverse = "manual")]
 #[derive(Debug)]
 pub struct PyFunction {
+    /// Data stack frames of this function borrow the code. `__code__` hands the
+    /// code it replaces to the frames that still run it. So whoever borrows it
+    /// must link the frame, or stop using the code, before running any Python;
+    /// where that is not possible, take a reference.
     pub(crate) code: PyAtomicRef<PyCode>,
-    /// Codes that `__code__` was assigned away from. A running frame borrows its
-    /// code from the function, and borrowing it is what keeps a call free of
-    /// atomic reference counting, so no code is released before the function is.
-    retired_code: PyMutex<Vec<PyRef<PyCode>>>,
     #[pymember(name = "__globals__")]
     pub(crate) globals: PyRef<PyAnyDict>,
     #[pymember(name = "__builtins__")]
@@ -105,7 +105,6 @@ pub(super) fn next_func_version() -> u32 {
 unsafe impl Traverse for PyFunction {
     fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
         self.code.traverse(tracer_fn);
-        self.retired_code.lock().traverse(tracer_fn);
         self.globals.traverse(tracer_fn);
         self.builtins.traverse(tracer_fn);
         if let Some(closure) = self.closure.as_ref() {
@@ -220,7 +219,6 @@ impl PyFunction {
         let qualname = code.co_qualname();
         let func = Self {
             code: PyAtomicRef::from(code),
-            retired_code: PyMutex::new(Vec::new()),
             globals,
             builtins,
             closure: None,
@@ -257,26 +255,27 @@ impl PyFunction {
     ) -> PyResult<()> {
         // SAFETY: FrameObject was just created and not yet executing.
         let fastlocals = unsafe { frame.fastlocals_mut() };
-        self.fill_locals_from_args_inner(fastlocals, func_args, vm)
+        self.fill_locals_from_args_inner(frame.iframe().code(), fastlocals, func_args, vm)
     }
 
     fn fill_locals_from_args_iframe(
         &self,
+        code: &Py<PyCode>,
         iframe: &mut crate::frame::InterpreterFrame,
         func_args: FuncArgs,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
         let fastlocals = iframe.localsplus.fastlocals_mut();
-        self.fill_locals_from_args_inner(fastlocals, func_args, vm)
+        self.fill_locals_from_args_inner(code, fastlocals, func_args, vm)
     }
 
     fn fill_locals_from_args_inner(
         &self,
+        code: &Py<PyCode>,
         fastlocals: &mut [Option<PyObjectRef>],
         func_args: FuncArgs,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
-        let code: &Py<PyCode> = &self.code;
         let nargs = func_args.args.len();
         let n_expected_args = code.arg_count as usize;
         let total_args = code.arg_count as usize + code.kwonlyarg_count as usize;
@@ -632,6 +631,16 @@ impl Py<PyFunction> {
         }
 
         let code: &Py<PyCode> = &self.code;
+        // Binding the arguments can run Python code before the frame is linked:
+        // comparing keyword names, dropping replaced defaults, or a collection
+        // where there is no safepoint to put it off to. Moving positional
+        // arguments that fill every parameter cannot.
+        let binds_without_python = cfg!(feature = "threading")
+            && func_args.kwargs.is_empty()
+            && code.kwonlyarg_count == 0
+            && func_args.args.len() >= code.arg_count as usize;
+        let owned_code = (!binds_without_python).then(|| code.to_owned());
+        let code = owned_code.as_deref().unwrap_or(code);
 
         let is_gen = code.flags.contains(bytecode::CodeFlags::GENERATOR);
         let is_coro = code.flags.contains(bytecode::CodeFlags::COROUTINE);
@@ -702,7 +711,7 @@ impl Py<PyFunction> {
             )
         };
         let result = self
-            .fill_locals_from_args_iframe(iframe, func_args, vm)
+            .fill_locals_from_args_iframe(code, iframe, func_args, vm)
             .and_then(|()| vm.run_frame_fast(iframe));
         // Release data stack memory — must happen on both success and error.
         unsafe {
@@ -1101,24 +1110,21 @@ impl Py<PyFunction> {
                 vm,
             )?;
         }
-        #[cfg(feature = "jit")]
-        let mut jit_guard = self.jitted_code.lock();
-        // Held across the swap, so that a code assigned back and forth is
-        // retired once.
-        let mut retired = self.retired_code.lock();
-        // SAFETY: the previous code moves to `retired_code`, which outlives
-        // every borrow of it.
-        let old = unsafe { self.code.swap(code) };
-        if !retired.iter().any(|code| code.is(&old)) {
-            retired.push(old);
-        }
-        drop(retired);
-        #[cfg(feature = "jit")]
-        {
-            *jit_guard = None;
-            self.is_jitted.store(false, Relaxed);
-        }
+        let old = {
+            #[cfg(feature = "jit")]
+            let mut jit_guard = self.jitted_code.lock();
+            // SAFETY: running frames that borrow the previous code get their own
+            // reference below, before this one is dropped.
+            let old = unsafe { self.code.swap(code) };
+            #[cfg(feature = "jit")]
+            {
+                *jit_guard = None;
+                self.is_jitted.store(false, Relaxed);
+            }
+            old
+        };
         self.func_version.store(0, Relaxed);
+        crate::frame::retain_code_in_running_frames(self.as_object(), &old, vm);
         crate::stdlib::_testinternalcapi::note_func_modification();
         Ok(())
     }
@@ -1950,11 +1956,13 @@ pub(crate) fn vectorcall_function(
     let zelf: &Py<PyFunction> = zelf_obj.downcast_ref().unwrap();
 
     let has_kwargs = kwnames.is_some_and(|kw| !kw.is_empty());
+    if !has_kwargs {
+        args.truncate(nargs);
+    }
     if zelf.is_jitted() {
         let func_args = if has_kwargs {
             FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?
         } else {
-            args.truncate(nargs);
             FuncArgs::from(args)
         };
         return zelf.invoke(func_args, vm);
@@ -1980,14 +1988,12 @@ pub(crate) fn vectorcall_function(
         // building a `FuncArgs`. This is the shape every generator expression
         // is called in, and a fresh `MAKE_FUNCTION` each time keeps those out
         // of the call-site specialization that would otherwise catch it.
-        args.truncate(nargs);
         return zelf.make_generator_exact_args(code, args.into_iter(), vm);
     }
 
     if !has_kwargs && base_simple && nargs == code.arg_count as usize {
         // FAST PATH: simple positional-only call, exact arg count.
         // Move owned args directly into fastlocals — no clone needed.
-        args.truncate(nargs);
         if !vm.use_tracing.get() {
             return zelf.invoke_prepared_exact_args_with_code(code, args.into_iter(), vm);
         }
@@ -2024,7 +2030,6 @@ pub(crate) fn vectorcall_function(
     let func_args = if has_kwargs {
         FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?
     } else {
-        args.truncate(nargs);
         FuncArgs::from(args)
     };
 

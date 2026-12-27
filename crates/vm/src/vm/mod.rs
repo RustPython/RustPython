@@ -1304,7 +1304,7 @@ impl TrampolineIFrame {
 struct SuspendedFrame {
     iframe: TrampolineIFrame,
     kind: FrameKind,
-    /// Function that owns the callee's borrowed fields (globals, builtins,
+    /// Function that owns the callee's raw pointers (code, globals, builtins,
     /// closure, and func_obj). Moved from `vm.pending_tailcall_owner` when the
     /// callee's TailCall is consumed.
     /// Dropped as soon as this SuspendedFrame is popped — the callee has
