@@ -381,6 +381,29 @@ def test_textio_reconfigure():
             assert stream.flush_count == 1
             assert stream.encoding == "ascii"
 
+    # Codec calls see C-string prefixes, but the wrapper exposes the
+    # original Python strings. Exact "locale" is a separate sentinel.
+    with TextIOWrapper(BytesIO(b"a\xffb"), encoding="ascii") as stream:
+        stream.reconfigure(encoding="ascii\0suffix", errors="ignore\0suffix")
+        assert stream.encoding == "ascii\0suffix"
+        assert stream.errors == "ignore\0suffix"
+        assert stream.read() == "ab"
+
+    with TextIOWrapper(BytesIO(), encoding="utf-8") as stream:
+        for encoding, prefix in (
+            ("locale\0suffix", "locale"),
+            ("badcodec\0suffix", "badcodec"),
+        ):
+            with assert_raises(LookupError, _msg=f"unknown encoding: {prefix}"):
+                stream.reconfigure(encoding=encoding)
+        assert stream.encoding == "utf-8"
+
+    with TextIOWrapper(BytesIO(b"\xff"), encoding="ascii") as stream:
+        stream.reconfigure(errors="rustpython-no-such-handler")
+        assert stream.errors == "rustpython-no-such-handler"
+        with assert_raises(LookupError):
+            stream.read()
+
     class WideIndex:
         def __index__(self):
             return 1 << 32
@@ -762,6 +785,67 @@ def test_text_iteration_readline_contract():
                 operation()
             assert str(error.exception) == "underlying buffer has been detached"
         assert calls == []
+
+
+def test_text_codec_factory_order():
+    events = []
+    fail_decoder = False
+
+    class Binary(BytesIO):
+        def readable(self):
+            events.append("readable")
+            return super().readable()
+
+        def writable(self):
+            events.append("writable")
+            return super().writable()
+
+    class DecoderError(Exception):
+        pass
+
+    def decoder(errors):
+        events.append("decoder")
+        if fail_decoder:
+            raise DecoderError
+        return codecs.getincrementaldecoder("ascii")(errors)
+
+    def encoder(errors):
+        events.append("encoder")
+        return codecs.getincrementalencoder("ascii")(errors)
+
+    name = "rustpython_test_io_codec_order"
+
+    def search(encoding):
+        if encoding == name:
+            return codecs.CodecInfo(
+                codecs.ascii_encode,
+                codecs.ascii_decode,
+                incrementalencoder=encoder,
+                incrementaldecoder=decoder,
+                name=name,
+            )
+
+    codecs.register(search)
+    try:
+        with TextIOWrapper(Binary(), encoding=name) as text:
+            assert events == ["readable", "decoder", "writable", "encoder"]
+            events.clear()
+            text.reconfigure(encoding=name)
+            assert events == ["readable", "decoder", "writable", "encoder"]
+            events.clear()
+            fail_decoder = True
+            with assert_raises(DecoderError):
+                text.reconfigure(encoding=name)
+            assert events == ["readable", "decoder"]
+        events.clear()
+        with assert_raises(DecoderError):
+            TextIOWrapper(Binary(), encoding=name)
+        assert events == ["readable", "decoder"]
+    finally:
+        codecs.unregister(search)
+
+
+test_text_codec_factory_order()
 
 
 def test_text_chunk_interruption():
@@ -1608,3 +1692,61 @@ for initialized in (False, True):
     pair.__init__(BytesIO(b"ok"), BytesIO())
     assert pair.read() == b"ok"
     pair.close()
+
+
+def check_buffered_pair_argument_forwarding():
+    for method in ("read", "read1", "peek", "readinto", "readinto1", "write"):
+        # Track raw writes without consulting the disposed child after reinitialization.
+        writes = []
+        conversions = []
+        target = bytearray(b"XYZ")
+        pair = io.BufferedRWPair.__new__(io.BufferedRWPair)
+        replacement = BytesIO(b"BBB")
+
+        class Writer(BytesIO):
+            def write(self, data):
+                writes.append(bytes(data))
+                return super().write(data)
+
+        class Index:
+            def __index__(self):
+                conversions.append("index")
+                pair.__init__(replacement, BytesIO(), 1)
+                return 1
+
+        class Buffer:
+            def __buffer__(self, flags):
+                conversions.append("buffer")
+                pair.__init__(replacement, BytesIO(), 1)
+                return memoryview(target)
+
+        forwarded = getattr(pair, method)
+        use_index = method in ("read", "read1", "peek")
+        arg = Index() if use_index else Buffer()
+        with assert_raises(TypeError):
+            forwarded(argument=arg)
+        for args in ((), (arg,), (arg, arg)):
+            with assert_raises(ValueError):
+                forwarded(*args)
+        assert not conversions
+
+        pair.__init__(BytesIO(b"AAA"), Writer(), 1)
+        with assert_raises(TypeError):
+            forwarded(arg, arg)
+        assert not conversions
+        result = forwarded(arg)
+        if use_index:
+            assert result == b"A", (method, result)
+            assert conversions == ["index"]
+        else:
+            assert result == 3, (method, result)
+            assert conversions == ["buffer"]
+            if method == "write":
+                assert writes == [b"XYZ"]
+            else:
+                assert target == b"AAA"
+        assert pair.read(1) == b"B", method
+        pair.close()
+
+
+check_buffered_pair_argument_forwarding()

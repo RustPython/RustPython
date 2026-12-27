@@ -1244,18 +1244,6 @@ pub mod module {
     }
 
     #[pyfunction]
-    fn get_blocking(fd: ArgCInt, vm: &VirtualMachine) -> PyResult<bool> {
-        rustpython_host_env::fcntl::get_blocking_raw(fd.into_primitive())
-            .map_err(|err| err.into_pyexception(vm))
-    }
-
-    #[pyfunction]
-    fn set_blocking(fd: ArgCInt, blocking: ArgIntoBool, vm: &VirtualMachine) -> PyResult<()> {
-        rustpython_host_env::fcntl::set_blocking_raw(fd.into_primitive(), blocking.into_bool())
-            .map_err(|err| err.into_pyexception(vm))
-    }
-
-    #[pyfunction]
     fn pread(
         fd: i32,
         length: PySsize,
