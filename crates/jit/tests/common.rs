@@ -337,6 +337,20 @@ macro_rules! py_function {
     };
 }
 
+/// The `resume` argument for calls that aren't expected to bail out. Panics if a
+/// recursive call does.
+pub(crate) fn no_resume(bailout: rustpython_jit::Bailout) -> rustpython_jit::Resumed {
+    panic!("unexpected bailout in a callee: {bailout:?}")
+}
+
+/// The result of a call that isn't expected to bail out.
+pub(crate) fn returned(outcome: rustpython_jit::Outcome) -> Option<rustpython_jit::AbiValue> {
+    match outcome {
+        rustpython_jit::Outcome::Returned(value) => value,
+        rustpython_jit::Outcome::Bailed(bailout) => panic!("unexpected bailout: {bailout:?}"),
+    }
+}
+
 macro_rules! jit_function {
     ($func_name:ident => $($t:tt)*) => {
         py_function!($func_name => $($t)*).compile()
@@ -347,8 +361,8 @@ macro_rules! jit_function {
 
             move |$($arg_name:$arg_type),*| -> Result<$ret_type, rustpython_jit::JitArgumentError> {
                 jit_code
-                    .invoke(&[$($arg_name.into()),*])
-                    .map(|ret| match ret {
+                    .invoke(&[$($arg_name.into()),*], &mut $crate::common::no_resume)
+                    .map(|outcome| match $crate::common::returned(outcome) {
                         Some(ret) => ret.try_into().expect("jit function returned unexpected type"),
                         None => panic!("jit function unexpectedly returned None")
                     })
@@ -361,8 +375,8 @@ macro_rules! jit_function {
 
             move |$($arg_name:$arg_type),*| -> Result<(), rustpython_jit::JitArgumentError> {
                 jit_code
-                    .invoke(&[$($arg_name.into()),*])
-                    .map(|ret| match ret {
+                    .invoke(&[$($arg_name.into()),*], &mut $crate::common::no_resume)
+                    .map(|outcome| match $crate::common::returned(outcome) {
                         Some(ret) => panic!("jit function unexpectedly returned a value {:?}", ret),
                         None => ()
                     })

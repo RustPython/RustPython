@@ -598,9 +598,17 @@ impl Py<PyFunction> {
         #[cfg(feature = "jit")]
         if let Some(jitted_code) = self.jitted_code.lock().as_ref() {
             use crate::convert::ToPyObject;
+            use rustpython_jit::{Outcome, Resumed};
             match jit::get_jit_args(self, &func_args, jitted_code, vm) {
                 Ok(args) => {
-                    return Ok(args.invoke().to_pyobject(vm));
+                    // TODO: Continue in the interpreter after a bailout
+                    return match args.invoke(&mut |_| Resumed::MustBail) {
+                        Outcome::Returned(value) => Ok(value.to_pyobject(vm)),
+                        Outcome::Bailed(_) => Err(jit::new_jit_error(
+                            "the compiled code can't handle this case".to_owned(),
+                            vm,
+                        )),
+                    };
                 }
                 Err(err) => info!(
                     "jit: function `{}` is falling back to being interpreted because of the \
