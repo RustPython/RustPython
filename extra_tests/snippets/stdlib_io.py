@@ -1819,3 +1819,67 @@ def check_write_waiting_for_close():
 
 if sys.implementation.name == "rustpython":
     check_write_waiting_for_close()
+
+
+def test_open_clinic_conversion_order():
+    import warnings
+
+    seen = []
+
+    class Filename:
+        def __fspath__(self):
+            seen.append("path")
+            return "unused"
+
+    class Buffering:
+        def __index__(self):
+            seen.append("buffering")
+            return -1
+
+    class Closefd:
+        def __bool__(self):
+            seen.append("closefd")
+            return True
+
+    with assert_raises(ValueError):
+        io.open(Filename(), mode="r\0", buffering=Buffering())
+    assert seen == []
+
+    for name in ("encoding", "errors", "newline"):
+        seen.clear()
+        with assert_raises(ValueError):
+            io.open(
+                Filename(),
+                buffering=Buffering(),
+                closefd=Closefd(),
+                **{name: "value\0tail"},
+            )
+        assert seen == ["buffering"]
+
+    seen.clear()
+    with assert_raises(OverflowError):
+        io.open(Filename(), buffering=1 << 40)
+    assert seen == []
+
+    class StopBeforePath(Exception):
+        pass
+
+    class FailingClosefd:
+        def __bool__(self):
+            seen.append("closefd")
+            raise StopBeforePath
+
+    with assert_raises(StopBeforePath):
+        io.open(Filename(), buffering=Buffering(), closefd=FailingClosefd())
+    assert seen == ["buffering", "closefd"]
+
+    def opener(*args):
+        raise AssertionError("opener ran before the binary buffering warning")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with assert_raises(RuntimeWarning):
+            io.open("unused", "rb", buffering=1, opener=opener)
+
+
+test_open_clinic_conversion_order()
