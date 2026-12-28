@@ -759,6 +759,37 @@ def test_delegated_io_results():
 test_delegated_io_results()
 
 
+def test_abstract_io_variadic_methods_reject_keywords():
+    import io
+
+    calls = []
+
+    class ExitProbe(io.IOBase):
+        def close(self):
+            calls.append("close")
+            return sentinel
+
+    sentinel = object()
+    stream = ExitProbe()
+    raw = io.RawIOBase()
+
+    for method in (raw.readinto, raw.write):
+        assert_raises(NotImplementedError, method)
+        assert_raises(NotImplementedError, method, None, None)
+        assert_raises(TypeError, method, unexpected=True)
+        assert_raises(TypeError, method, None, unexpected=True)
+
+    assert_raises(TypeError, stream.__exit__, unexpected=True)
+    assert_raises(TypeError, io.IOBase.__exit__, stream, None, unexpected=True)
+    assert not calls
+    assert stream.__exit__() is sentinel
+    assert stream.__exit__(None, None, None, None) is sentinel
+    assert calls == ["close", "close"]
+
+
+test_abstract_io_variadic_methods_reject_keywords()
+
+
 # Reinitialization releases arguments after unlocking the stream.
 for _type, _content in ((BytesIO, b"hello"), (StringIO, "hello")):
     _stream = _type(_content)
