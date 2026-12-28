@@ -980,9 +980,7 @@ fn fire_at(
                     update_events_mask(vm, &state);
                 }
             } else {
-                let exc = cannot_disable(vm, event, tool);
-                vm.contextualize_exception(&exc);
-                return Err(exc);
+                return Err(cannot_disable(vm, event, tool));
             }
         }
     }
@@ -1061,7 +1059,7 @@ fn call_instrument(
     let result = vm.with_what_event(event, || callback.call(args, vm));
     vm.leave_tracing();
     FIRING.with(|f| f.set(false));
-    let result = result.map_err(|exc| crate::frame::contextualize_observer_error(exc, vm))?;
+    let result = result?;
     let disable = disable_sentinel.as_ref().is_some_and(|d| result.is(d));
     Ok(disable)
 }

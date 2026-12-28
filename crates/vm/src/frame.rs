@@ -2947,20 +2947,13 @@ pub(crate) fn datastack_iframe_total_bytes(nlocalsplus: usize, stacksize: usize)
 }
 
 #[cold]
-pub(crate) fn contextualize_observer_error(
+fn contextualize_observer_error(
     exception: PyBaseExceptionRef,
     vm: &VirtualMachine,
 ) -> PyBaseExceptionRef {
     // A callback can fail while binding its arguments, before
     // any Python frame has established the exception chain.
-    //
-    // The same goes for an error of a native callback. Once the chain is
-    // established, both fields can still be empty, for example because the
-    // callback cleared them.
-    if !exception.is_context_final()
-        && exception.traceback().is_none()
-        && exception.__context__().is_none()
-    {
+    if exception.traceback().is_none() && exception.__context__().is_none() {
         vm.contextualize_exception(&exception);
     }
     exception
@@ -4493,7 +4486,6 @@ impl ExecutingFrame<'_> {
                         offset: u32,
                         vm: &VirtualMachine,
                     ) -> FrameResult {
-                        exception.mark_context_final();
                         frame.unwind_blocks(vm, UnwindReason::Raising { exception, offset })
                     }
                     match unwind_instruction_exception(self, exception, idx as u32, vm) {

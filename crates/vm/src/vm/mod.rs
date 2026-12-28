@@ -4365,9 +4365,7 @@ impl VirtualMachine {
         }
     }
 
-    /// Implicit exception chaining, as `_PyErr_SetObject()` does it: make the
-    /// exception being handled the `__context__` of `exception`.
-    pub fn contextualize_exception(&self, exception: &Py<PyBaseException>) {
+    pub(crate) fn contextualize_exception(&self, exception: &Py<PyBaseException>) {
         if let Some(context_exc) = self.topmost_exception()
             && !context_exc.is(exception)
         {

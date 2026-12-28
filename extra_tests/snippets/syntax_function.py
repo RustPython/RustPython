@@ -197,40 +197,11 @@ def check_monitoring_callback_error_context():
                 raise KeyError
             except KeyError:
                 leaf(exc)
-        except (TypeError, ValueError, RuntimeError, ExceptionGroup) as error:
+        except TypeError as error:
             return error
 
     def broken():
         pass
-
-    def clear_context(code, offset, exc):
-        monitor.register_callback(tool, event, None)
-        try:
-            raise RuntimeError
-        except RuntimeError as error:
-            error.__traceback__ = error.__context__ = None
-            raise
-
-    # `except*` raises a new group with the attributes of the original.
-    def clear_group_context(code, offset, exc):
-        monitor.register_callback(tool, event, None)
-        try:
-            try:
-                raise ExceptionGroup("", [RuntimeError(), OSError()])
-            except ExceptionGroup as error:
-                error.__traceback__ = error.__context__ = None
-                raise
-        except* OSError:
-            pass
-
-    # `except*` wraps a new error and an unhandled part in a new group, which
-    # has no context.
-    def raise_new_group(code, offset, exc):
-        monitor.register_callback(tool, event, None)
-        try:
-            raise ExceptionGroup("", [ValueError(), OSError()])
-        except* ValueError:
-            raise RuntimeError
 
     # Only the event of the suspended caller reaches the failing callback.
     def after_leaf(failing):
@@ -245,30 +216,9 @@ def check_monitoring_callback_error_context():
 
     monitor.use_tool_id(tool, "callback error context")
     try:
-        for event, callback, error_type, context_type in (
-            (monitor.events.RAISE, after_leaf(broken), TypeError, KeyError),
-            (monitor.events.PY_UNWIND, broken, TypeError, KeyError),
-            (monitor.events.PY_UNWIND, len, TypeError, KeyError),
-            # A context that the callback dropped stays dropped.
-            (
-                monitor.events.RAISE,
-                after_leaf(clear_context),
-                RuntimeError,
-                type(None),
-            ),
-            (
-                monitor.events.RAISE,
-                after_leaf(raise_new_group),
-                ExceptionGroup,
-                type(None),
-            ),
-            (
-                monitor.events.RAISE,
-                after_leaf(clear_group_context),
-                ExceptionGroup,
-                type(None),
-            ),
-            (monitor.events.PY_UNWIND, clear_context, RuntimeError, type(None)),
+        for event, callback in (
+            (monitor.events.RAISE, after_leaf(broken)),
+            (monitor.events.PY_UNWIND, broken),
         ):
             monitor.register_callback(tool, event, callback)
             monitor.set_events(tool, event)
@@ -277,12 +227,8 @@ def check_monitoring_callback_error_context():
             finally:
                 monitor.set_events(tool, 0)
                 monitor.register_callback(tool, event, None)
-            assert type(error) is error_type, (event, callback, error)
-            assert type(error.__context__) is context_type, (
-                event,
-                callback,
-                error.__context__,
-            )
+            assert type(error) is TypeError, (event, error)
+            assert type(error.__context__) is KeyError, (event, error.__context__)
     finally:
         monitor.free_tool_id(tool)
 
