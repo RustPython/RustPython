@@ -2258,3 +2258,31 @@ def test_textio_tell_restores_decoder_after_cookie_replay():
 
 
 test_textio_tell_restores_decoder_after_cookie_replay()
+
+
+def test_textio_tell_takes_snapshot_after_position_conversion():
+    class Position:
+        def __index__(self):
+            assert text.read(4) == "bcde"
+            return io.BytesIO.tell(raw)
+
+    class Source(io.BytesIO):
+        position = None
+
+        def tell(self):
+            if self.position is not None:
+                result, self.position = self.position, None
+                return result
+            return super().tell()
+
+    raw = Source(b"abcdefgh")
+    text = io.TextIOWrapper(raw, encoding="ascii", newline="\n")
+    text._CHUNK_SIZE = 2
+    assert text.read(1) == "a"
+    assert text.tell() == 1
+    raw.position = Position()
+    assert text.tell() == 5
+    assert text.read(1) == "f"
+
+
+test_textio_tell_takes_snapshot_after_position_conversion()
