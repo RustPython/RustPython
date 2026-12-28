@@ -2951,11 +2951,13 @@ pub(crate) fn contextualize_observer_error(
     exception: PyBaseExceptionRef,
     vm: &VirtualMachine,
 ) -> PyBaseExceptionRef {
-    // A native callback, or a Python callback while binding its arguments,
-    // can fail before any Python frame has established the exception chain.
-    // After that, both fields can still be empty, for example because the
+    // A callback can fail while binding its arguments, before
+    // any Python frame has established the exception chain.
+    //
+    // The same goes for an error of a native callback. Once the chain is
+    // established, both fields can still be empty, for example because the
     // callback cleared them.
-    if !exception.is_raised_in_frame()
+    if !exception.is_context_final()
         && exception.traceback().is_none()
         && exception.__context__().is_none()
     {
@@ -4491,7 +4493,7 @@ impl ExecutingFrame<'_> {
                         offset: u32,
                         vm: &VirtualMachine,
                     ) -> FrameResult {
-                        exception.mark_raised_in_frame();
+                        exception.mark_context_final();
                         frame.unwind_blocks(vm, UnwindReason::Raising { exception, offset })
                     }
                     match unwind_instruction_exception(self, exception, idx as u32, vm) {

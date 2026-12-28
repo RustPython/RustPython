@@ -6,7 +6,7 @@ use core::ffi::{VaList, c_char, c_int};
 use core::slice;
 use rustpython_vm::builtins::{PyBaseException, PyTraceback, PyTuple, PyType};
 use rustpython_vm::exceptions::ExceptionZoo;
-use rustpython_vm::{AsObject, PyResult};
+use rustpython_vm::{AsObject, PyRef, PyResult};
 
 macro_rules! define_exception_statics {
     ($( $(#[$meta:meta])* $export:ident => $exc:ident ),* $(,)?) => {
@@ -117,8 +117,12 @@ pub extern "C" fn PyErr_GetRaisedException() -> *mut PyObject {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyErr_SetRaisedException(exc: *mut PyObject) {
     with_vm(|vm| {
-        let exception =
+        let exception: Option<PyRef<PyBaseException>> =
             unsafe { exc.assume_owned_or_opt() }.map(|exc| unsafe { exc.downcast_unchecked() });
+        // The exception is restored as it is, without implicit chaining.
+        if let Some(exception) = &exception {
+            exception.mark_context_final();
+        }
         vm.set_raised_exception(exception);
     })
 }
@@ -420,7 +424,7 @@ pub unsafe extern "C" fn PyOS_vsnprintf(
 mod tests {
     use pyo3::PyTypeInfo;
     use pyo3::create_exception;
-    use pyo3::exceptions::{PyException, PyTypeError};
+    use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError};
     use pyo3::ffi;
     use pyo3::prelude::*;
     use pyo3::types::{PyCFunction, PyDict};
@@ -460,6 +464,60 @@ assert func() is None
 ",
                 None,
                 Some(&locals),
+            )
+            .unwrap();
+        })
+    }
+
+    #[test]
+    fn restored_exception_of_monitoring_callback_is_not_chained() {
+        Python::attach(|py| {
+            // pyo3 restores an error that is already an exception object with
+            // `PyErr_SetRaisedException()`.
+            let error = PyRuntimeError::new_err("restored");
+            let _ = error.value(py);
+            let restore_error =
+                PyCFunction::new_closure(py, None, None, move |args, _| -> PyResult<()> {
+                    Err(error.clone_ref(args.py()))
+                })
+                .unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("restore_error", restore_error).unwrap();
+            py.run(
+                c"
+import sys
+
+monitor = sys.monitoring
+event = monitor.events.PY_UNWIND
+
+def leaf(fail):
+    if fail:
+        raise ValueError
+
+def caller(fail):
+    try:
+        try:
+            raise KeyError
+        except KeyError:
+            leaf(fail)
+    except RuntimeError as error:
+        return error
+
+for _ in range(100):
+    caller(False)
+monitor.use_tool_id(3, 'restored exception')
+monitor.register_callback(3, event, restore_error)
+monitor.set_events(3, event)
+try:
+    error = caller(True)
+finally:
+    monitor.set_events(3, 0)
+    monitor.free_tool_id(3)
+assert error.args == ('restored',), error
+assert error.__context__ is None, error.__context__
+",
+                Some(&globals),
+                None,
             )
             .unwrap();
         })

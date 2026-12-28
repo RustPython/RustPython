@@ -776,7 +776,7 @@ impl PyBaseException {
             cause: PyRwLock::new(None),
             context: PyRwLock::new(None),
             suppress_context: AtomicBool::new(false),
-            raised_in_frame: AtomicBool::new(false),
+            context_final: AtomicBool::new(false),
             #[cfg(feature = "host_io")]
             context_prepared: AtomicBool::new(false),
             args: PyRwLock::new(PyTuple::new_ref(args, &vm.ctx)),
@@ -821,15 +821,16 @@ impl PyBaseException {
         let _old = core::mem::replace(&mut *self.context.write(), context);
     }
 
-    /// Record that a Python frame has raised this exception. Its context is
-    /// final then: a raise has chained it like `_PyErr_SetObject()`, and a
-    /// re-raise leaves it alone like `_PyErr_SetRaisedException()`.
-    pub(crate) fn mark_raised_in_frame(&self) {
-        self.raised_in_frame.store(true, Ordering::Relaxed);
+    /// Record that the context of this exception is final. That is so once a
+    /// Python frame has raised it: a raise has chained it like
+    /// `_PyErr_SetObject()`, and a re-raise leaves it alone like
+    /// `_PyErr_SetRaisedException()`.
+    pub fn mark_context_final(&self) {
+        self.context_final.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn is_raised_in_frame(&self) -> bool {
-        self.raised_in_frame.load(Ordering::Relaxed)
+    pub(crate) fn is_context_final(&self) -> bool {
+        self.context_final.load(Ordering::Relaxed)
     }
 
     /// Chain a native cleanup error before it enters a Python frame.
@@ -2043,7 +2044,7 @@ pub(super) mod types {
         pub(super) context: PyRwLock<Option<PyRef<Self>>>,
         #[pymember(name = "__suppress_context__", writable)]
         pub(super) suppress_context: AtomicBool,
-        pub(super) raised_in_frame: AtomicBool,
+        pub(super) context_final: AtomicBool,
         #[cfg(feature = "host_io")]
         pub(super) context_prepared: AtomicBool,
         pub(super) args: PyRwLock<PyTupleRef>,
