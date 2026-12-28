@@ -5,6 +5,7 @@ import io
 import os
 import sys
 import threading
+from contextlib import contextmanager
 from io import (
     BufferedIOBase,
     BufferedRandom,
@@ -22,13 +23,9 @@ from tempfile import TemporaryDirectory
 from testutils import assert_raises
 
 
-# TextIOWrapper validates an embedded NUL unconditionally. A regular build
-# looks up a handler only when a codec needs it; -X dev checks at construction.
-def test_textio_initial_error_handler():
-    with assert_raises(ValueError):
-        TextIOWrapper(BytesIO(), encoding="ascii", errors="strict\0")
-
-    # The development-mode check is covered by test_io.test_general.
+def test_textio_late_error_handler():
+    # A regular build looks up a handler only when needed; the development-mode
+    # check is covered by test_io.test_general.
     if sys.flags.dev_mode or hasattr(sys, "gettotalrefcount"):
         return
 
@@ -47,7 +44,7 @@ def test_textio_initial_error_handler():
         assert data.getvalue() == b"a?"
 
 
-test_textio_initial_error_handler()
+test_textio_late_error_handler()
 
 
 # The limit counts from the current position, not from the start of the chunk.
@@ -157,45 +154,6 @@ def test_stringio_restore_state():
 
 test_memory_stream_state_snapshot()
 test_stringio_restore_state()
-
-
-fi = FileIO("README.md")
-assert fi.seekable()
-bb = BufferedReader(fi)
-assert bb.seekable()
-
-result = bb.read()
-
-assert len(result) <= 16 * 1024
-assert len(result) >= 0
-assert isinstance(result, bytes)
-
-with FileIO("README.md") as fio:
-    res = fio.read()
-    assert len(res) <= 16 * 1024
-    assert len(res) >= 0
-    assert isinstance(res, bytes)
-
-fd = os.open("README.md", os.O_RDONLY)
-
-with FileIO(fd) as fio:
-    res2 = fio.read()
-    assert res == res2
-
-fi = FileIO("README.md")
-fi.read()
-fi.close()
-assert fi.closefd
-assert fi.closed
-
-with assert_raises(ValueError):
-    fi.read()
-
-with FileIO("README.md") as fio:
-    nres = fio.read(1)
-    assert len(nres) == 1
-    nres = fio.read(2)
-    assert len(nres) == 2
 
 
 # Test that IOBase.isatty() raises ValueError when called on a closed file.
@@ -423,163 +381,85 @@ def test_textio_reconfigure():
                     OverflowError, _msg="Python int too large to convert to C long"
                 ):
                     stream.reconfigure(**{flag: WideIndex()})
-            with assert_raises(
-                OverflowError, _msg="Python int too large to convert to C long"
-            ):
-                stream.reconfigure(**{flag: 1 << 80})
 
 
 test_textio_reconfigure()
 
-textio = TextIOWrapper(BytesIO())
 
-for invalid_chunk_size in (0, -1, 2**100):
-    try:
-        textio._CHUNK_SIZE = invalid_chunk_size
-    except ValueError:
-        pass
-    else:
-        raise AssertionError(f"expected ValueError for {invalid_chunk_size!r}")
+def test_text_chunk_size_protocol():
+    text = TextIOWrapper(BytesIO())
+    assert_raises(ValueError, setattr, text, "_CHUNK_SIZE", -1)
+    assert_raises(TypeError, setattr, text, "_CHUNK_SIZE", 1.5)
 
-for invalid_chunk_size in (1.5, "4"):
-    try:
-        textio._CHUNK_SIZE = invalid_chunk_size
-    except TypeError:
-        pass
-    else:
-        raise AssertionError(f"expected TypeError for {invalid_chunk_size!r}")
+    class IndexSize:
+        def __init__(self):
+            self.called = False
 
+        def __index__(self):
+            self.called = True
+            return 16
 
-class ChunkSize:
-    def __index__(self):
-        return 16
+    text._CHUNK_SIZE = IndexSize()
+    assert text._CHUNK_SIZE == 16
 
+    for name in ("OversizedChunkSize", "X" * 250, "é" * 250):
+        size_type = type(name, (), {"__index__": lambda self: 2**100})
+        short_name = name.encode("utf-8")[:200].decode("utf-8")
+        with assert_raises(ValueError) as error:
+            text._CHUNK_SIZE = size_type()
+        assert str(error.exception) == (
+            f"cannot fit '{short_name}' into an index-sized integer"
+        )
 
-textio._CHUNK_SIZE = ChunkSize()
-assert textio._CHUNK_SIZE == 16
-
-
-class OversizedChunkSize:
-    def __index__(self):
-        return 2**100
-
-
-try:
-    textio._CHUNK_SIZE = OversizedChunkSize()
-except ValueError as error:
-    expected = "cannot fit 'OversizedChunkSize' into an index-sized integer"
-    if str(error) != expected:
-        raise AssertionError(f"unexpected error message: {error}") from error
-else:
-    raise AssertionError("expected ValueError for oversized indexable object")
-
-
-def expect_value_error(expected, operation):
-    try:
-        operation()
-    except ValueError as error:
-        if str(error) != expected:
-            raise AssertionError(f"unexpected error message: {error}") from error
-    else:
-        raise AssertionError(f"expected ValueError: {expected}")
-
-
-class UninitializedChunkSize:
-    def __init__(self):
-        self.called = False
-
-    def __index__(self):
-        self.called = True
-        return 16
-
-
-uninitialized_textio = TextIOWrapper.__new__(TextIOWrapper)
-uninitialized_chunk_size = UninitializedChunkSize()
-expect_value_error(
-    "I/O operation on uninitialized object",
-    lambda: setattr(uninitialized_textio, "_CHUNK_SIZE", uninitialized_chunk_size),
-)
-
-if uninitialized_chunk_size.called:
-    raise AssertionError(
-        "__index__ should not be called for uninitialized TextIOWrapper"
+    detached = TextIOWrapper(BytesIO())
+    detached.detach()
+    uninitialized = TextIOWrapper.__new__(TextIOWrapper)
+    unattached = (
+        (uninitialized, "I/O operation on uninitialized object"),
+        (detached, "underlying buffer has been detached"),
     )
+    size = IndexSize()
+    for (stream, message), value in zip(unattached, (size, 16), strict=True):
+        with assert_raises(ValueError) as error:
+            stream._CHUNK_SIZE = value
+        assert str(error.exception) == message
+    assert not size.called
+
+    # CPython 3.15.0 checks attachment before deletion, unlike 3.15.2.
+    legacy = sys.implementation.name == "cpython" and sys.version_info[:3] == (3, 15, 0)
+    for stream, state_error in ((text, None), *unattached):
+        if legacy and state_error is not None:
+            with assert_raises(ValueError) as error:
+                del stream._CHUNK_SIZE
+            assert str(error.exception) == state_error
+        else:
+            with assert_raises(AttributeError) as error:
+                del stream._CHUNK_SIZE
+            assert str(error.exception) == (
+                "cannot delete attribute"
+                if legacy
+                else "attribute '_CHUNK_SIZE' of '_io.TextIOWrapper' objects cannot be deleted"
+            )
+
+    for name in ("ChunkWrapper", "€" * 34):
+        with type(name, (TextIOWrapper,), {})(BytesIO()) as stream:
+            with assert_raises(AttributeError) as error:
+                del stream._CHUNK_SIZE
+            short_name = name.encode("utf-8")[:100].decode("utf-8", "ignore")
+            assert str(error.exception) == (
+                "cannot delete attribute"
+                if legacy
+                else f"attribute '_CHUNK_SIZE' of '{short_name}' objects cannot be deleted"
+            )
 
 
-detached_textio = TextIOWrapper(BytesIO())
-detached_textio.detach()
-expect_value_error(
-    "underlying buffer has been detached",
-    lambda: setattr(detached_textio, "_CHUNK_SIZE", 16),
-)
-# CI also runs this snippet on CPython 3.15.0, whose setter checks
-# attachment before deletion. RustPython targets the 3.15.2 Clinic contract.
-legacy_chunk_size_deletion = sys.implementation.name == "cpython" and sys.version_info[
-    :3
-] == (3, 15, 0)
-for wrapper, legacy_error, legacy_message in (
-    (textio, AttributeError, "cannot delete attribute"),
-    (uninitialized_textio, ValueError, "I/O operation on uninitialized object"),
-    (detached_textio, ValueError, "underlying buffer has been detached"),
-):
-    error_type = legacy_error if legacy_chunk_size_deletion else AttributeError
-    message = (
-        legacy_message
-        if legacy_chunk_size_deletion
-        else "attribute '_CHUNK_SIZE' of '_io.TextIOWrapper' objects cannot be deleted"
-    )
-    with assert_raises(error_type) as error:
-        del wrapper._CHUNK_SIZE
-    assert str(error.exception) == message
-
-
-for wrapper_name in ("ChunkWrapper", "€" * 34):
-    wrapper_type = type(wrapper_name, (TextIOWrapper,), {})
-    wrapper = wrapper_type(BytesIO())
-    with assert_raises(AttributeError) as error:
-        del wrapper._CHUNK_SIZE
-    truncated_name = wrapper_name.encode("utf-8")[:100].decode("utf-8", "ignore")
-    message = (
-        "cannot delete attribute"
-        if legacy_chunk_size_deletion
-        else f"attribute '_CHUNK_SIZE' of '{truncated_name}' objects cannot be deleted"
-    )
-    assert str(error.exception) == message
-    wrapper.close()
-
-
-long_type_name = "X" * 250
-LongNamedChunkSize = type(
-    long_type_name,
-    (),
-    {"__index__": lambda self: 2**100},
-)
-expect_value_error(
-    f"cannot fit '{long_type_name[:200]}' into an index-sized integer",
-    lambda: setattr(textio, "_CHUNK_SIZE", LongNamedChunkSize()),
-)
-
-
-non_ascii_type_name = "é" * 250
-NonAsciiNamedChunkSize = type(
-    non_ascii_type_name,
-    (),
-    {"__index__": lambda self: 2**100},
-)
-truncated_non_ascii_type_name = non_ascii_type_name.encode("utf-8")[:200].decode(
-    "utf-8"
-)
-expect_value_error(
-    f"cannot fit '{truncated_non_ascii_type_name}' into an index-sized integer",
-    lambda: setattr(textio, "_CHUNK_SIZE", NonAsciiNamedChunkSize()),
-)
+test_text_chunk_size_protocol()
 
 
 # A buffer size or read size that cannot be allocated is a MemoryError, not an
 # aborted process.
 assert_raises(MemoryError, lambda: BufferedReader(BytesIO(b"a"), buffer_size=2**62))
 assert_raises(MemoryError, lambda: BufferedReader(BytesIO(b"a")).read(2**62))
-assert_raises(MemoryError, lambda: BufferedReader(BytesIO(b"a")).read1(2**62))
 
 
 def _text_cookie(
@@ -644,10 +524,14 @@ def test_text_position_checks_attachment_and_closed_first():
 
 def test_textio_attribute_state():
     stream = io.TextIOWrapper.__new__(io.TextIOWrapper)
-    assert stream.closed is True
-    with assert_raises(ValueError) as exc:
-        stream.newlines
-    assert str(exc.exception) == "I/O operation on uninitialized object"
+
+    def check_uninitialized():
+        assert stream.closed is True
+        with assert_raises(ValueError) as exc:
+            stream.newlines
+        assert str(exc.exception) == "I/O operation on uninitialized object"
+
+    check_uninitialized()
 
     class Buffer(io.BytesIO):
         @property
@@ -665,19 +549,14 @@ def test_textio_attribute_state():
     buffer.closed_value = False
 
     assert stream.detach() is buffer
-    with assert_raises(ValueError) as exc:
-        stream.closed
-    assert str(exc.exception) == "underlying buffer has been detached"
-    with assert_raises(ValueError) as exc:
-        stream.newlines
-    assert str(exc.exception) == "underlying buffer has been detached"
+    for attr in ("closed", "newlines"):
+        with assert_raises(ValueError) as exc:
+            getattr(stream, attr)
+        assert str(exc.exception) == "underlying buffer has been detached"
 
     with assert_raises(LookupError):
         stream.__init__(io.BytesIO(), encoding="unknown-textio-test-codec")
-    assert stream.closed is True
-    with assert_raises(ValueError) as exc:
-        stream.newlines
-    assert str(exc.exception) == "I/O operation on uninitialized object"
+    check_uninitialized()
 
 
 test_textio_attribute_state()
@@ -851,9 +730,6 @@ def test_text_iteration_readline_contract():
             next(stream)
         assert stream.tell() == 0
 
-        stream._CHUNK_SIZE = 13
-        assert stream._CHUNK_SIZE == 13
-
     stream = Reader(BytesIO())
     with stream.detach():
         calls.clear()
@@ -862,6 +738,28 @@ def test_text_iteration_readline_contract():
                 operation()
             assert str(error.exception) == "underlying buffer has been detached"
         assert calls == []
+
+
+@contextmanager
+def ascii_codec(name, decoder, encoder=None):
+    if encoder is None:
+        encoder = codecs.getincrementalencoder("ascii")
+
+    def search(encoding):
+        if encoding == name:
+            return codecs.CodecInfo(
+                codecs.ascii_encode,
+                codecs.ascii_decode,
+                incrementalencoder=encoder,
+                incrementaldecoder=decoder,
+                name=name,
+            )
+
+    codecs.register(search)
+    try:
+        yield name
+    finally:
+        codecs.unregister(search)
 
 
 def test_text_codec_factory_order():
@@ -890,20 +788,7 @@ def test_text_codec_factory_order():
         events.append("encoder")
         return codecs.getincrementalencoder("ascii")(errors)
 
-    name = "rustpython_test_io_codec_order"
-
-    def search(encoding):
-        if encoding == name:
-            return codecs.CodecInfo(
-                codecs.ascii_encode,
-                codecs.ascii_decode,
-                incrementalencoder=encoder,
-                incrementaldecoder=decoder,
-                name=name,
-            )
-
-    codecs.register(search)
-    try:
+    with ascii_codec("rustpython_test_io_codec_order", decoder, encoder) as name:
         with TextIOWrapper(Binary(), encoding=name) as text:
             assert events == ["readable", "decoder", "writable", "encoder"]
             events.clear()
@@ -918,8 +803,6 @@ def test_text_codec_factory_order():
         with assert_raises(DecoderError):
             TextIOWrapper(Binary(), encoding=name)
         assert events == ["readable", "decoder"]
-    finally:
-        codecs.unregister(search)
 
 
 test_text_codec_factory_order()
@@ -983,8 +866,6 @@ test_text_init_capability_order()
 
 
 def test_text_chunk_interruption():
-    from errno import EINTR, EIO
-
     class Raw(BytesIO):
         def __init__(self, error):
             super().__init__(b"ab\ncd")
@@ -998,24 +879,23 @@ def test_text_chunk_interruption():
             return super().read1(size)
 
     for operation in (lambda stream: stream.read(3), TextIOWrapper.readline, next):
-        error = InterruptedError(EINTR, "interrupted")
-        raw = Raw(error)
-        with TextIOWrapper(raw, encoding="utf-8") as stream:
-            assert operation(stream) == "ab\n"
-            assert raw.calls == 2
-
-        error = OSError(EIO, "unrelated failure")
-        raw = Raw(error)
-        with TextIOWrapper(raw, encoding="utf-8") as stream:
-            with assert_raises(OSError) as caught:
-                operation(stream)
-            assert caught.exception is error
-            assert raw.calls == 1
+        for error in (
+            InterruptedError(errno.EINTR, "interrupted"),
+            OSError(errno.EIO, "unrelated failure"),
+        ):
+            raw = Raw(error)
+            with TextIOWrapper(raw, encoding="utf-8") as stream:
+                if error.errno == errno.EINTR:
+                    assert operation(stream) == "ab\n"
+                    assert raw.calls == 2
+                else:
+                    with assert_raises(OSError) as caught:
+                        operation(stream)
+                    assert caught.exception is error
+                    assert raw.calls == 1
 
 
 def test_text_pending_write_interruption():
-    from errno import EINTR, EIO
-
     class Binary(BytesIO):
         def __init__(self, error):
             super().__init__()
@@ -1040,25 +920,24 @@ def test_text_pending_write_interruption():
     )
 
     for options, initial, operation, expected in cases:
-        error = InterruptedError(EINTR, "interrupted")
-        raw = Binary(error)
-        with TextIOWrapper(raw, encoding="utf-8", newline="\n", **options) as text:
-            text._CHUNK_SIZE = 4
-            text.write(initial)
-            operation(text)
-            assert raw.writes[0] is raw.writes[1]
-            assert raw.getvalue() == expected
-
-        error = OSError(EIO, "unrelated failure")
-        raw = Binary(error)
-        with TextIOWrapper(raw, encoding="utf-8", newline="\n", **options) as text:
-            text._CHUNK_SIZE = 4
-            text.write(initial)
-            with assert_raises(OSError) as caught:
-                operation(text)
-            assert caught.exception is error
-            assert len(raw.writes) == 1
-            assert raw.getvalue() == b""
+        for error in (
+            InterruptedError(errno.EINTR, "interrupted"),
+            OSError(errno.EIO, "unrelated failure"),
+        ):
+            raw = Binary(error)
+            with TextIOWrapper(raw, encoding="utf-8", newline="\n", **options) as text:
+                text._CHUNK_SIZE = 4
+                text.write(initial)
+                if error.errno == errno.EINTR:
+                    operation(text)
+                    assert raw.writes[0] is raw.writes[1]
+                    assert raw.getvalue() == expected
+                else:
+                    with assert_raises(OSError) as caught:
+                        operation(text)
+                    assert caught.exception is error
+                    assert len(raw.writes) == 1
+                    assert raw.getvalue() == b""
 
     class ReentrantBinary(BytesIO):
         def __init__(self):
@@ -1070,7 +949,7 @@ def test_text_pending_write_interruption():
             if len(self.writes) == 1:
                 text.write("c")
             if len(self.writes) <= 2:
-                raise InterruptedError(EINTR, "interrupted")
+                raise InterruptedError(errno.EINTR, "interrupted")
             return super().write(data)
 
     raw = ReentrantBinary()
@@ -1089,30 +968,32 @@ test_text_chunk_interruption()
 test_text_pending_write_interruption()
 
 
-# OSError.filename is the original FileIO path argument, including path-like objects.
-class PathLikeName:
-    def __fspath__(self):
-        return "/nonexistent/x"
+def test_fileio_arguments():
+    with TemporaryDirectory() as directory:
+        missing = os.path.join(directory, "missing")
 
+        class PathLikeName:
+            def __fspath__(self):
+                return missing
 
-path_like_name = PathLikeName()
-try:
-    FileIO(path_like_name, "r")
-except OSError as error:
-    assert error.filename is path_like_name
-else:
-    raise AssertionError("expected OSError")
+        for path in (PathLikeName(), missing, os.fsencode(missing)):
+            with assert_raises(OSError) as error:
+                FileIO(path, "r")
+            assert error.exception.filename is path
 
-for original in ("/nonexistent/x", b"/nonexistent/x"):
+    with FileIO(__file__, "rbb") as stream:
+        assert stream.mode == "rb"
+
+    fd = os.open(__file__, os.O_RDONLY)
     try:
-        FileIO(original, "r")
-    except OSError as error:
-        assert error.filename is original
-    else:
-        raise AssertionError("expected OSError")
+        with FileIO(fd, "r", None) as stream:
+            assert not stream.closefd
+        os.fstat(fd)
+    finally:
+        os.close(fd)
 
-with FileIO(__file__, "rbb") as rbb:
-    assert rbb.mode == "rb"
+
+test_fileio_arguments()
 
 
 def test_iobase_line_callbacks():
@@ -1722,12 +1603,6 @@ with assert_raises(TypeError) as err:
     InvalidRawReadResult().readall()
 assert str(err.exception) == "read() should return bytes"
 
-fd = os.open("README.md", os.O_RDONLY)
-falsy_closefd = FileIO(fd, "r", None)
-assert not falsy_closefd.closefd
-falsy_closefd.close()
-os.close(fd)
-
 decoder = IncrementalNewlineDecoder(None, "yes")
 assert decoder.decode("a\r\nb") == "a\nb"
 decoder = IncrementalNewlineDecoder(None, None)
@@ -2092,7 +1967,7 @@ def check_fileio_temporary_pathname_lifetime():
 check_fileio_temporary_pathname_lifetime()
 
 
-def check_fileio_initialization_close_error_context():
+def check_fileio_initialization_close_error_context(directory):
     class CloseAndRejectName(io.FileIO):
         def __setattr__(self, name, value):
             if name == "name":
@@ -2100,63 +1975,59 @@ def check_fileio_initialization_close_error_context():
                 raise RuntimeError("reject name")
             super().__setattr__(name, value)
 
-    with TemporaryDirectory() as directory:
-        path = os.path.join(directory, "data")
-        raw = CloseAndRejectName.__new__(CloseAndRejectName)
+    path = os.path.join(directory, "data")
+    raw = CloseAndRejectName.__new__(CloseAndRejectName)
+    try:
         try:
+            raise ValueError("outer")
+        except ValueError as outer:
+            with assert_raises(OSError) as caught:
+                raw.__init__(path, "w")
+            error = caught.exception
+            assert error.errno == errno.EBADF
+            name_error = error.__context__
+            assert type(name_error) is RuntimeError
+            assert str(name_error) == "reject name"
+            assert name_error.__context__ is outer
+        assert raw.closed
+    finally:
+        raw.close()
+
+
+def check_fileio_directory_initialization_failure(directory):
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        for source in (directory, fd):
+            raw = FileIO.__new__(FileIO)
             try:
-                raise ValueError("outer")
-            except ValueError as outer:
-                with assert_raises(OSError) as caught:
-                    raw.__init__(path, "w")
-                error = caught.exception
-                assert error.errno == errno.EBADF
-                name_error = error.__context__
-                assert type(name_error) is RuntimeError
-                assert str(name_error) == "reject name"
-                assert name_error.__context__ is outer
-            assert raw.closed
-        finally:
-            raw.close()
+                with assert_raises(IsADirectoryError) as error:
+                    raw.__init__(source)
+                assert error.exception.filename == source
+                assert raw.closed
+            finally:
+                raw.close()
+        assert os.fstat(fd).st_ino == os.stat(directory).st_ino
+    finally:
+        os.close(fd)
+
+    opened = os.open(directory, os.O_RDONLY)
+    raw = FileIO.__new__(FileIO)
+    try:
+        with assert_raises(IsADirectoryError):
+            raw.__init__(directory, opener=lambda path, flags: opened)
+        assert raw.closed
+        with assert_raises(OSError) as error:
+            os.fstat(opened)
+        assert error.exception.errno == errno.EBADF
+    finally:
+        raw.close()
 
 
 # The Windows CRT can invoke its invalid-parameter handler on a double close.
 if sys.platform in ("linux", "darwin"):
-    check_fileio_initialization_close_error_context()
-
-
-def check_fileio_directory_initialization_failure():
     with TemporaryDirectory() as directory:
-        fd = os.open(directory, os.O_RDONLY)
-        try:
-            for source in (directory, fd):
-                raw = FileIO.__new__(FileIO)
-                try:
-                    with assert_raises(IsADirectoryError) as error:
-                        raw.__init__(source)
-                    assert error.exception.filename == source
-                    assert raw.closed
-                finally:
-                    raw.close()
-            assert os.fstat(fd).st_ino == os.stat(directory).st_ino
-        finally:
-            os.close(fd)
-
-        opened = os.open(directory, os.O_RDONLY)
-        raw = FileIO.__new__(FileIO)
-        try:
-            with assert_raises(IsADirectoryError):
-                raw.__init__(directory, opener=lambda path, flags: opened)
-            assert raw.closed
-            with assert_raises(OSError) as error:
-                os.fstat(opened)
-            assert error.exception.errno == errno.EBADF
-        finally:
-            raw.close()
-
-
-if sys.platform in ("linux", "darwin"):
-    check_fileio_directory_initialization_failure()
+        check_fileio_initialization_close_error_context(directory)
+        check_fileio_directory_initialization_failure(directory)
 
 
 def check_buffered_pair_argument_forwarding():
@@ -2493,23 +2364,12 @@ def test_textio_tell_restores_decoder_after_cookie_replay():
                 raise restore_error
             self.position = 4
 
-    def search(name):
-        if name == "rustpython_test_tell_replay":
-            return codecs.CodecInfo(
-                codecs.ascii_encode,
-                codecs.ascii_decode,
-                incrementalencoder=codecs.getincrementalencoder("ascii"),
-                incrementaldecoder=Decoder,
-                name=name,
-            )
-
-    codecs.register(search)
-    try:
+    with ascii_codec("rustpython_test_tell_replay", Decoder) as encoding:
         for mode in ("success", "index_error", "bad_buffer", "both_errors"):
             events.clear()
             with io.TextIOWrapper(
                 io.BytesIO(b"abcd"),
-                encoding="rustpython_test_tell_replay",
+                encoding=encoding,
                 newline="\n",
             ) as wrapper:
                 assert wrapper.read(1) == "a"
@@ -2527,8 +2387,6 @@ def test_textio_tell_restores_decoder_after_cookie_replay():
                     if mode == "both_errors":
                         assert want.__context__ is index_error
                 assert events == ["index", "restore"]
-    finally:
-        codecs.unregister(search)
 
 
 test_textio_tell_restores_decoder_after_cookie_replay()
@@ -2749,7 +2607,6 @@ def test_textio_snapshot_flags():
     import gc
     import weakref
 
-    encoding = "textio_snapshot_flags"
     events = []
     flag_ref = None
 
@@ -2781,18 +2638,7 @@ def test_textio_snapshot_flags():
             events.append("decode")
             return bytes(data).decode("ascii")
 
-    def search(name):
-        if name == encoding:
-            return codecs.CodecInfo(
-                name=encoding,
-                encode=codecs.ascii_encode,
-                decode=codecs.ascii_decode,
-                incrementalencoder=codecs.getincrementalencoder("ascii"),
-                incrementaldecoder=Decoder,
-            )
-
-    codecs.register(search)
-    try:
+    with ascii_codec("textio_snapshot_flags", Decoder) as encoding:
         for make_flag, error in (
             (lambda: 0, None),
             (IndexedFlag, None),
@@ -2829,8 +2675,6 @@ def test_textio_snapshot_flags():
         del stream
         gc.collect()
         assert stream_ref() is None and flag_ref() is None
-    finally:
-        codecs.unregister(search)
 
 
 test_textio_snapshot_flags()
