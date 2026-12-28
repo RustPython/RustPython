@@ -178,7 +178,7 @@ mod _io {
         convert::ToPyObject,
         exceptions::nul_char_error,
         function::{
-            ArgBytesLike, ArgCInt, ArgContiguousBytesLike, ArgIntoBool, ArgIterable,
+            ArgBytesLike, ArgCInt, ArgContiguousBytesLike, ArgIndex, ArgIntoBool, ArgIterable,
             ArgMemoryBuffer, ArgNulFreeStr, ArgumentError, Either, FromArgs, FsPath, FuncArgs,
             IntoFuncArgs, OptionalArg, OptionalOption, Param, PySetterValue, PySsize,
         },
@@ -5436,7 +5436,7 @@ mod _io {
         ) -> PyResult<PyMappedThreadMutexGuard<'_, IncrementalNewlineDecoderData>> {
             let lock = self.lock_opt(vm)?;
             PyThreadMutexGuard::try_map(lock, |x| x.as_mut())
-                .map_err(|_| vm.new_value_error("I/O operation on uninitialized nldecoder"))
+                .map_err(|_| vm.new_value_error("IncrementalNewlineDecoder.__init__() not called"))
         }
     }
 
@@ -5464,40 +5464,54 @@ mod _io {
             let (buffer, flag) = if vm.is_none(&decoder) {
                 (vm.ctx.new_bytes(vec![]).into(), 0)
             } else {
-                vm.call_method(&decoder, "getstate", ())?
-                    .try_to_ref::<PyTuple>(vm)?
-                    .extract_tuple::<(PyObjectRef, u64)>(vm)?
+                let state = vm.call_method(&decoder, "getstate", ())?;
+                parse_newline_decoder_state(
+                    &state,
+                    "illegal decoder state",
+                    "illegal decoder state",
+                    vm,
+                )?
             };
             let flag = (flag << 1) | (self.lock(vm)?.pendingcr as u64);
             Ok((buffer, flag))
         }
 
         #[pymethod]
-        fn setstate(&self, state: PyTupleRef, vm: &VirtualMachine) -> PyResult<()> {
-            let (buffer, flag) = state.extract_tuple::<(PyObjectRef, u64)>(vm)?;
+        fn setstate(&self, state: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            {
+                let _data = self.lock(vm)?;
+            }
+            let (buffer, flag) = parse_newline_decoder_state(
+                &state,
+                "state argument must be a tuple",
+                "setstate(): illegal state argument",
+                vm,
+            )?;
             let decoder = {
                 let mut data = self.lock(vm)?;
                 data.pendingcr = flag & 1 != 0;
                 data.decoder.clone()
             };
-            if !vm.is_none(&decoder) {
-                vm.call_method(&decoder, "setstate", ((buffer, flag >> 1),))?;
+            if vm.is_none(&decoder) {
+                Ok(vm.ctx.none())
+            } else {
+                vm.call_method(&decoder, "setstate", ((buffer, flag >> 1),))
             }
-            Ok(())
         }
 
         #[pymethod]
-        fn reset(&self, vm: &VirtualMachine) -> PyResult<()> {
+        fn reset(&self, vm: &VirtualMachine) -> PyResult {
             let decoder = {
                 let mut data = self.lock(vm)?;
                 data.seennl = SeenNewline::empty();
                 data.pendingcr = false;
                 data.decoder.clone()
             };
-            if !vm.is_none(&decoder) {
-                vm.call_method(&decoder, "reset", ())?;
+            if vm.is_none(&decoder) {
+                Ok(vm.ctx.none())
+            } else {
+                vm.call_method(&decoder, "reset", ())
             }
-            Ok(())
         }
 
         #[pygetset]
@@ -5505,6 +5519,27 @@ mod _io {
             let data = self.lock(vm)?;
             Ok(data.seennl.to_pyobject(vm))
         }
+    }
+
+    fn parse_newline_decoder_state(
+        state: &PyObject,
+        not_tuple: &'static str,
+        illegal_state: &'static str,
+        vm: &VirtualMachine,
+    ) -> PyResult<(PyObjectRef, u64)> {
+        let state = state
+            .downcast_ref::<PyTuple>()
+            .ok_or_else(|| vm.new_type_error(not_tuple))?;
+        let [buffer, flag] = state.as_slice() else {
+            return Err(vm.new_type_error(illegal_state));
+        };
+        // Both state methods use CPython's K converter. Keep errors from
+        // __index__, but use the tuple converter's message if it is missing.
+        let flag = flag
+            .try_index_opt(vm)
+            .ok_or_else(|| vm.new_type_error(illegal_state))??;
+        let flag = ArgIndex::from(flag).as_unsigned_bitfield::<64>(vm)?;
+        Ok((buffer.clone(), flag))
     }
 
     #[derive(FromArgs)]
