@@ -5232,57 +5232,53 @@ mod _io {
     impl TextIOWrapper {
         #[inline]
         fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
-            let type_name = zelf.class().slot_name();
+            let type_name = {
+                // Heap type names are read-locked. Own the prefix before any
+                // Python attribute or repr callback can change the class.
+                let name = zelf.class().slot_name();
+                name[..name.floor_char_boundary(name.len().min(100))].to_owned()
+            };
             let Some(_guard) = ReprGuard::enter(vm, zelf.as_object()) else {
                 return Err(
                     vm.new_runtime_error(format!("reentrant call inside {type_name}.__repr__"))
                 );
             };
-            // Detach while blocked, like `lock_opt`: another thread can be
-            // stopped holding this mutex, and blocking on it while attached
-            // would leave no safepoint for that stop to complete at.
-            let Some(data) = zelf.data.lock_wrapped(|do_lock| vm.allow_threads(do_lock)) else {
-                // Reentrant call
-                return Ok(vm.ctx.new_str(Wtf8Buf::from(format!("<{type_name}>"))));
-            };
-            if data.is_none() {
-                return Err(vm.new_value_error("I/O operation on uninitialized object"));
+            {
+                // Only the initialized check needs the data lock. Attribute
+                // lookup and repr can run Python and reenter the wrapper.
+                // Detach while blocked, as in lock_opt, so a stop-the-world
+                // operation can finish even if it stopped the lock holder.
+                let Some(data) = zelf.data.lock_wrapped(|do_lock| vm.allow_threads(do_lock)) else {
+                    return Ok(vm.ctx.new_str(Wtf8Buf::from(format!("<{type_name}>"))));
+                };
+                if data.is_none() {
+                    return Err(vm.new_value_error("I/O operation on uninitialized object"));
+                }
             }
 
             let mut result = Wtf8Buf::from(format!("<{type_name}"));
-            let buffer = zelf.buffer.load_owned();
-
-            // Add name if present
-            if let Some(buffer) = &buffer
-                && let Ok(Some(name)) = vm.get_attribute_opt(buffer, "name")
-            {
-                let name_repr = name.repr(vm)?;
-                result.push_wtf8(" name=".as_ref());
-                result.push_wtf8(name_repr.as_wtf8());
+            match vm.get_attribute_opt(zelf.as_object(), "name") {
+                Ok(Some(name)) => {
+                    let name_repr = name.repr(vm)?;
+                    result.push_wtf8(" name=".as_ref());
+                    result.push_wtf8(name_repr.as_wtf8());
+                }
+                Ok(None) => {}
+                // A detached stream raises ValueError from the name getter.
+                Err(err) if err.fast_isinstance(vm.ctx.exceptions.value_error) => {}
+                Err(err) => return Err(err),
             }
 
-            // Add mode if present (prefer the wrapper's attribute)
-            let mode_obj = match vm.get_attribute_opt(zelf.as_object(), "mode") {
-                Ok(Some(mode)) => Some(mode),
-                Ok(None) | Err(_) => match buffer.as_ref() {
-                    Some(buffer) => match vm.get_attribute_opt(buffer, "mode") {
-                        Ok(Some(mode)) => Some(mode),
-                        _ => None,
-                    },
-                    None => None,
-                },
-            };
-            if let Some(mode) = mode_obj {
+            if let Some(mode) = vm.get_attribute_opt(zelf.as_object(), "mode")? {
                 let mode_repr = mode.repr(vm)?;
                 result.push_wtf8(" mode=".as_ref());
                 result.push_wtf8(mode_repr.as_wtf8());
             }
 
-            // Add encoding (always valid UTF-8)
-            let encoding = textio_encoding(&zelf.encoding, vm)?;
-            result.push_wtf8(" encoding='".as_ref());
-            result.push_wtf8(encoding.as_str().as_ref());
-            result.push_wtf8("'>".as_ref());
+            let encoding = textio_encoding(&zelf.encoding, vm)?.as_object().repr(vm)?;
+            result.push_wtf8(" encoding=".as_ref());
+            result.push_wtf8(encoding.as_wtf8());
+            result.push_wtf8(">".as_ref());
 
             Ok(vm.ctx.new_str(result))
         }

@@ -2403,3 +2403,69 @@ def test_textio_tell_takes_snapshot_after_position_conversion():
 
 
 test_textio_tell_takes_snapshot_after_position_conversion()
+
+
+def test_textio_repr_attribute_callbacks():
+    class ReentrantName(io.TextIOWrapper):
+        @property
+        def name(self):
+            # Fetching errors reenters the wrapper's data lock.
+            return self.errors
+
+    class CustomName(io.TextIOWrapper):
+        @property
+        def name(self):
+            raise name_error
+
+    class CustomMode(io.TextIOWrapper):
+        @property
+        def mode(self):
+            raise mode_error
+
+    raw = io.BytesIO()
+    raw.name = "raw name"
+    raw.mode = "rb"
+    stream = io.TextIOWrapper(raw, encoding="utf-8")
+    assert " name='raw name' encoding='utf-8'>" in repr(stream)
+    assert " mode=" not in repr(stream)
+    stream.detach()
+
+    with ReentrantName(raw, encoding="utf-8") as stream:
+        assert " name='strict' encoding='utf-8'>" in repr(stream)
+
+    for name_error in (AttributeError("not available"), ValueError("detached")):
+        raw = io.BytesIO()
+        raw.name = "not the wrapper name"
+        with CustomName(raw, encoding="ascii") as stream:
+            assert " name=" not in repr(stream)
+
+    name_error = OSError("name lookup failed")
+    with CustomName(io.BytesIO(), encoding="ascii") as stream:
+        with assert_raises(OSError) as caught:
+            repr(stream)
+        assert caught.exception is name_error
+
+    mode_error = ValueError("mode lookup failed")
+    with CustomMode(io.BytesIO(), encoding="ascii") as stream:
+        with assert_raises(ValueError) as caught:
+            repr(stream)
+        assert caught.exception is mode_error
+
+    def search(encoding):
+        if encoding == "x'io_repr":
+            return codecs.lookup("ascii")
+
+    codecs.register(search)
+    try:
+        with io.TextIOWrapper(io.BytesIO(), encoding="x'io_repr") as stream:
+            assert repr(stream).endswith(" encoding=" + repr(stream.encoding) + ">")
+    finally:
+        codecs.unregister(search)
+
+    # CPython clips UTF-8 type names at 100 bytes, before any partial code point.
+    LongName = type("a" * 99 + "é" + "x", (io.TextIOWrapper,), {})
+    with LongName(io.BytesIO(), encoding="ascii") as stream:
+        assert repr(stream) == "<" + "a" * 99 + " encoding='ascii'>"
+
+
+test_textio_repr_attribute_callbacks()
