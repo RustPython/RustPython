@@ -4366,6 +4366,7 @@ impl VirtualMachine {
     }
 
     pub(crate) fn contextualize_exception(&self, exception: &Py<PyBaseException>) {
+        exception.mark_contextualized();
         if let Some(context_exc) = self.topmost_exception()
             && !context_exc.is(exception)
         {

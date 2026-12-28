@@ -776,6 +776,7 @@ impl PyBaseException {
             cause: PyRwLock::new(None),
             context: PyRwLock::new(None),
             suppress_context: AtomicBool::new(false),
+            contextualized: AtomicBool::new(false),
             #[cfg(feature = "host_io")]
             context_prepared: AtomicBool::new(false),
             args: PyRwLock::new(PyTuple::new_ref(args, &vm.ctx)),
@@ -818,6 +819,16 @@ impl PyBaseException {
 
     pub fn set_context(&self, context: Option<PyRef<Self>>) {
         let _old = core::mem::replace(&mut *self.context.write(), context);
+    }
+
+    /// Record that `_PyErr_SetObject()`'s chaining step has run for this
+    /// exception, whether or not it found a context to set.
+    pub(crate) fn mark_contextualized(&self) {
+        self.contextualized.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_contextualized(&self) -> bool {
+        self.contextualized.load(Ordering::Relaxed)
     }
 
     /// Chain a native cleanup error before it enters a Python frame.
@@ -2031,6 +2042,7 @@ pub(super) mod types {
         pub(super) context: PyRwLock<Option<PyRef<Self>>>,
         #[pymember(name = "__suppress_context__", writable)]
         pub(super) suppress_context: AtomicBool,
+        pub(super) contextualized: AtomicBool,
         #[cfg(feature = "host_io")]
         pub(super) context_prepared: AtomicBool,
         pub(super) args: PyRwLock<PyTupleRef>,

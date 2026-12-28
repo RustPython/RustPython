@@ -211,10 +211,14 @@ def check_monitoring_callback_error_context():
             error.__traceback__ = error.__context__ = None
             raise
 
-    # Only the event of the suspended caller reaches the broken callback.
+    # Only the event of the suspended caller reaches the failing callback.
     def break_after_leaf(code, offset, exc):
         if code is leaf.__code__:
             monitor.register_callback(tool, event, broken)
+
+    def clear_after_leaf(code, offset, exc):
+        if code is leaf.__code__:
+            monitor.register_callback(tool, event, clear_context)
 
     for _ in range(100):
         assert caller(None) is None
@@ -225,6 +229,7 @@ def check_monitoring_callback_error_context():
             (monitor.events.RAISE, break_after_leaf, TypeError, KeyError),
             (monitor.events.PY_UNWIND, broken, TypeError, KeyError),
             # A context that the callback dropped stays dropped.
+            (monitor.events.RAISE, clear_after_leaf, RuntimeError, type(None)),
             (monitor.events.PY_UNWIND, clear_context, RuntimeError, type(None)),
         ):
             monitor.register_callback(tool, event, callback)
@@ -245,6 +250,37 @@ def check_monitoring_callback_error_context():
 
 
 check_monitoring_callback_error_context()
+
+
+# Looking up a keyword-only default can run Python code. Its error keeps the
+# context it was raised with.
+def check_kwdefaults_lookup_error_context():
+    class Key(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            try:
+                raise ValueError
+            except ValueError:
+                raise RuntimeError
+
+    def func(*, key):
+        pass
+
+    func.__kwdefaults__ = {Key("key"): 1}
+    try:
+        try:
+            raise KeyError
+        except KeyError:
+            func()
+    except RuntimeError as error:
+        assert type(error.__context__) is ValueError, error.__context__
+        assert type(error.__context__.__context__) is KeyError
+    else:
+        assert False, "RuntimeError not raised"
+
+
+check_kwdefaults_lookup_error_context()
 
 
 def check_trampoline_tracer_cleanup():

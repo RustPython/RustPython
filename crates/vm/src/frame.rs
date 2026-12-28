@@ -2953,35 +2953,15 @@ fn contextualize_observer_error(
 ) -> PyBaseExceptionRef {
     // A callback can fail while binding its arguments, before
     // any Python frame has established the exception chain.
-    if exception.traceback().is_none() && exception.__context__().is_none() {
+    // Once it has been, both fields can be empty because the callback
+    // cleared them.
+    if !exception.is_contextualized()
+        && exception.traceback().is_none()
+        && exception.__context__().is_none()
+    {
         vm.contextualize_exception(&exception);
     }
     exception
-}
-
-// Fire RAISE or RERAISE monitoring event.
-// If the callback raises, replace the original exception.
-// Kept out of the eval loop, whose native frame every recursion pays for.
-#[cold]
-#[inline(never)]
-fn fire_raise_event(
-    vm: &VirtualMachine,
-    code: &Py<PyCode>,
-    offset: u32,
-    exception: PyBaseExceptionRef,
-    is_reraise: bool,
-) -> PyBaseExceptionRef {
-    if is_reraise {
-        match monitoring::fire_reraise(vm, code, offset, exception.as_object()) {
-            Ok(()) => exception,
-            Err(monitor_exc) => monitor_exc,
-        }
-    } else {
-        match monitoring::fire_raise(vm, code, offset, exception.as_object()) {
-            Ok(()) => exception,
-            Err(monitor_exc) => contextualize_observer_error(monitor_exc, vm),
-        }
-    }
 }
 
 /// Handle an exception propagating into a suspended caller frame in the
@@ -3019,7 +2999,11 @@ pub(crate) fn trampoline_handle_exception(
         Ok(()) => {
             let mon_events = vm.state.monitoring_events.load();
             if mon_events & MonitoringEvent::Raise.mask() != 0 {
-                fire_raise_event(vm, exec.code, event_offset, exception.to_owned(), false)
+                let exc_obj: PyObjectRef = exception.to_owned().into();
+                match monitoring::fire_raise(vm, exec.code, event_offset, &exc_obj) {
+                    Ok(()) => exception.to_owned(),
+                    Err(monitor_exc) => contextualize_observer_error(monitor_exc, vm),
+                }
             } else {
                 exception.to_owned()
             }
@@ -4459,15 +4443,31 @@ impl ExecutingFrame<'_> {
                         );
                     }
 
-                    let raise_event = if is_reraise {
-                        MonitoringEvent::Reraise
-                    } else {
-                        MonitoringEvent::Raise
-                    };
-                    let exception = if vm.state.monitoring_events.load() & raise_event.mask() != 0 {
-                        fire_raise_event(vm, self.code, idx as u32 * 2, exception, is_reraise)
-                    } else {
-                        exception
+                    // Fire RAISE or RERAISE monitoring event.
+                    // If the callback raises, replace the original exception.
+                    let exception = {
+                        let mon_events = vm.state.monitoring_events.load();
+                        if is_reraise {
+                            if mon_events & MonitoringEvent::Reraise.mask() != 0 {
+                                let offset = idx as u32 * 2;
+                                let exc_obj: PyObjectRef = exception.clone().into();
+                                match monitoring::fire_reraise(vm, self.code, offset, &exc_obj) {
+                                    Ok(()) => exception,
+                                    Err(monitor_exc) => monitor_exc,
+                                }
+                            } else {
+                                exception
+                            }
+                        } else if mon_events & MonitoringEvent::Raise.mask() != 0 {
+                            let offset = idx as u32 * 2;
+                            let exc_obj: PyObjectRef = exception.clone().into();
+                            match monitoring::fire_raise(vm, self.code, offset, &exc_obj) {
+                                Ok(()) => exception,
+                                Err(monitor_exc) => contextualize_observer_error(monitor_exc, vm),
+                            }
+                        } else {
+                            exception
+                        }
                     };
 
                     // Like monitoring, a failing trace callback replaces the
