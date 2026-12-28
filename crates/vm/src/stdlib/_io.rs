@@ -2,6 +2,8 @@
  * I/O core tools.
  */
 pub(crate) use _io::module_def;
+#[cfg(all(not(feature = "host_env"), feature = "stdio", not(native_host_io)))]
+pub(crate) use _io::new_sandbox_stdin_raw;
 
 #[cfg(all(unix, feature = "threading", feature = "host_env"))]
 pub(crate) use _io::reinit_std_streams_after_fork;
@@ -944,6 +946,65 @@ mod _io {
         #[pymethod]
         fn write(_zelf: PyObjectRef, _args: FuncArgs, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_not_implemented_error(String::new()))
+        }
+    }
+
+    // Restricted stdio inherits only the existing standard-input stream,
+    // with no FileIO constructor and no ownership of the host descriptor.
+    #[cfg(all(not(feature = "host_env"), feature = "stdio", not(native_host_io)))]
+    #[pyclass(no_attr, name = "_SandboxStdinRaw", base = _RawIOBase)]
+    #[derive(Debug, Default)]
+    struct SandboxStdinRaw {
+        _base: _RawIOBase,
+    }
+
+    #[cfg(all(not(feature = "host_env"), feature = "stdio", not(native_host_io)))]
+    pub(crate) fn new_sandbox_stdin_raw(vm: &VirtualMachine) -> PyObjectRef {
+        SandboxStdinRaw::default().into_ref(&vm.ctx).into()
+    }
+
+    #[cfg(all(not(feature = "host_env"), feature = "stdio", not(native_host_io)))]
+    #[pyclass(with(Py), flags(HAS_DICT))]
+    impl SandboxStdinRaw {}
+
+    #[cfg(all(not(feature = "host_env"), feature = "stdio", not(native_host_io)))]
+    #[pyclass]
+    impl Py<SandboxStdinRaw> {
+        #[pymethod]
+        fn readinto(&self, buffer: ArgMemoryBuffer, vm: &VirtualMachine) -> PyResult<usize> {
+            use crate::convert::IntoPyException;
+            check_closed(self.as_object(), vm)?;
+            io::stdin()
+                .lock()
+                .read(&mut buffer.borrow_buf_mut())
+                .map_err(|err| err.into_pyexception(vm))
+        }
+
+        #[pymethod]
+        fn readable(&self) -> bool {
+            true
+        }
+
+        #[pymethod]
+        fn fileno(&self, vm: &VirtualMachine) -> PyResult<i32> {
+            check_closed(self.as_object(), vm)?;
+            Ok(0)
+        }
+
+        #[pymethod]
+        fn isatty(&self, vm: &VirtualMachine) -> PyResult<bool> {
+            check_closed(self.as_object(), vm)?;
+            Ok(io::IsTerminal::is_terminal(&io::stdin()))
+        }
+
+        #[pygetset]
+        fn name(&self) -> &'static str {
+            "<stdin>"
+        }
+
+        #[pygetset]
+        fn mode(&self) -> &'static str {
+            "rb"
         }
     }
 
