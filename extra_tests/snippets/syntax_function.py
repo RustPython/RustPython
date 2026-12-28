@@ -179,6 +179,60 @@ def check_prepared_call_monitoring_unwind():
 check_prepared_call_monitoring_unwind()
 
 
+# A monitoring callback that cannot take its arguments fails before any Python
+# frame runs. Its error still has the exception being handled as its context.
+def check_monitoring_callback_error_context():
+    import sys
+
+    monitor = sys.monitoring
+    tool = 3
+
+    def leaf(exc):
+        if exc is not None:
+            raise exc
+
+    def caller(exc):
+        try:
+            try:
+                raise KeyError
+            except KeyError:
+                leaf(exc)
+        except (TypeError, ValueError) as error:
+            return error
+
+    def broken():
+        pass
+
+    # Only the event of the suspended caller reaches the broken callback.
+    def break_after_leaf(code, offset, exc):
+        if code is leaf.__code__:
+            monitor.register_callback(tool, event, broken)
+
+    for _ in range(100):
+        assert caller(None) is None
+
+    monitor.use_tool_id(tool, "callback error context")
+    try:
+        for event, callback in (
+            (monitor.events.RAISE, break_after_leaf),
+            (monitor.events.PY_UNWIND, broken),
+        ):
+            monitor.register_callback(tool, event, callback)
+            monitor.set_events(tool, event)
+            try:
+                error = caller(ValueError())
+            finally:
+                monitor.set_events(tool, 0)
+                monitor.register_callback(tool, event, None)
+            assert type(error) is TypeError, (event, error)
+            assert type(error.__context__) is KeyError, (event, error.__context__)
+    finally:
+        monitor.free_tool_id(tool)
+
+
+check_monitoring_callback_error_context()
+
+
 def check_trampoline_tracer_cleanup():
     import sys
 

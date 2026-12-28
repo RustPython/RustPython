@@ -2947,7 +2947,7 @@ pub(crate) fn datastack_iframe_total_bytes(nlocalsplus: usize, stacksize: usize)
 }
 
 #[cold]
-fn contextualize_observer_error(
+pub(crate) fn contextualize_observer_error(
     exception: PyBaseExceptionRef,
     vm: &VirtualMachine,
 ) -> PyBaseExceptionRef {
@@ -4458,7 +4458,7 @@ impl ExecutingFrame<'_> {
                             let exc_obj: PyObjectRef = exception.clone().into();
                             match monitoring::fire_raise(vm, self.code, offset, &exc_obj) {
                                 Ok(()) => exception,
-                                Err(monitor_exc) => contextualize_observer_error(monitor_exc, vm),
+                                Err(monitor_exc) => monitor_exc,
                             }
                         } else {
                             exception
