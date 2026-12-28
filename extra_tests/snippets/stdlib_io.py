@@ -2469,3 +2469,94 @@ def test_textio_repr_attribute_callbacks():
 
 
 test_textio_repr_attribute_callbacks()
+
+
+def test_textio_snapshot_flags():
+    import gc
+    import weakref
+
+    encoding = "textio_snapshot_flags"
+    events = []
+    flag_ref = None
+
+    class IndexedFlag:
+        def __index__(self):
+            events.append("index")
+            return 0
+
+    class Decoder(codecs.IncrementalDecoder):
+        def __init__(self, errors="strict"):
+            super().__init__(errors)
+            self.initial = True
+
+        def getstate(self):
+            nonlocal flag_ref
+            events.append("getstate")
+            if self.initial:
+                self.initial = False
+                flag = make_flag()
+                if isinstance(flag, IndexedFlag):
+                    flag_ref = weakref.ref(flag)
+                return b"", flag
+            return b"", 0
+
+        def setstate(self, state):
+            pass
+
+        def decode(self, data, final=False):
+            events.append("decode")
+            return bytes(data).decode("ascii")
+
+    def search(name):
+        if name == encoding:
+            return codecs.CodecInfo(
+                name=encoding,
+                encode=codecs.ascii_encode,
+                decode=codecs.ascii_decode,
+                incrementalencoder=codecs.getincrementalencoder("ascii"),
+                incrementaldecoder=Decoder,
+            )
+
+    codecs.register(search)
+    try:
+        for make_flag, error in (
+            (lambda: 0, None),
+            (IndexedFlag, None),
+            (object, TypeError),
+            (lambda: 1 << 63, OverflowError),
+        ):
+            events.clear()
+            with io.TextIOWrapper(io.BytesIO(b"abc"), encoding, newline="\n") as stream:
+                assert stream.read(1) == "a"
+                assert events == ["getstate", "decode"]
+                if error:
+                    with assert_raises(error):
+                        stream.tell()
+                    # Invalid flags must not prevent consuming already-decoded data.
+                    assert stream.read(2) == "bc"
+                    assert events == ["getstate", "decode"]
+                else:
+                    assert stream.tell() == 1
+                    if make_flag is IndexedFlag:
+                        assert events[2] == "index"
+                        assert flag_ref() is not None
+                        assert stream.tell() == 1
+                        assert events.count("index") == 2
+                        stream.seek(0)
+                        assert flag_ref() is None
+
+        # A snapshot can contain the only reference to a Python object that
+        # refers back to the stream. The owned flag must be visible to GC.
+        make_flag = IndexedFlag
+        stream = io.TextIOWrapper(io.BytesIO(b"abc"), encoding, newline="\n")
+        assert stream.read(1) == "a"
+        flag_ref().stream = stream
+        stream_ref = weakref.ref(stream)
+        del stream
+        gc.collect()
+        assert stream_ref() is None and flag_ref() is None
+    finally:
+        codecs.unregister(search)
+
+
+test_textio_snapshot_flags()
