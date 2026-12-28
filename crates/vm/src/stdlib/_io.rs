@@ -5232,8 +5232,12 @@ mod _io {
     impl TextIOWrapper {
         #[inline]
         fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
-            let type_name = zelf.class().slot_name();
-            let type_name = &type_name[..type_name.floor_char_boundary(type_name.len().min(100))];
+            let type_name = {
+                // Heap type names are read-locked. Own the prefix before any
+                // Python attribute or repr callback can change the class.
+                let name = zelf.class().slot_name();
+                name[..name.floor_char_boundary(name.len().min(100))].to_owned()
+            };
             let Some(_guard) = ReprGuard::enter(vm, zelf.as_object()) else {
                 return Err(
                     vm.new_runtime_error(format!("reentrant call inside {type_name}.__repr__"))
@@ -5242,6 +5246,8 @@ mod _io {
             {
                 // Only the initialized check needs the data lock. Attribute
                 // lookup and repr can run Python and reenter the wrapper.
+                // Detach while blocked, as in lock_opt, so a stop-the-world
+                // operation can finish even if it stopped the lock holder.
                 let Some(data) = zelf.data.lock_wrapped(|do_lock| vm.allow_threads(do_lock)) else {
                     return Ok(vm.ctx.new_str(Wtf8Buf::from(format!("<{type_name}>"))));
                 };
