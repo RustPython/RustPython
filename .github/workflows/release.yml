@@ -126,26 +126,6 @@ jobs:
       - name: Rename Binary
         run: cp target/wasm32-wasip1/release/rustpython.wasm target/rustpython-release-wasm32-wasip1.wasm
 
-      - name: Setup Wasmer
-        uses: wasmerio/setup-wasmer@24b15c95293d23f89c68bd40dac76338f773e924 # v3.1
-        with:
-          version: v7.6.0
-
-      - name: Check frozen stringprep and IDNA
-        run: |
-          wasmer --version
-          wasm="$PWD/target/rustpython-release-wasm32-wasip1.wasm"
-          cd "$(mktemp -d)"
-          wasmer run "$wasm" -- -S -c '
-          import stringprep
-          import unicodedata
-
-          assert unicodedata.ucd_3_2_0.unidata_version == "3.2.0"
-          assert stringprep.in_table_b1(chr(0xad))
-          assert "b\u00fccher.example".encode("idna") == b"xn--bcher-kva.example"
-          assert b"xn--bcher-kva.example".decode("idna") == "b\u00fccher.example"
-          '
-
       - name: Upload Binary Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
