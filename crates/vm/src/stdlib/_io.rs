@@ -4487,14 +4487,29 @@ mod _io {
             vm.call_method(zelf.as_object(), "flush", ())?;
             let buffer = text_buffer(&zelf.buffer, vm)?;
             let pos = vm.call_method(&buffer, "tell", ())?;
-            let ((dec_flags, next_input), decoded_chars_used) = {
+            let snapshot = {
                 let data = zelf.lock(vm)?;
                 match (&data.decoder, &data.snapshot) {
-                    (Some(_), Some(snapshot)) => (snapshot.clone(), data.decoded_chars_used),
+                    (Some(_), Some(snapshot)) => pos
+                        .class()
+                        .is(vm.ctx.types.int_type)
+                        .then(|| (snapshot.clone(), data.decoded_chars_used)),
                     _ => return Ok(pos),
                 }
             };
+            // Converting or releasing a non-exact int can run Python. Only
+            // an exact int lets us reuse the snapshot without locking again.
             let pos = Offset::try_from_object(vm, pos)?;
+            let ((dec_flags, next_input), decoded_chars_used) = match snapshot {
+                Some(snapshot) => snapshot,
+                None => {
+                    let data = zelf.lock(vm)?;
+                    match (&data.decoder, &data.snapshot) {
+                        (Some(_), Some(snapshot)) => (snapshot.clone(), data.decoded_chars_used),
+                        _ => return Ok(pos.to_pyobject(vm)),
+                    }
+                }
+            };
             let mut cookie = TextIOCookie {
                 start_pos: pos - next_input.as_bytes().len() as Offset,
                 dec_flags,
