@@ -1623,12 +1623,14 @@ def test_newline_decoder_state_protocol():
     assert decoder.decode("\n") == "\r\n"
     assert decoder.newlines == "\r\n"
 
+    assert decoder.decode("\r") == ""
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
         before = inner.state
         with assert_raises(DeprecationWarning):
             decoder.setstate((b"new", 1 << 64))
         assert inner.state is before
+    assert decoder.decode("\n") == "\r\n"
 
     assert decoder.reset() is sentinel
     assert decoder.newlines is None
