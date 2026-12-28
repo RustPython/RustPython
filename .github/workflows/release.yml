@@ -128,9 +128,12 @@ jobs:
 
       - name: Setup Wasmer
         uses: wasmerio/setup-wasmer@24b15c95293d23f89c68bd40dac76338f773e924 # v3.1
+        with:
+          version: v7.6.0
 
       - name: Check frozen stringprep and IDNA
         run: |
+          wasmer --version
           wasm="$PWD/target/rustpython-release-wasm32-wasip1.wasm"
           cd "$(mktemp -d)"
           wasmer run "$wasm" -- -S -c '
