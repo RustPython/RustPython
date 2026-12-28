@@ -123,7 +123,9 @@ where
         for (_, c) in iter_code_points(&data[..i.bytes]) {
             emit(&mut out, c.to_u32(), big_endian);
         }
-        let err_end = match { iter }.find(|(_, c)| !is_surrogate(c.to_u32())) {
+        // Like CPython's UTF-16 and UTF-32 encoders, report just this
+        // surrogate, then resume at the position returned by the handler.
+        let err_end = match { iter }.next() {
             Some((j, _)) => ctx.position() + j,
             None => ctx.data_len(),
         };

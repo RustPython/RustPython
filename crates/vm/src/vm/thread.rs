@@ -1229,6 +1229,16 @@ pub fn pop_thread_frame() {
     });
 }
 
+/// Only this thread writes its frame pointer; the atomic is for the signal
+/// handler that reads it. A load and a store do, where an atomic swap would lock
+/// the bus twice per Python call.
+#[inline(always)]
+fn replace_current_frame(cache: &FrameSlotCache, frame: *const InterpreterFrame) -> usize {
+    let old = cache.current_frame.load(Ordering::Relaxed);
+    cache.current_frame.store(frame as usize, Ordering::Relaxed);
+    old
+}
+
 /// Set the current thread's top InterpreterFrame pointer.
 /// Returns the previous pointer so it can be restored on pop.
 #[must_use]
@@ -1259,8 +1269,8 @@ pub fn set_current_frame(frame: *const InterpreterFrame) -> *const InterpreterFr
                 }
             }
         }
-        cache.current_frame.swap(frame as usize, Ordering::Relaxed)
-    }) as *const InterpreterFrame
+        replace_current_frame(cache, frame) as *const InterpreterFrame
+    })
 }
 
 /// Lightweight version that only writes to TLS `current_frame`, returning
@@ -1269,8 +1279,7 @@ pub fn set_current_frame(frame: *const InterpreterFrame) -> *const InterpreterFr
 #[inline(always)]
 #[must_use]
 pub fn set_current_frame_nosave(frame: *const InterpreterFrame) -> *const InterpreterFrame {
-    FRAME_SLOT_CACHE.with(|cache| cache.current_frame.swap(frame as usize, Ordering::Relaxed))
-        as *const InterpreterFrame
+    FRAME_SLOT_CACHE.with(|cache| replace_current_frame(cache, frame)) as *const InterpreterFrame
 }
 
 /// Get the current thread's top InterpreterFrame pointer.
