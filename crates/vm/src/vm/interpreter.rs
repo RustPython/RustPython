@@ -289,6 +289,7 @@ where
     vm.wasm_id = bootstrap.wasm_id;
     vm.signal_rx = bootstrap.signal_rx;
 
+    let registration = scopeguard::guard(interpreter_id, runtime::abandon_main_registration);
     thread::enter_vm(&vm, || {
         // Establish GC ownership before allocating interpreter-local roots.
         init_state_objects(&vm);
@@ -300,20 +301,21 @@ where
         if let Err(error) = vm.initialize() {
             vm.startup_error = Some(error);
         } else {
-            thread::enter_vm(&vm, || {
-                for hook in bootstrap.init_hooks {
-                    hook(&vm);
-                }
-                init(&vm);
-            });
             #[cfg(feature = "threading")]
             {
                 let factory = alloc::sync::Arc::new(thread::InterpreterThreadFactory::new(&vm));
                 vm.thread_factory = Some(factory.clone());
                 runtime::publish_thread_factory(vm.state.interpreter_id, &factory);
             }
-            // Publish readiness only after arbitrary-ID thread creation is available.
-            runtime::mark_interpreter_ready(&vm.state);
+            // Hooks can start threads and use the cross-interpreter APIs.
+            vm.state.ready.store(true, Ordering::Release);
+            thread::enter_vm(&vm, || {
+                for hook in bootstrap.init_hooks {
+                    hook(&vm);
+                }
+                init(&vm);
+            });
+            scopeguard::ScopeGuard::into_inner(registration);
         }
     }
 
@@ -471,9 +473,9 @@ impl InterpreterBuilder {
 
     /// Add a custom initialization hook.
     ///
-    /// Hooks run in order on the attached thread after successful core
-    /// initialization, before the interpreter is marked ready. Python threads
-    /// can only be started once all hooks have returned. Use
+    /// Hooks run in order on the attached thread once the interpreter is ready.
+    /// They can import modules and start Python threads. A panic in a later
+    /// hook does not stop threads that have already started. Use
     /// [Self::configure_paths] for configuration needed during startup.
     ///
     /// # Example
@@ -678,7 +680,7 @@ impl Interpreter {
     /// Whether this is the PEP 734 process main interpreter (`get_main()`).
     ///
     /// Unlike [`Interpreter::is_main`], which is set for every top-level
-    /// interpreter, this is true only for the first one to finish startup.
+    /// interpreter, this follows registration order. See [`runtime::main_interpreter_id`].
     #[inline]
     #[must_use]
     pub fn is_process_main(&self) -> bool {
@@ -3419,20 +3421,6 @@ for _ in range(40):
             ran.load(Ordering::Acquire),
             "the callback never ran once the world started again"
         );
-    }
-
-    /// The process main id is recorded once and is stable across later creates.
-    #[test]
-    fn process_main_id_recorded_and_stable() {
-        // At least one main exists by now (this one, if not an earlier test), so
-        // `get_main()` is populated.
-        let main = Interpreter::without_stdlib(Default::default());
-        let recorded = runtime::main_interpreter_id().expect("a process main exists");
-
-        // Recording is once-only: further interpreters do not displace it.
-        let _sub = main.create_subinterpreter();
-        let _main2 = Interpreter::without_stdlib(Default::default());
-        assert_eq!(runtime::main_interpreter_id(), Some(recorded));
     }
 
     /// A second top-level interpreter must keep the first interpreter's hash

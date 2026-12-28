@@ -12,7 +12,9 @@
 use crate::common::rc::PyRc;
 use crate::vm::PyGlobalState;
 use core::sync::atomic::{AtomicI64, Ordering};
+use indexmap::IndexMap;
 use parking_lot::Mutex;
+#[cfg(feature = "threading")]
 use std::collections::HashMap;
 
 /// Where an interpreter state came from (mirrors CPython `_PyInterpreterState_GetWhence`).
@@ -51,6 +53,7 @@ struct RegistryEntry {
     #[cfg(feature = "threading")]
     thread_factory: alloc::sync::Weak<super::thread::InterpreterThreadFactory>,
     whence: InterpreterWhence,
+    main_candidate: bool,
     /// Weak handle so the registry does not keep interpreters alive.
     /// Type matches `PyRc` (Arc when threading, Rc otherwise).
     #[cfg(feature = "threading")]
@@ -59,16 +62,10 @@ struct RegistryEntry {
     state: alloc::rc::Weak<PyGlobalState>,
 }
 
-/// `main_id` value before any top-level interpreter has finished startup.
-const NO_MAIN_INTERPRETER: i64 = -1;
-
 struct InterpreterRegistry {
     next_id: AtomicI64,
-    /// Id of the first ready `is_main` interpreter (PEP 734 `get_main()`),
-    /// or [`NO_MAIN_INTERPRETER`].
-    main_id: AtomicI64,
-    /// id → entry. Main interpreter is always id 0 when created first.
-    entries: Mutex<HashMap<i64, RegistryEntry>>,
+    // Registration order can differ from ID allocation order on concurrent builds.
+    entries: Mutex<IndexMap<i64, RegistryEntry>>,
 }
 
 impl InterpreterRegistry {
@@ -77,8 +74,7 @@ impl InterpreterRegistry {
             // Monotonic ids starting at 0. Concurrent Interpreter construction
             // (e.g. cargo test threads) must never share an id.
             next_id: AtomicI64::new(0),
-            main_id: AtomicI64::new(NO_MAIN_INTERPRETER),
-            entries: Mutex::new(HashMap::new()),
+            entries: Mutex::new(IndexMap::new()),
         }
     }
 }
@@ -273,18 +269,17 @@ impl InterpreterConfig {
     }
 }
 
-/// Id of the main interpreter (PEP 734 `get_main()`), or `None` until the first
-/// top-level interpreter finishes startup.
+/// Id of the first live top-level interpreter in registration order (PEP 734
+/// `get_main()`). A failed bootstrap relinquishes its place even if a worker
+/// still holds the interpreter state.
 ///
 /// This is distinct from [`PyGlobalState::is_main`]: every top-level (non-sub)
-/// interpreter carries `is_main` for its own signal / main-thread bookkeeping,
-/// but only the first one to finish startup becomes *the* main.
+/// interpreter carries `is_main` for its own signal / main-thread bookkeeping.
 #[must_use]
 pub fn main_interpreter_id() -> Option<i64> {
-    match registry().main_id.load(Ordering::Acquire) {
-        NO_MAIN_INTERPRETER => None,
-        id => Some(id),
-    }
+    registry().entries.lock().iter().find_map(|(&id, entry)| {
+        (entry.main_candidate && entry.state.strong_count() > 0).then_some(id)
+    })
 }
 
 /// Allocate a unique interpreter id.
@@ -342,6 +337,7 @@ fn insert_registry_entry(state: &PyRc<PyGlobalState>) {
             #[cfg(feature = "threading")]
             thread_factory: alloc::sync::Weak::new(),
             whence: state.whence,
+            main_candidate: state.is_main,
             state: PyRc::downgrade(state),
         },
     );
@@ -359,19 +355,11 @@ pub(crate) fn register_interpreter(state: &PyRc<PyGlobalState>) {
     }
 }
 
-/// Registration is needed for fork before running Python. Only a successful
-/// bootstrap may claim the process main ID, since a hook can unwind.
-pub(crate) fn mark_interpreter_ready(state: &PyGlobalState) {
-    state.ready.store(true, Ordering::Release);
-    if state.is_main {
-        // Additional top-level interpreters keep their own `is_main` flag but
-        // do not displace the recorded main.
-        let _ = registry().main_id.compare_exchange(
-            NO_MAIN_INTERPRETER,
-            state.interpreter_id,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        );
+/// Workers started by a hook can outlive a panic. Keep them visible to fork
+/// and stop-the-world until the last reference to the state is gone.
+pub(crate) fn abandon_main_registration(id: i64) {
+    if let Some(entry) = registry().entries.lock().get_mut(&id) {
+        entry.main_candidate = false;
     }
 }
 

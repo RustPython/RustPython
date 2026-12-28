@@ -722,12 +722,6 @@ pub(crate) mod _thread {
                 "can't create new thread at interpreter shutdown".into(),
             ));
         }
-        // A later hook can still unwind without returning an owner for the worker.
-        if !vm.state.ready.load(Ordering::Acquire) {
-            return Err(
-                vm.new_runtime_error("can't start new thread during interpreter initialization")
-            );
-        }
         Ok(())
     }
 

@@ -955,8 +955,8 @@ pub struct PyGlobalState {
     /// How this interpreter was created.
     pub whence: runtime::InterpreterWhence,
     /// True for every top-level (non-sub) interpreter, each of which keeps its
-    /// own signal and main-thread bookkeeping. Only the first one to finish startup
-    /// becomes *the* process main — see [`runtime::main_interpreter_id`].
+    /// own signal and main-thread bookkeeping. For the process main interpreter
+    /// see [`runtime::main_interpreter_id`].
     pub is_main: bool,
     pub config: PyConfig,
     /// `config.inspect`, which `PyConfig_Set` can change at runtime.
@@ -1055,7 +1055,7 @@ pub struct PyGlobalState {
     pub own_gil: bool,
     /// `threads.main`: the ident of the thread running `__main__`, if any.
     pub running_main: AtomicCell<Option<u64>>,
-    /// True once core initialization and all startup hooks have succeeded.
+    /// True after core initialization, before embedding hooks run.
     pub ready: AtomicBool,
     /// Optional ID refcount used by `_interpreters.create(reqrefs=True)`.
     pub id_refcount: AtomicI64,

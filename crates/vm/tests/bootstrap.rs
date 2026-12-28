@@ -1,36 +1,43 @@
 #![cfg(test)]
 #![cfg(not(target_os = "wasi"))]
 
+use core::{panic::AssertUnwindSafe, sync::atomic::Ordering};
 use rustpython_vm::Interpreter;
+use std::panic::catch_unwind;
 
-// The main ID is claimed once. Run in a separate process from other VM tests.
+// Other tests in the same process could register the main interpreter first.
 #[test]
 fn retry_after_panicking_init_hook() {
-    let failed = std::panic::catch_unwind(|| {
-        Interpreter::with_init(Default::default(), |_| panic!("abort startup"))
-    });
-    assert!(failed.is_err());
+    // Keep the failed state alive as a worker started by the hook would.
+    let mut retained = None;
+    let failed = catch_unwind(AssertUnwindSafe(|| {
+        Interpreter::with_init(Default::default(), |vm| {
+            retained = Some(vm.state.clone());
+            panic!("abort startup");
+        })
+    }));
+    assert!(failed.is_err() && retained.is_some());
 
     let retry = Interpreter::builder(Default::default())
         .init_hook(|vm| {
+            let _nested = Interpreter::without_stdlib(Default::default());
             let interps = vm.import("_interpreters", 0).unwrap();
-            assert!(vm.call_method(&interps, "get_main", ()).is_err());
+            let main = vm.call_method(&interps, "get_main", ()).unwrap();
+            let current = vm.call_method(&interps, "get_current", ()).unwrap();
+            assert!(vm.bool_eq(&main, &current).unwrap());
+            assert!(vm.state.ready.load(Ordering::Acquire));
 
             #[cfg(feature = "threading")]
             {
-                use rustpython_vm::AsObject;
                 let thread = vm.import("_thread", 0).unwrap();
                 let worker = thread.get_attr("get_ident", vm).unwrap();
-                let args = (worker.clone(), vm.ctx.empty_tuple.clone());
-                for result in [
-                    vm.call_method(&thread, "start_new_thread", args),
-                    vm.call_method(&thread, "start_joinable_thread", (worker,)),
-                ] {
-                    let err = result.unwrap_err();
-                    assert!(err.fast_isinstance(vm.ctx.exceptions.runtime_error));
-                }
+                let handle = vm
+                    .call_method(&thread, "start_joinable_thread", (worker,))
+                    .unwrap();
+                vm.call_method(&handle, "join", ()).unwrap();
             }
         })
         .build();
+    let _sub = retry.create_subinterpreter();
     assert!(retry.is_process_main());
 }

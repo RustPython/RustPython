@@ -17,6 +17,7 @@ impl InterpreterBuilderExt for InterpreterBuilder {
     fn init_stdlib(self) -> Self {
         let defs = rustpython_stdlib::stdlib_module_defs(&self.ctx);
         let builder = self.add_native_modules(&defs);
+        // Defer provider installation until build, before startup can import ssl.
         #[cfg(all(feature = "ssl-rustls-aws-lc", not(target_arch = "wasm32")))]
         let builder = builder.configure_settings(|_| install_default_tls_provider());
 
