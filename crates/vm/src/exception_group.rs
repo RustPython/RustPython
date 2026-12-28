@@ -500,6 +500,9 @@ pub(super) mod types {
             derived.base.set_traceback(Some(tb));
         }
         derived.base.set_context(orig.base.__context__());
+        if orig.base.is_contextualized() {
+            derived.base.mark_contextualized();
+        }
         derived.base.set_cause(orig.base.__cause__());
 
         // CPython copies notes only when they are a sequence, excluding dicts.
