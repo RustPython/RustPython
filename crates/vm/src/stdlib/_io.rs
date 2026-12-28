@@ -166,8 +166,9 @@ mod _io {
         AsObject, Context, Py, PyAtomicRef, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
         TryFromBorrowedObject, TryFromObject,
         builtins::{
-            PyBaseExceptionRef, PyBool, PyByteArray, PyBytes, PyBytesRef, PyDict, PyMemoryView,
-            PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str, PyUtf8StrRef,
+            PyBaseExceptionRef, PyBool, PyByteArray, PyBytes, PyBytesRef, PyDict, PyInt,
+            PyMemoryView, PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str,
+            PyUtf8StrRef,
         },
         class::StaticType,
         common::lock::{
@@ -182,6 +183,7 @@ mod _io {
             ArgMemoryBuffer, ArgNulFreeStr, ArgumentError, Either, FromArgs, FsPath, FuncArgs,
             IntoFuncArgs, OptionalArg, OptionalOption, Param, PySetterValue, PySsize,
         },
+        object::{Traverse, TraverseFn},
         protocol::{
             BufferDescriptor, BufferMethods, BufferResizeGuard, PyBuffer, PyIterReturn, VecBuffer,
         },
@@ -3288,7 +3290,7 @@ mod _io {
         // these are more state than configuration
         pending: PendingWrites,
         telling: bool,
-        snapshot: Option<(i32, PyBytesRef)>,
+        snapshot: Option<(PyObjectRef, PyBytesRef)>,
         decoded_chars: Option<PyStrRef>,
         // number of characters we've consumed from decoded_chars
         decoded_chars_used: Utf8size,
@@ -3316,6 +3318,13 @@ mod _io {
     }
 
     impl PendingWrite {
+        fn into_object(self) -> PyObjectRef {
+            match self {
+                Self::Utf8(s) => s.into_object(),
+                Self::Bytes(b) => b.into_object(),
+            }
+        }
+
         fn as_bytes(&self) -> &[u8] {
             match self {
                 Self::Utf8(s) => s.as_bytes(),
@@ -3325,6 +3334,14 @@ mod _io {
     }
 
     impl PendingWrites {
+        fn entries(&self) -> &[PendingWrite] {
+            match &self.data {
+                PendingWritesData::None => &[],
+                PendingWritesData::One(write) => core::slice::from_ref(write),
+                PendingWritesData::Many(writes) => writes,
+            }
+        }
+
         fn push(&mut self, write: PendingWrite) {
             self.num_bytes += write.as_bytes().len();
             self.data = match core::mem::take(&mut self.data) {
@@ -3531,7 +3548,7 @@ mod _io {
     }
 
     #[pyattr]
-    #[pyclass(name = "TextIOWrapper", base = _TextIOBase)]
+    #[pyclass(name = "TextIOWrapper", base = _TextIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct TextIOWrapper {
         _base: _TextIOBase,
@@ -3544,6 +3561,57 @@ mod _io {
         write_through: AtomicBool,
         data: PyThreadMutex<Option<TextIOData>>,
         finalizing: AtomicBool,
+    }
+
+    // SAFETY: Each visited field owns a separate Python reference. The data
+    // guard prevents mutation during traversal; no Python callbacks run here.
+    unsafe impl Traverse for TextIOWrapper {
+        fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+            self.buffer.traverse(tracer);
+            self.encoding.traverse(tracer);
+            if let Ok(data) = self.data.try_lock()
+                && let Some(data) = &*data
+            {
+                if let Some((encoder, _)) = &data.encoder {
+                    encoder.traverse(tracer);
+                }
+                data.decoder.traverse(tracer);
+                data.errors.traverse(tracer);
+                data.decoded_chars.traverse(tracer);
+                if let Some((flags, input)) = &data.snapshot {
+                    flags.traverse(tracer);
+                    input.traverse(tracer);
+                }
+                for write in data.pending.entries() {
+                    match write {
+                        PendingWrite::Utf8(s) => s.traverse(tracer),
+                        PendingWrite::Bytes(b) => b.traverse(tracer),
+                    }
+                }
+            }
+        }
+
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            out.extend(self.buffer.store(None));
+            out.extend(self.encoding.store(None));
+            if let Some(data) = core::mem::take(&mut self.data).into_inner() {
+                out.extend(data.encoder.map(|(encoder, _)| encoder));
+                out.extend(data.decoder);
+                out.extend(data.decoded_chars.map(PyRef::into_object));
+                match data.pending.data {
+                    PendingWritesData::None => {}
+                    PendingWritesData::One(write) => out.push(write.into_object()),
+                    PendingWritesData::Many(writes) => {
+                        out.extend(writes.into_iter().map(PendingWrite::into_object));
+                    }
+                }
+                if let Some((flags, input)) = data.snapshot {
+                    out.push(flags);
+                    out.push(input.into_object());
+                }
+                out.push(data.errors.into_object());
+            }
+        }
     }
 
     impl Default for TextIOWrapper {
@@ -3746,7 +3814,7 @@ mod _io {
 
         fn set_snapshot(
             &self,
-            snapshot: Option<(i32, PyBytesRef)>,
+            snapshot: Option<(PyObjectRef, PyBytesRef)>,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             let _ = {
@@ -3836,7 +3904,8 @@ mod _io {
             };
             let dec_state = if telling {
                 let state = vm.call_method(&decoder, "getstate", ())?;
-                Some(parse_decoder_state(state, vm)?)
+                let (buffer, flags) = unpack_decoder_state(&state, vm)?;
+                Some((decoder_state_buffer(buffer, vm)?, flags.clone()))
             } else {
                 None
             };
@@ -4435,7 +4504,10 @@ mod _io {
                     ))
                 })?;
                 let decoder = {
-                    zelf.set_snapshot(Some((cookie.dec_flags, input_chunk.clone())), vm)?;
+                    zelf.set_snapshot(
+                        Some((cookie.dec_flags.to_pyobject(vm), input_chunk.clone())),
+                        vm,
+                    )?;
                     zelf.lock(vm)?
                         .decoder
                         .clone()
@@ -4456,7 +4528,7 @@ mod _io {
                 zelf.lock(vm)?.decoded_chars_used = num_to_skip;
             } else {
                 zelf.set_snapshot(
-                    Some((cookie.dec_flags, PyBytes::from(vec![]).into_ref(&vm.ctx))),
+                    Some((cookie.dec_flags.to_pyobject(vm), vm.ctx.new_bytes(vec![]))),
                     vm,
                 )?;
             }
@@ -4510,9 +4582,19 @@ mod _io {
                     }
                 }
             };
+            // Read-side snapshots own the opaque flag. Like the C "i"
+            // conversion, interpret it only when constructing a cookie.
+            let flags_are_int = dec_flags.downcast_ref::<PyInt>().is_some();
+            let flags = decoder_state_flags(&dec_flags, vm)?;
+            drop(dec_flags);
+            let decoded_chars_used = if flags_are_int {
+                decoded_chars_used
+            } else {
+                zelf.lock(vm)?.decoded_chars_used
+            };
             let mut cookie = TextIOCookie {
                 start_pos: pos - next_input.as_bytes().len() as Offset,
-                dec_flags,
+                dec_flags: flags,
                 ..Default::default()
             };
             if decoded_chars_used.bytes == 0 {
@@ -4531,18 +4613,7 @@ mod _io {
                 let state = vm.call_method(&decoder, "getstate", ())?;
                 let (buffer, flags) = unpack_decoder_state(&state, vm)?;
                 // DECODER_GETSTATE parses "Oi" before checking the buffer type.
-                let flags = flags.try_index(vm)?;
-                let flags = flags.as_bigint();
-                let flags = i32::try_from(flags).map_err(|_| {
-                    let message = if core::ffi::c_long::try_from(flags).is_err() {
-                        "Python int too large to convert to C long"
-                    } else if flags.sign() == rustpython_bigint::Sign::Minus {
-                        "signed integer is less than minimum"
-                    } else {
-                        "signed integer is greater than maximum"
-                    };
-                    vm.new_overflow_error(message)
-                })?;
+                let flags = decoder_state_flags(flags, vm)?;
                 Ok((decoder_state_buffer(buffer, vm)?, flags))
             };
             let decoder_decode = |b: &[u8]| {
@@ -5159,13 +5230,25 @@ mod _io {
         })
     }
 
-    fn parse_decoder_state(state: PyObjectRef, vm: &VirtualMachine) -> PyResult<(PyBytesRef, i32)> {
-        let (buffer, flags) = unpack_decoder_state(&state, vm)?;
-        let buffer = decoder_state_buffer(buffer, vm)?;
-        let flags = flags
-            .downcast_ref::<crate::builtins::PyInt>()
-            .ok_or_else(|| vm.new_type_error("illegal decoder state"))?;
-        Ok((buffer, flags.try_to_primitive(vm)?))
+    fn decoder_state_flags(flags: &PyObject, vm: &VirtualMachine) -> PyResult<i32> {
+        let indexed;
+        let flags = if let Some(flags) = flags.downcast_ref::<PyInt>() {
+            flags
+        } else {
+            indexed = flags.try_index(vm)?;
+            &indexed
+        };
+        let flags = flags.as_bigint();
+        i32::try_from(flags).map_err(|_| {
+            let message = if core::ffi::c_long::try_from(flags).is_err() {
+                "Python int too large to convert to C long"
+            } else if flags.sign() == rustpython_bigint::Sign::Minus {
+                "signed integer is less than minimum"
+            } else {
+                "signed integer is greater than maximum"
+            };
+            vm.new_overflow_error(message)
+        })
     }
 
     impl TextIOData {
