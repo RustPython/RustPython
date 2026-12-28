@@ -853,6 +853,63 @@ def test_text_codec_factory_order():
 test_text_codec_factory_order()
 
 
+def test_text_init_capability_order():
+    events = []
+
+    class ProbeError(Exception):
+        pass
+
+    class Binary(BytesIO):
+        def __getattribute__(self, name):
+            if name == "read1":
+                record("read1")
+            return super().__getattribute__(name)
+
+        def readable(self):
+            record("readable")
+            return super().readable()
+
+        def writable(self):
+            record("writable")
+            return super().writable()
+
+        def seekable(self):
+            record("seekable")
+            return super().seekable()
+
+        def tell(self):
+            record("tell")
+            return super().tell()
+
+    def record(name):
+        events.append(name)
+        if name == fail:
+            raise ProbeError(name)
+
+    order = ["readable", "writable", "seekable", "read1", "tell"]
+    fail = None
+    with TextIOWrapper(Binary(), encoding="ascii"):
+        assert events == order
+
+    for index, fail in enumerate(order):
+        events.clear()
+        with assert_raises(ProbeError) as error:
+            TextIOWrapper(Binary(), encoding="ascii")
+        assert str(error.exception) == fail
+        assert events == order[: index + 1]
+
+    # Codec lookup failure wins over user callbacks. Neither probing method
+    # lookup nor calling seekable() should have happened yet.
+    fail = "read1"
+    events.clear()
+    with assert_raises(LookupError):
+        TextIOWrapper(Binary(), encoding="unknown-textio-test-capability-codec")
+    assert events == []
+
+
+test_text_init_capability_order()
+
+
 def test_text_chunk_interruption():
     from errno import EINTR, EIO
 

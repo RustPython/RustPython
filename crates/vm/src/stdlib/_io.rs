@@ -3611,12 +3611,13 @@ mod _io {
             let encoding =
                 Self::resolve_encoding(args.encoding.map(ArgNulFreeStr::into_utf8_ref), vm)?;
 
-            let has_read1 = vm.get_attribute_opt(&buffer, "read1")?.is_some();
-            let seekable = vm.call_method(&buffer, "seekable", ())?.try_to_bool(vm)?;
-
+            // Finish codec lookup and construction before probing the
+            // buffer's remaining capabilities, as CPython does.
             let (encoder, decoder) =
                 Self::find_coder(&buffer, encoding.as_str(), &errors, newline, vm)?;
-            if let Some((encoder, None)) = &encoder {
+            let seekable = vm.call_method(&buffer, "seekable", ())?.try_to_bool(vm)?;
+            let has_read1 = vm.get_attribute_opt(&buffer, "read1")?.is_some();
+            if seekable && let Some((encoder, None)) = &encoder {
                 Self::adjust_encoder_state_for_bom(encoder, &buffer, vm)?;
             }
 
@@ -3962,10 +3963,6 @@ mod _io {
             buffer: &PyObject,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            let seekable = vm.call_method(buffer, "seekable", ())?.try_to_bool(vm)?;
-            if !seekable {
-                return Ok(());
-            }
             let pos = vm.call_method(buffer, "tell", ())?;
             if vm.bool_eq(&pos, vm.ctx.new_int(0).as_ref())? {
                 return Ok(());
@@ -4225,7 +4222,9 @@ mod _io {
                 self.set_decoded_chars(None, vm)?;
                 self.set_snapshot(None, vm)?;
                 let encoder = self.lock(vm)?.encoder.clone();
-                if let Some((encoder, None)) = encoder {
+                if let Some((encoder, None)) = encoder
+                    && vm.call_method(&buffer, "seekable", ())?.try_to_bool(vm)?
+                {
                     TextIOWrapper::adjust_encoder_state_for_bom(&encoder, &buffer, vm)?;
                 }
             }
