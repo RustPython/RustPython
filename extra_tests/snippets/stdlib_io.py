@@ -2852,3 +2852,35 @@ def test_iobase_readlines_uses_stream_length_hint():
 
 
 test_iobase_readlines_uses_stream_length_hint()
+
+
+# The abstract Clinic stubs still convert size to C int before dispatch.
+def test_abstract_io_size_uses_c_int():
+    class Size:
+        def __init__(self, value):
+            self.value = value
+            self.calls = 0
+
+        def __index__(self):
+            self.calls += 1
+            return self.value
+
+    for method in (
+        BufferedIOBase().read,
+        BufferedIOBase().read1,
+        io.TextIOBase().read,
+        io.TextIOBase().readline,
+    ):
+        for value in (-(2**31), 2**31 - 1):
+            size = Size(value)
+            with assert_raises(io.UnsupportedOperation):
+                method(size)
+            assert size.calls == 1
+        for value in (-(2**31) - 1, 2**31):
+            size = Size(value)
+            with assert_raises(OverflowError):
+                method(size)
+            assert size.calls == 1
+
+
+test_abstract_io_size_uses_c_int()
