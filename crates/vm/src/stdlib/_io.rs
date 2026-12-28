@@ -830,7 +830,7 @@ mod _io {
     impl IterNext for _IOBase {
         fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
             let line = vm.call_method(zelf, "readline", ())?;
-            Ok(if !line.try_to_bool(vm)? {
+            Ok(if line.length(vm)? == 0 {
                 PyIterReturn::StopIteration(None)
             } else {
                 PyIterReturn::Return(line)

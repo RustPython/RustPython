@@ -2378,6 +2378,43 @@ def test_buffered_iteration_uses_bytes_payload():
 test_buffered_iteration_uses_bytes_payload()
 
 
+def test_iobase_iteration_uses_line_length():
+    class Line(bytes):
+        def __bool__(self):
+            raise AssertionError("iteration called __bool__")
+
+        def __len__(self):
+            if self == b"broken":
+                raise ValueError("line length failed")
+            return super().__len__()
+
+    for base in (io.IOBase, io.RawIOBase, io.BufferedIOBase, io.TextIOBase):
+
+        class Stream(base):
+            def readline(self):
+                return line
+
+        stream = Stream()
+        line = Line(b"data")
+        assert next(stream) is line
+
+        line = Line(b"")
+        with assert_raises(StopIteration):
+            next(stream)
+
+        line = Line(b"broken")
+        with assert_raises(ValueError) as caught:
+            next(stream)
+        assert str(caught.exception) == "line length failed"
+
+        line = 1
+        with assert_raises(TypeError):
+            next(stream)
+
+
+test_iobase_iteration_uses_line_length()
+
+
 def test_textio_tell_restores_decoder_after_cookie_replay():
     # The third getstate() is from replay, not the initial read or the saved
     # state. Use no newline wrapper so the decoder's state reaches tell().
