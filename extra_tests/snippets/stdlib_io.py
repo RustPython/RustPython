@@ -1153,6 +1153,42 @@ def test_iobase_line_callbacks():
     sink.writelines([b"a", b"b"])
     assert sink.calls == [b"a", b"a", b"b"]
 
+    for retry in (False, True):
+        events = []
+
+        class Line(bytes):
+            def __del__(self):
+                events.append("line dropped")
+
+        class WriteResult:
+            def __del__(self):
+                events.append("result dropped")
+
+        class Lines:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                events.append("next")
+                if len(events) > 1:
+                    raise StopIteration
+                return Line(b"x")
+
+        class LifetimeSink(IOBase):
+            def write(self, line):
+                assert line == b"x"
+                events.append("write")
+                if retry and len(events) == 2:
+                    raise InterruptedError(errno.EINTR, "interrupted")
+                return WriteResult()
+
+        assert LifetimeSink().writelines(Lines()) is None
+        assert events == ["next"] + ["write"] * (1 + retry) + [
+            "line dropped",
+            "result dropped",
+            "next",
+        ]
+
 
 test_iobase_line_callbacks()
 
