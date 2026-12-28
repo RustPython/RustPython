@@ -642,6 +642,47 @@ def test_text_position_checks_attachment_and_closed_first():
             assert str(error.exception) == "I/O operation on closed file."
 
 
+def test_textio_attribute_state():
+    stream = io.TextIOWrapper.__new__(io.TextIOWrapper)
+    assert stream.closed is True
+    with assert_raises(ValueError) as exc:
+        stream.newlines
+    assert str(exc.exception) == "I/O operation on uninitialized object"
+
+    class Buffer(io.BytesIO):
+        @property
+        def closed(self):
+            return self.closed_value
+
+    buffer = Buffer(b"a\rb\n")
+    buffer.closed_value = False
+    stream.__init__(buffer, encoding="utf-8", newline="")
+    assert stream.read() == "a\rb\n"
+    assert stream.newlines == ("\r", "\n")
+    marker = object()
+    buffer.closed_value = marker
+    assert stream.closed is marker
+    buffer.closed_value = False
+
+    assert stream.detach() is buffer
+    with assert_raises(ValueError) as exc:
+        stream.closed
+    assert str(exc.exception) == "underlying buffer has been detached"
+    with assert_raises(ValueError) as exc:
+        stream.newlines
+    assert str(exc.exception) == "underlying buffer has been detached"
+
+    with assert_raises(LookupError):
+        stream.__init__(io.BytesIO(), encoding="unknown-textio-test-codec")
+    assert stream.closed is True
+    with assert_raises(ValueError) as exc:
+        stream.newlines
+    assert str(exc.exception) == "I/O operation on uninitialized object"
+
+
+test_textio_attribute_state()
+
+
 def test_text_isatty_forwards_without_closed_check():
     calls = []
     sentinel = object()

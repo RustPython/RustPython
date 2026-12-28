@@ -4345,7 +4345,7 @@ mod _io {
 
         #[pygetset]
         fn newlines(&self, vm: &VirtualMachine) -> PyResult<Option<PyObjectRef>> {
-            let decoder = self.lock(vm)?.decoder.clone();
+            let decoder = self.lock_attached(vm)?.decoder.clone();
             let Some(decoder) = decoder else {
                 return Ok(None);
             };
@@ -5184,7 +5184,11 @@ mod _io {
         #[pygetset]
         fn closed(&self, vm: &VirtualMachine) -> PyResult {
             let buffer = {
-                let _textio = self.lock(vm)?;
+                let data = self.lock_opt(vm)?;
+                if data.is_none() {
+                    // A partially initialized or cleared wrapper is closed.
+                    return Ok(vm.ctx.new_bool(true).into());
+                }
                 text_buffer(&self.buffer, vm)?
             };
             buffer.get_attr("closed", vm)
