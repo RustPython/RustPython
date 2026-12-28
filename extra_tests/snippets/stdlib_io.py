@@ -2170,3 +2170,91 @@ def test_buffered_iteration_uses_bytes_payload():
 
 
 test_buffered_iteration_uses_bytes_payload()
+
+
+def test_textio_tell_restores_decoder_after_cookie_replay():
+    # The third getstate() is from replay, not the initial read or the saved
+    # state. Use no newline wrapper so the decoder's state reaches tell().
+    events = []
+    read_state = (b"", 0)
+    saved_state = (b"bc", 17)
+    index_error = ValueError("replay index failed")
+    restore_error = RuntimeError("restore failed")
+
+    class ReplayFlags:
+        def __index__(self):
+            events.append("index")
+            assert wrapper.readable()
+            if mode in ("index_error", "both_errors"):
+                raise index_error
+            return 0
+
+    class Decoder(codecs.IncrementalDecoder):
+        def __init__(self, errors):
+            super().__init__(errors)
+            self.state_calls = 0
+            self.position = 0
+
+        def decode(self, data, final=False):
+            self.position += len(data)
+            return bytes(data).decode("ascii")
+
+        def getstate(self):
+            self.state_calls += 1
+            if self.state_calls == 1:
+                return read_state
+            if self.state_calls == 2:
+                assert self.position == 4
+                return saved_state
+            buffer = bytearray() if mode == "bad_buffer" else b""
+            return buffer, ReplayFlags()
+
+        def reset(self):
+            self.position = 0
+
+        def setstate(self, state):
+            assert state is saved_state
+            events.append("restore")
+            if mode == "both_errors":
+                raise restore_error
+            self.position = 4
+
+    def search(name):
+        if name == "rustpython_test_tell_replay":
+            return codecs.CodecInfo(
+                codecs.ascii_encode,
+                codecs.ascii_decode,
+                incrementalencoder=codecs.getincrementalencoder("ascii"),
+                incrementaldecoder=Decoder,
+                name=name,
+            )
+
+    codecs.register(search)
+    try:
+        for mode in ("success", "index_error", "bad_buffer", "both_errors"):
+            events.clear()
+            with io.TextIOWrapper(
+                io.BytesIO(b"abcd"),
+                encoding="rustpython_test_tell_replay",
+                newline="\n",
+            ) as wrapper:
+                assert wrapper.read(1) == "a"
+                if mode == "success":
+                    assert wrapper.tell() == 1
+                elif mode == "bad_buffer":
+                    with assert_raises(TypeError) as exc:
+                        wrapper.tell()
+                    assert "first item should be a bytes object" in str(exc.exception)
+                else:
+                    want = restore_error if mode == "both_errors" else index_error
+                    with assert_raises(type(want)) as exc:
+                        wrapper.tell()
+                    assert exc.exception is want
+                    if mode == "both_errors":
+                        assert want.__context__ is index_error
+                assert events == ["index", "restore"]
+    finally:
+        codecs.unregister(search)
+
+
+test_textio_tell_restores_decoder_after_cookie_replay()
