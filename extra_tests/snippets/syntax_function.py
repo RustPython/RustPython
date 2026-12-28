@@ -223,6 +223,15 @@ def check_monitoring_callback_error_context():
         except* OSError:
             pass
 
+    # `except*` wraps a new error and an unhandled part in a new group, which
+    # has no context.
+    def raise_new_group(code, offset, exc):
+        monitor.register_callback(tool, event, None)
+        try:
+            raise ExceptionGroup("", [ValueError(), OSError()])
+        except* ValueError:
+            raise RuntimeError
+
     # Only the event of the suspended caller reaches the failing callback.
     def after_leaf(failing):
         def callback(code, offset, exc):
@@ -244,6 +253,12 @@ def check_monitoring_callback_error_context():
                 monitor.events.RAISE,
                 after_leaf(clear_context),
                 RuntimeError,
+                type(None),
+            ),
+            (
+                monitor.events.RAISE,
+                after_leaf(raise_new_group),
+                ExceptionGroup,
                 type(None),
             ),
             (

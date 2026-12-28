@@ -2953,9 +2953,9 @@ fn contextualize_observer_error(
 ) -> PyBaseExceptionRef {
     // A callback can fail while binding its arguments, before
     // any Python frame has established the exception chain.
-    // Once it has been, both fields can be empty because the callback
-    // cleared them.
-    if !exception.is_contextualized()
+    // After that, both fields can still be empty, for example because the
+    // callback cleared them.
+    if !exception.is_raised_in_frame()
         && exception.traceback().is_none()
         && exception.__context__().is_none()
     {
@@ -4491,6 +4491,7 @@ impl ExecutingFrame<'_> {
                         offset: u32,
                         vm: &VirtualMachine,
                     ) -> FrameResult {
+                        exception.mark_raised_in_frame();
                         frame.unwind_blocks(vm, UnwindReason::Raising { exception, offset })
                     }
                     match unwind_instruction_exception(self, exception, idx as u32, vm) {
