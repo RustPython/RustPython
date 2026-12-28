@@ -2959,6 +2959,30 @@ pub(crate) fn contextualize_observer_error(
     exception
 }
 
+/// Fire the RAISE or RERAISE monitoring event. If the callback raises, its
+/// exception replaces the original one.
+///
+/// Kept out of the eval loop, whose native frame every recursion pays for.
+#[cold]
+#[inline(never)]
+fn fire_raise_event(
+    vm: &VirtualMachine,
+    code: &Py<PyCode>,
+    offset: u32,
+    exception: PyBaseExceptionRef,
+    is_reraise: bool,
+) -> PyBaseExceptionRef {
+    let result = if is_reraise {
+        monitoring::fire_reraise(vm, code, offset, exception.as_object())
+    } else {
+        monitoring::fire_raise(vm, code, offset, exception.as_object())
+    };
+    match result {
+        Ok(()) => exception,
+        Err(monitor_exc) => monitor_exc,
+    }
+}
+
 /// Handle an exception propagating into a suspended caller frame in the
 /// trampoline. Adds a traceback entry at the caller's call site, then
 /// tries the caller's exception table via `unwind_blocks`.
@@ -4438,31 +4462,15 @@ impl ExecutingFrame<'_> {
                         );
                     }
 
-                    // Fire RAISE or RERAISE monitoring event.
-                    // If the callback raises, replace the original exception.
-                    let exception = {
-                        let mon_events = vm.state.monitoring_events.load();
-                        if is_reraise {
-                            if mon_events & MonitoringEvent::Reraise.mask() != 0 {
-                                let offset = idx as u32 * 2;
-                                let exc_obj: PyObjectRef = exception.clone().into();
-                                match monitoring::fire_reraise(vm, self.code, offset, &exc_obj) {
-                                    Ok(()) => exception,
-                                    Err(monitor_exc) => monitor_exc,
-                                }
-                            } else {
-                                exception
-                            }
-                        } else if mon_events & MonitoringEvent::Raise.mask() != 0 {
-                            let offset = idx as u32 * 2;
-                            let exc_obj: PyObjectRef = exception.clone().into();
-                            match monitoring::fire_raise(vm, self.code, offset, &exc_obj) {
-                                Ok(()) => exception,
-                                Err(monitor_exc) => monitor_exc,
-                            }
-                        } else {
-                            exception
-                        }
+                    let raise_event = if is_reraise {
+                        MonitoringEvent::Reraise
+                    } else {
+                        MonitoringEvent::Raise
+                    };
+                    let exception = if vm.state.monitoring_events.load() & raise_event.mask() != 0 {
+                        fire_raise_event(vm, self.code, idx as u32 * 2, exception, is_reraise)
+                    } else {
+                        exception
                     };
 
                     // Like monitoring, a failing trace callback replaces the
