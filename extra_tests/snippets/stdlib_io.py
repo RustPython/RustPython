@@ -2803,3 +2803,52 @@ def test_textio_snapshot_flags():
 
 
 test_textio_snapshot_flags()
+
+
+def test_iobase_readlines_uses_stream_length_hint():
+    events = []
+
+    class Lines:
+        def __init__(self):
+            self.lines = iter([b"a\n", b"b\n"])
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            events.append("next")
+            return next(self.lines)
+
+        def __length_hint__(self):
+            raise AssertionError("unexpected iterator length hint")
+
+    class Stream(io.IOBase):
+        def __iter__(self):
+            events.append("iter")
+            return Lines()
+
+        def __length_hint__(self):
+            events.append("hint")
+            return 2
+
+    for hint in (None, -1, 0):
+        events.clear()
+        assert Stream().readlines(hint) == [b"a\n", b"b\n"]
+        assert events == ["iter", "hint", "next", "next", "next"]
+
+    events.clear()
+    assert Stream().readlines(2) == [b"a\n", b"b\n"]
+    assert events == ["iter", "next", "next"]
+
+    class BrokenHint(Stream):
+        def __length_hint__(self):
+            events.append("hint")
+            raise ValueError("length hint failed")
+
+    events.clear()
+    with assert_raises(ValueError):
+        BrokenHint().readlines()
+    assert events == ["iter", "hint"]
+
+
+test_iobase_readlines_uses_stream_length_hint()

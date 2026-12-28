@@ -168,7 +168,7 @@ mod _io {
         AsObject, Context, Py, PyAtomicRef, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
         TryFromBorrowedObject, TryFromObject,
         builtins::{
-            PyBaseExceptionRef, PyBool, PyByteArray, PyBytes, PyBytesRef, PyDict, PyInt,
+            PyBaseExceptionRef, PyBool, PyByteArray, PyBytes, PyBytesRef, PyDict, PyInt, PyListRef,
             PyMemoryView, PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str,
             PyUtf8StrRef,
         },
@@ -728,10 +728,14 @@ mod _io {
             instance: PyObjectRef,
             hint: ReadlinesHint,
             vm: &VirtualMachine,
-        ) -> PyResult<Vec<PyObjectRef>> {
+        ) -> PyResult<PyListRef> {
             let hint = hint.hint.unwrap_or(-1);
             if hint <= 0 {
-                return instance.try_to_value(vm);
+                // Like CPython, extend a list from the stream itself so
+                // that its length hint is consulted after obtaining the iterator.
+                let lines = vm.ctx.new_list(Vec::new());
+                lines.extend(instance, vm)?;
+                return Ok(lines);
             }
             let hint = hint as usize;
             let mut ret = Vec::new();
@@ -746,7 +750,7 @@ mod _io {
                     break;
                 }
             }
-            Ok(ret)
+            Ok(vm.ctx.new_list(ret))
         }
 
         #[pymethod]
