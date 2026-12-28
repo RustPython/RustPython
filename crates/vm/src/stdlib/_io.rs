@@ -903,8 +903,7 @@ mod _io {
 
         #[pymethod]
         fn readall(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult<Option<Vec<u8>>> {
-            let mut chunks = Vec::new();
-            let mut total_len = 0;
+            let mut result = Vec::new();
             loop {
                 // Loop with EINTR handling (PEP 475)
                 let data = loop {
@@ -915,23 +914,24 @@ mod _io {
                     }
                 };
                 if vm.is_none(&data) {
-                    if chunks.is_empty() {
+                    if result.is_empty() {
                         return Ok(None);
                     }
                     break;
                 }
                 let data = read_result_as_bytes(data, vm)?;
-                if data.as_bytes().is_empty() {
+                let chunk = data.as_bytes();
+                if chunk.is_empty() {
                     break;
                 }
-                total_len += data.as_bytes().len();
-                chunks.push(data);
+                result
+                    .try_reserve(chunk.len())
+                    .map_err(|_| vm.no_memory_error())?;
+                result.extend_from_slice(chunk);
+                // Release the returned bytes before calling read() again, as
+                // the chunk may be a subclass with a Python finalizer.
             }
-            let mut ret = Vec::with_capacity(total_len);
-            for b in chunks {
-                ret.extend_from_slice(b.as_bytes())
-            }
-            Ok(Some(ret))
+            Ok(Some(result))
         }
 
         #[pymethod]

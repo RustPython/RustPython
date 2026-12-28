@@ -2258,3 +2258,29 @@ def test_textio_tell_restores_decoder_after_cookie_replay():
 
 
 test_textio_tell_restores_decoder_after_cookie_replay()
+
+
+def test_rawio_readall_releases_chunk_before_next_read():
+    events = []
+
+    class Chunk(bytes):
+        def __del__(self):
+            events.append("drop")
+
+    class Raw(io.RawIOBase):
+        calls = 0
+
+        def read(self, size):
+            events.append("read")
+            self.calls += 1
+            if self.calls == 1:
+                return Chunk(b"a")
+            if self.calls == 2 and "drop" in events:
+                return b"b"
+            return b""
+
+    assert Raw().readall() == b"ab"
+    assert events == ["read", "drop", "read", "read"]
+
+
+test_rawio_readall_releases_chunk_before_next_read()
