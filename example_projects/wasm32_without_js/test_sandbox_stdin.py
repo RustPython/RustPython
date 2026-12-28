@@ -75,7 +75,6 @@ def main():
         str(args.wasi_module.resolve()),
         "--",
         "-S",
-        "-c",
     ]
     with tempfile.TemporaryDirectory() as cwd:
         for stdin, script in CASES:
@@ -85,7 +84,7 @@ def main():
                 + "\nprint('stdout')\nsys.stderr.write('stderr\\n')\nraise SystemExit(7)"
             )
             result = subprocess.run(
-                [*command, source],
+                [*command, "-c", source],
                 cwd=cwd,
                 input=stdin,
                 capture_output=True,
@@ -96,7 +95,27 @@ def main():
                 b"stdout\n",
                 b"stderr\n",
             ), result
-    print(f"{len(CASES)} restricted WASI stdin cases passed")
+        # A WASI runtime can report piped stdin as a terminal. Even then
+        # the restricted build must start the basic REPL without importing os.
+        result = subprocess.run(
+            [
+                *command,
+                "-i",
+                "-c",
+                "import _io; assert not hasattr(_io, 'FileIO'); print('script')",
+            ],
+            cwd=cwd,
+            input=b"print('interactive')\nraise SystemExit(7)\n",
+            capture_output=True,
+            timeout=90,
+        )
+        assert result.returncode == 7, result
+        assert result.stdout.replace(b">>> ", b"").splitlines() == [
+            b"script",
+            b"interactive",
+        ], result
+        assert b"Traceback" not in result.stderr, result
+    print(f"{len(CASES)} restricted WASI stdin cases and the basic REPL passed")
 
 
 if __name__ == "__main__":
