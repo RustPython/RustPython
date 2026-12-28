@@ -3572,7 +3572,7 @@ dependencies = [
 [[package]]
 name = "ruff_unicode_names2"
 version = "0.0.24"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "phf 0.14.0",
  "ruff_unicode_names2_generator",
@@ -3581,7 +3581,7 @@ dependencies = [
 [[package]]
 name = "ruff_unicode_names2_generator"
 version = "0.0.24"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "phf_codegen 0.14.0",
  "rand 0.10.4",
@@ -4001,7 +4001,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_python_ast"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "aho-corasick",
  "arrayvec",
@@ -4022,7 +4022,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_python_parser"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -4046,7 +4046,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_python_trivia"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "bstr",
  "itertools 0.15.0",
@@ -4061,7 +4061,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_source_file"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "memchr",
  "rustpython-ruff_text_size",
@@ -4070,7 +4070,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_text_size"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "get-size2",
 ]
