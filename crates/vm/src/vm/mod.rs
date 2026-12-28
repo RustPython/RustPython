@@ -74,6 +74,9 @@ use parking_lot::lock_api::{RawMutex as _, RawRwLock as _};
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+#[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+use core::sync::atomic::AtomicI32;
+
 pub use context::Context;
 pub use interpreter::{Interpreter, InterpreterBuilder};
 pub(crate) use method::PyMethod;
@@ -958,6 +961,8 @@ pub struct PyGlobalState {
     pub config: PyConfig,
     /// `config.inspect`, which `PyConfig_Set` can change at runtime.
     pub(crate) inspect: AtomicBool,
+    #[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+    pub dlopen_flags: AtomicI32,
     /// `_interactive_src_count`: numbers the code filenames of interactive inputs.
     #[cfg(feature = "rustpython-compiler")]
     pub(crate) interactive_src_count: AtomicUsize,

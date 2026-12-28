@@ -19,6 +19,11 @@ use crate::{
 };
 use alloc::collections::BTreeMap;
 use core::sync::atomic::Ordering;
+#[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+use rustpython_host_env::ctypes::DLOPEN_DEFAULT_FLAGS;
+
+#[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+use core::sync::atomic::AtomicI32;
 
 type InitFunc = Box<dyn FnOnce(&mut VirtualMachine)>;
 
@@ -197,6 +202,8 @@ where
         #[cfg(feature = "rustpython-compiler")]
         interactive_src_count: AtomicUsize::new(0),
         config,
+        #[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+        dlopen_flags: AtomicI32::new(DLOPEN_DEFAULT_FLAGS),
         modules: Default::default(),
         builtins_copy: Default::default(),
         sysdict_copy: Default::default(),

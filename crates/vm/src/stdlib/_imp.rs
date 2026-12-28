@@ -198,6 +198,9 @@ fn find_frozen(name: &str, vm: &VirtualMachine) -> Result<FrozenModule, FrozenEr
 
 #[pymodule(with(lock, resources::resources))]
 mod _imp {
+    #[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+    use core::sync::atomic::Ordering;
+
     use crate::{
         AsObject, Py, PyObjectRef, PyPayload, PyRef, PyRefExact, PyResult, VirtualMachine,
         builtins::{
@@ -388,10 +391,10 @@ mod _imp {
             let export_func_name = format!("PyModExport_{short_name}");
 
             #[cfg(unix)]
-            let handle_res = {
-                let mode = rustpython_host_env::ctypes::dlopen_mode(None);
-                rustpython_host_env::ctypes::open_library_with_mode(origin_str, mode)
-            };
+            let handle_res = rustpython_host_env::ctypes::open_library_with_mode(
+                origin_str,
+                vm.state.dlopen_flags.load(Ordering::Relaxed),
+            );
             #[cfg(windows)]
             let handle_res = rustpython_host_env::ctypes::open_library(origin_str);
 

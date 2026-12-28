@@ -745,6 +745,18 @@ pub mod sys {
             .transpose()
     }
 
+    #[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+    #[pyfunction]
+    pub fn getdlopenflags(vm: &VirtualMachine) -> i32 {
+        vm.state.dlopen_flags.load(Ordering::Relaxed)
+    }
+
+    #[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+    #[pyfunction]
+    pub fn setdlopenflags(flags: i32, vm: &VirtualMachine) {
+        vm.state.dlopen_flags.store(flags, Ordering::Relaxed);
+    }
+
     #[pyattr(name = "version")]
     const VERSION: &str = version::RUSTPYTHON_VERSION;
 
