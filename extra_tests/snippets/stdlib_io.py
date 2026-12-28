@@ -1561,6 +1561,25 @@ def test_fileio_native_readall_and_mode_precedence():
 test_fileio_native_readall_and_mode_precedence()
 
 
+def test_fileio_truncate_size_identity_and_mode():
+    class Size:
+        def __index__(self):
+            return 2
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "truncate")
+        with FileIO(path, "w") as raw:
+            raw.write(b"abcd")
+            size = Size()
+            assert raw.truncate(size) is size
+        with FileIO(path, "r") as raw:
+            assert raw.read() == b"ab"
+            assert_raises(io.UnsupportedOperation, raw.truncate, object())
+
+
+test_fileio_truncate_size_identity_and_mode()
+
+
 # Native read callbacks must return bytes, not just a readable buffer.
 class BufferedResult(BufferedIOBase):
     def __init__(self, result):

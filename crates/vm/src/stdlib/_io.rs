@@ -7933,16 +7933,35 @@ mod fileio {
         }
 
         #[pymethod]
-        fn truncate(&self, len: ObjLen, vm: &VirtualMachine) -> PyResult<Offset> {
+        fn truncate(&self, len: ObjLen, vm: &VirtualMachine) -> PyResult {
             let fd = self.get_fd(vm)?;
             #[cfg(native_host_io)]
             let fd = &fd;
-            let len = match len.size {
-                Some(l) => get_offset(&l, vm)?,
-                None => host_io::tell(fd).map_err(|e| e.into_pyexception(vm))?,
+            if !self.mode.load().is_superset(&host_io::FileMode::WRITABLE) {
+                return Err(new_unsupported_operation("File not open for writing", vm));
+            }
+            let (offset, result) = match len.size {
+                Some(size) => {
+                    let index = size.try_index(vm)?;
+                    let offset = Offset::try_from(index.as_bigint()).map_err(|_| {
+                        let message = if size_of::<core::ffi::c_long>() < size_of::<Offset>() {
+                            "int too big to convert"
+                        } else {
+                            "Python int too large to convert to C long"
+                        };
+                        vm.new_overflow_error(message)
+                    })?;
+                    (offset, size)
+                }
+                None => {
+                    let offset = host_io::tell(fd);
+                    let _ = self.seekable.compare_exchange(None, Some(offset.is_ok()));
+                    let offset = offset.map_err(|e| e.into_pyexception(vm))?;
+                    (offset, vm.ctx.new_int(offset).into())
+                }
             };
-            host_io::truncate(fd, len).map_err(|e| e.into_pyexception(vm))?;
-            Ok(len)
+            host_io::truncate(fd, offset).map_err(|e| e.into_pyexception(vm))?;
+            Ok(result)
         }
 
         #[pymethod]
