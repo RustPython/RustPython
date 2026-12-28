@@ -183,7 +183,7 @@ mod _io {
         function::{
             ArgBytesLike, ArgCInt, ArgContiguousBytesLike, ArgIndex, ArgIntoBool, ArgIterable,
             ArgMemoryBuffer, ArgNulFreeStr, ArgumentError, Either, FromArgs, FsPath, FuncArgs,
-            IntoFuncArgs, OptionalArg, OptionalOption, Param, PySetterValue, PySsize,
+            IntoFuncArgs, OptionalArg, OptionalOption, Param, PosArgs, PySetterValue, PySsize,
         },
         object::{Traverse, TraverseFn},
         protocol::{
@@ -641,7 +641,7 @@ mod _io {
         }
 
         #[pymethod]
-        fn __exit__(zelf: PyObjectRef, _args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+        fn __exit__(zelf: PyObjectRef, _args: PosArgs, vm: &VirtualMachine) -> PyResult {
             vm.call_method(&zelf, "close", ())
         }
 
@@ -949,12 +949,12 @@ mod _io {
         }
 
         #[pymethod]
-        fn readinto(_zelf: PyObjectRef, _args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+        fn readinto(_zelf: PyObjectRef, _args: PosArgs, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_not_implemented_error(String::new()))
         }
 
         #[pymethod]
-        fn write(_zelf: PyObjectRef, _args: FuncArgs, vm: &VirtualMachine) -> PyResult {
+        fn write(_zelf: PyObjectRef, _args: PosArgs, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_not_implemented_error(String::new()))
         }
     }
