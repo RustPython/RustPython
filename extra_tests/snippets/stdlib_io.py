@@ -2230,6 +2230,46 @@ def test_textio_native_wide_encoder_bom():
 test_textio_native_wide_encoder_bom()
 
 
+def test_textio_native_encoder_dispatch():
+    class TellFails(io.BytesIO):
+        fail = False
+
+        def tell(self):
+            if self.fail:
+                raise LookupError("tell")
+            return super().tell()
+
+    for encoding in (
+        "ascii",
+        "iso8859-1",
+        "utf-8",
+        "utf-16-be",
+        "utf-16-le",
+        "utf-16",
+        "utf-32-be",
+        "utf-32-le",
+        "utf-32",
+    ):
+        raw = TellFails()
+        raw.fail = True
+        with assert_raises(LookupError):
+            io.TextIOWrapper(raw, encoding=encoding)
+
+        raw.fail = False
+        stream = io.TextIOWrapper(raw, encoding=encoding)
+        stream.reconfigure(errors="ignore\0suffix")
+        assert stream.write("a\ud800b") == 3
+        stream.flush()
+        assert raw.getvalue() == "ab".encode(encoding)
+
+        raw.fail = True
+        with assert_raises(LookupError):
+            stream.reconfigure(errors="ignore")
+
+
+test_textio_native_encoder_dispatch()
+
+
 def test_buffered_iteration_uses_bytes_payload():
     class Line(bytes):
         def __bool__(self):
