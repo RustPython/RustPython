@@ -382,8 +382,11 @@ class Length:
     def __index__(self):
         calls.append(1)
         return 3
-assert writer.truncate(Length()) == 3
+length = Length()
+assert writer.truncate(length) is length
 assert calls == [1]
+assert writer.tell() == 0
+assert writer.read() == b'\x00' * 3
 calls.clear()
 from errno import EINVAL
 try:
