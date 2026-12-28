@@ -1625,6 +1625,30 @@ def test_fileio_warning_preserves_source():
 test_fileio_warning_preserves_source()
 
 
+def test_fileio_native_readall_and_mode_precedence():
+    class Raw(FileIO):
+        def read(self, size=-1):
+            raise AssertionError("FileIO.readall must not call a Python read override")
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "readall")
+        with FileIO(path, "w") as raw:
+            raw.write(b"abcd")
+            with assert_raises(io.UnsupportedOperation) as error:
+                raw.readall()
+            assert str(error.exception) == "File not open for reading"
+        with Raw(path, "r") as raw:
+            raw.seek(1)
+            assert raw.readall() == b"bcd"
+            assert raw.tell() == 4
+        with assert_raises(ValueError) as error:
+            raw.write(b"x")
+        assert str(error.exception) == "I/O operation on closed file"
+
+
+test_fileio_native_readall_and_mode_precedence()
+
+
 # Native read callbacks must return bytes, not just a readable buffer.
 class BufferedResult(BufferedIOBase):
     def __init__(self, result):
