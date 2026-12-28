@@ -1824,10 +1824,23 @@ impl VirtualMachine {
             result
         };
 
-        // Sandbox stdio: lightweight wrapper using Rust's std::io directly
+        // Restricted stdin uses the ordinary buffered and text layers on an
+        // inherited stream without making FileIO available.
         #[cfg(all(not(feature = "host_env"), not(native_host_io), feature = "stdio"))]
         let make_stdio = |name: &str, fd: i32, write: bool| {
-            let mode = if write { "w" } else { "r" };
+            if !write {
+                let raw = stdlib::_io::new_sandbox_stdin_raw(self);
+                let buffer = self.call_method(&io, "BufferedReader", (raw,))?;
+                let newline = if cfg!(windows) { None } else { Some("\n") };
+                let stdio = self.call_method(
+                    &io,
+                    "TextIOWrapper",
+                    (buffer, "utf-8", "surrogateescape", newline),
+                )?;
+                stdio.set_attr("mode", self.ctx.new_str("r"), self)?;
+                return Ok(stdio);
+            }
+            let mode = "w";
             let stdio = stdlib::sys::SandboxStdio {
                 fd,
                 name: format!("<{name}>"),
