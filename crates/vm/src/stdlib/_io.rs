@@ -974,6 +974,9 @@ mod _io {
         fn readinto(&self, buffer: ArgMemoryBuffer, vm: &VirtualMachine) -> PyResult<usize> {
             use crate::convert::IntoPyException;
             check_closed(self.as_object(), vm)?;
+            if buffer.is_empty() {
+                return Ok(0);
+            }
             io::stdin()
                 .lock()
                 .read(&mut buffer.borrow_buf_mut())

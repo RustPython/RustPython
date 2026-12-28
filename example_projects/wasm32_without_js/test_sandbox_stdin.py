@@ -12,6 +12,9 @@ CASES = (
     (
         b"abcd\nef\n",
         r"""
+        raw = sys.stdin.buffer.raw
+        assert raw.readinto(bytearray()) == 0
+        assert raw.read(0) == b""
         assert sys.stdin.readline(0) == ""
         assert sys.stdin.readline(2) == "ab"
         assert sys.stdin.readline() == "cd\n"
