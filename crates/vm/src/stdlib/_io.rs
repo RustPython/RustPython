@@ -761,10 +761,16 @@ mod _io {
                 return Err(vm.new_value_error("I/O operation on closed file."));
             }
             for line in lines.get_iter(vm)?.into_iter::<PyObjectRef>(vm) {
-                let line = line?;
-                while trap_eintr(vm.call_method(&instance, "write", (line.as_object(),)), vm)?
-                    .is_none()
-                {}
+                // CPython releases the input line before the write result.
+                let _result = {
+                    let line = line?;
+                    loop {
+                        let result = vm.call_method(&instance, "write", (line.as_object(),));
+                        if let Some(result) = trap_eintr(result, vm)? {
+                            break result;
+                        }
+                    }
+                };
             }
             Ok(())
         }
