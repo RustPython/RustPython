@@ -2284,3 +2284,122 @@ def test_rawio_readall_releases_chunk_before_next_read():
 
 
 test_rawio_readall_releases_chunk_before_next_read()
+
+
+def test_textio_seek_converts_and_returns_original_cookie():
+    events = []
+    flush_error = OSError("flush failed")
+    conversion_error = ValueError("integer conversion failed")
+
+    class Wrapper(io.TextIOWrapper):
+        fail_flush = False
+
+        def flush(self):
+            events.append("flush")
+            if self.fail_flush:
+                raise flush_error
+            return super().flush()
+
+    class IndexCookie:
+        def __lt__(self, other):
+            assert other == 0
+            events.append("compare")
+            return False
+
+        def __index__(self):
+            events.append("index")
+            return 1
+
+    class IntCookie(IndexCookie):
+        def __init__(self, value):
+            self.value = value
+
+        def __int__(self):
+            events.append("int")
+            if self.value is None:
+                raise conversion_error
+            return self.value
+
+    class NegativeCookie(IntCookie):
+        def __lt__(self, other):
+            super().__lt__(other)
+            return True
+
+        def __repr__(self):
+            return "negative cookie"
+
+    for cookie, order in (
+        (1.75, ["flush"]),
+        (IndexCookie(), ["compare", "flush", "index"]),
+        (IntCookie(1), ["compare", "flush", "int"]),
+    ):
+        with Wrapper(io.BytesIO(b"abc"), encoding="utf-8") as stream:
+            events.clear()
+            assert stream.seek(cookie) is cookie
+            assert events == order
+            assert stream.read() == "bc"
+
+    with Wrapper(io.BytesIO(b"abc"), encoding="utf-8") as stream:
+        events.clear()
+        with assert_raises(ValueError) as caught:
+            stream.seek(NegativeCookie(1))
+        assert str(caught.exception) == "negative seek position negative cookie"
+        assert events == ["compare"]
+        events.clear()
+
+        stream.fail_flush = True
+        try:
+            with assert_raises(OSError) as caught:
+                stream.seek(IntCookie(1))
+            assert caught.exception is flush_error
+            assert events == ["compare", "flush"]
+        finally:
+            stream.fail_flush = False
+
+        events.clear()
+        with assert_raises(ValueError) as caught:
+            stream.seek(IntCookie(None))
+        assert caught.exception is conversion_error
+        assert events == ["compare", "flush", "int"]
+
+        for value, message in (
+            (-1, "can't convert negative int to unsigned"),
+            (1 << 500, "int too big to convert"),
+        ):
+            events.clear()
+            with assert_raises(OverflowError) as caught:
+                stream.seek(IntCookie(value))
+            assert str(caught.exception) == message
+            assert events == ["compare", "flush", "int"]
+        assert stream.buffer.tell() == 0
+
+
+test_textio_seek_converts_and_returns_original_cookie()
+
+
+def test_textio_tell_takes_snapshot_after_position_conversion():
+    class Position:
+        def __index__(self):
+            assert text.read(4) == "bcde"
+            return io.BytesIO.tell(raw)
+
+    class Source(io.BytesIO):
+        position = None
+
+        def tell(self):
+            if self.position is not None:
+                result, self.position = self.position, None
+                return result
+            return super().tell()
+
+    raw = Source(b"abcdefgh")
+    text = io.TextIOWrapper(raw, encoding="ascii", newline="\n")
+    text._CHUNK_SIZE = 2
+    assert text.read(1) == "a"
+    assert text.tell() == 1
+    raw.position = Position()
+    assert text.tell() == 5
+    assert text.read(1) == "f"
+
+
+test_textio_tell_takes_snapshot_after_position_conversion()
