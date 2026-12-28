@@ -642,6 +642,47 @@ def test_text_position_checks_attachment_and_closed_first():
             assert str(error.exception) == "I/O operation on closed file."
 
 
+def test_textio_attribute_state():
+    stream = io.TextIOWrapper.__new__(io.TextIOWrapper)
+    assert stream.closed is True
+    with assert_raises(ValueError) as exc:
+        stream.newlines
+    assert str(exc.exception) == "I/O operation on uninitialized object"
+
+    class Buffer(io.BytesIO):
+        @property
+        def closed(self):
+            return self.closed_value
+
+    buffer = Buffer(b"a\rb\n")
+    buffer.closed_value = False
+    stream.__init__(buffer, encoding="utf-8", newline="")
+    assert stream.read() == "a\rb\n"
+    assert stream.newlines == ("\r", "\n")
+    marker = object()
+    buffer.closed_value = marker
+    assert stream.closed is marker
+    buffer.closed_value = False
+
+    assert stream.detach() is buffer
+    with assert_raises(ValueError) as exc:
+        stream.closed
+    assert str(exc.exception) == "underlying buffer has been detached"
+    with assert_raises(ValueError) as exc:
+        stream.newlines
+    assert str(exc.exception) == "underlying buffer has been detached"
+
+    with assert_raises(LookupError):
+        stream.__init__(io.BytesIO(), encoding="unknown-textio-test-codec")
+    assert stream.closed is True
+    with assert_raises(ValueError) as exc:
+        stream.newlines
+    assert str(exc.exception) == "I/O operation on uninitialized object"
+
+
+test_textio_attribute_state()
+
+
 def test_text_isatty_forwards_without_closed_check():
     calls = []
     sentinel = object()
@@ -851,6 +892,63 @@ def test_text_codec_factory_order():
 
 
 test_text_codec_factory_order()
+
+
+def test_text_init_capability_order():
+    events = []
+
+    class ProbeError(Exception):
+        pass
+
+    class Binary(BytesIO):
+        def __getattribute__(self, name):
+            if name == "read1":
+                record("read1")
+            return super().__getattribute__(name)
+
+        def readable(self):
+            record("readable")
+            return super().readable()
+
+        def writable(self):
+            record("writable")
+            return super().writable()
+
+        def seekable(self):
+            record("seekable")
+            return super().seekable()
+
+        def tell(self):
+            record("tell")
+            return super().tell()
+
+    def record(name):
+        events.append(name)
+        if name == fail:
+            raise ProbeError(name)
+
+    order = ["readable", "writable", "seekable", "read1", "tell"]
+    fail = None
+    with TextIOWrapper(Binary(), encoding="ascii"):
+        assert events == order
+
+    for index, fail in enumerate(order):
+        events.clear()
+        with assert_raises(ProbeError) as error:
+            TextIOWrapper(Binary(), encoding="ascii")
+        assert str(error.exception) == fail
+        assert events == order[: index + 1]
+
+    # Codec lookup failure wins over user callbacks. Neither probing method
+    # lookup nor calling seekable() should have happened yet.
+    fail = "read1"
+    events.clear()
+    with assert_raises(LookupError):
+        TextIOWrapper(Binary(), encoding="unknown-textio-test-capability-codec")
+    assert events == []
+
+
+test_text_init_capability_order()
 
 
 def test_text_chunk_interruption():
@@ -1572,6 +1670,78 @@ assert decoder.decode("a\r", None) == "a"
 assert decoder.decode("\nb", "yes") == "\nb"
 
 
+def test_newline_decoder_state_protocol():
+    import warnings
+
+    sentinel = object()
+
+    class Inner:
+        state = (b"x", 0)
+
+        def getstate(self):
+            return self.state
+
+        def setstate(self, state):
+            self.state = state
+            return sentinel
+
+        def reset(self):
+            self.state = (b"", 0)
+            return sentinel
+
+        def decode(self, data, final=False):
+            return data
+
+    inner = Inner()
+    decoder = io.IncrementalNewlineDecoder(inner, False)
+    mask = (1 << 64) - 1
+    saved_cr = 0
+    for flag in (0, -1, -(1 << 63), mask, -(1 << 63) - 1, 1 << 64):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            inner.state = (b"x", flag)
+            assert decoder.getstate() == (b"x", ((flag << 1) & mask) | saved_cr)
+            assert decoder.setstate((b"x", flag)) is sentinel
+            saved_cr = flag & 1
+            assert inner.state == (b"x", (flag & mask) >> 1)
+        if -(1 << 63) <= flag <= mask:
+            assert not caught
+        else:
+            assert len(caught) == 2
+            assert all(w.category is DeprecationWarning for w in caught)
+            assert all(str(w.message) == "integer value out of range" for w in caught)
+
+    class ReentrantIndex:
+        def __index__(self):
+            assert decoder.newlines is None
+            return -1
+
+    assert decoder.setstate((b"x", ReentrantIndex())) is sentinel
+    assert decoder.decode("") == ""
+    assert decoder.decode("\n") == "\r\n"
+    assert decoder.newlines == "\r\n"
+
+    assert decoder.decode("\r") == ""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        before = inner.state
+        with assert_raises(DeprecationWarning):
+            decoder.setstate((b"new", 1 << 64))
+        assert inner.state is before
+    assert decoder.decode("\n") == "\r\n"
+
+    assert decoder.reset() is sentinel
+    assert decoder.newlines is None
+    assert decoder.getstate() == (b"", 0)
+    uninitialized = io.IncrementalNewlineDecoder.__new__(io.IncrementalNewlineDecoder)
+    with assert_raises(ValueError) as caught:
+        uninitialized.setstate([])
+    assert str(caught.exception) == "IncrementalNewlineDecoder.__init__() not called"
+
+
+test_newline_decoder_state_protocol()
+
+
 # A BOM belongs at the start of the stream only, whichever spelling of the
 # encoding is used.
 for encoding, bom, encoded in (
@@ -2233,6 +2403,11 @@ test_textio_native_wide_encoder_bom()
 def test_textio_native_encoder_dispatch():
     class TellFails(io.BytesIO):
         fail = False
+        seekable_calls = 0
+
+        def seekable(self):
+            self.seekable_calls += 1
+            return super().seekable()
 
         def tell(self):
             if self.fail:
@@ -2256,8 +2431,11 @@ def test_textio_native_encoder_dispatch():
             io.TextIOWrapper(raw, encoding=encoding)
 
         raw.fail = False
+        raw.seekable_calls = 0
         stream = io.TextIOWrapper(raw, encoding=encoding)
+        assert raw.seekable_calls == 1
         stream.reconfigure(errors="ignore\0suffix")
+        assert raw.seekable_calls == 1
         assert stream.write("a\ud800b") == 3
         stream.flush()
         assert raw.getvalue() == "ab".encode(encoding)
@@ -2331,3 +2509,393 @@ def test_buffered_iteration_uses_bytes_payload():
 
 
 test_buffered_iteration_uses_bytes_payload()
+
+
+def test_textio_tell_restores_decoder_after_cookie_replay():
+    # The third getstate() is from replay, not the initial read or the saved
+    # state. Use no newline wrapper so the decoder's state reaches tell().
+    events = []
+    read_state = (b"", 0)
+    saved_state = (b"bc", 17)
+    index_error = ValueError("replay index failed")
+    restore_error = RuntimeError("restore failed")
+
+    class ReplayFlags:
+        def __index__(self):
+            events.append("index")
+            assert wrapper.readable()
+            if mode in ("index_error", "both_errors"):
+                raise index_error
+            return 0
+
+    class Decoder(codecs.IncrementalDecoder):
+        def __init__(self, errors):
+            super().__init__(errors)
+            self.state_calls = 0
+            self.position = 0
+
+        def decode(self, data, final=False):
+            self.position += len(data)
+            return bytes(data).decode("ascii")
+
+        def getstate(self):
+            self.state_calls += 1
+            if self.state_calls == 1:
+                return read_state
+            if self.state_calls == 2:
+                assert self.position == 4
+                return saved_state
+            buffer = bytearray() if mode == "bad_buffer" else b""
+            return buffer, ReplayFlags()
+
+        def reset(self):
+            self.position = 0
+
+        def setstate(self, state):
+            assert state is saved_state
+            events.append("restore")
+            if mode == "both_errors":
+                raise restore_error
+            self.position = 4
+
+    def search(name):
+        if name == "rustpython_test_tell_replay":
+            return codecs.CodecInfo(
+                codecs.ascii_encode,
+                codecs.ascii_decode,
+                incrementalencoder=codecs.getincrementalencoder("ascii"),
+                incrementaldecoder=Decoder,
+                name=name,
+            )
+
+    codecs.register(search)
+    try:
+        for mode in ("success", "index_error", "bad_buffer", "both_errors"):
+            events.clear()
+            with io.TextIOWrapper(
+                io.BytesIO(b"abcd"),
+                encoding="rustpython_test_tell_replay",
+                newline="\n",
+            ) as wrapper:
+                assert wrapper.read(1) == "a"
+                if mode == "success":
+                    assert wrapper.tell() == 1
+                elif mode == "bad_buffer":
+                    with assert_raises(TypeError) as exc:
+                        wrapper.tell()
+                    assert "first item should be a bytes object" in str(exc.exception)
+                else:
+                    want = restore_error if mode == "both_errors" else index_error
+                    with assert_raises(type(want)) as exc:
+                        wrapper.tell()
+                    assert exc.exception is want
+                    if mode == "both_errors":
+                        assert want.__context__ is index_error
+                assert events == ["index", "restore"]
+    finally:
+        codecs.unregister(search)
+
+
+test_textio_tell_restores_decoder_after_cookie_replay()
+
+
+def test_rawio_readall_releases_chunk_before_next_read():
+    events = []
+
+    class Chunk(bytes):
+        def __del__(self):
+            events.append("drop")
+
+    class Raw(io.RawIOBase):
+        calls = 0
+
+        def read(self, size):
+            events.append("read")
+            self.calls += 1
+            if self.calls == 1:
+                return Chunk(b"a")
+            if self.calls == 2 and "drop" in events:
+                return b"b"
+            return b""
+
+    assert Raw().readall() == b"ab"
+    assert events == ["read", "drop", "read", "read"]
+
+
+test_rawio_readall_releases_chunk_before_next_read()
+
+
+def test_textio_seek_converts_and_returns_original_cookie():
+    events = []
+    flush_error = OSError("flush failed")
+    conversion_error = ValueError("integer conversion failed")
+
+    class Wrapper(io.TextIOWrapper):
+        fail_flush = False
+
+        def flush(self):
+            events.append("flush")
+            if self.fail_flush:
+                raise flush_error
+            return super().flush()
+
+    class IndexCookie:
+        def __lt__(self, other):
+            assert other == 0
+            events.append("compare")
+            return False
+
+        def __index__(self):
+            events.append("index")
+            return 1
+
+    class IntCookie(IndexCookie):
+        def __init__(self, value):
+            self.value = value
+
+        def __int__(self):
+            events.append("int")
+            if self.value is None:
+                raise conversion_error
+            return self.value
+
+    class NegativeCookie(IntCookie):
+        def __lt__(self, other):
+            super().__lt__(other)
+            return True
+
+        def __repr__(self):
+            return "negative cookie"
+
+    for cookie, order in (
+        (1.75, ["flush"]),
+        (IndexCookie(), ["compare", "flush", "index"]),
+        (IntCookie(1), ["compare", "flush", "int"]),
+    ):
+        with Wrapper(io.BytesIO(b"abc"), encoding="utf-8") as stream:
+            events.clear()
+            assert stream.seek(cookie) is cookie
+            assert events == order
+            assert stream.read() == "bc"
+
+    with Wrapper(io.BytesIO(b"abc"), encoding="utf-8") as stream:
+        events.clear()
+        with assert_raises(ValueError) as caught:
+            stream.seek(NegativeCookie(1))
+        assert str(caught.exception) == "negative seek position negative cookie"
+        assert events == ["compare"]
+        events.clear()
+
+        stream.fail_flush = True
+        try:
+            with assert_raises(OSError) as caught:
+                stream.seek(IntCookie(1))
+            assert caught.exception is flush_error
+            assert events == ["compare", "flush"]
+        finally:
+            stream.fail_flush = False
+
+        events.clear()
+        with assert_raises(ValueError) as caught:
+            stream.seek(IntCookie(None))
+        assert caught.exception is conversion_error
+        assert events == ["compare", "flush", "int"]
+
+        for value, message in (
+            (-1, "can't convert negative int to unsigned"),
+            (1 << 500, "int too big to convert"),
+        ):
+            events.clear()
+            with assert_raises(OverflowError) as caught:
+                stream.seek(IntCookie(value))
+            assert str(caught.exception) == message
+            assert events == ["compare", "flush", "int"]
+        assert stream.buffer.tell() == 0
+
+
+test_textio_seek_converts_and_returns_original_cookie()
+
+
+def test_textio_tell_takes_snapshot_after_position_conversion():
+    class Position:
+        def __index__(self):
+            assert text.read(4) == "bcde"
+            return io.BytesIO.tell(raw)
+
+    class Source(io.BytesIO):
+        position = None
+
+        def tell(self):
+            if self.position is not None:
+                result, self.position = self.position, None
+                return result
+            return super().tell()
+
+    raw = Source(b"abcdefgh")
+    text = io.TextIOWrapper(raw, encoding="ascii", newline="\n")
+    text._CHUNK_SIZE = 2
+    assert text.read(1) == "a"
+    assert text.tell() == 1
+    raw.position = Position()
+    assert text.tell() == 5
+    assert text.read(1) == "f"
+
+
+test_textio_tell_takes_snapshot_after_position_conversion()
+
+
+def test_textio_repr_attribute_callbacks():
+    class ReentrantName(io.TextIOWrapper):
+        @property
+        def name(self):
+            # Fetching errors reenters the wrapper's data lock.
+            return self.errors
+
+    class CustomName(io.TextIOWrapper):
+        @property
+        def name(self):
+            raise name_error
+
+    class CustomMode(io.TextIOWrapper):
+        @property
+        def mode(self):
+            raise mode_error
+
+    raw = io.BytesIO()
+    raw.name = "raw name"
+    raw.mode = "rb"
+    stream = io.TextIOWrapper(raw, encoding="utf-8")
+    assert " name='raw name' encoding='utf-8'>" in repr(stream)
+    assert " mode=" not in repr(stream)
+    stream.detach()
+
+    with ReentrantName(raw, encoding="utf-8") as stream:
+        assert " name='strict' encoding='utf-8'>" in repr(stream)
+
+    for name_error in (AttributeError("not available"), ValueError("detached")):
+        raw = io.BytesIO()
+        raw.name = "not the wrapper name"
+        with CustomName(raw, encoding="ascii") as stream:
+            assert " name=" not in repr(stream)
+
+    name_error = OSError("name lookup failed")
+    with CustomName(io.BytesIO(), encoding="ascii") as stream:
+        with assert_raises(OSError) as caught:
+            repr(stream)
+        assert caught.exception is name_error
+
+    mode_error = ValueError("mode lookup failed")
+    with CustomMode(io.BytesIO(), encoding="ascii") as stream:
+        with assert_raises(ValueError) as caught:
+            repr(stream)
+        assert caught.exception is mode_error
+
+    def search(encoding):
+        if encoding == "x'io_repr":
+            return codecs.lookup("ascii")
+
+    codecs.register(search)
+    try:
+        with io.TextIOWrapper(io.BytesIO(), encoding="x'io_repr") as stream:
+            assert repr(stream).endswith(" encoding=" + repr(stream.encoding) + ">")
+    finally:
+        codecs.unregister(search)
+
+    # CPython clips UTF-8 type names at 100 bytes, before any partial code point.
+    LongName = type("a" * 99 + "é" + "x", (io.TextIOWrapper,), {})
+    with LongName(io.BytesIO(), encoding="ascii") as stream:
+        assert repr(stream) == "<" + "a" * 99 + " encoding='ascii'>"
+
+
+test_textio_repr_attribute_callbacks()
+
+
+def test_textio_snapshot_flags():
+    import gc
+    import weakref
+
+    encoding = "textio_snapshot_flags"
+    events = []
+    flag_ref = None
+
+    class IndexedFlag:
+        def __index__(self):
+            events.append("index")
+            return 0
+
+    class Decoder(codecs.IncrementalDecoder):
+        def __init__(self, errors="strict"):
+            super().__init__(errors)
+            self.initial = True
+
+        def getstate(self):
+            nonlocal flag_ref
+            events.append("getstate")
+            if self.initial:
+                self.initial = False
+                flag = make_flag()
+                if isinstance(flag, IndexedFlag):
+                    flag_ref = weakref.ref(flag)
+                return b"", flag
+            return b"", 0
+
+        def setstate(self, state):
+            pass
+
+        def decode(self, data, final=False):
+            events.append("decode")
+            return bytes(data).decode("ascii")
+
+    def search(name):
+        if name == encoding:
+            return codecs.CodecInfo(
+                name=encoding,
+                encode=codecs.ascii_encode,
+                decode=codecs.ascii_decode,
+                incrementalencoder=codecs.getincrementalencoder("ascii"),
+                incrementaldecoder=Decoder,
+            )
+
+    codecs.register(search)
+    try:
+        for make_flag, error in (
+            (lambda: 0, None),
+            (IndexedFlag, None),
+            (object, TypeError),
+            (lambda: 1 << 63, OverflowError),
+        ):
+            events.clear()
+            with io.TextIOWrapper(io.BytesIO(b"abc"), encoding, newline="\n") as stream:
+                assert stream.read(1) == "a"
+                assert events == ["getstate", "decode"]
+                if error:
+                    with assert_raises(error):
+                        stream.tell()
+                    # Invalid flags must not prevent consuming already-decoded data.
+                    assert stream.read(2) == "bc"
+                    assert events == ["getstate", "decode"]
+                else:
+                    assert stream.tell() == 1
+                    if make_flag is IndexedFlag:
+                        assert events[2] == "index"
+                        assert flag_ref() is not None
+                        assert stream.tell() == 1
+                        assert events.count("index") == 2
+                        stream.seek(0)
+                        assert flag_ref() is None
+
+        # A snapshot can contain the only reference to a Python object that
+        # refers back to the stream. The owned flag must be visible to GC.
+        make_flag = IndexedFlag
+        stream = io.TextIOWrapper(io.BytesIO(b"abc"), encoding, newline="\n")
+        assert stream.read(1) == "a"
+        flag_ref().stream = stream
+        stream_ref = weakref.ref(stream)
+        del stream
+        gc.collect()
+        assert stream_ref() is None and flag_ref() is None
+    finally:
+        codecs.unregister(search)
+
+
+test_textio_snapshot_flags()

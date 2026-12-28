@@ -166,8 +166,9 @@ mod _io {
         AsObject, Context, Py, PyAtomicRef, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
         TryFromBorrowedObject, TryFromObject,
         builtins::{
-            PyBaseExceptionRef, PyBool, PyByteArray, PyBytes, PyBytesRef, PyDict, PyMemoryView,
-            PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str, PyUtf8StrRef,
+            PyBaseExceptionRef, PyBool, PyByteArray, PyBytes, PyBytesRef, PyDict, PyInt,
+            PyMemoryView, PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str,
+            PyUtf8StrRef,
         },
         class::StaticType,
         common::lock::{
@@ -178,10 +179,11 @@ mod _io {
         convert::ToPyObject,
         exceptions::nul_char_error,
         function::{
-            ArgBytesLike, ArgCInt, ArgContiguousBytesLike, ArgIntoBool, ArgIterable,
+            ArgBytesLike, ArgCInt, ArgContiguousBytesLike, ArgIndex, ArgIntoBool, ArgIterable,
             ArgMemoryBuffer, ArgNulFreeStr, ArgumentError, Either, FromArgs, FsPath, FuncArgs,
             IntoFuncArgs, OptionalArg, OptionalOption, Param, PySetterValue, PySsize,
         },
+        object::{Traverse, TraverseFn},
         protocol::{
             BufferDescriptor, BufferMethods, BufferResizeGuard, PyBuffer, PyIterReturn, VecBuffer,
         },
@@ -903,8 +905,7 @@ mod _io {
 
         #[pymethod]
         fn readall(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult<Option<Vec<u8>>> {
-            let mut chunks = Vec::new();
-            let mut total_len = 0;
+            let mut result = Vec::new();
             loop {
                 // Loop with EINTR handling (PEP 475)
                 let data = loop {
@@ -915,23 +916,24 @@ mod _io {
                     }
                 };
                 if vm.is_none(&data) {
-                    if chunks.is_empty() {
+                    if result.is_empty() {
                         return Ok(None);
                     }
                     break;
                 }
                 let data = read_result_as_bytes(data, vm)?;
-                if data.as_bytes().is_empty() {
+                let chunk = data.as_bytes();
+                if chunk.is_empty() {
                     break;
                 }
-                total_len += data.as_bytes().len();
-                chunks.push(data);
+                result
+                    .try_reserve(chunk.len())
+                    .map_err(|_| vm.no_memory_error())?;
+                result.extend_from_slice(chunk);
+                // Release the returned bytes before calling read() again, as
+                // the chunk may be a subclass with a Python finalizer.
             }
-            let mut ret = Vec::with_capacity(total_len);
-            for b in chunks {
-                ret.extend_from_slice(b.as_bytes())
-            }
-            Ok(Some(ret))
+            Ok(Some(result))
         }
 
         #[pymethod]
@@ -3430,7 +3432,7 @@ mod _io {
         // these are more state than configuration
         pending: PendingWrites,
         telling: bool,
-        snapshot: Option<(i32, PyBytesRef)>,
+        snapshot: Option<(PyObjectRef, PyBytesRef)>,
         decoded_chars: Option<PyStrRef>,
         // number of characters we've consumed from decoded_chars
         decoded_chars_used: Utf8size,
@@ -3458,6 +3460,13 @@ mod _io {
     }
 
     impl PendingWrite {
+        fn into_object(self) -> PyObjectRef {
+            match self {
+                Self::Utf8(s) => s.into_object(),
+                Self::Bytes(b) => b.into_object(),
+            }
+        }
+
         fn as_bytes(&self) -> &[u8] {
             match self {
                 Self::Utf8(s) => s.as_bytes(),
@@ -3467,6 +3476,14 @@ mod _io {
     }
 
     impl PendingWrites {
+        fn entries(&self) -> &[PendingWrite] {
+            match &self.data {
+                PendingWritesData::None => &[],
+                PendingWritesData::One(write) => core::slice::from_ref(write),
+                PendingWritesData::Many(writes) => writes,
+            }
+        }
+
         fn push(&mut self, write: PendingWrite) {
             self.num_bytes += write.as_bytes().len();
             self.data = match core::mem::take(&mut self.data) {
@@ -3673,7 +3690,7 @@ mod _io {
     }
 
     #[pyattr]
-    #[pyclass(name = "TextIOWrapper", base = _TextIOBase)]
+    #[pyclass(name = "TextIOWrapper", base = _TextIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct TextIOWrapper {
         _base: _TextIOBase,
@@ -3686,6 +3703,57 @@ mod _io {
         write_through: AtomicBool,
         data: PyThreadMutex<Option<TextIOData>>,
         finalizing: AtomicBool,
+    }
+
+    // SAFETY: Each visited field owns a separate Python reference. The data
+    // guard prevents mutation during traversal; no Python callbacks run here.
+    unsafe impl Traverse for TextIOWrapper {
+        fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+            self.buffer.traverse(tracer);
+            self.encoding.traverse(tracer);
+            if let Ok(data) = self.data.try_lock()
+                && let Some(data) = &*data
+            {
+                if let Some((encoder, _)) = &data.encoder {
+                    encoder.traverse(tracer);
+                }
+                data.decoder.traverse(tracer);
+                data.errors.traverse(tracer);
+                data.decoded_chars.traverse(tracer);
+                if let Some((flags, input)) = &data.snapshot {
+                    flags.traverse(tracer);
+                    input.traverse(tracer);
+                }
+                for write in data.pending.entries() {
+                    match write {
+                        PendingWrite::Utf8(s) => s.traverse(tracer),
+                        PendingWrite::Bytes(b) => b.traverse(tracer),
+                    }
+                }
+            }
+        }
+
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            out.extend(self.buffer.store(None));
+            out.extend(self.encoding.store(None));
+            if let Some(data) = core::mem::take(&mut self.data).into_inner() {
+                out.extend(data.encoder.map(|(encoder, _)| encoder));
+                out.extend(data.decoder);
+                out.extend(data.decoded_chars.map(PyRef::into_object));
+                match data.pending.data {
+                    PendingWritesData::None => {}
+                    PendingWritesData::One(write) => out.push(write.into_object()),
+                    PendingWritesData::Many(writes) => {
+                        out.extend(writes.into_iter().map(PendingWrite::into_object));
+                    }
+                }
+                if let Some((flags, input)) = data.snapshot {
+                    out.push(flags);
+                    out.push(input.into_object());
+                }
+                out.push(data.errors.into_object());
+            }
+        }
     }
 
     impl Default for TextIOWrapper {
@@ -3753,11 +3821,12 @@ mod _io {
             let encoding =
                 Self::resolve_encoding(args.encoding.map(ArgNulFreeStr::into_utf8_ref), vm)?;
 
-            let has_read1 = vm.get_attribute_opt(&buffer, "read1")?.is_some();
-            let seekable = vm.call_method(&buffer, "seekable", ())?.try_to_bool(vm)?;
-
+            // Finish codec lookup and construction before probing the
+            // buffer's remaining capabilities, as CPython does.
             let (encoder, decoder) =
                 Self::find_coder(&buffer, encoding.as_str(), &errors, newline, vm)?;
+            let seekable = vm.call_method(&buffer, "seekable", ())?.try_to_bool(vm)?;
+            let has_read1 = vm.get_attribute_opt(&buffer, "read1")?.is_some();
             let mut encoding_start_of_stream = false;
             Self::adjust_encoder_state_for_bom(encoder.as_ref(), &buffer, seekable, vm, |start| {
                 encoding_start_of_stream = start;
@@ -3891,7 +3960,7 @@ mod _io {
 
         fn set_snapshot(
             &self,
-            snapshot: Option<(i32, PyBytesRef)>,
+            snapshot: Option<(PyObjectRef, PyBytesRef)>,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             let _ = {
@@ -3981,7 +4050,8 @@ mod _io {
             };
             let dec_state = if telling {
                 let state = vm.call_method(&decoder, "getstate", ())?;
-                Some(parse_decoder_state(state, vm)?)
+                let (buffer, flags) = unpack_decoder_state(&state, vm)?;
+                Some((decoder_state_buffer(buffer, vm)?, flags.clone()))
             } else {
                 None
             };
@@ -4429,7 +4499,7 @@ mod _io {
 
         #[pygetset]
         fn newlines(&self, vm: &VirtualMachine) -> PyResult<Option<PyObjectRef>> {
-            let decoder = self.lock(vm)?.decoder.clone();
+            let decoder = self.lock_attached(vm)?.decoder.clone();
             let Some(decoder) = decoder else {
                 return Ok(None);
             };
@@ -4563,9 +4633,15 @@ mod _io {
                 );
             }
             vm.call_method(zelf.as_object(), "flush", ())?;
-            let cookie_obj = crate::builtins::PyIntRef::try_from_object(vm, cookie)?;
-            let cookie = TextIOCookie::parse(cookie_obj.as_bigint())
-                .ok_or_else(|| vm.new_value_error("invalid cookie"))?;
+            let cookie_obj = cookie;
+            let cookie = {
+                let value = cookie_obj.try_int(vm)?;
+                if value.as_bigint().sign() == rustpython_bigint::Sign::Minus {
+                    return Err(vm.new_overflow_error("can't convert negative int to unsigned"));
+                }
+                TextIOCookie::parse(value.as_bigint())
+                    .ok_or_else(|| vm.new_overflow_error("int too big to convert"))?
+            };
             let buffer = text_buffer(&zelf.buffer, vm)?;
             vm.call_method(&buffer, "seek", (cookie.start_pos,))?;
             let decoder = {
@@ -4586,7 +4662,10 @@ mod _io {
                     ))
                 })?;
                 let decoder = {
-                    zelf.set_snapshot(Some((cookie.dec_flags, input_chunk.clone())), vm)?;
+                    zelf.set_snapshot(
+                        Some((cookie.dec_flags.to_pyobject(vm), input_chunk.clone())),
+                        vm,
+                    )?;
                     zelf.lock(vm)?
                         .decoder
                         .clone()
@@ -4607,7 +4686,7 @@ mod _io {
                 zelf.lock(vm)?.decoded_chars_used = num_to_skip;
             } else {
                 zelf.set_snapshot(
-                    Some((cookie.dec_flags, PyBytes::from(vec![]).into_ref(&vm.ctx))),
+                    Some((cookie.dec_flags.to_pyobject(vm), vm.ctx.new_bytes(vec![]))),
                     vm,
                 )?;
             }
@@ -4616,7 +4695,7 @@ mod _io {
                 let start_of_stream = cookie.start_pos == 0 && cookie.dec_flags == 0;
                 reset_encoder(&encoder, start_of_stream)?;
             }
-            Ok(cookie_obj.into())
+            Ok(cookie_obj)
         }
 
         #[pymethod]
@@ -4638,17 +4717,42 @@ mod _io {
             vm.call_method(zelf.as_object(), "flush", ())?;
             let buffer = text_buffer(&zelf.buffer, vm)?;
             let pos = vm.call_method(&buffer, "tell", ())?;
-            let ((dec_flags, next_input), decoded_chars_used) = {
+            let snapshot = {
                 let data = zelf.lock(vm)?;
                 match (&data.decoder, &data.snapshot) {
-                    (Some(_), Some(snapshot)) => (snapshot.clone(), data.decoded_chars_used),
+                    (Some(_), Some(snapshot)) => pos
+                        .class()
+                        .is(vm.ctx.types.int_type)
+                        .then(|| (snapshot.clone(), data.decoded_chars_used)),
                     _ => return Ok(pos),
                 }
             };
+            // Converting or releasing a non-exact int can run Python. Only
+            // an exact int lets us reuse the snapshot without locking again.
             let pos = Offset::try_from_object(vm, pos)?;
+            let ((dec_flags, next_input), decoded_chars_used) = match snapshot {
+                Some(snapshot) => snapshot,
+                None => {
+                    let data = zelf.lock(vm)?;
+                    match (&data.decoder, &data.snapshot) {
+                        (Some(_), Some(snapshot)) => (snapshot.clone(), data.decoded_chars_used),
+                        _ => return Ok(pos.to_pyobject(vm)),
+                    }
+                }
+            };
+            // Read-side snapshots own the opaque flag. Like the C "i"
+            // conversion, interpret it only when constructing a cookie.
+            let flags_are_int = dec_flags.downcast_ref::<PyInt>().is_some();
+            let flags = decoder_state_flags(&dec_flags, vm)?;
+            drop(dec_flags);
+            let decoded_chars_used = if flags_are_int {
+                decoded_chars_used
+            } else {
+                zelf.lock(vm)?.decoded_chars_used
+            };
             let mut cookie = TextIOCookie {
                 start_pos: pos - next_input.as_bytes().len() as Offset,
-                dec_flags,
+                dec_flags: flags,
                 ..Default::default()
             };
             if decoded_chars_used.bytes == 0 {
@@ -4665,7 +4769,10 @@ mod _io {
             let decoder_getstate = || {
                 let decoder = current_decoder()?;
                 let state = vm.call_method(&decoder, "getstate", ())?;
-                parse_decoder_state(state, vm)
+                let (buffer, flags) = unpack_decoder_state(&state, vm)?;
+                // DECODER_GETSTATE parses "Oi" before checking the buffer type.
+                let flags = decoder_state_flags(flags, vm)?;
+                Ok((decoder_state_buffer(buffer, vm)?, flags))
             };
             let decoder_decode = |b: &[u8]| {
                 let decoder = current_decoder()?;
@@ -4675,77 +4782,91 @@ mod _io {
                 Ok(Utf8size::len_pystr(&decoded))
             };
             let saved_state = vm.call_method(current_decoder()?.as_object(), "getstate", ())?;
-            let b2cratio = zelf.lock(vm)?.b2cratio;
-            let mut num_to_skip = decoded_chars_used;
-            // The ratio can come from a longer chunk than the current input.
-            let mut skip_bytes = ((b2cratio * num_to_skip.chars as f64) as isize)
-                .min(next_input.as_bytes().len() as isize);
-            let mut skip_back = 1;
-            while skip_bytes > 0 {
-                cookie.set_decoder_state(current_decoder()?.as_object(), vm)?;
-                let input = &next_input.as_bytes()[..skip_bytes as usize];
-                let n_decoded = decoder_decode(input)?;
-                if n_decoded.chars <= num_to_skip.chars {
-                    let (dec_buffer, dec_flags) = decoder_getstate()?;
-                    if dec_buffer.as_bytes().is_empty() {
-                        cookie.dec_flags = dec_flags;
-                        num_to_skip -= n_decoded;
-                        break;
+            let replay = {
+                let next_input = next_input;
+                (|| -> PyResult<()> {
+                    let b2cratio = zelf.lock(vm)?.b2cratio;
+                    let mut num_to_skip = decoded_chars_used;
+                    // The ratio can come from a longer chunk than the current input.
+                    let mut skip_bytes = ((b2cratio * num_to_skip.chars as f64) as isize)
+                        .min(next_input.as_bytes().len() as isize);
+                    let mut skip_back = 1;
+                    while skip_bytes > 0 {
+                        cookie.set_decoder_state(current_decoder()?.as_object(), vm)?;
+                        let input = &next_input.as_bytes()[..skip_bytes as usize];
+                        let n_decoded = decoder_decode(input)?;
+                        if n_decoded.chars <= num_to_skip.chars {
+                            let (dec_buffer, dec_flags) = decoder_getstate()?;
+                            if dec_buffer.as_bytes().is_empty() {
+                                cookie.dec_flags = dec_flags;
+                                num_to_skip -= n_decoded;
+                                break;
+                            }
+                            skip_bytes -= dec_buffer.as_bytes().len() as isize;
+                            skip_back = 1;
+                        } else {
+                            skip_bytes -= skip_back;
+                            skip_back *= 2;
+                        }
                     }
-                    skip_bytes -= dec_buffer.as_bytes().len() as isize;
-                    skip_back = 1;
-                } else {
-                    skip_bytes -= skip_back;
-                    skip_back *= 2;
-                }
-            }
-            if skip_bytes <= 0 {
-                skip_bytes = 0;
-                cookie.set_decoder_state(current_decoder()?.as_object(), vm)?;
-            }
-            let skip_bytes = skip_bytes as usize;
+                    if skip_bytes <= 0 {
+                        skip_bytes = 0;
+                        cookie.set_decoder_state(current_decoder()?.as_object(), vm)?;
+                    }
+                    let skip_bytes = skip_bytes as usize;
 
-            cookie.start_pos += skip_bytes as Offset;
-            cookie.set_num_to_skip(num_to_skip);
+                    cookie.start_pos += skip_bytes as Offset;
+                    cookie.set_num_to_skip(num_to_skip);
 
-            if num_to_skip.chars != 0 {
-                let mut n_decoded = Utf8size::default();
-                let mut input = next_input.as_bytes();
-                input = &input[skip_bytes..];
-                while !input.is_empty() {
-                    let (byte1, rest) = input.split_at(1);
-                    let n = decoder_decode(byte1)?;
-                    n_decoded += n;
-                    cookie.bytes_to_feed += 1;
-                    let (dec_buffer, dec_flags) = decoder_getstate()?;
-                    if dec_buffer.as_bytes().is_empty() && n_decoded.chars <= num_to_skip.chars {
-                        cookie.start_pos += cookie.bytes_to_feed as Offset;
-                        num_to_skip -= n_decoded;
-                        cookie.dec_flags = dec_flags;
-                        cookie.bytes_to_feed = 0;
-                        n_decoded = Utf8size::default();
+                    if num_to_skip.chars != 0 {
+                        let mut n_decoded = Utf8size::default();
+                        let mut input = next_input.as_bytes();
+                        input = &input[skip_bytes..];
+                        while !input.is_empty() {
+                            let (byte1, rest) = input.split_at(1);
+                            let n = decoder_decode(byte1)?;
+                            n_decoded += n;
+                            cookie.bytes_to_feed += 1;
+                            let (dec_buffer, dec_flags) = decoder_getstate()?;
+                            if dec_buffer.as_bytes().is_empty()
+                                && n_decoded.chars <= num_to_skip.chars
+                            {
+                                cookie.start_pos += cookie.bytes_to_feed as Offset;
+                                num_to_skip -= n_decoded;
+                                cookie.dec_flags = dec_flags;
+                                cookie.bytes_to_feed = 0;
+                                n_decoded = Utf8size::default();
+                            }
+                            if n_decoded.chars >= num_to_skip.chars {
+                                break;
+                            }
+                            input = rest;
+                        }
+                        if input.is_empty() {
+                            let decoded = vm.call_method(
+                                current_decoder()?.as_object(),
+                                "decode",
+                                (vm.ctx.new_bytes(vec![]), true),
+                            )?;
+                            let decoded = check_decoded(decoded, vm)?;
+                            let final_decoded_chars = n_decoded.chars + decoded.char_len();
+                            cookie.need_eof = true;
+                            if final_decoded_chars < num_to_skip.chars {
+                                return Err(
+                                    vm.new_os_error("can't reconstruct logical file position")
+                                );
+                            }
+                        }
                     }
-                    if n_decoded.chars >= num_to_skip.chars {
-                        break;
-                    }
-                    input = rest;
-                }
-                if input.is_empty() {
-                    let decoded = vm.call_method(
-                        current_decoder()?.as_object(),
-                        "decode",
-                        (vm.ctx.new_bytes(vec![]), true),
-                    )?;
-                    let decoded = check_decoded(decoded, vm)?;
-                    let final_decoded_chars = n_decoded.chars + decoded.char_len();
-                    cookie.need_eof = true;
-                    if final_decoded_chars < num_to_skip.chars {
-                        return Err(vm.new_os_error("can't reconstruct logical file position"));
-                    }
-                }
-            }
-            vm.call_method(current_decoder()?.as_object(), "setstate", (saved_state,))?;
-            cookie.set_num_to_skip(num_to_skip);
+                    cookie.set_num_to_skip(num_to_skip);
+                    Ok(())
+                })()
+            };
+            // Restore the live decoder even if replay failed. A failed
+            // restoration takes precedence, with the replay error as context.
+            let restore = current_decoder()
+                .and_then(|decoder| vm.call_method(&decoder, "setstate", (saved_state,)));
+            exception_chain(replay, restore)?;
             Ok(cookie.build().to_pyobject(vm))
         }
 
@@ -5233,7 +5354,11 @@ mod _io {
         #[pygetset]
         fn closed(&self, vm: &VirtualMachine) -> PyResult {
             let buffer = {
-                let _textio = self.lock(vm)?;
+                let data = self.lock_opt(vm)?;
+                if data.is_none() {
+                    // A partially initialized or cleared wrapper is closed.
+                    return Ok(vm.ctx.new_bool(true).into());
+                }
                 text_buffer(&self.buffer, vm)?
             };
             buffer.get_attr("closed", vm)
@@ -5256,24 +5381,48 @@ mod _io {
         }
     }
 
-    fn parse_decoder_state(state: PyObjectRef, vm: &VirtualMachine) -> PyResult<(PyBytesRef, i32)> {
-        use crate::builtins::{PyTuple, int};
+    fn unpack_decoder_state<'a>(
+        state: &'a PyObject,
+        vm: &VirtualMachine,
+    ) -> PyResult<(&'a PyObjectRef, &'a PyObjectRef)> {
         let state_err = || vm.new_type_error("illegal decoder state");
-        let state = state.downcast::<PyTuple>().map_err(|_| state_err())?;
+        let state = state
+            .downcast_ref::<crate::builtins::PyTuple>()
+            .ok_or_else(state_err)?;
         match state.as_slice() {
-            [buf, flags] => {
-                let buf = buf.clone().downcast::<PyBytes>().map_err(|obj| {
-                    vm.new_type_error(format!(
-                        "illegal decoder state: the first item should be a bytes object, not '{}'",
-                        obj.class().name()
-                    ))
-                })?;
-                let flags = flags.downcast_ref::<int::PyInt>().ok_or_else(state_err)?;
-                let flags = flags.try_to_primitive(vm)?;
-                Ok((buf, flags))
-            }
+            [buffer, flags] => Ok((buffer, flags)),
             _ => Err(state_err()),
         }
+    }
+
+    fn decoder_state_buffer(buffer: &PyObjectRef, vm: &VirtualMachine) -> PyResult<PyBytesRef> {
+        buffer.clone().downcast::<PyBytes>().map_err(|obj| {
+            vm.new_type_error(format!(
+                "illegal decoder state: the first item should be a bytes object, not '{}'",
+                obj.class().name()
+            ))
+        })
+    }
+
+    fn decoder_state_flags(flags: &PyObject, vm: &VirtualMachine) -> PyResult<i32> {
+        let indexed;
+        let flags = if let Some(flags) = flags.downcast_ref::<PyInt>() {
+            flags
+        } else {
+            indexed = flags.try_index(vm)?;
+            &indexed
+        };
+        let flags = flags.as_bigint();
+        i32::try_from(flags).map_err(|_| {
+            let message = if core::ffi::c_long::try_from(flags).is_err() {
+                "Python int too large to convert to C long"
+            } else if flags.sign() == rustpython_bigint::Sign::Minus {
+                "signed integer is less than minimum"
+            } else {
+                "signed integer is greater than maximum"
+            };
+            vm.new_overflow_error(message)
+        })
     }
 
     impl TextIOData {
@@ -5340,57 +5489,53 @@ mod _io {
     impl TextIOWrapper {
         #[inline]
         fn repr(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
-            let type_name = zelf.class().slot_name();
+            let type_name = {
+                // Heap type names are read-locked. Own the prefix before any
+                // Python attribute or repr callback can change the class.
+                let name = zelf.class().slot_name();
+                name[..name.floor_char_boundary(name.len().min(100))].to_owned()
+            };
             let Some(_guard) = ReprGuard::enter(vm, zelf.as_object()) else {
                 return Err(
                     vm.new_runtime_error(format!("reentrant call inside {type_name}.__repr__"))
                 );
             };
-            // Detach while blocked, like `lock_opt`: another thread can be
-            // stopped holding this mutex, and blocking on it while attached
-            // would leave no safepoint for that stop to complete at.
-            let Some(data) = zelf.data.lock_wrapped(|do_lock| vm.allow_threads(do_lock)) else {
-                // Reentrant call
-                return Ok(vm.ctx.new_str(Wtf8Buf::from(format!("<{type_name}>"))));
-            };
-            if data.is_none() {
-                return Err(vm.new_value_error("I/O operation on uninitialized object"));
+            {
+                // Only the initialized check needs the data lock. Attribute
+                // lookup and repr can run Python and reenter the wrapper.
+                // Detach while blocked, as in lock_opt, so a stop-the-world
+                // operation can finish even if it stopped the lock holder.
+                let Some(data) = zelf.data.lock_wrapped(|do_lock| vm.allow_threads(do_lock)) else {
+                    return Ok(vm.ctx.new_str(Wtf8Buf::from(format!("<{type_name}>"))));
+                };
+                if data.is_none() {
+                    return Err(vm.new_value_error("I/O operation on uninitialized object"));
+                }
             }
 
             let mut result = Wtf8Buf::from(format!("<{type_name}"));
-            let buffer = zelf.buffer.load_owned();
-
-            // Add name if present
-            if let Some(buffer) = &buffer
-                && let Ok(Some(name)) = vm.get_attribute_opt(buffer, "name")
-            {
-                let name_repr = name.repr(vm)?;
-                result.push_wtf8(" name=".as_ref());
-                result.push_wtf8(name_repr.as_wtf8());
+            match vm.get_attribute_opt(zelf.as_object(), "name") {
+                Ok(Some(name)) => {
+                    let name_repr = name.repr(vm)?;
+                    result.push_wtf8(" name=".as_ref());
+                    result.push_wtf8(name_repr.as_wtf8());
+                }
+                Ok(None) => {}
+                // A detached stream raises ValueError from the name getter.
+                Err(err) if err.fast_isinstance(vm.ctx.exceptions.value_error) => {}
+                Err(err) => return Err(err),
             }
 
-            // Add mode if present (prefer the wrapper's attribute)
-            let mode_obj = match vm.get_attribute_opt(zelf.as_object(), "mode") {
-                Ok(Some(mode)) => Some(mode),
-                Ok(None) | Err(_) => match buffer.as_ref() {
-                    Some(buffer) => match vm.get_attribute_opt(buffer, "mode") {
-                        Ok(Some(mode)) => Some(mode),
-                        _ => None,
-                    },
-                    None => None,
-                },
-            };
-            if let Some(mode) = mode_obj {
+            if let Some(mode) = vm.get_attribute_opt(zelf.as_object(), "mode")? {
                 let mode_repr = mode.repr(vm)?;
                 result.push_wtf8(" mode=".as_ref());
                 result.push_wtf8(mode_repr.as_wtf8());
             }
 
-            // Add encoding (always valid UTF-8)
-            let encoding = textio_encoding(&zelf.encoding, vm)?;
-            result.push_wtf8(" encoding='".as_ref());
-            result.push_wtf8(encoding.as_str().as_ref());
-            result.push_wtf8("'>".as_ref());
+            let encoding = textio_encoding(&zelf.encoding, vm)?.as_object().repr(vm)?;
+            result.push_wtf8(" encoding=".as_ref());
+            result.push_wtf8(encoding.as_wtf8());
+            result.push_wtf8(">".as_ref());
 
             Ok(vm.ctx.new_str(result))
         }
@@ -5548,7 +5693,7 @@ mod _io {
         ) -> PyResult<PyMappedThreadMutexGuard<'_, IncrementalNewlineDecoderData>> {
             let lock = self.lock_opt(vm)?;
             PyThreadMutexGuard::try_map(lock, |x| x.as_mut())
-                .map_err(|_| vm.new_value_error("I/O operation on uninitialized nldecoder"))
+                .map_err(|_| vm.new_value_error("IncrementalNewlineDecoder.__init__() not called"))
         }
     }
 
@@ -5576,40 +5721,54 @@ mod _io {
             let (buffer, flag) = if vm.is_none(&decoder) {
                 (vm.ctx.new_bytes(vec![]).into(), 0)
             } else {
-                vm.call_method(&decoder, "getstate", ())?
-                    .try_to_ref::<PyTuple>(vm)?
-                    .extract_tuple::<(PyObjectRef, u64)>(vm)?
+                let state = vm.call_method(&decoder, "getstate", ())?;
+                parse_newline_decoder_state(
+                    &state,
+                    "illegal decoder state",
+                    "illegal decoder state",
+                    vm,
+                )?
             };
             let flag = (flag << 1) | (self.lock(vm)?.pendingcr as u64);
             Ok((buffer, flag))
         }
 
         #[pymethod]
-        fn setstate(&self, state: PyTupleRef, vm: &VirtualMachine) -> PyResult<()> {
-            let (buffer, flag) = state.extract_tuple::<(PyObjectRef, u64)>(vm)?;
+        fn setstate(&self, state: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            {
+                let _data = self.lock(vm)?;
+            }
+            let (buffer, flag) = parse_newline_decoder_state(
+                &state,
+                "state argument must be a tuple",
+                "setstate(): illegal state argument",
+                vm,
+            )?;
             let decoder = {
                 let mut data = self.lock(vm)?;
                 data.pendingcr = flag & 1 != 0;
                 data.decoder.clone()
             };
-            if !vm.is_none(&decoder) {
-                vm.call_method(&decoder, "setstate", ((buffer, flag >> 1),))?;
+            if vm.is_none(&decoder) {
+                Ok(vm.ctx.none())
+            } else {
+                vm.call_method(&decoder, "setstate", ((buffer, flag >> 1),))
             }
-            Ok(())
         }
 
         #[pymethod]
-        fn reset(&self, vm: &VirtualMachine) -> PyResult<()> {
+        fn reset(&self, vm: &VirtualMachine) -> PyResult {
             let decoder = {
                 let mut data = self.lock(vm)?;
                 data.seennl = SeenNewline::empty();
                 data.pendingcr = false;
                 data.decoder.clone()
             };
-            if !vm.is_none(&decoder) {
-                vm.call_method(&decoder, "reset", ())?;
+            if vm.is_none(&decoder) {
+                Ok(vm.ctx.none())
+            } else {
+                vm.call_method(&decoder, "reset", ())
             }
-            Ok(())
         }
 
         #[pygetset]
@@ -5617,6 +5776,27 @@ mod _io {
             let data = self.lock(vm)?;
             Ok(data.seennl.to_pyobject(vm))
         }
+    }
+
+    fn parse_newline_decoder_state(
+        state: &PyObject,
+        not_tuple: &'static str,
+        illegal_state: &'static str,
+        vm: &VirtualMachine,
+    ) -> PyResult<(PyObjectRef, u64)> {
+        let state = state
+            .downcast_ref::<PyTuple>()
+            .ok_or_else(|| vm.new_type_error(not_tuple))?;
+        let [buffer, flag] = state.as_slice() else {
+            return Err(vm.new_type_error(illegal_state));
+        };
+        // Both state methods use CPython's K converter. Keep errors from
+        // __index__, but use the tuple converter's message if it is missing.
+        let flag = flag
+            .try_index_opt(vm)
+            .ok_or_else(|| vm.new_type_error(illegal_state))??;
+        let flag = ArgIndex::from(flag).as_unsigned_bitfield::<64>(vm)?;
+        Ok((buffer.clone(), flag))
     }
 
     #[derive(FromArgs)]

@@ -2303,8 +2303,9 @@ impl VirtualMachine {
             }
             Ok(ExecutionResult::Yield(_)) => panic!("Yield in non-generator frame"),
             Err(exc) => {
+                let result = self.trace_frame_unwind(Err(exc));
                 self.exit_iframe(entry_state);
-                Err(exc)
+                result
             }
         }
     }
@@ -2486,7 +2487,7 @@ impl VirtualMachine {
         // A finished entry frame returns out of the trampoline.
         macro_rules! dispatch {
             ($iframe:expr, $kind:expr, $result:expr) => {{
-                let iframe = $iframe;
+                let mut iframe = $iframe;
                 let kind = $kind;
                 match $result {
                     Ok(ExecutionResult::TailCall) => {
@@ -2495,6 +2496,8 @@ impl VirtualMachine {
                         // thread's data stack; this is the first handle.
                         let callee =
                             unsafe { TrampolineIFrame::from_ptr(self.take_pending_tailcall()) };
+                        // The caller stays at its CALL while the callee runs.
+                        crate::frame::park_at_call(iframe.as_mut());
                         self.trampoline_push(SuspendedFrame {
                             iframe,
                             kind,
@@ -2524,6 +2527,7 @@ impl VirtualMachine {
                         }
                         FrameKind::Entry(state) => {
                             debug_assert_eq!(self.trampoline_depth(), base);
+                            let result = self.trace_frame_unwind(result);
                             self.exit_iframe(state);
                             return match result {
                                 Ok(ExecutionResult::Yield(_)) => {
@@ -2533,6 +2537,7 @@ impl VirtualMachine {
                             };
                         }
                         FrameKind::Callee(state) => {
+                            let result = self.trace_frame_unwind(result);
                             self.exit_iframe(state);
                             self.release_trampoline_callee(iframe);
                             match result {
@@ -2614,6 +2619,7 @@ impl VirtualMachine {
                     } = self
                         .trampoline_pop(base)
                         .expect("trampoline outcome with no frame to deliver it to");
+                    let at_call = callee_owner.is_some();
                     // The callee's frame was released before this outcome was
                     // formed, and a materialized frame object holds its own
                     // references, so nothing borrows the callee's function any
@@ -2647,6 +2653,9 @@ impl VirtualMachine {
                         }
                         Outcome::Value(value) => {
                             iframe.as_mut().localsplus.push_stack(value);
+                            if at_call {
+                                crate::frame::skip_call_cache(iframe.as_mut());
+                            }
                             let result = self.trampoline_run(iframe.as_mut(), &kind);
                             dispatch!(iframe, kind, result)
                         }
@@ -2667,11 +2676,16 @@ impl VirtualMachine {
                             dispatch!(iframe, kind, result)
                         }
                         Outcome::Raise(exc) => {
-                            let result = match crate::frame::trampoline_handle_exception(
+                            let handled = crate::frame::trampoline_handle_exception(
                                 iframe.as_mut(),
                                 &exc,
+                                at_call,
                                 self,
-                            ) {
+                            );
+                            // The caller owns the exception now. Held here, it
+                            // would outlive its handler until the next call.
+                            drop(exc);
+                            let result = match handled {
                                 // Handler found — resume the caller's loop.
                                 Ok(None) => self.trampoline_run(iframe.as_mut(), &kind),
                                 Ok(Some(result)) => Ok(result),
@@ -3250,7 +3264,10 @@ impl VirtualMachine {
         &self,
         iframe: &mut crate::frame::InterpreterFrame,
     ) -> PyResult<IframeEntryState> {
-        self.check_recursive_call("")?;
+        if let Err(exc) = self.check_recursive_call("") {
+            iframe.end_preparing(crate::vm::thread::get_current_frame());
+            return Err(exc);
+        }
 
         // The C stack is checked by `enter_iframe_unchecked` below.
         self.enter_iframe_unchecked(iframe)
@@ -3266,6 +3283,7 @@ impl VirtualMachine {
         iframe: &mut crate::frame::InterpreterFrame,
     ) -> PyResult<IframeEntryState> {
         if self.check_c_stack_overflow() {
+            iframe.end_preparing(crate::vm::thread::get_current_frame());
             return Err(self.new_recursion_depth_error(""));
         }
 
@@ -3273,6 +3291,7 @@ impl VirtualMachine {
 
         let iframe_ptr = iframe as *const crate::frame::InterpreterFrame;
         let old_chain = crate::vm::thread::set_current_frame(iframe_ptr);
+        iframe.end_preparing(old_chain);
         {
             #[allow(unused_imports)]
             use rustpython_common::atomic::Radium;
@@ -3515,45 +3534,50 @@ impl VirtualMachine {
         frame: &Py<FrameObject>,
         f: F,
     ) -> PyResult<R> {
-        use crate::protocol::TraceEvent;
-
         // 'call' is PY_START / PY_RESUME, fired from RESUME once lasti is
         // the resume unit. Wrapping the body would report lasti=0 (and
         // trace RETURN_GENERATOR on async-def construction).
-
         let result = f(frame);
 
         // PY_RETURN / PY_YIELD are fired from RETURN_VALUE / YIELD_VALUE.
         // PY_UNWIND fires PyTrace_RETURN with arg=None when the exception
         // leaves this frame.
-        if result.is_err()
-            && self.use_tracing.get()
-            && (!self.is_none(&self.profile_func.borrow())
-                || if frame.iframe().is_incomplete() {
-                    crate::frame::current_complete_frame_for_trace(self).is_some_and(|visible| {
-                        visible
-                            .iframe()
-                            .cold_opt()
-                            .is_some_and(|c| c.trace.lock().is_some())
-                    })
-                } else {
-                    frame
-                        .iframe()
-                        .cold_opt()
-                        .is_some_and(|c| c.trace.lock().is_some())
-                })
+        self.trace_frame_unwind(result)
+    }
+
+    /// PY_UNWIND reports a legacy return event with a None argument while
+    /// the unwinding frame is still linked, even if tracing began mid-call.
+    #[inline(always)]
+    fn trace_frame_unwind<R>(&self, result: PyResult<R>) -> PyResult<R> {
+        match result {
+            Err(exc) if self.use_tracing.get() => Err(self.trace_frame_unwind_slow(exc)),
+            result => result,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_frame_unwind_slow(&self, exc: PyBaseExceptionRef) -> PyBaseExceptionRef {
+        use crate::protocol::TraceEvent;
+        if !self.is_none(&self.profile_func.borrow())
+            || crate::frame::current_complete_frame_for_trace(self).is_some_and(|frame| {
+                frame
+                    .iframe()
+                    .cold_opt()
+                    .is_some_and(|c| c.trace.lock().is_some())
+            })
         {
-            let ret_result = self.trace_event_what(
+            // call_trace_protected: if trace function raises, its error
+            // replaces the original exception.
+            if let Err(trace_exc) = self.trace_event_what(
                 TraceEvent::Return,
                 crate::stdlib::sys::monitoring::MonitoringEvent::PyUnwind,
                 None,
-            );
-            // call_trace_protected: if trace function raises, its error
-            // replaces the original exception.
-            ret_result?;
+            ) {
+                return trace_exc;
+            }
         }
-
-        result
+        exc
     }
 
     /// Run the callback `f` for an `event` that the current frame fires.
