@@ -179,6 +179,94 @@ def check_prepared_call_monitoring_unwind():
 check_prepared_call_monitoring_unwind()
 
 
+# A monitoring callback that cannot take its arguments fails before any Python
+# frame runs. Its error still has the exception being handled as its context.
+def check_monitoring_callback_error_context():
+    import sys
+
+    monitor = sys.monitoring
+    tool = 3
+
+    def leaf(exc):
+        if exc is not None:
+            raise exc
+
+    def caller(exc):
+        try:
+            try:
+                raise KeyError
+            except KeyError:
+                leaf(exc)
+        except TypeError as error:
+            return error
+
+    def broken():
+        pass
+
+    # Only the event of the suspended caller reaches the failing callback.
+    def after_leaf(failing):
+        def callback(code, offset, exc):
+            if code is leaf.__code__:
+                monitor.register_callback(tool, event, failing)
+
+        return callback
+
+    for _ in range(100):
+        assert caller(None) is None
+
+    monitor.use_tool_id(tool, "callback error context")
+    try:
+        for event, callback in (
+            (monitor.events.RAISE, after_leaf(broken)),
+            (monitor.events.PY_UNWIND, broken),
+        ):
+            monitor.register_callback(tool, event, callback)
+            monitor.set_events(tool, event)
+            try:
+                error = caller(ValueError())
+            finally:
+                monitor.set_events(tool, 0)
+                monitor.register_callback(tool, event, None)
+            assert type(error) is TypeError, (event, error)
+            assert type(error.__context__) is KeyError, (event, error.__context__)
+    finally:
+        monitor.free_tool_id(tool)
+
+
+check_monitoring_callback_error_context()
+
+
+# Looking up a keyword-only default can run Python code. Its error keeps the
+# context it was raised with.
+def check_kwdefaults_lookup_error_context():
+    class Key(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            try:
+                raise ValueError
+            except ValueError:
+                raise RuntimeError
+
+    def func(*, key):
+        pass
+
+    func.__kwdefaults__ = {Key("key"): 1}
+    try:
+        try:
+            raise KeyError
+        except KeyError:
+            func()
+    except RuntimeError as error:
+        assert type(error.__context__) is ValueError, error.__context__
+        assert type(error.__context__.__context__) is KeyError
+    else:
+        assert False, "RuntimeError not raised"
+
+
+check_kwdefaults_lookup_error_context()
+
+
 def check_trampoline_tracer_cleanup():
     import sys
 

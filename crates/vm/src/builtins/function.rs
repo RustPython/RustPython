@@ -11,6 +11,7 @@ use crate::function::ArgMapping;
 use crate::object::{PyAtomicRef, Traverse, TraverseFn};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
+    builtins::PyBaseExceptionRef,
     bytecode,
     class::PyClassImpl,
     common::wtf8::{Wtf8Buf, wtf8_concat},
@@ -269,6 +270,16 @@ impl PyFunction {
         self.fill_locals_from_args_inner(code, fastlocals, func_args, vm)
     }
 
+    /// Arguments are bound before the function has a frame, so nothing else
+    /// chains the error to the exception being handled, as `_PyErr_Format()`
+    /// does.
+    #[cold]
+    fn binding_error(vm: &VirtualMachine, msg: String) -> PyBaseExceptionRef {
+        let exc = vm.new_type_error(msg);
+        vm.contextualize_exception(&exc);
+        exc
+    }
+
     fn fill_locals_from_args_inner(
         &self,
         code: &Py<PyCode>,
@@ -349,11 +360,14 @@ impl PyFunction {
             {
                 let slot = &mut fastlocals[pos];
                 if slot.is_some() {
-                    return Err(vm.new_type_error(format!(
-                        "{}() got multiple values for argument '{}'",
-                        self.qualname.lock().clone(),
-                        name
-                    )));
+                    return Err(Self::binding_error(
+                        vm,
+                        format!(
+                            "{}() got multiple values for argument '{}'",
+                            self.qualname.lock().clone(),
+                            name
+                        ),
+                    ));
                 }
                 *slot = Some(value);
             } else if let Some(kwargs) = kwargs.as_ref() {
@@ -372,17 +386,23 @@ impl PyFunction {
                     .collect();
                 posonly.extend(kwargs_iter.map(|(name, _)| name).filter(is_posonly));
                 if !posonly.is_empty() {
-                    return Err(vm.new_type_error(format!(
-                        "{}() got some positional-only arguments passed as keyword arguments: '{}'",
-                        self.qualname.lock().clone(),
-                        posonly.into_iter().format(", "),
-                    )));
+                    return Err(Self::binding_error(
+                        vm,
+                        format!(
+                            "{}() got some positional-only arguments passed as keyword arguments: '{}'",
+                            self.qualname.lock().clone(),
+                            posonly.into_iter().format(", "),
+                        ),
+                    ));
                 }
-                return Err(vm.new_type_error(format!(
-                    "{}() got an unexpected keyword argument '{}'",
-                    self.qualname.lock().clone(),
-                    name
-                )));
+                return Err(Self::binding_error(
+                    vm,
+                    format!(
+                        "{}() got an unexpected keyword argument '{}'",
+                        self.qualname.lock().clone(),
+                        name
+                    ),
+                ));
             }
         }
         // The count of positional arguments is faulted once the keywords have
@@ -413,13 +433,16 @@ impl PyFunction {
                 format!("{} {}", nargs, if nargs == 1 { "was" } else { "were" })
             };
 
-            return Err(vm.new_type_error(format!(
-                "{}() takes {} positional argument{} but {} given",
-                self.qualname.lock().clone(),
-                takes_msg,
-                if plural { "s" } else { "" },
-                given_msg,
-            )));
+            return Err(Self::binding_error(
+                vm,
+                format!(
+                    "{}() takes {} positional argument{} but {} given",
+                    self.qualname.lock().clone(),
+                    takes_msg,
+                    if plural { "s" } else { "" },
+                    given_msg,
+                ),
+            ));
         }
 
         let mut defaults_and_kwdefaults = None;
@@ -456,11 +479,10 @@ impl PyFunction {
                 .collect();
 
             if !missing.is_empty() {
-                return Err(vm.new_type_error(format_missing_args(
-                    self.qualname.lock().clone(),
-                    "positional",
-                    &mut missing,
-                )));
+                return Err(Self::binding_error(
+                    vm,
+                    format_missing_args(self.qualname.lock().clone(), "positional", &mut missing),
+                ));
             }
 
             if let Some(defaults) = defaults {
@@ -500,11 +522,10 @@ impl PyFunction {
             }
 
             if !missing.is_empty() {
-                return Err(vm.new_type_error(format_missing_args(
-                    self.qualname.lock().clone(),
-                    "keyword-only",
-                    &mut missing,
-                )));
+                return Err(Self::binding_error(
+                    vm,
+                    format_missing_args(self.qualname.lock().clone(), "keyword-only", &mut missing),
+                ));
             }
         }
 
