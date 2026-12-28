@@ -11,6 +11,7 @@ use crate::function::ArgMapping;
 use crate::object::{PyAtomicRef, Traverse, TraverseFn};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
+    builtins::PyBaseExceptionRef,
     bytecode,
     class::PyClassImpl,
     common::wtf8::{Wtf8Buf, wtf8_concat},
@@ -256,6 +257,7 @@ impl PyFunction {
         // SAFETY: FrameObject was just created and not yet executing.
         let fastlocals = unsafe { frame.fastlocals_mut() };
         self.fill_locals_from_args_inner(frame.iframe().code(), fastlocals, func_args, vm)
+            .map_err(|exc| Self::binding_error(exc, vm))
     }
 
     fn fill_locals_from_args_iframe(
@@ -267,6 +269,16 @@ impl PyFunction {
     ) -> PyResult<()> {
         let fastlocals = iframe.localsplus.fastlocals_mut();
         self.fill_locals_from_args_inner(code, fastlocals, func_args, vm)
+            .map_err(|exc| Self::binding_error(exc, vm))
+    }
+
+    /// Arguments are bound before the function has a frame, so nothing else
+    /// chains the error to the exception being handled, as `_PyErr_SetObject()`
+    /// does.
+    #[cold]
+    fn binding_error(exc: PyBaseExceptionRef, vm: &VirtualMachine) -> PyBaseExceptionRef {
+        vm.contextualize_exception(&exc);
+        exc
     }
 
     fn fill_locals_from_args_inner(

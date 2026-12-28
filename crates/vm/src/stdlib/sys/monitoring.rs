@@ -1,7 +1,6 @@
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     builtins::{PyCode, PyDictRef, PyNamespace, PyUtf8StrRef, code::CoMonitoringData},
-    frame::contextualize_observer_error,
     function::FuncArgs,
 };
 use core::sync::atomic::Ordering;
@@ -962,9 +961,7 @@ fn fire_at(
     let args = FuncArgs::from(args_vec);
 
     for (tool, cb) in callbacks {
-        let disable = call_instrument(vm, event, &cb, args.clone())
-            .map_err(|exc| contextualize_observer_error(exc, vm))?;
-        if disable {
+        if call_instrument(vm, event, &cb, args.clone())? {
             if is_instrumented_event(event_id) {
                 let mut state = vm.state.monitoring.lock();
                 state
@@ -984,7 +981,8 @@ fn fire_at(
                 }
             } else {
                 let exc = cannot_disable(vm, event, tool);
-                return Err(contextualize_observer_error(exc, vm));
+                vm.contextualize_exception(&exc);
+                return Err(exc);
             }
         }
     }

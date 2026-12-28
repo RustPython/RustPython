@@ -2947,7 +2947,7 @@ pub(crate) fn datastack_iframe_total_bytes(nlocalsplus: usize, stacksize: usize)
 }
 
 #[cold]
-pub(crate) fn contextualize_observer_error(
+fn contextualize_observer_error(
     exception: PyBaseExceptionRef,
     vm: &VirtualMachine,
 ) -> PyBaseExceptionRef {
@@ -2959,10 +2959,9 @@ pub(crate) fn contextualize_observer_error(
     exception
 }
 
-/// Fire the RAISE or RERAISE monitoring event. If the callback raises, its
-/// exception replaces the original one.
-///
-/// Kept out of the eval loop, whose native frame every recursion pays for.
+// Fire RAISE or RERAISE monitoring event.
+// If the callback raises, replace the original exception.
+// Kept out of the eval loop, whose native frame every recursion pays for.
 #[cold]
 #[inline(never)]
 fn fire_raise_event(
@@ -2972,14 +2971,16 @@ fn fire_raise_event(
     exception: PyBaseExceptionRef,
     is_reraise: bool,
 ) -> PyBaseExceptionRef {
-    let result = if is_reraise {
-        monitoring::fire_reraise(vm, code, offset, exception.as_object())
+    if is_reraise {
+        match monitoring::fire_reraise(vm, code, offset, exception.as_object()) {
+            Ok(()) => exception,
+            Err(monitor_exc) => monitor_exc,
+        }
     } else {
-        monitoring::fire_raise(vm, code, offset, exception.as_object())
-    };
-    match result {
-        Ok(()) => exception,
-        Err(monitor_exc) => monitor_exc,
+        match monitoring::fire_raise(vm, code, offset, exception.as_object()) {
+            Ok(()) => exception,
+            Err(monitor_exc) => contextualize_observer_error(monitor_exc, vm),
+        }
     }
 }
 
@@ -3018,11 +3019,7 @@ pub(crate) fn trampoline_handle_exception(
         Ok(()) => {
             let mon_events = vm.state.monitoring_events.load();
             if mon_events & MonitoringEvent::Raise.mask() != 0 {
-                let exc_obj: PyObjectRef = exception.to_owned().into();
-                match monitoring::fire_raise(vm, exec.code, event_offset, &exc_obj) {
-                    Ok(()) => exception.to_owned(),
-                    Err(monitor_exc) => monitor_exc,
-                }
+                fire_raise_event(vm, exec.code, event_offset, exception.to_owned(), false)
             } else {
                 exception.to_owned()
             }

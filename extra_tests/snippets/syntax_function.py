@@ -197,11 +197,19 @@ def check_monitoring_callback_error_context():
                 raise KeyError
             except KeyError:
                 leaf(exc)
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, RuntimeError) as error:
             return error
 
     def broken():
         pass
+
+    def clear_context(code, offset, exc):
+        monitor.register_callback(tool, event, None)
+        try:
+            raise RuntimeError
+        except RuntimeError as error:
+            error.__traceback__ = error.__context__ = None
+            raise
 
     # Only the event of the suspended caller reaches the broken callback.
     def break_after_leaf(code, offset, exc):
@@ -213,9 +221,11 @@ def check_monitoring_callback_error_context():
 
     monitor.use_tool_id(tool, "callback error context")
     try:
-        for event, callback in (
-            (monitor.events.RAISE, break_after_leaf),
-            (monitor.events.PY_UNWIND, broken),
+        for event, callback, error_type, context_type in (
+            (monitor.events.RAISE, break_after_leaf, TypeError, KeyError),
+            (monitor.events.PY_UNWIND, broken, TypeError, KeyError),
+            # A context that the callback dropped stays dropped.
+            (monitor.events.PY_UNWIND, clear_context, RuntimeError, type(None)),
         ):
             monitor.register_callback(tool, event, callback)
             monitor.set_events(tool, event)
@@ -224,8 +234,12 @@ def check_monitoring_callback_error_context():
             finally:
                 monitor.set_events(tool, 0)
                 monitor.register_callback(tool, event, None)
-            assert type(error) is TypeError, (event, error)
-            assert type(error.__context__) is KeyError, (event, error.__context__)
+            assert type(error) is error_type, (event, callback, error)
+            assert type(error.__context__) is context_type, (
+                event,
+                callback,
+                error.__context__,
+            )
     finally:
         monitor.free_tool_id(tool)
 
