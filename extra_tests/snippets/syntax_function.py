@@ -248,6 +248,7 @@ def check_monitoring_callback_error_context():
         for event, callback, error_type, context_type in (
             (monitor.events.RAISE, after_leaf(broken), TypeError, KeyError),
             (monitor.events.PY_UNWIND, broken, TypeError, KeyError),
+            (monitor.events.PY_UNWIND, len, TypeError, KeyError),
             # A context that the callback dropped stays dropped.
             (
                 monitor.events.RAISE,

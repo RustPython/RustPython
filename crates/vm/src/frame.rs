@@ -2947,12 +2947,12 @@ pub(crate) fn datastack_iframe_total_bytes(nlocalsplus: usize, stacksize: usize)
 }
 
 #[cold]
-fn contextualize_observer_error(
+pub(crate) fn contextualize_observer_error(
     exception: PyBaseExceptionRef,
     vm: &VirtualMachine,
 ) -> PyBaseExceptionRef {
-    // A callback can fail while binding its arguments, before
-    // any Python frame has established the exception chain.
+    // A native callback, or a Python callback while binding its arguments,
+    // can fail before any Python frame has established the exception chain.
     // After that, both fields can still be empty, for example because the
     // callback cleared them.
     if !exception.is_raised_in_frame()
@@ -3002,7 +3002,7 @@ pub(crate) fn trampoline_handle_exception(
                 let exc_obj: PyObjectRef = exception.to_owned().into();
                 match monitoring::fire_raise(vm, exec.code, event_offset, &exc_obj) {
                     Ok(()) => exception.to_owned(),
-                    Err(monitor_exc) => contextualize_observer_error(monitor_exc, vm),
+                    Err(monitor_exc) => monitor_exc,
                 }
             } else {
                 exception.to_owned()

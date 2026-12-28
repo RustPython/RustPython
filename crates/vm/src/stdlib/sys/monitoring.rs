@@ -1061,7 +1061,7 @@ fn call_instrument(
     let result = vm.with_what_event(event, || callback.call(args, vm));
     vm.leave_tracing();
     FIRING.with(|f| f.set(false));
-    let result = result?;
+    let result = result.map_err(|exc| crate::frame::contextualize_observer_error(exc, vm))?;
     let disable = disable_sentinel.as_ref().is_some_and(|d| result.is(d));
     Ok(disable)
 }

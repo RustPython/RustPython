@@ -139,6 +139,7 @@ pub unsafe extern "C" fn PyErr_SetObject(exception: *mut PyObject, value: *mut P
             vm.set_raised_exception(None);
         }
         let normalized = vm.normalize_exception(exc_type, exc_val, vm.ctx.none())?;
+        vm.contextualize_exception(&normalized);
         Err(normalized)
     })
 }
@@ -420,7 +421,9 @@ mod tests {
     use pyo3::PyTypeInfo;
     use pyo3::create_exception;
     use pyo3::exceptions::{PyException, PyTypeError};
+    use pyo3::ffi;
     use pyo3::prelude::*;
+    use pyo3::types::{PyCFunction, PyDict};
 
     #[test]
     fn raised_exception() {
@@ -429,6 +432,36 @@ mod tests {
             assert!(PyErr::occurred(py));
             assert!(PyErr::take(py).is_some());
             assert!(!PyErr::occurred(py));
+        })
+    }
+
+    #[test]
+    fn set_object_chains_handled_exception() {
+        Python::attach(|py| {
+            let context_of_new_error = PyCFunction::new_closure(py, None, None, |args, _| {
+                let py = args.py();
+                let error_type = PyTypeError::type_object_raw(py).cast();
+                unsafe { ffi::PyErr_SetObject(error_type, ffi::Py_None()) };
+                PyErr::fetch(py)
+                    .value(py)
+                    .getattr("__context__")
+                    .map(Bound::unbind)
+            })
+            .unwrap();
+            let locals = PyDict::new(py);
+            locals.set_item("func", context_of_new_error).unwrap();
+            py.run(
+                c"
+try:
+    raise KeyError
+except KeyError as error:
+    assert func() is error
+assert func() is None
+",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
         })
     }
 
