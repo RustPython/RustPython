@@ -31856,8 +31856,7 @@ def f():
                     .iter()
                     .any(|name| name.as_str() == "__classdict__")
             );
-            let evaluator =
-                find_code(&class, "__annotate__").expect("missing annotation evaluator");
+            let evaluator = find_code(class, "__annotate__").expect("missing annotation evaluator");
             assert_eq!(
                 evaluator
                     .freevars
