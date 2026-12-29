@@ -1467,7 +1467,7 @@ mod _io {
             {
                 let buf = obj.borrow_buf();
                 buf_len = buf.len();
-                if buf.len() <= avail {
+                if buf.len() <= avail && buf.len() < self.buffer.len() {
                     self.buffer[self.pos as usize..][..buf.len()].copy_from_slice(&buf);
                     if !self.valid_write() || self.write_pos > self.pos {
                         self.write_pos = self.pos
@@ -1537,7 +1537,7 @@ mod _io {
             let mut remaining = buf_len;
             let mut written = 0;
             let buffer: PyBuffer = obj.into();
-            while remaining > self.buffer.len() {
+            while remaining >= self.buffer.len() {
                 let res = self.raw_write(raw, Some(buffer.clone()), written..buf_len, vm)?;
                 match res {
                     Some(n) => {

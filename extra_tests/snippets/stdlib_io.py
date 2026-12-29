@@ -1425,6 +1425,52 @@ test_buffered_stream_capabilities()
 test_buffered_pair_isatty_forwarding()
 
 
+def test_buffered_write_direct_at_buffer_boundary():
+    import io
+
+    class ShortWriter(io.RawIOBase):
+        def __init__(self):
+            self.calls = []
+            self.block = False
+
+        def writable(self):
+            return True
+
+        def write(self, data):
+            self.calls.append(bytes(data))
+            return None if self.block else 1
+
+    raw = ShortWriter()
+    writer = io.BufferedWriter(raw, 3)
+    raw.block = True
+    assert writer.write(b"abc") == 3
+    assert raw.calls == [b"abc"]
+    raw.block = False
+    writer.close()
+
+    for block in (False, True):
+        raw = ShortWriter()
+        writer = io.BufferedWriter(raw, 3)
+        assert writer.write(b"abcd") == 4
+        assert raw.calls == [b"abcd", b"bcd"]
+        raw.block = block
+        if block:
+            try:
+                writer.flush()
+            except BlockingIOError as exc:
+                assert exc.characters_written == 0
+            else:
+                raise AssertionError("flush should report a blocked raw writer")
+            assert raw.calls == [b"abcd", b"bcd", b"cd"]
+            raw.block = False
+        writer.flush()
+        assert raw.calls[-2:] == [b"cd", b"d"]
+        writer.close()
+
+
+test_buffered_write_direct_at_buffer_boundary()
+
+
 def test_buffered_peek_flush_failure():
     from _io import BufferedRandom
 
