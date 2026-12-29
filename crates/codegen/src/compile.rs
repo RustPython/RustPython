@@ -31837,6 +31837,29 @@ def f():
     }
 
     #[test]
+    fn bound_classdict_annotation_uses_namespace_then_globals() {
+        let code = compile_exec(
+            "class C:\n    __classdict__ = 'shadow'\n    del __classdict__\n    value: __classdict__\n",
+        );
+        let evaluator = find_code(&code, "__annotate__").expect("missing annotation evaluator");
+        assert_eq!(
+            evaluator
+                .freevars
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>(),
+            ["__classdict__"]
+        );
+        assert!(
+            evaluator
+                .instructions
+                .iter()
+                .any(|unit| { matches!(unit.op, Instruction::LoadFromDictOrGlobals { .. }) }),
+            "a deleted class binding must fall back to globals, not the synthetic cell",
+        );
+    }
+
+    #[test]
     fn class_comprehension_target_does_not_hide_synthetic_classdict() {
         let comp = "    xs = [__classdict__ for __classdict__ in ()]\n";
         for body in [

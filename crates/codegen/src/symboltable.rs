@@ -968,6 +968,22 @@ impl SymbolTableAnalyzer {
         {
             self.validate_nonlocal(symbol)?;
         }
+        // AnnAssign's evaluator closes over the synthetic namespace cell.
+        // A class-local spelling of __classdict__ still resolves through
+        // that namespace (then globals), not through the synthetic cell
+        // as a fallback value. Keep the closure slot independent of lookup.
+        if st_typ == CompilerScope::Annotation
+            && symbol.name == "__classdict__"
+            && symbol.scope == SymbolScope::Free
+            && let Some(class_symbol) = class_entry.and_then(|symbols| symbols.get(&symbol.name))
+            && class_symbol.is_bound()
+            && !class_symbol.flags.intersects(
+                SymbolFlags::DEF_NONLOCAL | SymbolFlags::DEF_GLOBAL | SymbolFlags::DEF_COMP_ITER,
+            )
+        {
+            symbol.scope = SymbolScope::GlobalImplicit;
+            symbol.flags.insert(SymbolFlags::DEF_FREE_CLASS);
+        }
         match symbol.scope {
             SymbolScope::Free if symbol.flags.contains(SymbolFlags::DEF_NONLOCAL) => {
                 self.found_in_outer_scope(&symbol.name);
