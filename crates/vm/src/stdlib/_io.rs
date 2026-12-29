@@ -402,8 +402,8 @@ mod _io {
     #[derive(FromArgs)]
     #[allow(dead_code)]
     struct IgnoredSize {
-        #[pyarg(positional, default = -1)]
-        size: isize,
+        #[pyarg(positional, default = ArgCInt::from(-1), py_default = "-1")]
+        size: ArgCInt,
     }
 
     #[derive(FromArgs)]
