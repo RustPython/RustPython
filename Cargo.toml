@@ -256,8 +256,8 @@ lexical-parse-float = "1.0.6"
 libc = "0.2.186"
 libffi = "5"
 libloading = "0.9"
-xz = { version = "0.4.6-rc.0", git = "https://github.com/simnalamburt/xz-rs.git", rev = "9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9" }
-xz-sys = { version = "0.4.6-rc.0", git = "https://github.com/simnalamburt/xz-rs.git", rev = "9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9" }
+xz = { version = "0.4.6-rc.1", git = "https://github.com/simnalamburt/xz-rs.git", rev = "8933858437a3c772ae7cee70d5fd8f1999a7f4b5" }
+xz-sys = { version = "0.4.6-rc.1", git = "https://github.com/simnalamburt/xz-rs.git", rev = "8933858437a3c772ae7cee70d5fd8f1999a7f4b5" }
 libsqlite3-sys = "0.40"
 libz-rs-sys = "0.6"
 zlib-rs = { version = "=0.6.8", default-features = false, features = ["rust-allocator", "__internal-api"] }
