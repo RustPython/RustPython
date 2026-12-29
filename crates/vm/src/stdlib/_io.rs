@@ -3708,8 +3708,8 @@ mod _io {
         #[pymember]
         write_through: AtomicBool,
         data: PyThreadMutex<Option<TextIOData>>,
-        #[pymember(name = "_finalizing", writable)]
-        finalizing: AtomicBool,
+        #[pymember(writable)]
+        _finalizing: AtomicBool,
     }
 
     // SAFETY: Each visited field owns a separate Python reference. The data
@@ -3772,7 +3772,7 @@ mod _io {
                 line_buffering: AtomicBool::new(false),
                 write_through: AtomicBool::new(false),
                 data: PyThreadMutex::default(),
-                finalizing: AtomicBool::new(false),
+                _finalizing: AtomicBool::new(false),
             }
         }
     }
@@ -5308,7 +5308,7 @@ mod _io {
             if zelf.buffer.deref().is_none() {
                 return Ok(vm.ctx.none());
             }
-            if zelf.finalizing.load(Ordering::Relaxed) {
+            if zelf._finalizing.load(Ordering::Relaxed) {
                 // _dealloc_warn: delegate to buffer._dealloc_warn(source)
                 let _ = vm.call_method(&buffer, "_dealloc_warn", (zelf.as_object().to_owned(),));
             }
@@ -5441,7 +5441,7 @@ mod _io {
     impl Destructor for TextIOWrapper {
         fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
             if let Some(wrapper) = zelf.downcast_ref::<Self>() {
-                wrapper.finalizing.store(true, Ordering::Relaxed);
+                wrapper._finalizing.store(true, Ordering::Relaxed);
             }
             iobase_finalize(zelf, vm);
             Ok(())
