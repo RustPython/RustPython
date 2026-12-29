@@ -6170,6 +6170,37 @@ mod _io {
 
     #[pyclass(flags(BASETYPE, HAS_DICT, HAS_WEAKREF), with(Constructor, Initializer))]
     impl Py<StringIO> {
+        #[pyslot]
+        fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            let stream = zelf.downcast_ref::<StringIO>().unwrap();
+            let line = if zelf.class().is(StringIO::class(&vm.ctx)) {
+                let line = stream.readline(OptionalSize { size: None }, vm)?;
+                return Ok(if line.is_empty() {
+                    PyIterReturn::StopIteration(None)
+                } else {
+                    PyIterReturn::Return(vm.ctx.new_str(line).into())
+                });
+            } else {
+                stream.state.load().check_open(vm)?;
+                vm.call_method(zelf, "readline", ())?
+                    .downcast::<PyStr>()
+                    .map_err(|obj| {
+                        let class = obj.class();
+                        let name = class.slot_name();
+                        let end = name.floor_char_boundary(200.min(name.len()));
+                        vm.new_os_error(format!(
+                            "readline() should have returned a str object, not '{}'",
+                            &name[..end],
+                        ))
+                    })?
+            };
+            Ok(if line.is_empty() {
+                PyIterReturn::StopIteration(None)
+            } else {
+                PyIterReturn::Return(line.into())
+            })
+        }
+
         #[pymethod]
         fn readable(&self, vm: &VirtualMachine) -> PyResult<bool> {
             self.state.load().check_open(vm)?;
@@ -6492,6 +6523,17 @@ mod _io {
         with(PyRef, Constructor, Initializer)
     )]
     impl Py<BytesIO> {
+        #[pyslot]
+        fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            let stream = zelf.downcast_ref::<BytesIO>().unwrap();
+            let line = stream.readline(OptionalSize { size: None }, vm)?;
+            Ok(if line.is_empty() {
+                PyIterReturn::StopIteration(None)
+            } else {
+                PyIterReturn::Return(vm.ctx.new_bytes(line).into())
+            })
+        }
+
         #[pymethod]
         fn readable(&self, vm: &VirtualMachine) -> PyResult<bool> {
             self.check_closed(vm)?;
