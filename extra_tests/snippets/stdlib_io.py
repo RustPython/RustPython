@@ -2291,6 +2291,21 @@ def test_textio_native_wide_encoder_bom():
         native = f"{encoding}-{suffix}"
         bom = "".encode(encoding)
 
+        for inner in ("", "in"):
+            raw = io.BytesIO()
+            stream = io.TextIOWrapper(raw, encoding=encoding, newline="")
+            seen = []
+
+            class Text(str):
+                def __del__(self):
+                    seen.append(stream.write(inner))
+
+            assert stream.write(Text("out")) == 3
+            stream.flush()
+            assert seen == [len(inner)]
+            assert raw.getvalue() == ("out" + inner).encode(encoding)
+            stream.detach()
+
         raw = NonSeekable()
         stream = io.TextIOWrapper(raw, encoding=encoding)
         assert stream.write("a") == 1

@@ -4971,6 +4971,9 @@ mod _io {
         fn write(&self, text: PyStrRef, vm: &VirtualMachine) -> PyResult<usize> {
             let buffer = self.initialized_buffer(vm)?;
             check_closed(&buffer, vm)?;
+            // Keep the native encoder's argument alive until its bytes are
+            // queued and the stream lock has been released, including on error.
+            let native_input;
             let mut textio = self.lock(vm)?;
 
             let (encoder, encode_func) = textio
@@ -5013,12 +5016,12 @@ mod _io {
                 } else {
                     let encoded = {
                         let errors = textio.errors.clone();
-                        let text = chunk;
+                        native_input = chunk;
                         let start = textio.encoding_start_of_stream;
                         // Registered error handlers and the saved error name's
                         // finalizer may reenter or reinitialize the stream.
                         drop(textio);
-                        encode_func.encode(&text, &errors, start, vm)
+                        encode_func.encode(&native_input, &errors, start, vm)
                     };
                     let mut current = self.lock(vm);
                     // CPython consumes the native BOM state even when encode fails.
