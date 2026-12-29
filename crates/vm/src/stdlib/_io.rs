@@ -278,7 +278,6 @@ mod _io {
     /// If so, call check_signals() and return Ok(None) to indicate retry.
     /// Otherwise, return Ok(Some(val)) for success or Err for other errors.
     /// This mirrors CPythons _PyIO_trap_eintr() pattern.
-    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     fn trap_eintr<T>(result: PyResult<T>, vm: &VirtualMachine) -> PyResult<Option<T>> {
         match result {
             Ok(val) => Ok(Some(val)),
@@ -295,12 +294,6 @@ mod _io {
                 Err(exc)
             }
         }
-    }
-
-    /// WASM version: no EINTR handling needed
-    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
-    fn trap_eintr<T>(result: PyResult<T>, _vm: &VirtualMachine) -> PyResult<Option<T>> {
-        result.map(Some)
     }
 
     pub(super) fn new_unsupported_operation<T: Into<String>>(

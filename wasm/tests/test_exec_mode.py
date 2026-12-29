@@ -73,3 +73,64 @@ def test_wall_clocks_use_browser_unix_time(wdriver):
     assert low - 1 <= milliseconds <= high + 1
     assert low <= ns_as_milliseconds <= high
     assert whole_milliseconds
+
+
+def test_buffered_io_retries_python_eintr_callbacks(wdriver):
+    wdriver.execute_script(
+        "window.rp.pyExec(arguments[0])",
+        """
+from errno import EINTR, EIO
+from io import BufferedReader, BufferedWriter, RawIOBase
+
+
+class Raw(RawIOBase):
+    def __init__(self, error):
+        self.error = error
+        self.calls = 0
+        self.written = bytearray()
+
+    def readable(self):
+        return True
+
+    def writable(self):
+        return True
+
+    def access(self):
+        self.calls += 1
+        if self.calls == 1:
+            raise self.error
+
+    def readinto(self, buffer):
+        self.access()
+        buffer[:3] = b"abc"
+        return 3
+
+    def write(self, data):
+        self.access()
+        self.written.extend(data)
+        return len(data)
+
+
+reader_raw = Raw(InterruptedError(EINTR, "retry"))
+with BufferedReader(reader_raw, 4) as reader:
+    assert reader.read(3) == b"abc"
+    assert reader_raw.calls == 2
+
+writer_raw = Raw(InterruptedError(EINTR, "retry"))
+with BufferedWriter(writer_raw, 4) as writer:
+    assert writer.write(b"abcdef") == 6
+    assert writer_raw.calls == 2
+assert writer_raw.written == b"abcdef"
+
+error = OSError(EIO, "propagate")
+failing_raw = Raw(error)
+with BufferedReader(failing_raw, 4) as reader:
+    try:
+        reader.read(3)
+    except OSError as caught:
+        assert caught is error
+    else:
+        raise AssertionError("non-EINTR error was swallowed")
+    assert failing_raw.calls == 1
+""",
+    )
