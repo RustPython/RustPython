@@ -985,6 +985,81 @@ def test_text_codec_factory_order():
 test_text_codec_factory_order()
 
 
+def test_text_reconfigure_partial_codec_state():
+    raw = BytesIO()
+    text = TextIOWrapper(raw, encoding="ascii", newline="\n")
+    with assert_raises(LookupError):
+        text.reconfigure(encoding="rustpython_missing_io_probe", newline="\r\n")
+    assert text.encoding == "ascii"
+    text.write("\n")
+    text.flush()
+    assert raw.getvalue() == b"\r\n"
+
+    class Decoder(codecs.IncrementalDecoder):
+        def decode(self, input, final=False):
+            return "NEW" if input else ""
+
+        def getstate(self):
+            return b"", 0
+
+    class Binary(BytesIO):
+        allow_read = True
+        allow_write = True
+
+        def readable(self):
+            return self.allow_read
+
+        def writable(self):
+            return self.allow_write
+
+    for error_side in ("decoder", "encoder", None):
+        error = ValueError("factory failed")
+
+        def decoder(errors):
+            if error_side == "decoder":
+                raise error
+            return Decoder(errors)
+
+        def encoder(errors):
+            if error_side == "encoder":
+                raise error
+            return codecs.getincrementalencoder("ascii")(errors)
+
+        with ascii_codec("rustpython_io_partial_codec", decoder, encoder) as name:
+            for readable, writable in ((True, True), (False, True), (True, False)):
+                raw = Binary(b"x")
+                text = TextIOWrapper(raw, encoding="ascii")
+                raw.allow_read, raw.allow_write = readable, writable
+                failed_decoder = readable and error_side == "decoder"
+                failed_encoder = (
+                    not failed_decoder and writable and error_side == "encoder"
+                )
+                if failed_decoder or failed_encoder:
+                    with assert_raises(ValueError) as caught:
+                        text.reconfigure(encoding=name)
+                    assert caught.exception is error
+                    assert text.encoding == "ascii"
+                else:
+                    text.reconfigure(encoding=name)
+                    assert text.encoding == name
+
+                if failed_decoder:
+                    with assert_raises(io.UnsupportedOperation):
+                        text.read()
+                else:
+                    assert text.read() == ("NEW" if readable else "x")
+
+                if failed_encoder:
+                    with assert_raises(io.UnsupportedOperation):
+                        text.write("z")
+                else:
+                    assert text.write("z") == 1
+                text.flush()
+
+
+test_text_reconfigure_partial_codec_state()
+
+
 def test_text_init_capability_order():
     events = []
 
