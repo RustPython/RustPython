@@ -605,6 +605,49 @@ def test_textio_attribute_state():
 test_textio_attribute_state()
 
 
+def test_textio_operations_respect_subclass_closed():
+    class Wrapper(TextIOWrapper):
+        closed_checks = 0
+        closed_result = False
+
+        @property
+        def closed(self):
+            self.closed_checks += 1
+            if isinstance(self.closed_result, Exception):
+                raise self.closed_result
+            return self.closed_result
+
+    operations = (
+        ("read", (1,)),
+        ("readline", ()),
+        ("write", ("x",)),
+        ("reconfigure", ()),
+        ("flush", ()),
+        ("truncate", ()),
+    )
+    for name, args in operations:
+        with Wrapper(BytesIO(b"data"), encoding="utf-8") as stream:
+            method = getattr(stream, name)
+            checks_before = stream.closed_checks
+            try:
+                stream.closed_result = True
+                with assert_raises(ValueError) as caught:
+                    method(*args)
+                assert str(caught.exception) == "I/O operation on closed file."
+
+                error = LookupError("closed lookup failed")
+                stream.closed_result = error
+                with assert_raises(LookupError) as caught:
+                    method(*args)
+                assert caught.exception is error
+                assert stream.closed_checks == checks_before + 2
+            finally:
+                stream.closed_result = False
+
+
+test_textio_operations_respect_subclass_closed()
+
+
 def test_text_isatty_forwards_without_closed_check():
     calls = []
     sentinel = object()
