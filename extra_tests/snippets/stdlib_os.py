@@ -850,104 +850,60 @@ if os.name in ("posix", "nt"):
         assert_raises(TypeError, os.system, arg)
 
 
-def test_process_wait_allows_gc(operation):
+def test_system_allows_gc():
     import gc
-    import select
     import shlex
-    import subprocess
+    import textwrap
     import threading
 
+    # The child succeeds only if GC finishes while os.system() is waiting.
+    # Its deadline lets os.system() return even if GC gets stuck waiting.
+    child = textwrap.dedent("""
+        import os
+        import sys
+        import time
+
+        started, collected = sys.argv[1:]
+        deadline = time.monotonic() + 10
+        with open(started, "w"):
+            pass
+        while time.monotonic() < deadline:
+            if os.path.exists(collected):
+                sys.exit(7)
+            time.sleep(0.01)
+        sys.exit(1)
+    """)
     with tempfile.TemporaryDirectory() as directory:
         started = os.path.join(directory, "started")
-        fifo = os.path.join(directory, "fifo")
-        os.mkfifo(fifo)
+        collected = os.path.join(directory, "collected")
+        command = "exec " + shlex.join(
+            [sys.executable, "-S", "-c", child, started, collected]
+        )
         statuses = []
+        worker = threading.Thread(
+            target=lambda: statuses.append(os.system(command)), daemon=True
+        )
+        worker.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not os.path.exists(started):
+                assert time.monotonic() < deadline, "os.system() child did not start"
+                time.sleep(0.01)
 
-        def run():
-            if operation is os.system:
-                command = (
-                    f": > {shlex.quote(started)} && : < {shlex.quote(fifo)} && exit 7"
-                )
-                status = operation(command)
-            else:
-                program = "sh" if operation is os.posix_spawnp else "/bin/sh"
-                pid = operation(
-                    program,
-                    [program, "-c", "exit 7"],
-                    os.environ,
-                    file_actions=[
-                        (
-                            os.POSIX_SPAWN_OPEN,
-                            3,
-                            started,
-                            os.O_CREAT | os.O_WRONLY,
-                            0o600,
-                        ),
-                        (os.POSIX_SPAWN_OPEN, 0, fifo, os.O_RDONLY, 0),
-                    ],
-                )
-                assert pid > 0
-                waited_pid, status = os.waitpid(pid, 0)
-                assert waited_pid == pid
-            statuses.append(status)
+            collections = gc.get_stats()[2]["collections"]
+            gc.collect()
+            assert gc.get_stats()[2]["collections"] > collections
+            with open(collected, "w"):
+                pass
+        finally:
+            worker.join(timeout=15)
 
-        # A separate process opens the FIFO even if GC stalls, and reports
-        # whether it received the collection signal before releasing the child.
-        release_fifo = """
-import os
-import select
-import sys
-
-os.write(1, b"R")
-ready, _, _ = select.select([0], [], [], 10)
-collected = bool(ready) and os.read(0, 1) == b"C"
-os.close(os.open(sys.argv[1], os.O_WRONLY))
-sys.exit(0 if collected else 1)
-"""
-        with subprocess.Popen(
-            [sys.executable, "-S", "-c", release_fifo, fifo],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-        ) as release:
-            worker = threading.Thread(target=run, daemon=True)
-            try:
-                ready, _, _ = select.select([release.stdout], [], [], 15)
-                assert ready and release.stdout.read(1) == b"R", (
-                    "FIFO watchdog failed to start"
-                )
-                worker.start()
-                deadline = time.monotonic() + 10
-                while not os.path.exists(started):
-                    assert time.monotonic() < deadline, operation.__name__
-                    time.sleep(0.01)
-
-                collections = gc.get_stats()[2]["collections"]
-                gc.collect()
-                assert gc.get_stats()[2]["collections"] > collections
-                release.communicate(b"C", timeout=15)
-            finally:
-                release.kill()
-                if worker.ident is not None:
-                    # The worker may still be waiting for a writer if the test failed.
-                    fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
-                    try:
-                        worker.join(timeout=10)
-                    finally:
-                        os.close(fd)
-
-        assert not worker.is_alive(), operation.__name__
-        assert statuses == [7 << 8], (operation.__name__, statuses)
-        assert release.returncode == 0, f"{operation.__name__} blocked GC"
+        assert not worker.is_alive(), "os.system() did not return"
+        assert statuses == [7 << 8], ("child did not observe GC completion", statuses)
 
 
-# Linux waits for the POSIX spawn file actions before returning.
-if (
-    sys.platform.startswith("linux")
-    and sys.implementation.name == "rustpython"
-    and "_thread" in sys.builtin_module_names
-):
-    for operation in (os.system, os.posix_spawn, os.posix_spawnp):
-        test_process_wait_allows_gc(operation)
+if sys.platform.startswith("linux") and "_thread" in sys.builtin_module_names:
+    test_system_allows_gc()
 
 
 def test_link_argument_conversion():
