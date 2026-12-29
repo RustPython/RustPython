@@ -121,7 +121,7 @@ jobs:
           targets: wasm32-wasip1
 
       - name: Build RustPython
-        run: cargo build --target wasm32-wasip1 --no-default-features --features malachite-bigint,freeze-stdlib,stdlib,stdio,doc --release
+        run: cargo build --target wasm32-wasip1 --no-default-features --features malachite-bigint,freeze-stdlib,stdlib,stdio,doc,ucd_3_2_0 --release
 
       - name: Rename Binary
         run: cp target/wasm32-wasip1/release/rustpython.wasm target/rustpython-release-wasm32-wasip1.wasm
