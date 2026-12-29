@@ -2213,9 +2213,15 @@ mod _io {
         #[pymethod]
         fn truncate(zelf: PyRef<Self>, pos: ObjPos, vm: &VirtualMachine) -> PyResult {
             let pos = pos.pos.unwrap_or_else(|| vm.ctx.none());
+            // Like seek, check closed before locking: raw.closed may query
+            // this buffer while it is preparing the operation.
+            let raw = zelf.get_raw_unlocked(vm)?;
+            ensure_unclosed(&raw, "truncate of closed file", vm)?;
             let mut data = zelf.lock(vm)?;
             let raw_obj = data.check_init(zelf.raw_cell(), vm)?;
-            ensure_unclosed(raw_obj, "truncate of closed file", vm)?;
+            if !raw.is(raw_obj) {
+                return Err(vm.new_runtime_error("raw stream changed while preparing truncate"));
+            }
             if !data.writable() {
                 return Err(new_unsupported_operation("truncate", vm));
             }

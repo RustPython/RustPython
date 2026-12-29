@@ -1337,9 +1337,7 @@ def test_buffered_constructor_capabilities():
 test_buffered_constructor_capabilities()
 
 
-def test_buffered_seek_checks_allow_queries():
-    from io import BufferedReader
-
+def test_buffered_seek_and_truncate_checks_allow_queries():
     calls = []
 
     class Raw(BytesIO):
@@ -1372,8 +1370,24 @@ def test_buffered_seek_checks_allow_queries():
         assert calls == [("closed", 2), ("seekable", 2), ("offset", 2)]
         assert stream.read(1) == b"b"
 
+    for cls in (BufferedReader, BufferedWriter, BufferedRandom):
+        raw = Raw(b"abcdef")
+        with cls(raw, 4) as stream:
+            calls.clear()
+            raw.stream = stream
+            try:
+                if cls is BufferedReader:
+                    assert_raises(io.UnsupportedOperation, stream.truncate, 2)
+                    assert raw.getvalue() == b"abcdef"
+                else:
+                    assert stream.truncate(2) == 2
+                    assert raw.getvalue() == b"ab"
+            finally:
+                raw.stream = None
+            assert calls == [("closed", 0)]
 
-test_buffered_seek_checks_allow_queries()
+
+test_buffered_seek_and_truncate_checks_allow_queries()
 
 
 def test_buffered_pair_isatty_forwarding():
