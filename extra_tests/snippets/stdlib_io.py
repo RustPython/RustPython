@@ -23,6 +23,49 @@ from tempfile import TemporaryDirectory
 from testutils import assert_raises
 
 
+def test_iobase_optional_closed_and_unsupported():
+    for error in (AttributeError, ValueError):
+
+        class Stream(io.IOBase):
+            @property
+            def closed(self):
+                raise error("closed callback")
+
+        stream = Stream()
+        if error is AttributeError:
+            assert iter(stream) is stream
+            assert stream.__enter__() is stream
+            assert stream._checkClosed() is None
+            assert not stream.isatty()
+        else:
+            for operation in (
+                lambda: iter(stream),
+                stream.__enter__,
+                stream._checkClosed,
+                stream.isatty,
+            ):
+                with assert_raises(ValueError) as caught:
+                    operation()
+                assert str(caught.exception) == "closed callback"
+
+    for cls in (io.IOBase, io.RawIOBase, io.BufferedIOBase, io.TextIOBase):
+        stream = cls()
+        with assert_raises(io.UnsupportedOperation) as caught:
+            stream.fileno()
+        assert str(caught.exception) == "fileno"
+
+    text = io.TextIOBase()
+    assert_raises(TypeError, text.write, b"x")
+    assert_raises(ValueError, text.write, "a\0b")
+    assert_raises(UnicodeEncodeError, text.write, "\ud800")
+    with assert_raises(io.UnsupportedOperation) as caught:
+        text.write("text")
+    assert str(caught.exception) == "write"
+
+
+test_iobase_optional_closed_and_unsupported()
+
+
 def test_textio_late_error_handler():
     # A regular build looks up a handler only when needed; the development-mode
     # check is covered by test_io.test_general.
