@@ -1281,6 +1281,52 @@ def test_buffered_reads_check_raw_closed_before_locking():
 test_buffered_reads_check_raw_closed_before_locking()
 
 
+def test_buffered_close_releases_storage():
+    class Raw(BytesIO):
+        calls = 0
+        fail = False
+
+        def close(self):
+            self.calls += 1
+            if self.fail:
+                raise OSError("raw close failed")
+            return None
+
+    for cls in (BufferedReader, BufferedWriter, BufferedRandom):
+        for fail in (False, True):
+            raw = Raw(b"abc")
+            raw.fail = fail
+            stream = cls(raw, 4)
+            if cls is not BufferedWriter:
+                assert stream.read(1) == b"a"
+            try:
+                stream.close()
+            except OSError as exc:
+                assert fail and str(exc) == "raw close failed"
+            else:
+                assert not fail
+            assert not stream.closed
+            assert_raises(ValueError, stream.seek, 0)
+            if cls is not BufferedWriter:
+                assert_raises(ValueError, stream.read, 1)
+                assert_raises(ValueError, stream.peek)
+            if cls is not BufferedReader:
+                assert_raises(ValueError, stream.flush)
+            assert stream.close() is None
+            assert raw.calls == 1
+            replacement = BytesIO(b"xy")
+            stream.__init__(replacement, 4)
+            if cls is not BufferedWriter:
+                assert stream.read() == b"xy"
+            else:
+                assert stream.write(b"z") == 1
+            stream.close()
+            BytesIO.close(raw)
+
+
+test_buffered_close_releases_storage()
+
+
 def test_buffered_stream_capabilities():
     from _io import BufferedRandom, BufferedReader, BufferedRWPair, BufferedWriter
 
@@ -2382,32 +2428,30 @@ else:
 assert random.readline() == b"last\n"
 
 
-# In RustPython write() waits for a close() in progress. The wait must let the
-# closing thread stop the world, or both threads hang.
+# The writer must let the closing thread stop the world while waiting for
+# the buffered lock held during raw.close().
 def check_write_waiting_for_close():
     closing = threading.Event()
     writing = threading.Event()
     overlapped = []
 
-    class CollectsOnClose(BufferedWriter):
-        def flush(self):
+    class CollectsOnClose(FileIO):
+        def close(self):
             if threading.current_thread() is closer:
                 closing.set()
                 overlapped.append(writing.wait(30))
-                # The writer may need a moment to get from `Data` to its wait.
                 for _ in range(20):
                     gc.collect()
-            return super().flush()
+            return super().close()
 
     class Data:
-        # Runs inside write(), just before it waits.
         def __buffer__(self, flags):
             writing.set()
             return memoryview(b"x")
 
     with TemporaryDirectory() as directory:
-        # An exact FileIO: a subclass would run Python code during the wait.
-        writer = CollectsOnClose(FileIO(os.path.join(directory, "file"), "w"))
+        raw = CollectsOnClose(os.path.join(directory, "file"), "w")
+        writer = BufferedWriter(raw)
         closer = threading.Thread(target=writer.close)
         closer.start()
         assert closing.wait(30)
@@ -2417,8 +2461,7 @@ def check_write_waiting_for_close():
     assert overlapped == [True]
 
 
-if sys.implementation.name == "rustpython":
-    check_write_waiting_for_close()
+check_write_waiting_for_close()
 
 
 def test_open_clinic_conversion_order():
