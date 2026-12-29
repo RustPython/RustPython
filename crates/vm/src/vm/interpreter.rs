@@ -3,7 +3,7 @@ use super::StopTheWorldState;
 use super::{
     Context, PyConfig, PyGlobalState, VirtualMachine,
     runtime::{self, InterpreterWhence},
-    setting::Settings,
+    setting::{Paths, Settings},
     thread,
 };
 use crate::{
@@ -25,7 +25,18 @@ use rustpython_host_env::ctypes::DLOPEN_DEFAULT_FLAGS;
 #[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
 use core::sync::atomic::AtomicI32;
 
-type InitFunc = Box<dyn FnOnce(&mut VirtualMachine)>;
+type SettingsHook = Box<dyn FnOnce(&mut Settings)>;
+type PathsHook = Box<dyn FnOnce(&Settings, &mut Paths)>;
+type InitFunc = Box<dyn FnOnce(&VirtualMachine)>;
+
+#[derive(Default)]
+struct Bootstrap {
+    settings_hooks: Vec<SettingsHook>,
+    path_hooks: Vec<PathsHook>,
+    init_hooks: Vec<InitFunc>,
+    signal_rx: Option<crate::signal::UserSignalReceiver>,
+    wasm_id: Option<String>,
+}
 
 /// Exit code used when stdout/stderr flush fails during interpreter shutdown.
 /// Matches CPython's behavior (see cpython/Python/pylifecycle.c).
@@ -50,7 +61,7 @@ pub struct InterpreterBuilder {
     pub ctx: PyRc<Context>,
     module_defs: Vec<&'static builtins::PyModuleDef>,
     frozen_modules: Vec<FrozenRegistration>,
-    init_hooks: Vec<InitFunc>,
+    bootstrap: Bootstrap,
     #[cfg(native_host_io)]
     host_io: crate::native_host_io::HostIo,
 }
@@ -61,7 +72,7 @@ struct InitializeVmOpts<'a> {
     ctx: PyRc<Context>,
     module_defs: Vec<&'static builtins::PyModuleDef>,
     frozen_modules: Vec<FrozenRegistration>,
-    init_hooks: Vec<InitFunc>,
+    bootstrap: Bootstrap,
     #[cfg(native_host_io)]
     host_io: crate::native_host_io::HostIo,
     is_main: bool,
@@ -93,16 +104,19 @@ fn init_state_objects(vm: &VirtualMachine) {
 }
 
 /// Shared constructor for main and sub-interpreters.
-fn initialize_vm<F>(opts: InitializeVmOpts<'_>, init: F) -> (VirtualMachine, PyRc<PyGlobalState>)
+fn initialize_vm<F>(
+    opts: InitializeVmOpts<'_>,
+    init: F,
+) -> (Box<VirtualMachine>, PyRc<PyGlobalState>)
 where
-    F: FnOnce(&mut VirtualMachine),
+    F: FnOnce(&VirtualMachine),
 {
     let InitializeVmOpts {
         settings,
         ctx,
         module_defs,
         frozen_modules,
-        init_hooks,
+        bootstrap,
         #[cfg(native_host_io)]
         host_io,
         is_main,
@@ -135,9 +149,16 @@ where
             int_max_str_digits,
         )
     } else {
+        let mut settings = settings;
+        for hook in bootstrap.settings_hooks {
+            hook(&mut settings);
+        }
         // First top-level interpreter wins. Later seeds are ignored.
         super::init_hash_secret(settings.hash_seed);
-        let paths = getpath::init_path_config(&settings);
+        let mut paths = getpath::init_path_config(&settings);
+        for hook in bootstrap.path_hooks {
+            hook(&settings, &mut paths);
+        }
         let config = PyConfig::new(settings, paths);
 
         // Build module_defs map from builtin modules + additional modules
@@ -270,54 +291,41 @@ where
         types: Default::default(),
     });
 
-    // Create VM with the global state
-    // Note: Don't clone here - init_hooks need exclusive access to mutate state
-    let mut vm = VirtualMachine::new(ctx, global_state);
+    // VM_STACK borrows the VM, not the movable Interpreter handle.
+    let mut vm = Box::new(VirtualMachine::new(ctx, global_state));
+    vm.wasm_id = bootstrap.wasm_id;
+    vm.signal_rx = bootstrap.signal_rx;
 
-    // `initialize()` runs Python bytecode directly (e.g. importing `codecs`
-    // and `encodings`) before any `enter_vm` scope exists, so attach this
-    // thread for the duration so type cache reads see it as ATTACHED.
-    // Weak references to static types created below must also belong to this
-    // interpreter, and so must every GC-tracked object: `init_state_objects`
-    // allocates the ones the state holds, before a hook can read them.
-    {
-        let _vm_guard = thread::VmBootstrapGuard::new(&vm);
-
+    let registration = scopeguard::guard(interpreter_id, runtime::abandon_main_registration);
+    thread::enter_vm(&vm, || {
+        // Establish GC ownership before allocating interpreter-local roots.
         init_state_objects(&vm);
-
-        // Execute initialization hooks (can mutate vm.state)
-        for hook in init_hooks {
-            hook(&mut vm);
-        }
-
-        // Call custom init function (can mutate vm.state)
-        init(&mut vm);
-
-        // Register before `initialize()` runs any Python, so that a fork on
-        // another thread can stop this interpreter while that happens. It
-        // cannot be registered earlier — the hooks above take `PyRc::get_mut`
-        // on the state, which fails once the registry holds a weak reference
-        // to it.
+        // A fork on another thread must be able to stop us before Python runs.
         runtime::register_interpreter(&vm.state);
-
         crate::builtins::PyType::init_static_types_for_interpreter(&vm);
-        if whence != InterpreterWhence::Unknown {
-            vm.initialize();
+    });
+    if whence != InterpreterWhence::Unknown {
+        if let Err(error) = vm.initialize() {
+            vm.startup_error = Some(error);
+        } else {
+            #[cfg(feature = "threading")]
+            {
+                let factory = alloc::sync::Arc::new(thread::InterpreterThreadFactory::new(&vm));
+                vm.thread_factory = Some(factory.clone());
+                runtime::publish_thread_factory(vm.state.interpreter_id, &factory);
+            }
+            // Hooks can start threads and use the cross-interpreter APIs.
+            vm.state.ready.store(true, Ordering::Release);
+            thread::enter_vm(&vm, || {
+                for hook in bootstrap.init_hooks {
+                    hook(&vm);
+                }
+                init(&vm);
+            });
+            scopeguard::ScopeGuard::into_inner(registration);
         }
     }
 
-    if whence != InterpreterWhence::Unknown && vm.startup_error.is_none() {
-        #[cfg(feature = "threading")]
-        {
-            let factory = alloc::sync::Arc::new(thread::InterpreterThreadFactory::new(&vm));
-            vm.thread_factory = Some(factory.clone());
-            runtime::publish_thread_factory(vm.state.interpreter_id, &factory);
-        }
-        // Publish readiness only after arbitrary-ID thread creation is available.
-        vm.state.ready.store(true, Ordering::Release);
-    }
-
-    // Clone global_state for Interpreter after all initialization is done
     let global_state = vm.state.clone();
     (vm, global_state)
 }
@@ -351,7 +359,7 @@ fn create_subinterpreter_from_parent(
             ctx: parent.ctx.clone(),
             module_defs: Vec::new(),
             frozen_modules: Vec::new(),
-            init_hooks: Vec::new(),
+            bootstrap: Bootstrap::default(),
             #[cfg(native_host_io)]
             host_io: Default::default(),
             is_main: false,
@@ -384,7 +392,7 @@ impl InterpreterBuilder {
             ctx: Context::genesis().clone(),
             module_defs: Vec::new(),
             frozen_modules: Vec::new(),
-            init_hooks: Vec::new(),
+            bootstrap: Bootstrap::default(),
             #[cfg(native_host_io)]
             host_io: Default::default(),
         }
@@ -404,6 +412,34 @@ impl InterpreterBuilder {
     #[must_use]
     pub fn settings(mut self, settings: Settings) -> Self {
         self.settings = settings;
+        self
+    }
+
+    /// Update the final settings at build time, before computing paths.
+    #[must_use]
+    pub fn configure_settings(mut self, hook: impl FnOnce(&mut Settings) + 'static) -> Self {
+        self.bootstrap.settings_hooks.push(Box::new(hook));
+        self
+    }
+
+    /// Adjust the computed search paths before the interpreter is registered.
+    #[must_use]
+    pub fn configure_paths(mut self, hook: impl FnOnce(&Settings, &mut Paths) + 'static) -> Self {
+        self.bootstrap.path_hooks.push(Box::new(hook));
+        self
+    }
+
+    /// Set the main thread's custom signal receiver before startup.
+    #[must_use]
+    pub fn user_signal_channel(mut self, receiver: crate::signal::UserSignalReceiver) -> Self {
+        self.bootstrap.signal_rx = Some(receiver);
+        self
+    }
+
+    /// Identify this VM in the WebAssembly store during startup.
+    #[must_use]
+    pub fn wasm_id(mut self, id: String) -> Self {
+        self.bootstrap.wasm_id = Some(id);
         self
     }
 
@@ -444,9 +480,10 @@ impl InterpreterBuilder {
 
     /// Add a custom initialization hook.
     ///
-    /// Hooks are executed in the order they are added during interpreter creation.
-    /// This function will be called after modules are registered but before
-    /// the VM is initialized, allowing for additional customization.
+    /// Hooks run in order on the attached thread once the interpreter is ready.
+    /// They can import modules and start Python threads. A panic in a later
+    /// hook does not stop threads that have already started. Use
+    /// [Self::configure_paths] for configuration needed during startup.
     ///
     /// # Example
     /// ```
@@ -461,9 +498,9 @@ impl InterpreterBuilder {
     #[must_use]
     pub fn init_hook<F>(mut self, init: F) -> Self
     where
-        F: FnOnce(&mut VirtualMachine) + 'static,
+        F: FnOnce(&VirtualMachine) + 'static,
     {
-        self.init_hooks.push(Box::new(init));
+        self.bootstrap.init_hooks.push(Box::new(init));
         self
     }
 
@@ -517,13 +554,17 @@ impl InterpreterBuilder {
     /// to handle a startup configuration or codec error without panicking.
     #[must_use]
     pub fn build(self) -> Interpreter {
+        self.build_with_init(|_| {})
+    }
+
+    fn build_with_init(self, init: impl FnOnce(&VirtualMachine)) -> Interpreter {
         let (vm, global_state) = initialize_vm(
             InitializeVmOpts {
                 settings: self.settings,
                 ctx: self.ctx,
                 module_defs: self.module_defs,
                 frozen_modules: self.frozen_modules,
-                init_hooks: self.init_hooks,
+                bootstrap: self.bootstrap,
                 #[cfg(native_host_io)]
                 host_io: self.host_io,
                 is_main: true,
@@ -531,7 +572,7 @@ impl InterpreterBuilder {
                 parent_state: None,
                 interp_config: runtime::InterpreterConfig::MAIN,
             },
-            |_| {}, // No additional init needed
+            init,
         );
         Interpreter { global_state, vm }
     }
@@ -575,7 +616,7 @@ impl Default for InterpreterBuilder {
 /// ```
 pub struct Interpreter {
     pub global_state: PyRc<PyGlobalState>,
-    vm: VirtualMachine,
+    vm: Box<VirtualMachine>,
 }
 
 impl Drop for Interpreter {
@@ -609,33 +650,17 @@ impl Interpreter {
         Self::with_init(settings, |_| {})
     }
 
-    /// Create with initialize function taking mutable vm reference.
+    /// Run a hook on the attached VM after successful core initialization.
     ///
     /// Note: This is a legacy API. To add stdlib, use `Interpreter::builder()` instead.
     pub fn with_init<F>(settings: Settings, init: F) -> Self
     where
-        F: FnOnce(&mut VirtualMachine),
+        F: FnOnce(&VirtualMachine),
     {
-        let (vm, global_state) = initialize_vm(
-            InitializeVmOpts {
-                settings,
-                ctx: Context::genesis().clone(),
-                module_defs: Vec::new(),
-                frozen_modules: Vec::new(),
-                init_hooks: Vec::new(),
-                #[cfg(native_host_io)]
-                host_io: Default::default(),
-                is_main: true,
-                whence: InterpreterWhence::Runtime,
-                parent_state: None,
-                interp_config: runtime::InterpreterConfig::MAIN,
-            },
-            init,
-        );
-        Self { global_state, vm }
+        Self::builder(settings).build_with_init(init)
     }
 
-    /// Process-global interpreter id (main is [`super::MAIN_INTERPRETER_ID`]).
+    /// Process-global interpreter id. See [`Self::is_process_main`] for the main role.
     #[inline]
     #[must_use]
     pub fn id(&self) -> i64 {
@@ -662,7 +687,7 @@ impl Interpreter {
     /// Whether this is the PEP 734 process main interpreter (`get_main()`).
     ///
     /// Unlike [`Interpreter::is_main`], which is set for every top-level
-    /// interpreter, this is true for only the single first-registered main.
+    /// interpreter, this follows registration order. See [`runtime::main_interpreter_id`].
     #[inline]
     #[must_use]
     pub fn is_process_main(&self) -> bool {
@@ -840,6 +865,7 @@ impl Interpreter {
     /// 1. Clear the warnings state, sys, builtins and the static types.
     ///
     /// Note that calling `finalize` is not necessary by purpose though.
+    #[expect(clippy::must_use_candidate, reason = "The exit code is optional")]
     pub fn finalize(self, exc: Option<PyBaseExceptionRef>) -> u32 {
         self.finalize_inner(|vm| exc.map_or(0, |exc| vm.handle_exit_exception(exc)))
     }
@@ -847,6 +873,7 @@ impl Interpreter {
     /// Finalize vm with an exit code the caller has already determined.
     ///
     /// See [`Interpreter::finalize`] for the finalization steps.
+    #[expect(clippy::must_use_candidate, reason = "The exit code is optional")]
     pub fn finalize_with_exit_code(self, exit_code: u32) -> u32 {
         self.finalize_inner(|_| exit_code)
     }
@@ -1304,6 +1331,23 @@ mod tests {
             let value = res.downcast_ref::<PyStr>().unwrap();
             assert_eq!(value.as_wtf8(), "Hello Hello Hello Hello ")
         })
+    }
+
+    #[cfg(feature = "threading")]
+    #[test]
+    fn bootstrap_vm_survives_main_thread_transfer() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut interp = Interpreter::builder(Default::default())
+            .init_hook(move |vm| {
+                assert!(vm.initialized);
+                thread::with_current_vm(|current| assert!(core::ptr::eq(vm, current)));
+                send.send(core::ptr::from_ref(vm)).unwrap();
+            })
+            .build();
+        let address = receive.try_recv().unwrap();
+        let main = interp.take_main_thread();
+        main.enter(|vm| assert!(core::ptr::eq(vm, address)));
+        interp.enter(|vm| assert!(!core::ptr::eq(vm, address)));
     }
 
     #[test]
@@ -3384,20 +3428,6 @@ for _ in range(40):
             ran.load(Ordering::Acquire),
             "the callback never ran once the world started again"
         );
-    }
-
-    /// The process main id is recorded once and is stable across later creates.
-    #[test]
-    fn process_main_id_recorded_and_stable() {
-        // At least one main exists by now (this one, if not an earlier test), so
-        // `get_main()` is populated.
-        let main = Interpreter::without_stdlib(Default::default());
-        let recorded = runtime::main_interpreter_id().expect("a process main exists");
-
-        // Recording is once-only: further interpreters do not displace it.
-        let _sub = main.create_subinterpreter();
-        let _main2 = Interpreter::without_stdlib(Default::default());
-        assert_eq!(runtime::main_interpreter_id(), Some(recorded));
     }
 
     /// A second top-level interpreter must keep the first interpreter's hash
