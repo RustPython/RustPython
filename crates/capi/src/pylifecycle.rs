@@ -4,7 +4,6 @@ use crate::pystate::ensure_thread_has_vm_attached;
 use alloc::ffi::CString;
 use core::ffi::{c_char, c_int, c_ulong};
 use core::sync::atomic::{AtomicPtr, Ordering};
-use rustpython_vm::common::rc::PyRc;
 use rustpython_vm::stdlib::sys;
 use rustpython_vm::version::{MAJOR, MICRO, MINOR, RUSTPYTHON_BUILD_INFO, VERSION_HEX};
 use rustpython_vm::vm::thread::ThreadedVirtualMachine;
@@ -45,16 +44,11 @@ pub extern "C" fn Py_InitializeEx(_initsigs: c_int) {
         let defs = rustpython_stdlib::stdlib_module_defs(&builder.ctx);
         *interp = builder
             .add_native_modules(&defs)
-            .init_hook(|vm| {
-                let state = PyRc::get_mut(&mut vm.state).unwrap();
+            .configure_paths(|_, paths| {
                 let path = rustpython_pylib::LIB_PATH.to_owned();
 
-                state.config.paths.stdlib_dir = Some(path.clone());
-                state
-                    .config
-                    .paths
-                    .module_search_paths
-                    .insert(0, path.into());
+                paths.stdlib_dir = Some(path.clone());
+                paths.module_search_paths.insert(0, path.into());
             })
             .build()
             .into();

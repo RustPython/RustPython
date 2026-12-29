@@ -75,6 +75,9 @@ use parking_lot::lock_api::{RawMutex as _, RawRwLock as _};
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+#[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+use core::sync::atomic::AtomicI32;
+
 pub use context::Context;
 pub use interpreter::{Interpreter, InterpreterBuilder};
 pub use interpreter_cell::InterpreterCell;
@@ -948,19 +951,21 @@ pub(crate) struct CallableCache {
 pub struct PyGlobalState {
     #[cfg(native_host_io)]
     pub(crate) host_io: crate::native_host_io::HostIo,
-    /// Unique process-global interpreter id (main is [`MAIN_INTERPRETER_ID`]).
+    /// Unique process-global interpreter id.
     pub interpreter_id: i64,
     /// Top-level interpreter whose runtime owns this interpreter.
     pub runtime_root_id: i64,
     /// How this interpreter was created.
     pub whence: runtime::InterpreterWhence,
     /// True for every top-level (non-sub) interpreter, each of which keeps its
-    /// own signal and main-thread bookkeeping. Only the first one registered
-    /// becomes *the* process main — see [`runtime::main_interpreter_id`].
+    /// own signal and main-thread bookkeeping. For the process main interpreter
+    /// see [`runtime::main_interpreter_id`].
     pub is_main: bool,
     pub config: PyConfig,
     /// `config.inspect`, which `PyConfig_Set` can change at runtime.
     pub(crate) inspect: AtomicBool,
+    #[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+    pub dlopen_flags: AtomicI32,
     /// `_interactive_src_count`: numbers the code filenames of interactive inputs.
     #[cfg(feature = "rustpython-compiler")]
     pub(crate) interactive_src_count: AtomicUsize,
@@ -1055,7 +1060,7 @@ pub struct PyGlobalState {
     pub own_gil: bool,
     /// `threads.main`: the ident of the thread running `__main__`, if any.
     pub running_main: AtomicCell<Option<u64>>,
-    /// True after `initialize()` has finished (CPython "ready").
+    /// True after core initialization, before embedding hooks run.
     pub ready: AtomicBool,
     /// Optional ID refcount used by `_interpreters.create(reqrefs=True)`.
     pub id_refcount: AtomicI64,
@@ -1382,19 +1387,20 @@ enum LengthHint<'a> {
 }
 
 impl VirtualMachine {
-    fn init_callable_cache(&mut self) -> PyResult<()> {
-        self.callable_cache.len = Some(self.builtins.get_attr("len", self)?);
-        self.callable_cache.isinstance = Some(self.builtins.get_attr("isinstance", self)?);
+    fn init_callable_cache(&self) -> PyResult<CallableCache> {
         let list_append = self
             .ctx
             .types
             .list_type
             .get_attr(self.ctx.intern_str("append"))
             .ok_or_else(|| self.new_runtime_error("failed to cache list.append"))?;
-        self.callable_cache.list_append = Some(list_append);
-        self.callable_cache.builtin_all = Some(self.builtins.get_attr("all", self)?);
-        self.callable_cache.builtin_any = Some(self.builtins.get_attr("any", self)?);
-        Ok(())
+        Ok(CallableCache {
+            len: Some(self.builtins.get_attr("len", self)?),
+            isinstance: Some(self.builtins.get_attr("isinstance", self)?),
+            list_append: Some(list_append),
+            builtin_all: Some(self.builtins.get_attr("all", self)?),
+            builtin_any: Some(self.builtins.get_attr("any", self)?),
+        })
     }
 
     /// Bump-allocate `size` bytes from the thread data stack.
@@ -1586,7 +1592,7 @@ impl VirtualMachine {
     /// set up the encodings search function
     /// init_importlib must be called before this call
     #[cfg(feature = "encodings")]
-    fn import_encodings(&mut self) -> PyResult<()> {
+    fn import_encodings(&self) -> PyResult<()> {
         self.import("encodings", 0).map_err(|import_err| {
             if self.state.config.settings.home.is_some() {
                 return import_err;
@@ -1626,7 +1632,7 @@ impl VirtualMachine {
         Ok(())
     }
 
-    fn import_ascii_utf8_encodings(&mut self) -> PyResult<()> {
+    fn import_ascii_utf8_encodings(&self) -> PyResult<()> {
         // Use the Python import machinery (FrozenImporter) so modules get
         // proper __spec__ and __loader__ attributes.
         self.import("codecs", 0)?;
@@ -1824,10 +1830,23 @@ impl VirtualMachine {
             result
         };
 
-        // Sandbox stdio: lightweight wrapper using Rust's std::io directly
+        // Restricted stdin uses the ordinary buffered and text layers on an
+        // inherited stream without making FileIO available.
         #[cfg(all(not(feature = "host_env"), not(native_host_io), feature = "stdio"))]
         let make_stdio = |name: &str, fd: i32, write: bool| {
-            let mode = if write { "w" } else { "r" };
+            if !write {
+                let raw = stdlib::_io::new_sandbox_stdin_raw(self);
+                let buffer = self.call_method(&io, "BufferedReader", (raw,))?;
+                let newline = if cfg!(windows) { None } else { Some("\n") };
+                let stdio = self.call_method(
+                    &io,
+                    "TextIOWrapper",
+                    (buffer, "utf-8", "surrogateescape", newline),
+                )?;
+                stdio.set_attr("mode", self.ctx.new_str("r"), self)?;
+                return Ok(stdio);
+            }
+            let mode = "w";
             let stdio = stdlib::sys::SandboxStdio {
                 fd,
                 name: format!("<{name}>"),
@@ -1861,11 +1880,28 @@ impl VirtualMachine {
         Ok(())
     }
 
-    fn initialize(&mut self) {
+    fn initialize(&mut self) -> PyResult<()> {
         flame_guard!("init VirtualMachine");
-
         assert!(!self.initialized, "Double Initialize Error");
 
+        // Only borrow the VM through shared references while it is on VM_STACK.
+        // Install each phase's results after its entry has ended.
+        self.callable_cache = thread::enter_vm(self, || self.init_builtins());
+        (self.importlib, self.import_func) = thread::enter_vm(self, || self.init_imports())?;
+        thread::enter_vm(self, || self.import_ascii_utf8_encodings())?;
+        self.import_bootstrap_complete = true;
+        let stdlib = thread::enter_vm(self, || {
+            let stdlib = self.init_stdlib();
+            self.init_filesystem_codec()?;
+            self.init_stdio()?;
+            Ok::<_, PyBaseExceptionRef>(stdlib)
+        })?;
+        // A bad explicit home is reported even if the bootstrap codecs worked.
+        self.initialized = true;
+        stdlib
+    }
+
+    fn init_builtins(&self) -> CallableCache {
         // Process main-thread identity is owned by the main interpreter only
         // (used for signal handling / `_thread._is_main_interpreter` helpers).
         #[cfg(feature = "threading")]
@@ -1888,49 +1924,36 @@ impl VirtualMachine {
         let lazy_callback =
             self.expect_pyresult(lazy_callback, "failed to initialize lazy imports");
         let _ = self.state.lazy_imports.default_callback.set(lazy_callback);
-        let callable_cache_init = self.init_callable_cache();
-        self.expect_pyresult(callable_cache_init, "failed to initialize callable cache");
-        if let Err(error) = self.check_filesystem_config() {
-            self.startup_error = Some(error);
-            return;
-        }
-        if let Err(error) = stdlib::sys::init_module(self, &self.sys_module, &self.builtins) {
-            self.startup_error = Some(error);
-            return;
-        }
+        self.expect_pyresult(
+            self.init_callable_cache(),
+            "failed to initialize callable cache",
+        )
+    }
+
+    fn init_imports(&self) -> PyResult<(PyObjectRef, PyObjectRef)> {
+        self.check_filesystem_config()?;
+        stdlib::sys::init_module(self, &self.sys_module, &self.builtins)?;
         self.expect_pyresult(
             stdlib::sys::set_bootstrap_stderr(self),
             "failed to initialize bootstrap stderr",
         );
 
-        let mut essential_init = || -> PyResult {
-            import::import_builtin(self, "_typing")?;
-            #[cfg(all(not(target_arch = "wasm32"), feature = "host_env"))]
-            import::import_builtin(self, "_signal")?;
-            #[cfg(any(feature = "parser", feature = "compiler"))]
-            import::import_builtin(self, "_ast")?;
-            #[cfg(not(feature = "threading"))]
-            import::import_frozen(self, "_thread")?;
-            let importlib = import::init_importlib_base(self)?;
-            self.import_ascii_utf8_encodings()?;
+        import::import_builtin(self, "_typing")?;
+        #[cfg(all(not(target_arch = "wasm32"), feature = "host_env"))]
+        import::import_builtin(self, "_signal")?;
+        #[cfg(any(feature = "parser", feature = "compiler"))]
+        import::import_builtin(self, "_ast")?;
+        #[cfg(not(feature = "threading"))]
+        import::import_frozen(self, "_thread")?;
+        import::init_importlib_base(self)
+    }
 
-            Ok(importlib)
-        };
-
-        let res = essential_init();
-        let importlib = match res {
-            Ok(importlib) => importlib,
-            Err(error) => {
-                self.startup_error = Some(error);
-                return;
-            }
-        };
-        self.import_bootstrap_complete = true;
-
+    #[cfg_attr(not(feature = "encodings"), expect(clippy::unnecessary_wraps))]
+    fn init_stdlib(&self) -> PyResult<()> {
         #[cfg(feature = "host_env")]
         if self.state.config.settings.allow_external_library
             && cfg!(feature = "rustpython-compiler")
-            && let Err(e) = import::init_importlib_package(self, &importlib)
+            && let Err(e) = import::init_importlib_package(self, &self.importlib)
         {
             vm_eprintln!(
                 self,
@@ -1939,9 +1962,6 @@ impl VirtualMachine {
             self.print_exception(&e);
         }
 
-        #[cfg(not(feature = "host_env"))]
-        let _ = importlib;
-
         let _expect_stdlib = cfg!(feature = "freeze-stdlib")
             || !self.state.config.paths.module_search_paths.is_empty();
 
@@ -1949,14 +1969,13 @@ impl VirtualMachine {
         if _expect_stdlib {
             if let Err(e) = self.import_encodings() {
                 if self.state.config.settings.home.is_some() {
-                    self.startup_error = Some(e);
-                } else {
-                    vm_eprintln!(
-                        self,
-                        "encodings initialization failed. Only utf-8 encoding will be supported."
-                    );
-                    self.print_exception(&e);
+                    return Err(e);
                 }
+                vm_eprintln!(
+                    self,
+                    "encodings initialization failed. Only utf-8 encoding will be supported."
+                );
+                self.print_exception(&e);
             }
         } else {
             // Here may not be the best place to give general `path_list` advice,
@@ -1969,15 +1988,7 @@ impl VirtualMachine {
             );
         }
 
-        if let Err(error) = self.init_filesystem_codec() {
-            self.startup_error = Some(error);
-            return;
-        }
-        if let Err(error) = self.init_stdio() {
-            self.startup_error = Some(error);
-            return;
-        }
-        self.initialized = true;
+        Ok(())
     }
 
     /// Check initialization without printing diagnostics or exiting the process.
@@ -2041,11 +2052,6 @@ impl VirtualMachine {
         if self.state.config.settings.lazy_imports == 1 {
             self.state.lazy_imports.all.store(true, Ordering::Release);
         }
-    }
-
-    /// Set the custom signal channel for the interpreter
-    pub fn set_user_signal_channel(&mut self, signal_rx: signal::UserSignalReceiver) {
-        self.signal_rx = Some(signal_rx);
     }
 
     /// Execute Python bytecode (`.pyc`) from an in-memory buffer.
