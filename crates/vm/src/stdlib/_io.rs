@@ -11,13 +11,9 @@ pub(crate) use _io::reinit_std_streams_after_fork;
 cfg_select! {
     any(not(target_arch = "wasm32"), target_os = "wasi") => {
         use rustpython_host_env::crt_fd::Offset;
-        // EAGAIN constant for BlockingIOError
-        const EAGAIN: i32 = libc::EAGAIN;
     }
     _ => {
         type Offset = i64;
-        // EAGAIN constant for BlockingIOError
-        const EAGAIN: i32 = rustpython_host_env::errno::errors::EAGAIN;
     }
 }
 
@@ -1173,6 +1169,40 @@ mod _io {
 
     type RawCell = crate::object::PyAtomicRef<Option<PyObject>>;
 
+    enum RawWrite {
+        Written(usize),
+        WouldBlock(i32),
+    }
+
+    fn write_errno() -> i32 {
+        cfg_select! {
+            any(unix, windows, target_os = "wasi") => {
+                rustpython_host_env::os::get_errno()
+            }
+            _ => { 0 }
+        }
+    }
+
+    fn buffered_write_blocking_error(
+        errno: i32,
+        written: usize,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyBaseExceptionRef> {
+        let result = vm
+            .new_payload_exception::<PyOSError>(
+                vm.ctx.exceptions.blocking_io_error.to_owned(),
+                vec![
+                    vm.new_pyobj(errno),
+                    vm.new_pyobj("write could not complete without blocking"),
+                    vm.new_pyobj(written),
+                ]
+                .into(),
+            )
+            .map(|e| e.upcast());
+        rustpython_host_env::os::set_errno(errno);
+        result
+    }
+
     #[derive(Debug, Default)]
     struct BufferedData {
         flags: BufferedFlags,
@@ -1271,20 +1301,9 @@ mod _io {
                     vm,
                 )?;
                 let n = match n {
-                    Some(n) => n,
-                    None => {
-                        // BlockingIOError(errno, msg, characters_written=0)
-                        return Err(vm
-                            .new_payload_exception::<PyOSError>(
-                                vm.ctx.exceptions.blocking_io_error.to_owned(),
-                                vec![
-                                    vm.new_pyobj(EAGAIN),
-                                    vm.new_pyobj("write could not complete without blocking"),
-                                    vm.new_pyobj(0),
-                                ]
-                                .into(),
-                            )?
-                            .upcast());
+                    RawWrite::Written(n) => n,
+                    RawWrite::WouldBlock(errno) => {
+                        return Err(buffered_write_blocking_error(errno, 0, vm)?);
                     }
                 };
                 self.write_pos += n as Offset;
@@ -1392,14 +1411,13 @@ mod _io {
             }
         }
 
-        /// None means non-blocking failed
         fn raw_write(
             &mut self,
             raw: &RawCell,
             buf: Option<PyBuffer>,
             buf_range: Range<usize>,
             vm: &VirtualMachine,
-        ) -> PyResult<Option<usize>> {
+        ) -> PyResult<RawWrite> {
             let len = buf_range.len();
 
             // Prepare the memoryview; if using the internal buffer, stash it
@@ -1418,12 +1436,16 @@ mod _io {
             };
 
             // Loop if write() raises EINTR (PEP 475)
-            let res = loop {
-                let res = vm.call_method(self.check_init(raw, vm)?, "write", (mem_obj.clone(),));
+            let raw = self.check_init(raw, vm)?;
+            let (res, errno) = loop {
+                rustpython_host_env::os::clear_errno();
+                let res = vm.call_method(raw, "write", (mem_obj.clone(),));
+                // Capture before releasing the view or restoring the buffer.
+                let errno = write_errno();
                 match trap_eintr(res, vm) {
-                    Ok(Some(val)) => break Ok(val),
+                    Ok(Some(val)) => break (Ok(val), errno),
                     Ok(None) => continue,
-                    Err(e) => break Err(e),
+                    Err(e) => break (Err(e), errno),
                 }
             };
 
@@ -1436,7 +1458,7 @@ mod _io {
             let res = res?;
 
             if vm.is_none(&res) {
-                return Ok(None);
+                return Ok(RawWrite::WouldBlock(errno));
             }
             // Like bufferedio's writer, a conversion failure is reported as
             // an invalid length (-1), without preserving the conversion error.
@@ -1449,7 +1471,7 @@ mod _io {
             if self.abs_pos != -1 {
                 self.abs_pos += n as Offset
             }
-            Ok(Some(n as usize))
+            Ok(RawWrite::Written(n as usize))
         }
 
         fn write(
@@ -1467,7 +1489,7 @@ mod _io {
             {
                 let buf = obj.borrow_buf();
                 buf_len = buf.len();
-                if buf.len() <= avail {
+                if buf.len() <= avail && buf.len() < self.buffer.len() {
                     self.buffer[self.pos as usize..][..buf.len()].copy_from_slice(&buf);
                     if !self.valid_write() || self.write_pos > self.pos {
                         self.write_pos = self.pos
@@ -1485,6 +1507,7 @@ mod _io {
             match self.flush(raw, vm) {
                 Ok(()) => {}
                 Err(e) if e.fast_isinstance(vm.ctx.exceptions.blocking_io_error) => {
+                    let errno = write_errno();
                     if self.readable() {
                         self.reset_read();
                     }
@@ -1512,17 +1535,7 @@ mod _io {
                     self.buffer[self.write_end as usize..][..avail].copy_from_slice(&buf[..avail]);
                     self.write_end += avail as Offset;
                     self.pos += avail as Offset;
-                    return Err(vm
-                        .new_payload_exception::<PyOSError>(
-                            vm.ctx.exceptions.blocking_io_error.to_owned(),
-                            vec![
-                                vm.new_pyobj(EAGAIN),
-                                vm.new_pyobj("write could not complete without blocking"),
-                                vm.new_pyobj(avail),
-                            ]
-                            .into(),
-                        )?
-                        .upcast());
+                    return Err(buffered_write_blocking_error(errno, avail, vm)?);
                 }
                 Err(e) => return Err(e),
             }
@@ -1537,10 +1550,10 @@ mod _io {
             let mut remaining = buf_len;
             let mut written = 0;
             let buffer: PyBuffer = obj.into();
-            while remaining > self.buffer.len() {
+            while remaining >= self.buffer.len() {
                 let res = self.raw_write(raw, Some(buffer.clone()), written..buf_len, vm)?;
                 match res {
-                    Some(n) => {
+                    RawWrite::Written(n) => {
                         written += n;
                         if let Some(r) = remaining.checked_sub(n) {
                             remaining = r
@@ -1549,7 +1562,7 @@ mod _io {
                         }
                         vm.check_signals()?;
                     }
-                    None if remaining > self.buffer.len() => {
+                    RawWrite::WouldBlock(errno) if remaining > self.buffer.len() => {
                         // raw file is non-blocking
                         // can't buffer everything, buffer what we can and error
                         let buf = buffer.as_contiguous().unwrap();
@@ -1561,19 +1574,9 @@ mod _io {
                         self.write_end = buffer_size;
                         // BlockingIOError(errno, msg, characters_written)
                         let chars_written = written + buffer_len;
-                        return Err(vm
-                            .new_payload_exception::<PyOSError>(
-                                vm.ctx.exceptions.blocking_io_error.to_owned(),
-                                vec![
-                                    vm.new_pyobj(EAGAIN),
-                                    vm.new_pyobj("write could not complete without blocking"),
-                                    vm.new_pyobj(chars_written),
-                                ]
-                                .into(),
-                            )?
-                            .upcast());
+                        return Err(buffered_write_blocking_error(errno, chars_written, vm)?);
                     }
-                    None => break,
+                    RawWrite::WouldBlock(_) => break,
                 }
             }
 
@@ -7879,7 +7882,10 @@ mod fileio {
                         continue;
                     }
                     // Non-blocking mode: return None if EAGAIN
-                    Err(e) if host_io::is_would_block_error(&e) => return Ok(None),
+                    Err(e) if host_io::is_would_block_error(&e) => {
+                        crate::host_env::os::set_errno(e.posix_errno());
+                        return Ok(None);
+                    }
                     Err(e) => return Err(e.to_pyexception(vm)),
                 }
             };
