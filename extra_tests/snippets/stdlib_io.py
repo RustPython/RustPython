@@ -1471,6 +1471,29 @@ def test_buffered_write_direct_at_buffer_boundary():
 test_buffered_write_direct_at_buffer_boundary()
 
 
+def test_buffered_write_uses_raw_errno():
+    class WouldBlock(RawIOBase):
+        def writable(self):
+            return True
+
+        def write(self, data):
+            return None
+
+    raw = WouldBlock()
+    stream = BufferedWriter(raw, 4)
+    for operation, count in ((lambda: stream.write(b"abcde"), 4), (stream.flush, 0)):
+        try:
+            operation()
+        except BlockingIOError as exc:
+            assert (exc.errno, exc.characters_written) == (0, count)
+        else:
+            raise AssertionError("raw write should block")
+    raw.close()
+
+
+test_buffered_write_uses_raw_errno()
+
+
 def test_buffered_peek_flush_failure():
     from _io import BufferedRandom
 
