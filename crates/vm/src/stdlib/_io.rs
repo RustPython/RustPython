@@ -7634,6 +7634,18 @@ mod fileio {
                 .map(|fd| unsafe { crt_fd::Borrowed::borrow_raw(fd) })
         }
 
+        fn check_mode(&self, required: host_io::FileMode, vm: &VirtualMachine) -> PyResult<()> {
+            if self.mode.load().is_superset(&required) {
+                return Ok(());
+            }
+            let message = if required == host_io::FileMode::READABLE {
+                "File not open for reading"
+            } else {
+                "File not open for writing"
+            };
+            Err(new_unsupported_operation(message, vm))
+        }
+
         /// One `read()` into `buf`, retried on EINTR (PEP 475). `None` on EAGAIN.
         fn read_once_into(
             handle: BorrowedFileHandle<'_>,
@@ -7712,22 +7724,16 @@ mod fileio {
             self.mode.load().raw_mode()
         }
 
-        #[pymethod]
-        fn read(
-            zelf: &Self,
-            read_byte: OptionalSize,
+        fn read_impl(
+            &self,
+            read_byte: Option<usize>,
             vm: &VirtualMachine,
         ) -> PyResult<Option<Vec<u8>>> {
-            if !zelf.mode.load().is_superset(&host_io::FileMode::READABLE) {
-                return Err(new_unsupported_operation(
-                    "File or stream is not readable",
-                    vm,
-                ));
-            }
-            let handle = zelf.get_fd(vm)?;
+            let handle = self.get_fd(vm)?;
+            self.check_mode(host_io::FileMode::READABLE, vm)?;
             #[cfg(native_host_io)]
             let handle = &handle;
-            let bytes = if let Some(read_byte) = read_byte.to_usize() {
+            let bytes = if let Some(read_byte) = read_byte {
                 let mut bytes = vm.new_zeroed_bytes(read_byte)?;
                 // Loop on EINTR (PEP 475)
                 let n = loop {
@@ -7782,19 +7788,27 @@ mod fileio {
         }
 
         #[pymethod]
+        fn read(
+            zelf: &Self,
+            read_byte: OptionalSize,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<Vec<u8>>> {
+            zelf.read_impl(read_byte.to_usize(), vm)
+        }
+
+        #[pymethod]
+        fn readall(zelf: &Self, vm: &VirtualMachine) -> PyResult<Option<Vec<u8>>> {
+            zelf.read_impl(None, vm)
+        }
+
+        #[pymethod]
         fn readinto(
             zelf: &Self,
             buffer: ArgMemoryBuffer,
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
-            if !zelf.mode.load().is_superset(&host_io::FileMode::READABLE) {
-                return Err(new_unsupported_operation(
-                    "File or stream is not readable",
-                    vm,
-                ));
-            }
-
             let handle = zelf.get_fd(vm)?;
+            zelf.check_mode(host_io::FileMode::READABLE, vm)?;
             #[cfg(native_host_io)]
             let handle = &handle;
 
@@ -7824,14 +7838,8 @@ mod fileio {
 
         #[pymethod]
         fn write(zelf: &Self, b: ArgBytesLike, vm: &VirtualMachine) -> PyResult<Option<usize>> {
-            if !zelf.mode.load().is_superset(&host_io::FileMode::WRITABLE) {
-                return Err(new_unsupported_operation(
-                    "File or stream is not writable",
-                    vm,
-                ));
-            }
-
             let handle = zelf.get_fd(vm)?;
+            zelf.check_mode(host_io::FileMode::WRITABLE, vm)?;
             #[cfg(native_host_io)]
             let handle = &handle;
 
