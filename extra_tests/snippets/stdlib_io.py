@@ -755,6 +755,53 @@ def test_abstract_io_variadic_methods_reject_keywords():
 test_abstract_io_variadic_methods_reject_keywords()
 
 
+def test_iobase_internal_closed_marker():
+    class Marker:
+        def __bool__(self):
+            raise AssertionError("the marker is checked by presence")
+
+    for marker in (False, None, Marker()):
+        stream = io.IOBase()
+        stream.__IOBase_closed = marker
+        assert stream.closed is True
+        with assert_raises(ValueError):
+            stream.flush()
+
+    for fail_flush, fail_store in ((True, False), (False, True), (True, True)):
+        flush_error = ValueError("flush")
+        store_error = AttributeError("closed marker")
+        calls = []
+
+        class Stream(io.IOBase):
+            def flush(self):
+                calls.append("flush")
+                if fail_flush:
+                    raise flush_error
+
+            def __setattr__(self, name, value):
+                if name == "__IOBase_closed":
+                    calls.append(name)
+                    if fail_store:
+                        raise store_error
+                super().__setattr__(name, value)
+
+        stream = Stream()
+        expected = store_error if fail_store else flush_error
+        try:
+            with assert_raises(type(expected)) as exc:
+                stream.close()
+            assert exc.exception is expected
+            assert calls == ["flush", "__IOBase_closed"]
+            assert stream.closed is (not fail_store)
+            if fail_flush and fail_store:
+                assert exc.exception.__context__ is flush_error
+        finally:
+            object.__setattr__(stream, "__IOBase_closed", True)
+
+
+test_iobase_internal_closed_marker()
+
+
 # Reinitialization releases arguments after unlocking the stream.
 for _type, _content in ((BytesIO, b"hello"), (StringIO, "hello")):
     _stream = _type(_content)

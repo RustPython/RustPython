@@ -164,7 +164,7 @@ mod _io {
         AsObject, Context, Py, PyAtomicRef, PyObject, PyObjectRef, PyPayload, PyRef, PyResult,
         TryFromBorrowedObject, TryFromObject,
         builtins::{
-            PyBaseExceptionRef, PyBool, PyByteArray, PyBytes, PyBytesRef, PyDict, PyInt, PyListRef,
+            PyBaseExceptionRef, PyByteArray, PyBytes, PyBytesRef, PyDict, PyInt, PyListRef,
             PyMemoryView, PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str,
             PyUtf8StrRef,
         },
@@ -618,11 +618,6 @@ mod _io {
             _unsupported(vm, &zelf, "fileno")
         }
 
-        #[pyattr]
-        fn __closed(ctx: &Context) -> PyRef<PyBool> {
-            ctx.new_bool(false)
-        }
-
         #[pymethod]
         fn __enter__(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             check_closed(&zelf, vm)?;
@@ -664,8 +659,8 @@ mod _io {
         }
 
         #[pygetset]
-        fn closed(instance: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            instance.get_attr("__closed", vm)
+        fn closed(instance: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
+            iobase_is_closed(&instance, vm)
         }
 
         #[pymethod]
@@ -838,14 +833,14 @@ mod _io {
     /// The flag set by the base close, not the virtual `closed` property
     /// that a subclass can override.
     fn iobase_is_closed(file: &PyObject, vm: &VirtualMachine) -> PyResult<bool> {
-        file.get_attr("__closed", vm)?.try_to_bool(vm)
+        Ok(vm.get_attribute_opt(file, "__IOBase_closed")?.is_some())
     }
 
     pub(super) fn iobase_close(file: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
         if !iobase_is_closed(file, vm)? {
-            let res = vm.call_method(file, "flush", ());
-            file.set_attr("__closed", vm.new_pyobj(true), vm)?;
-            res?;
+            let flushed = vm.call_method(file, "flush", ()).map(drop);
+            let marked_closed = file.set_attr("__IOBase_closed", vm.ctx.true_value.clone(), vm);
+            exception_chain(flushed, marked_closed)?;
         }
         Ok(())
     }
