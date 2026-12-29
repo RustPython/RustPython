@@ -196,6 +196,12 @@ impl AsRef<Py<PyInt>> for ArgIndex {
     }
 }
 
+impl From<PyIntRef> for ArgIndex {
+    fn from(value: PyIntRef) -> Self {
+        Self { value }
+    }
+}
+
 impl From<ArgIndex> for PyIntRef {
     fn from(arg: ArgIndex) -> Self {
         arg.value

@@ -636,9 +636,10 @@ pub(crate) mod _interpreters {
     }
 
     #[pyfunction]
-    fn get_main(vm: &VirtualMachine) -> PyObjectRef {
-        let id = runtime::main_interpreter_id().unwrap_or(0);
-        summary(id, InterpreterWhence::Runtime, vm)
+    fn get_main(vm: &VirtualMachine) -> PyResult {
+        let id = runtime::main_interpreter_id()
+            .ok_or_else(|| interpreter_error(vm, "main interpreter is not ready"))?;
+        Ok(summary(id, InterpreterWhence::Runtime, vm))
     }
 
     #[pyfunction]

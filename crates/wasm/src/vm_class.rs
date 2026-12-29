@@ -116,11 +116,7 @@ impl StoredVirtualMachine {
                 .add_frozen_modules(rustpython_vm::py_freeze!(dir = "../Lib"));
         }
 
-        let interp = builder
-            .init_hook(move |vm| {
-                vm.wasm_id = Some(id);
-            })
-            .build();
+        let interp = builder.wasm_id(id).build();
 
         let scope = interp.enter(|vm| vm.new_scope_with_builtins());
 
@@ -377,7 +373,7 @@ impl WASMVirtualMachine {
     pub fn set_stdout(&self, stdout: JsValue) -> Result<(), JsValue> {
         self.set_stdstream(
             "stdout",
-            "JSStdout",
+            wasm_builtins::StdStream::Stdout,
             stdout,
             wasm_builtins::sys_stdout_write_console,
         )
@@ -387,7 +383,7 @@ impl WASMVirtualMachine {
     pub fn set_stderr(&self, stderr: JsValue) -> Result<(), JsValue> {
         self.set_stdstream(
             "stderr",
-            "JSStderr",
+            wasm_builtins::StdStream::Stderr,
             stderr,
             wasm_builtins::sys_stderr_write_console,
         )
@@ -396,7 +392,7 @@ impl WASMVirtualMachine {
     fn set_stdstream(
         &self,
         attr: &'static str,
-        class_name: &'static str,
+        class: wasm_builtins::StdStream,
         stream: JsValue,
         console_write: fn(&Py<PyStr>, &VirtualMachine) -> PyResult<()>,
     ) -> Result<(), JsValue> {
@@ -407,23 +403,22 @@ impl WASMVirtualMachine {
                 ))
                 .into()
             }
-            use wasm_builtins::make_stdstream_object;
             let stream: PyObjectRef = if let Some(s) = stream.as_string() {
                 match s.as_str() {
-                    "console" => make_stdstream_object(vm, class_name, console_write),
+                    "console" => class.make_object(vm, console_write),
                     _ => return Err(error(attr)),
                 }
             } else if stream.is_function() {
                 let func = js_sys::Function::from(stream);
-                make_stdstream_object(vm, class_name, move |data, vm| {
+                class.make_object(vm, move |data, vm| {
                     func.call1(&JsValue::UNDEFINED, &convert::py_str_to_js_string(data))
                         .map_err(|err| convert::js_py_typeerror(vm, err))?;
                     Ok(())
                 })
             } else if stream.is_null() {
-                make_stdstream_object(vm, class_name, |_, _| Ok(()))
+                class.make_object(vm, |_, _| Ok(()))
             } else if stream.is_undefined() {
-                make_stdstream_object(vm, class_name, console_write)
+                class.make_object(vm, console_write)
             } else {
                 return Err(error(attr));
             };

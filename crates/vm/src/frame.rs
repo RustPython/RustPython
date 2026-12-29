@@ -774,6 +774,27 @@ impl LocalsPlus {
         }
     }
 
+    /// Pop `dst.len()` arguments off the stack into the first slots of a new
+    /// frame, which are still empty.
+    #[inline(always)]
+    fn move_args_into(&mut self, dst: &mut [Option<PyObjectRef>]) {
+        let from = self
+            .stack_len()
+            .checked_sub(dst.len())
+            .expect("stack underflow in a call");
+        let nlocalsplus = self.nlocalsplus as usize;
+        let src = &mut self.data_as_mut_slice()[nlocalsplus + from..][..dst.len()];
+        for (dst, src) in dst.iter_mut().zip(src) {
+            let raw = core::mem::take(src);
+            // SAFETY: an active stack slot holds an `Option<PyStackRef>`.
+            let arg = unsafe { core::mem::transmute::<usize, Option<PyStackRef>>(raw) };
+            debug_assert!(dst.is_none() && arg.is_some());
+            // SAFETY: `dst` is empty, so there is no value to drop.
+            unsafe { core::ptr::write(dst, arg.map(PyStackRef::to_pyobj)) };
+        }
+        self.stack_top = from as u32;
+    }
+
     /// Extend the stack with values from an iterator.
     fn stack_extend(&mut self, iter: impl Iterator<Item = Option<PyStackRef>>) {
         for val in iter {
@@ -1006,6 +1027,11 @@ pub struct InterpreterFrame {
     /// Linked-list pointer to the previous frame in the call chain.
     /// Stores a `*const FrameObject` as `usize`.
     pub(crate) previous: PyAtomic<usize>,
+    /// Newest data stack frame that is being prepared for a call from this frame
+    /// and is not linked yet, as a `*const InterpreterFrame`. Until it is linked,
+    /// its `previous` is the one being prepared before it. More than one happens
+    /// when binding the arguments of a call runs Python.
+    pub(crate) preparing: PyAtomic<usize>,
     /// Who owns this frame. Mirrors `_PyInterpreterFrame.owner`.
     /// Used by `frame.clear()` to reject clearing an executing frame,
     /// even when called from a different thread.
@@ -1137,6 +1163,7 @@ impl InterpreterFrame {
             prev_line: core::cell::Cell::new(prev_line),
             generator: PyAtomicBorrow::new(),
             previous: Radium::new(0),
+            preparing: Radium::new(0),
             owner: atomic::AtomicI8::new(owner as i8),
             datastack_base: core::ptr::null_mut(),
             materialized: Radium::new(0),
@@ -1199,27 +1226,50 @@ impl InterpreterFrame {
             stack_top: 0,
         };
 
-        let mut iframe = unsafe {
-            // SAFETY: the caller of `new_on_datastack` guarantees these
-            // objects outlive the datastack frame.
-            Self::new(
-                code,
-                globals,
-                builtins,
-                func_obj,
+        debug_assert!(
+            !code.flags.intersects(
+                bytecode::CodeFlags::GENERATOR
+                    | bytecode::CodeFlags::COROUTINE
+                    | bytecode::CodeFlags::ASYNC_GENERATOR,
+            ),
+            "generator frames live on the heap"
+        );
+        let nfrees = code.freevars.len();
+
+        // Write the fields where they stay: this runs for every Python call,
+        // and a frame built on the native stack first would be copied over.
+        let iframe = unsafe {
+            // SAFETY: `iframe_ptr` addresses unused data stack storage of
+            // sufficient size and alignment. The caller guarantees that the
+            // borrowed objects outlive the frame.
+            iframe_ptr.write(Self {
+                code: code as *const Py<PyCode>,
+                func_obj: func_obj.map_or(core::ptr::null(), core::ptr::from_ref),
+                globals: globals as *const PyAnyDict,
+                builtins: builtins as *const PyObject,
                 localsplus,
                 locals,
-                closure,
-                FrameOwner::Thread,
-            )
-        };
-        iframe.datastack_base = base;
-
-        // Write the fully initialized InterpreterFrame into the datastack.
-        unsafe {
-            core::ptr::write(iframe_ptr, iframe);
+                lasti: Radium::new(0),
+                prev_line: core::cell::Cell::new(0),
+                generator: PyAtomicBorrow::new(),
+                previous: Radium::new(0),
+                preparing: Radium::new(0),
+                owner: atomic::AtomicI8::new(FrameOwner::Thread as i8),
+                datastack_base: base,
+                materialized: Radium::new(0),
+                cold: OnceCell::new(),
+            });
             &mut *iframe_ptr
+        };
+        iframe.begin_preparing(code);
+        if nfrees > 0 {
+            // As in `new`: locals() works before COPY_FREE_VARS runs.
+            let fastlocals = iframe.localsplus.fastlocals_mut();
+            for (slot, cell) in fastlocals[nlocalsplus - nfrees..].iter_mut().zip(closure) {
+                *slot = Some(cell.clone().into());
+            }
         }
+        iframe
     }
 
     /// Release this datastack-allocated frame's resources and return the
@@ -1243,18 +1293,54 @@ impl InterpreterFrame {
             self.localsplus.stack_capacity(),
         );
         self.datastack_base = core::ptr::null_mut();
-        // Drop all localsplus values while the backing store is still valid.
+        // Drop all localsplus values. The emptied storage belongs to the data
+        // stack, so `localsplus` itself has nothing left to release.
         self.localsplus.drop_values();
-        // Detach from the data stack so further accesses see an empty frame.
-        self.localsplus.data = LocalsPlusData::Heap(Box::default());
-        self.localsplus.nlocalsplus = 0;
-        // Drop remaining frame fields (trace, temporary_refs, retained_back,
-        // etc.) by running destructors in place. The localsplus is already
-        // empty/heap-backed, so this only drops non-localsplus fields.
+        // Drop the remaining fields that own something (trace, temporary_refs,
+        // retained_back, etc. are in `cold`); the others are plain data or
+        // borrowed pointers.
         // SAFETY: `self` points to valid, initialized memory on the data
-        // stack. After this call the memory is logically dead.
-        unsafe { core::ptr::drop_in_place(self) };
+        // stack. After this call the memory is logically dead, so neither field
+        // is dropped again.
+        unsafe {
+            core::ptr::drop_in_place(&mut self.locals);
+            core::ptr::drop_in_place(&mut self.cold);
+        }
         Some((base, total_bytes))
+    }
+
+    /// Register a new data stack frame with the frame that is making the call, so
+    /// that `retain_code_in_running_frames` finds it before it is linked.
+    #[inline(always)]
+    fn begin_preparing(&self, code: &Py<PyCode>) {
+        // SAFETY: the current frame is linked, so it is alive.
+        if let Some(caller) = unsafe { crate::vm::thread::get_current_frame().as_ref() } {
+            self.previous.store(caller.preparing.load(Relaxed), Relaxed);
+            caller
+                .preparing
+                .store(core::ptr::from_ref(self) as usize, Relaxed);
+        } else {
+            self.cold()
+                .temporary_refs
+                .lock()
+                .push(code.to_owned().into());
+        }
+    }
+
+    /// Undo `begin_preparing` for a frame that is about to be linked to `caller`,
+    /// or that will not run.
+    #[inline(always)]
+    pub(crate) fn end_preparing(&self, caller: *const Self) {
+        // SAFETY: `caller` is null or the frame that is making the call.
+        if let Some(caller) = unsafe { caller.as_ref() } {
+            debug_assert_eq!(
+                caller.preparing.load(Relaxed),
+                core::ptr::from_ref(self) as usize,
+                "frames are prepared in LIFO order"
+            );
+            caller.preparing.store(self.previous.load(Relaxed), Relaxed);
+        }
+        self.previous.store(0, Relaxed);
     }
 
     /// `_PyFrame_IsIncomplete`. A generator frame is complete even before its
@@ -1397,6 +1483,7 @@ impl InterpreterFrame {
             // that become dangling after their call returns. The f_back chain
             // is resolved through the TLS CURRENT_FRAME chain instead.
             previous: Radium::new(0),
+            preparing: Radium::new(0),
             // Always FrameObject-owned. If we copied Thread from the source
             // iframe, frame.clear() would reject the frame with "cannot clear
             // an executing frame"; `attached_tid` carries the "still running"
@@ -2759,6 +2846,61 @@ fn adopt_for_owner(fo: &Py<FrameObject>, owner_tid: u64) {
     }
 }
 
+/// Give every frame that borrows `code` from `func` a reference of its own, which
+/// it drops when it is released. `func` must already hold another code.
+///
+/// A borrower is linked into its thread's chain or is being prepared by a frame
+/// that is. Only between reading the code and creating the frame it is neither,
+/// and there no Python code runs and no thread can be stopped.
+pub(crate) fn retain_code_in_running_frames(
+    func: &PyObject,
+    code: &PyRef<PyCode>,
+    vm: &VirtualMachine,
+) {
+    let retain = |iframe: &InterpreterFrame| {
+        if !iframe.datastack_base.is_null()
+            && core::ptr::eq(iframe.func_obj, func)
+            && core::ptr::eq(iframe.code, &raw const **code)
+        {
+            let mut refs = iframe.cold().temporary_refs.lock();
+            if !refs.iter().any(|held| held.is(code)) {
+                refs.push(code.clone().into());
+            }
+        }
+    };
+    let retain_in_chain = |mut cur: *const InterpreterFrame| {
+        // SAFETY: the frames are linked or being prepared, and their thread is
+        // this one or stopped.
+        while let Some(iframe) = unsafe { cur.as_ref() } {
+            retain(iframe);
+            let mut prepared = iframe.preparing.load(Relaxed) as *const InterpreterFrame;
+            while let Some(callee) = unsafe { prepared.as_ref() } {
+                retain(callee);
+                prepared = callee.previous();
+            }
+            cur = iframe.previous();
+        }
+    };
+
+    retain_in_chain(crate::vm::thread::get_current_frame());
+    #[cfg(feature = "threading")]
+    with_stopped_world(vm, || {
+        let current = current_thread_ident();
+        let registry = vm.state.thread_frames.lock();
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "every thread is visited, in any order"
+        )]
+        for (&id, slot) in registry.iter() {
+            if id != current {
+                retain_in_chain(slot.top_iframe.load(atomic::Ordering::Relaxed) as *const _);
+            }
+        }
+    });
+    #[cfg(not(feature = "threading"))]
+    let _ = vm;
+}
+
 /// Thread whose published chain currently contains `iframe`, or 0.
 ///
 /// The world must be stopped so the chain cannot be popped during the walk.
@@ -2804,6 +2946,19 @@ pub(crate) fn datastack_iframe_total_bytes(nlocalsplus: usize, stacksize: usize)
         .expect("datastack iframe total size overflow")
 }
 
+#[cold]
+fn contextualize_observer_error(
+    exception: PyBaseExceptionRef,
+    vm: &VirtualMachine,
+) -> PyBaseExceptionRef {
+    // A callback can fail while binding its arguments, before
+    // any Python frame has established the exception chain.
+    if exception.traceback().is_none() && exception.__context__().is_none() {
+        vm.contextualize_exception(&exception);
+    }
+    exception
+}
+
 /// Handle an exception propagating into a suspended caller frame in the
 /// trampoline. Adds a traceback entry at the caller's call site, then
 /// tries the caller's exception table via `unwind_blocks`.
@@ -2815,13 +2970,18 @@ pub(crate) fn datastack_iframe_total_bytes(nlocalsplus: usize, stacksize: usize)
 pub(crate) fn trampoline_handle_exception(
     iframe: &mut InterpreterFrame,
     exception: &Py<PyBaseException>,
+    at_call: bool,
     vm: &VirtualMachine,
 ) -> FrameResult {
     let mut exec = exec_iframe(iframe, Flatten::Nothing, vm);
 
-    // lasti points past the call opcode and its inline caches. Do not
-    // decode those cache units: their bytes are not valid opcodes.
-    let idx = (exec.lasti() as usize).saturating_sub(1);
+    // A caller waiting on an ordinary call is parked at its CALL. Generator
+    // continuations retain their existing unwind position.
+    let idx = exec.lasti().saturating_sub(1) as usize;
+
+    // After unlinking an inlined callee, CPython restores the caller's CALL
+    // pointer and reports next_instr - 1 to the monitoring callbacks.
+    let event_offset = (idx as u32).saturating_sub(u32::from(at_call)) * 2;
 
     // Add traceback entry at the call site.
     if let Some((loc, _end_loc)) = exec.code.locations.get(idx) {
@@ -2830,28 +2990,63 @@ pub(crate) fn trampoline_handle_exception(
         exception.set_traceback(Some(new_traceback.into_ref(&vm.ctx)));
     }
 
-    exec.fire_exception_trace(exception, vm)?;
-    let exception = {
-        let mon_events = vm.state.monitoring_events.load();
-        if mon_events & MonitoringEvent::Raise.mask() != 0 {
-            let offset = idx as u32 * 2;
-            let exc_obj: PyObjectRef = exception.to_owned().into();
-            match monitoring::fire_raise(vm, exec.code, offset, &exc_obj) {
-                Ok(()) => exception.to_owned(),
-                Err(monitor_exc) => monitor_exc,
+    let exception = match exec.fire_exception_trace(exception, vm) {
+        Ok(()) => {
+            let mon_events = vm.state.monitoring_events.load();
+            if mon_events & MonitoringEvent::Raise.mask() != 0 {
+                let exc_obj: PyObjectRef = exception.to_owned().into();
+                match monitoring::fire_raise(vm, exec.code, event_offset, &exc_obj) {
+                    Ok(()) => exception.to_owned(),
+                    Err(monitor_exc) => monitor_exc,
+                }
+            } else {
+                exception.to_owned()
             }
-        } else {
-            exception.to_owned()
         }
+        // Like ordinary dispatch, unwind through the caller with the observer's
+        // error so its exception handlers and finally blocks still execute.
+        Err(trace_exc) => contextualize_observer_error(trace_exc, vm),
     };
 
-    exec.unwind_blocks(
+    let result = exec.unwind_blocks(
         vm,
         UnwindReason::Raising {
             exception,
             offset: idx as u32,
         },
-    )
+    );
+    match result {
+        Err(exception) if at_call => {
+            monitoring::reset_reraise_pending();
+            if vm.state.monitoring_events.load() & MonitoringEvent::PyUnwind.mask() != 0 {
+                let exc_obj: PyObjectRef = exception.clone().into();
+                monitoring::fire_py_unwind(vm, exec.code, event_offset, &exc_obj)?;
+            }
+            Err(exception)
+        }
+        result => result,
+    }
+}
+
+/// Inline cache of the CALLs that return `TailCall`.
+const CALL_CACHES: u32 = Opcode::Call.cache_entries() as u32;
+
+/// Put a caller suspended by a `TailCall` back at its CALL. The run loop has
+/// already moved it past the inline cache, but `f_lasti` must name the CALL
+/// until the callee returns.
+#[inline]
+pub(crate) fn park_at_call(iframe: &mut InterpreterFrame) {
+    let lasti = iframe.lasti.load(Relaxed);
+    iframe.lasti.store(lasti - CALL_CACHES, Relaxed);
+}
+
+/// Skip the inline cache of the CALL a caller was parked at, now that the
+/// callee has returned a value. This is CPython's `return_offset`.
+#[inline]
+pub(crate) fn skip_call_cache(iframe: &mut InterpreterFrame) {
+    // Nothing moves a suspended caller: assigning its `f_lineno` is an error.
+    let lasti = iframe.lasti.load(Relaxed);
+    iframe.lasti.store(lasti + CALL_CACHES, Relaxed);
 }
 
 /// Borrow an `InterpreterFrame` as an `ExecutingFrame`.
@@ -4149,6 +4344,12 @@ impl ExecutingFrame<'_> {
                 }
                 // Instruction raised an exception
                 Err(exception) => {
+                    // A failed instruction does not get past its inline cache:
+                    // tracers and callbacks see it in `f_lasti`.
+                    // RERAISE has no cache, and may have restored an earlier one.
+                    if caches > 0 {
+                        lasti_cell.store(lasti_before, Relaxed);
+                    }
                     #[cold]
                     fn prepare_exception(
                         frame: &ExecutingFrame<'_>,
@@ -4185,23 +4386,16 @@ impl ExecutingFrame<'_> {
                         // is first raised. When an exception propagates through frames,
                         // __context__ must not be overwritten. We contextualize when:
                         // - It's an explicit raise (raise/raise from)
-                        // - The exception had no prior traceback (originated here)
+                        // - It originated here and native code did not already chain it
                         if is_new_raise || !had_prior_traceback {
-                            vm.contextualize_exception(exception);
+                            #[cfg(feature = "host_io")]
+                            let context_prepared = exception.take_prepared_context();
+                            #[cfg(not(feature = "host_io"))]
+                            let context_prepared = false;
+                            if is_new_raise || !context_prepared {
+                                vm.contextualize_exception(exception);
+                            }
                         }
-                    }
-
-                    #[cold]
-                    fn contextualize_observer_error(
-                        exception: PyBaseExceptionRef,
-                        vm: &VirtualMachine,
-                    ) -> PyBaseExceptionRef {
-                        // A callback can fail while binding its arguments, before
-                        // any Python frame has established the exception chain.
-                        if exception.traceback().is_none() && exception.__context__().is_none() {
-                            vm.contextualize_exception(&exception);
-                        }
-                        exception
                     }
 
                     // Check if this is a RERAISE instruction
@@ -7007,6 +7201,17 @@ impl ExecutingFrame<'_> {
                     if func.is_jitted() {
                         return self.execute_call_vectorcall(nargs, vm);
                     }
+                    if self.flatten == Flatten::CallAndGenResume && !func.is_generator_like() {
+                        // `tailcall_prepare_frame` checks the arguments and the
+                        // data stack against the code it is about to run.
+                        return if !self.specialization_call_recursion_guard(vm)
+                            && self.tailcall_prepare_frame(nargs, self_or_null_is_some, vm)
+                        {
+                            Ok(Some(ExecutionResult::TailCall))
+                        } else {
+                            self.execute_call_vectorcall(nargs, vm)
+                        };
+                    }
                     let effective_nargs = nargs + u32::from(self_or_null_is_some);
                     if !func.has_exact_argcount(effective_nargs) {
                         return self.execute_call_vectorcall(nargs, vm);
@@ -7016,10 +7221,6 @@ impl ExecutingFrame<'_> {
                     }
                     if self.specialization_call_recursion_guard(vm) {
                         return self.execute_call_vectorcall(nargs, vm);
-                    }
-                    if self.flatten == Flatten::CallAndGenResume && !func.is_generator_like() {
-                        self.tailcall_prepare_frame(nargs, self_or_null_is_some, vm);
-                        return Ok(Some(ExecutionResult::TailCall));
                     }
                     // Recursive path: pop args and call.
                     let base = usize::from(self_or_null_is_some);
@@ -7041,6 +7242,22 @@ impl ExecutingFrame<'_> {
                     let result = func.invoke_exact_args_slots(args, vm)?;
                     self.push_value(result);
                     Ok(None)
+                } else if self.flatten == Flatten::CallAndGenResume
+                    && callable
+                        .downcast_ref_if_exact::<PyFunction>(vm)
+                        .is_some_and(|func| !func.is_jitted())
+                    && callable.vectorcall_func().is_some_and(|slot| {
+                        core::ptr::fn_addr_eq(
+                            slot,
+                            vectorcall_function as crate::types::VectorCallFunc,
+                        )
+                    })
+                    && !self.specialization_call_recursion_guard(vm)
+                    // The callee is another function, or its version was
+                    // cleared; validate the code that will actually be executed.
+                    && self.tailcall_prepare_frame(nargs, self_or_null_is_some, vm)
+                {
+                    Ok(Some(ExecutionResult::TailCall))
                 } else {
                     self.execute_call_vectorcall(nargs, vm)
                 }
@@ -7072,6 +7289,16 @@ impl ExecutingFrame<'_> {
                         if func.is_jitted() {
                             return self.execute_call_vectorcall(nargs, vm);
                         }
+                        if self.flatten == Flatten::CallAndGenResume && !func.is_generator_like() {
+                            self.unpack_bound_method(nargs, bound_function, bound_self);
+                            return if !self.specialization_call_recursion_guard(vm)
+                                && self.tailcall_prepare_frame(nargs, true, vm)
+                            {
+                                Ok(Some(ExecutionResult::TailCall))
+                            } else {
+                                self.execute_call_vectorcall(nargs, vm)
+                            };
+                        }
                         if !func.has_exact_argcount(nargs + 1) {
                             return self.execute_call_vectorcall(nargs, vm);
                         }
@@ -7080,15 +7307,6 @@ impl ExecutingFrame<'_> {
                         }
                         if self.specialization_call_recursion_guard(vm) {
                             return self.execute_call_vectorcall(nargs, vm);
-                        }
-                        if self.flatten == Flatten::CallAndGenResume && !func.is_generator_like() {
-                            self.tailcall_prepare_bound_method_frame(
-                                nargs,
-                                bound_function,
-                                bound_self,
-                                vm,
-                            );
-                            return Ok(Some(ExecutionResult::TailCall));
                         }
                         // Recursive path: stage args without a per-call Vec.
                         // [bound_self, arg1, ..., argN]
@@ -8637,7 +8855,7 @@ impl ExecutingFrame<'_> {
                     self.execute_instruction(original_op, arg, do_extend_arg, vm)
                 };
                 let orig_caches = original_op.to_base().unwrap_or(original_op).cache_entries();
-                if orig_caches > 0 && self.lasti() == lasti_before_dispatch {
+                if orig_caches > 0 && result.is_ok() && self.lasti() == lasti_before_dispatch {
                     self.update_lasti(|i| *i += orig_caches as u32);
                 }
                 result
@@ -9757,9 +9975,11 @@ impl ExecutingFrame<'_> {
             .map_err(|_| bad_operand("MAKE_FUNCTION expects a code object", vm))?;
 
         // Create function with minimal attributes
-        let func_obj = PyFunction::new(code_obj, self.globals.to_owned(), vm)?.into_pyobject(vm);
+        let co_version = code_obj.co_version;
+        let mut func = PyFunction::new(code_obj, self.globals.to_owned(), vm)?;
+        func.set_version(co_version);
 
-        self.push_value(func_obj);
+        self.push_value(func.into_pyobject(vm));
         Ok(None)
     }
 
@@ -11980,7 +12200,7 @@ impl ExecutingFrame<'_> {
         nargs: u32,
         self_or_null_is_some: bool,
         vm: &VirtualMachine,
-    ) {
+    ) -> bool {
         let base = usize::from(self_or_null_is_some);
         let effective_nargs = nargs as usize + base;
 
@@ -11991,6 +12211,12 @@ impl ExecutingFrame<'_> {
         let func = callable.downcast_ref_if_exact::<PyFunction>(vm).unwrap();
 
         let code: &Py<PyCode> = &func.code;
+        if !Py::<PyFunction>::code_accepts_exact_args(code, effective_nargs as u32)
+            || !crate::builtins::function::datastack_frame_size_bytes_for_code(code)
+                .is_some_and(|size| vm.datastack_has_space(size))
+        {
+            return false;
+        }
 
         let locals = if code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
             FrameLocals::lazy()
@@ -12016,89 +12242,39 @@ impl ExecutingFrame<'_> {
         };
 
         // Move args directly from the caller's stack into callee fastlocals,
-        // avoiding an intermediate buffer.
-        {
-            let fastlocals = callee_iframe.localsplus.fastlocals_mut();
-            for (dst, arg) in fastlocals[base..effective_nargs]
-                .iter_mut()
-                .zip(self.pop_multiple(nargs as usize))
-            {
-                *dst = Some(arg);
-            }
-            let self_or_null = self.pop_value_opt();
-            debug_assert_eq!(self_or_null.is_some(), self_or_null_is_some);
-            if self_or_null.is_some() {
-                fastlocals[0] = self_or_null;
-            }
+        // avoiding an intermediate buffer. `self_or_null` sits just below them.
+        let fastlocals = callee_iframe.localsplus.fastlocals_mut();
+        self.localsplus
+            .move_args_into(&mut fastlocals[..effective_nargs]);
+        if !self_or_null_is_some {
+            self.pop_stackref_opt();
         }
 
-        // Pop the callable and transfer ownership to the trampoline. This one
-        // reference keeps every field borrowed by the callee frame alive.
+        // Pop the callable and transfer ownership to the trampoline. This
+        // keeps the function and its immutable fields alive.
         let callable = self.pop_value();
         vm.set_pending_tailcall_owner(callable);
 
         vm.set_pending_tailcall(callee_iframe);
+        true
     }
 
-    /// Prepare a callee frame for a bound method TailCall.
-    /// Pops args, self_or_null (null), and callable from the caller's stack,
-    /// builds the callee InterpreterFrame with bound_self prepended, and
-    /// stores its pointer in `vm.pending_tailcall_frame`.
-    fn tailcall_prepare_bound_method_frame(
-        &mut self,
-        nargs: u32,
-        bound_function: PyObjectRef,
-        bound_self: PyObjectRef,
-        vm: &VirtualMachine,
-    ) {
-        let effective_nargs = nargs as usize + 1; // +1 for bound_self
-
-        let func = bound_function
-            .downcast_ref_if_exact::<PyFunction>(vm)
-            .unwrap();
-        let code: &Py<PyCode> = &func.code;
-
-        let locals = if code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
-            FrameLocals::lazy()
-        } else {
-            FrameLocals::with_locals(crate::function::ArgMapping::from_anydict_exact(
-                func.globals.clone(),
-            ))
-        };
-
-        let callee_iframe = unsafe {
-            // SAFETY: `bound_function` is held on this stack until the
-            // callee frame is stored as a pending tailcall, and `func`
-            // is borrowed from it.
-            InterpreterFrame::new_on_datastack(
-                code,
-                &func.globals,
-                &func.builtins,
-                Some(func.as_object()),
-                locals,
-                func.closure.as_ref().map_or(&[], |c| c.as_slice()),
-                vm,
-            )
-        };
-
-        // Move args directly from the caller's stack into callee fastlocals.
-        let fastlocals = callee_iframe.localsplus.fastlocals_mut();
-        for (dst, arg) in fastlocals[1..effective_nargs]
-            .iter_mut()
-            .zip(self.pop_multiple(nargs as usize))
-        {
-            *dst = Some(arg);
-        }
-        self.pop_stackref_opt(); // null (self_or_null)
-        self.pop_stackref(); // callable (bound method)
-        fastlocals[0] = Some(bound_self);
-
-        // The function owns every field borrowed by the callee frame.
-        // bound_self is owned by fastlocals; the bound-method object itself is
-        // no longer needed and was dropped above, matching the recursive path.
-        vm.set_pending_tailcall_owner(bound_function);
-
-        vm.set_pending_tailcall(callee_iframe);
+    /// `_INIT_CALL_BOUND_METHOD_EXACT_ARGS`: replace a bound method and the NULL
+    /// above it with its function and its self, below the `nargs` arguments.
+    fn unpack_bound_method(&mut self, nargs: u32, function: PyObjectRef, self_obj: PyObjectRef) {
+        let self_idx = self.localsplus.stack_len() - nargs as usize - 1;
+        let null = self
+            .localsplus
+            .stack_index_mut(self_idx)
+            .replace(PyStackRef::new_owned(self_obj));
+        debug_assert!(null.is_none());
+        let bound_method = self
+            .localsplus
+            .stack_index_mut(self_idx - 1)
+            .replace(PyStackRef::new_owned(function));
+        // This can run a weakref callback, so it comes before the function's code
+        // is looked at.
+        drop(bound_method);
     }
 
     #[inline]

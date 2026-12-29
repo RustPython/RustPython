@@ -97,7 +97,7 @@ pub mod sys {
     }
 
     // Lightweight stdio wrapper for sandbox mode (no host_env).
-    // Directly uses Rust's std::io for stdin/stdout/stderr without FileIO.
+    // Directly uses Rust's std::io for stdout/stderr without FileIO.
     #[cfg(not(native_host_io))]
     #[pyclass(no_attr, name = "_SandboxStdio")]
     #[derive(Debug, PyPayload)]
@@ -133,22 +133,8 @@ pub mod sys {
         }
 
         #[pymethod]
-        fn readline(&self, size: OptionalArg<isize>, vm: &VirtualMachine) -> PyResult<String> {
-            if self.fd != 0 {
-                return Err(vm.new_os_error("not readable"));
-            }
-            let size = size.unwrap_or(-1);
-            if size == 0 {
-                return Ok(String::new());
-            }
-            let mut line = String::new();
-            std::io::stdin()
-                .read_line(&mut line)
-                .map_err(|e| vm.new_os_error(e.to_string()))?;
-            if size > 0 {
-                line.truncate(size as usize);
-            }
-            Ok(line)
+        fn readline(&self, _size: OptionalArg<isize>, vm: &VirtualMachine) -> PyResult<String> {
+            Err(vm.new_os_error("not readable"))
         }
 
         #[pymethod]
@@ -743,6 +729,18 @@ pub mod sys {
             .clone()
             .map(|value| vm.fsdecode(value))
             .transpose()
+    }
+
+    #[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+    #[pyfunction]
+    pub fn getdlopenflags(vm: &VirtualMachine) -> i32 {
+        vm.state.dlopen_flags.load(Ordering::Relaxed)
+    }
+
+    #[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+    #[pyfunction]
+    pub fn setdlopenflags(flags: i32, vm: &VirtualMachine) {
+        vm.state.dlopen_flags.store(flags, Ordering::Relaxed);
     }
 
     #[pyattr(name = "version")]
@@ -1523,8 +1521,12 @@ pub mod sys {
         // The rest of the current line already started before tracing was
         // enabled; sync prev_line so leftover opcodes on this line do not
         // emit a spurious 'line' event.
-        if let Some(frame) = vm.current_frame() {
-            frame.iframe().sync_prev_line_from_lasti();
+        let frame = crate::vm::thread::get_current_frame();
+        if !frame.is_null() {
+            // SAFETY: the current thread's top frame remains active for this
+            // synchronous update. A materialized FrameObject may hold a copy
+            // of prev_line instead of the cell used by the dispatch loop.
+            unsafe { &*frame }.sync_prev_line_from_lasti();
         }
         #[cfg(feature = "threading")]
         drop(old_slot);

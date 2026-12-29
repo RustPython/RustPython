@@ -46,3 +46,45 @@ try {
         1,
         0xD800,
     ]
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_stdstream_replacement(wdriver, stream):
+    script = r"""
+const stream = arguments[0];
+const other = stream === "stdout" ? "stderr" : "stdout";
+const setter = name => name === "stdout" ? "setStdout" : "setStderr";
+const first = [], last = [], separate = [];
+const vm = window.rp.vmStore.init("test_stdstream_replacement");
+try {
+    vm[setter(other)](text => separate.push(text));
+    vm[setter(stream)](text => first.push(text));
+    vm.exec("import sys\nold_stream = sys." + stream);
+    for (let i = 0; i < 8; i++) {
+        const retired = [];
+        vm[setter(stream)](text => retired.push(text));
+        vm.exec("assert type(sys." + stream + ") is type(old_stream)");
+        if (retired.length) {
+            throw new Error("unexpected output while replacing stream");
+        }
+    }
+    vm[setter(stream)](text => last.push(text));
+    vm.exec("assert old_stream.write('old') == 3\n"
+        + "assert sys." + stream + ".write('new') == 3\n"
+        + "assert sys." + other + ".write('other') == 5");
+    vm[setter(stream)](null);
+    vm.exec("assert sys." + stream + ".write('disabled') == 8\n"
+        + "assert sys." + stream + ".flush() is None");
+    vm[setter(stream)](() => { throw new Error("broken collector"); });
+    vm.exec("try:\n"
+        + "    sys." + stream + ".write('failure')\n"
+        + "except TypeError as exc:\n"
+        + "    assert 'broken collector' in str(exc)\n"
+        + "else:\n"
+        + "    raise AssertionError('callback failure was lost')");
+    return [first, last, separate];
+} finally {
+    vm.destroy();
+}
+"""
+    assert wdriver.execute_script(script, stream) == [["old"], ["new"], ["other"]]

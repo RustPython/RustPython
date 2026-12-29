@@ -530,6 +530,9 @@ pub struct PyCode {
     source_path: AtomicPtr<PyStrInterned>,
     #[pymember(name = "co_nlocals")]
     nlocals: i32,
+    /// `co_version`: `MAKE_FUNCTION` gives it to every function it creates from
+    /// this code. It never changes, and is 0 once the counter has overflowed.
+    pub(crate) co_version: u32,
     /// Version counter for lazy re-instrumentation.
     /// Compared against `PyGlobalState::instrumentation_version` at RESUME.
     pub instrumentation_version: AtomicU64,
@@ -734,6 +737,7 @@ impl PyCode {
             localsplus_names,
             source_path: AtomicPtr::new(sp),
             nlocals,
+            co_version: super::function::next_func_version(),
             instrumentation_version: AtomicU64::new(0),
             monitoring_data: PyMutex::new(None),
             quickened: core::sync::atomic::AtomicBool::new(false),

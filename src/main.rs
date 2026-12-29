@@ -17,13 +17,7 @@ pub fn main() -> std::process::ExitCode {
     ))]
     let config = {
         let closed = startup_stdio::closed();
-        config.init_hook(move |vm| {
-            rustpython::vm::common::rc::PyRc::get_mut(&mut vm.state)
-                .unwrap()
-                .config
-                .settings
-                .closed_stdio = closed;
-        })
+        config.configure_settings(move |settings| settings.closed_stdio = closed)
     };
     // SAFETY: the executable has not started threads or initialized the VM.
     unsafe { rustpython::run_with_locale(config) }

@@ -362,3 +362,75 @@ def test_code_page_handler_context():
 
 
 test_code_page_handler_context()
+
+
+def test_wide_encoder_surrogate_error_spans():
+    import io
+
+    text = "é\ud800\ud801Z"
+    spans = []
+    replacement = "?"
+    resume = None
+
+    def handle_error(error):
+        assert error.object == text
+        assert error.reason == "surrogates not allowed"
+        spans.append((error.start, error.end))
+        return replacement, error.end if resume is None else resume
+
+    codecs.register_error("rustpython_test_wide_surrogate_spans", handle_error)
+    errors = "rustpython_test_wide_surrogate_spans"
+
+    def encode(encoding, stream):
+        if not stream:
+            return text.encode(encoding, errors)
+        raw = io.BytesIO()
+        wrapper = io.TextIOWrapper(raw, encoding=encoding, errors=errors)
+        assert wrapper.write(text) == len(text)
+        wrapper.detach()
+        return raw.getvalue()
+
+    for encoding in (
+        "utf-16",
+        "utf-16-le",
+        "utf-16-be",
+        "utf-32",
+        "utf-32-le",
+        "utf-32-be",
+    ):
+        for stream in (False, True):
+            replacement, resume = "?", None
+            spans.clear()
+            assert encode(encoding, stream) == "é??Z".encode(encoding)
+            assert spans == [(1, 2), (2, 3)]
+
+            resume = -1
+            spans.clear()
+            assert encode(encoding, stream) == "é?Z".encode(encoding)
+            assert spans == [(1, 2)]
+
+            replacement, resume = b"!", None
+            spans.clear()
+            try:
+                encode(encoding, stream)
+            except UnicodeEncodeError as error:
+                assert (error.start, error.end) == (1, 2)
+            else:
+                raise AssertionError("accepted unaligned replacement bytes")
+            assert spans == [(1, 2)]
+
+        try:
+            text.encode(encoding)
+        except UnicodeEncodeError as error:
+            assert (error.start, error.end) == (1, 2)
+        else:
+            raise AssertionError("accepted a surrogate with strict errors")
+
+    # Unlike the wide encoders, UTF-8 reports adjacent surrogates together.
+    replacement, resume = "?", None
+    spans.clear()
+    assert encode("utf-8", False) == "é?Z".encode()
+    assert spans == [(1, 3)]
+
+
+test_wide_encoder_surrogate_error_spans()
