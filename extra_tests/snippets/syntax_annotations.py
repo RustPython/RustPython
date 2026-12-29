@@ -222,3 +222,59 @@ for expression, expected in (
     assert namespace["annotated"].__annotations__["x"] == expected
     instance = eval(compile(template, "<test>", "eval"), {"value": 42})
     assert instance.interpolations[0].expression == expression
+
+
+# A source binding is looked up in the namespace, not in the hidden cell
+# holding that namespace. Deleting the binding restores the usual global fallback.
+for declaration in ("class C:", "class C[T]:"):
+    source = declaration + "\n    __classdict__ = 'local'\n    value: __classdict__"
+    namespace = {"__classdict__": "global"}
+    exec(source, namespace)
+    assert namespace["C"].__annotations__["value"] == "local"
+
+    source = source.replace("    value:", "    del __classdict__\n    value:")
+    exec(source, namespace)
+    assert namespace["C"].__annotations__["value"] == "global"
+
+    namespace = {}
+    exec(source, namespace)
+    with assert_raises(NameError):
+        namespace["C"].__annotations__
+
+    # An explicit global bypasses the class dictionary; the same evaluator
+    # may still use the cell to resolve a different, class-local name.
+    for branch in ("    ", "        "):
+        source = declaration + "\n    global __classdict__\n    tag = 'local'\n"
+        if branch == "        ":
+            source += "    if True:\n"
+        source += branch + "value: (__classdict__, tag)"
+        namespace = {"__classdict__": "global"}
+        exec(source, namespace)
+        assert namespace["C"].__annotations__["value"] == ("global", "local")
+
+        namespace = {}
+        exec(source, namespace)
+        with assert_raises(NameError):
+            namespace["C"].__annotations__
+
+
+# Source-level reads and writes in the class body must not use
+# either of the compiler's private annotation cells.
+for private_name in ("__classdict__", "__conditional_annotations__"):
+    namespace = {private_name: "global", "enabled": True}
+    source = f"""\
+class C[T]:
+    if enabled:
+        value: int
+    {private_name} = "local"
+    before = {private_name}
+    del {private_name}
+    after = {private_name}
+"""
+    exec(source, namespace)
+    cls = namespace["C"]
+    assert (cls.before, cls.after, cls.__annotations__) == (
+        "local",
+        "global",
+        {"value": int},
+    )

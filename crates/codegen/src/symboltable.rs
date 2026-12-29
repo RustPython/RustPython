@@ -1409,8 +1409,21 @@ impl SymbolTableBuilder<'_> {
             .unwrap();
         self.tables.push(*annotation_table);
 
-        if can_see_class_scope && !self.future_annotations {
-            self.add_classdict_freevar();
+        if needs_annotation_block && can_see_class_scope && !self.future_annotations {
+            // Keep the class cell independently of how the annotation's
+            // __classdict__ name resolves (including an explicit global).
+            let parent = self.tables.len() - 2;
+            if self.tables[parent].typ == CompilerScope::Class {
+                self.tables[parent].needs_classdict = true;
+            }
+            let table = self.tables.last_mut().unwrap();
+            let name = Name::new_static("__classdict__");
+            table
+                .symbols
+                .entry(name.clone())
+                .or_insert_with(|| Symbol::new(name))
+                .flags
+                .insert(SymbolFlags::USE);
         }
     }
 
@@ -1424,17 +1437,6 @@ impl SymbolTableBuilder<'_> {
         // Store back to parent's annotation_block (not sub_tables)
         let parent = self.tables.last_mut().unwrap();
         parent.annotation_block = Some(Box::new(table));
-    }
-
-    fn add_classdict_freevar(&mut self) {
-        let table = self.tables.last_mut().unwrap();
-        let name = Name::new_static("__classdict__");
-        let symbol = table
-            .symbols
-            .entry(name.clone())
-            .or_insert_with(|| Symbol::new(name));
-        symbol.scope = SymbolScope::Free;
-        symbol.flags.insert(SymbolFlags::USE);
     }
 
     /// Walk up the scope chain to determine if we're inside an async function.
