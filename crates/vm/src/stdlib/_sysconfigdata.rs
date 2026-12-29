@@ -4,7 +4,7 @@ pub(crate) use _sysconfigdata::module_def;
 
 #[pymodule]
 mod _sysconfigdata {
-    use crate::stdlib::sys::{RUST_MULTIARCH, multiarch, sysconfigdata_name};
+    use crate::stdlib::sys::{MULTIARCH, RUST_MULTIARCH, sysconfigdata_name};
     use crate::{
         Py, PyResult, VirtualMachine,
         builtins::{PyDictRef, PyModule},
@@ -46,7 +46,6 @@ mod _sysconfigdata {
     #[pyattr]
     fn build_time_vars(vm: &VirtualMachine) -> PyDictRef {
         let vars = vm.ctx.new_dict();
-        let multiarch = multiarch();
         macro_rules! sysvars {
             ($($key:literal => $value:expr),*$(,)?) => {{
                 $(vars.set_item($key, $value.to_pyobject(vm), vm).unwrap();)*
@@ -54,8 +53,8 @@ mod _sysconfigdata {
         }
         sysvars! {
             // Extension module suffix in CPython-compatible format
-            "EXT_SUFFIX" => format!(".rustpython313-{multiarch}.so"),
-            "MULTIARCH" => multiarch,
+            "EXT_SUFFIX" => format!(".rustpython313-{MULTIARCH}.so"),
+            "MULTIARCH" => MULTIARCH,
             "RUST_MULTIARCH" => RUST_MULTIARCH,
             // enough for tests to stop expecting urandom() to fail after restricting file resources
             "HAVE_GETRANDOM" => 1,
