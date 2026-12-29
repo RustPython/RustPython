@@ -6320,9 +6320,8 @@ mod _io {
 
     #[derive(FromArgs)]
     struct BytesIOArgs {
-        // None means an empty buffer.
         #[pyarg(any, optional, py_default = "b''")]
-        initial_bytes: Option<ArgBytesLike>,
+        initial_bytes: Option<PyObjectRef>,
     }
 
     #[pyattr]
@@ -6358,19 +6357,31 @@ mod _io {
         type Args = BytesIOArgs;
 
         fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            if zelf.exports.load() > 0 {
-                return Err(
-                    vm.new_buffer_error("Existing exports of data: object cannot be re-sized")
-                );
+            {
+                let mut buffer = zelf.try_resizable(vm)?;
+                buffer.cursor.set_position(0);
+                let storage = buffer.cursor.get_mut();
+                storage.clear();
+                if let Some(bytes) = args
+                    .initial_bytes
+                    .as_ref()
+                    .and_then(|obj| obj.downcast_ref_if_exact::<PyBytes>(vm))
+                {
+                    storage
+                        .try_reserve_exact(bytes.as_bytes().len())
+                        .map_err(|_| vm.no_memory_error())?;
+                    storage.extend_from_slice(bytes.as_bytes());
+                    zelf.closed.store(false);
+                    return Ok(());
+                }
             }
-
-            let raw_bytes = args
-                .initial_bytes
-                .as_ref()
-                .map_or_else(Vec::new, |input| input.borrow_buf().to_vec());
-            let mut buffer = zelf.try_resizable(vm)?;
-            *buffer = BufferedIO::new(Cursor::new(raw_bytes));
-            zelf.closed.store(false);
+            // Match the native write path for non-exact bytes, without holding a
+            // buffer guard across __buffer__ or reopening an already closed stream.
+            if let Some(value) = args.initial_bytes.as_deref() {
+                let content = ArgContiguousBytesLike::try_from_borrowed_object(vm, value)?;
+                zelf.write(content, vm)?;
+                zelf.buffer.write().cursor.set_position(0);
+            }
             Ok(())
         }
     }
@@ -6390,7 +6401,7 @@ mod _io {
                 Ok(buffer)
             } else {
                 drop(buffer);
-                Err(io_closed_error(vm))
+                Err(vm.new_value_error("I/O operation on closed file."))
             }
         }
     }
@@ -6419,7 +6430,7 @@ mod _io {
         #[pymethod]
         fn flush(&self, vm: &VirtualMachine) -> PyResult<()> {
             if self.closed.load() {
-                Err(io_closed_error(vm))
+                Err(vm.new_value_error("I/O operation on closed file."))
             } else {
                 Ok(())
             }
@@ -6447,6 +6458,17 @@ mod _io {
             }
             b.with_ref(|bytes| buffer.write(bytes))
                 .ok_or_else(|| vm.new_type_error("Error Writing Bytes"))
+        }
+
+        #[pymethod]
+        fn writelines(&self, lines: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+            self.check_closed(vm)?;
+            for line in lines.get_iter(vm)?.into_iter::<PyObjectRef>(vm) {
+                let line = line?;
+                let content = ArgContiguousBytesLike::try_from_borrowed_object(vm, &line)?;
+                self.write(content, vm)?;
+            }
+            Ok(())
         }
 
         // Retrieves the entire bytes object value from the underlying buffer
@@ -6668,7 +6690,7 @@ mod _io {
         #[pymethod]
         fn isatty(&self, vm: &VirtualMachine) -> PyResult<bool> {
             if self.closed() {
-                return Err(io_closed_error(vm));
+                return Err(vm.new_value_error("I/O operation on closed file."));
             }
 
             Ok(false)
