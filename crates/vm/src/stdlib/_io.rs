@@ -6089,18 +6089,41 @@ mod _io {
 
         // Replace characters in the underlying vector, regardless of their byte widths.
         #[pymethod]
-        fn write(&self, s: PyStrRef, vm: &VirtualMachine) -> PyResult<u64> {
-            let newline = self.newline.load();
-            let text = StringIO::translate_newlines(s.as_wtf8(), newline);
-            let count = if matches!(newline, Newlines::Universal | Newlines::Crlf) {
-                text.code_points().count()
-            } else {
-                s.char_len()
+        fn write(&self, s: PyObjectRef, vm: &VirtualMachine) -> PyResult<u64> {
+            let mut buffer = self.buffer.write();
+            let state = self.state.load();
+            if matches!(
+                state,
+                StringIOState::Uninitialized | StringIOState::UninitializedClosed
+            ) {
+                drop(buffer);
+                return Err(vm.new_value_error("I/O operation on uninitialized object"));
+            }
+            let Some(text) = s.downcast_ref::<PyStr>() else {
+                drop(buffer);
+                return Err(vm.new_type_error(format!(
+                    "string argument expected, got '{}'",
+                    s.class().slot_name(),
+                )));
             };
-            let mut buffer = self.buffer(vm)?;
-            self.observe_newlines(s.as_wtf8(), newline);
-            buffer.write(&text, count, vm)?;
-            Ok(s.char_len() as u64)
+            if state.is_closed() {
+                drop(buffer);
+                return Err(io_closed_error(vm));
+            }
+            let size = text.char_len();
+            if size == 0 {
+                return Ok(0);
+            }
+            let newline = self.newline.load();
+            let output = StringIO::translate_newlines(text.as_wtf8(), newline);
+            let count = if matches!(newline, Newlines::Universal | Newlines::Crlf) {
+                output.code_points().count()
+            } else {
+                size
+            };
+            self.observe_newlines(text.as_wtf8(), newline);
+            buffer.write(&output, count, vm)?;
+            Ok(size as u64)
         }
 
         // return the entire contents of the underlying
