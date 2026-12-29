@@ -7477,15 +7477,22 @@ mod _io {
                 text.close();
                 assert_eq!(text.buffer.read().bytes.cursor.get_ref().capacity(), 0);
 
+                let storage = BytesIOStorage::Owned {
+                    data: vec![0; 1024],
+                    exact: false,
+                };
                 let bytes = BytesIO {
                     _base: Default::default(),
-                    buffer: PyRwLock::new(BytesIOBuffer::new(Cursor::new(BytesIOStorage::Owned(vec![0; 1024])))),
+                    buffer: PyRwLock::new(BytesIOBuffer::new(Cursor::new(storage))),
                     closed: AtomicCell::new(false),
                     exports: AtomicCell::new(0),
                 };
                 let bytes = bytes.into_ref(&vm.ctx);
                 bytes.close(vm).unwrap();
-                assert!(matches!(bytes.buffer.read().cursor.get_ref(), BytesIOStorage::Owned(data) if data.capacity() == 0));
+                assert!(matches!(
+                    bytes.buffer.read().cursor.get_ref(),
+                    BytesIOStorage::Owned { data, .. } if data.capacity() == 0
+                ));
             });
         }
 
