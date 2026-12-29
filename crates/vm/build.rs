@@ -54,9 +54,11 @@ fn main() {
     let release_serial = option_env!("RUSTPYTHON_RELEASE_SERIAL").unwrap_or("0");
     println!("cargo:rustc-env=RUSTPYTHON_RELEASE_SERIAL={release_serial}");
 
+    let target_triple = env::var("TARGET").unwrap();
+    println!("cargo:rustc-env=RUSTPYTHON_TARGET_TRIPLE={target_triple}");
     println!(
-        "cargo:rustc-env=RUSTPYTHON_TARGET_TRIPLE={}",
-        env::var("TARGET").unwrap()
+        "cargo:rustc-env=RUSTPYTHON_CPYTHON_MULTIARCH={}",
+        target_triple.replace("-unknown", "")
     );
 }
 

@@ -265,3 +265,45 @@ if sys.maxsize >= 2**62:
         raise AssertionError("huge write accepted")
     assert stream.tell() == 2**62
     assert stream.getvalue() == b"abc"
+
+
+def test_shared_bytes_snapshots():
+    source = bytes(range(11, 80))
+    for read in (BytesIO.read, BytesIO.read1, BytesIO.readline, next):
+        stream = BytesIO(source)
+        assert stream.getvalue() is source
+        assert stream.__getstate__()[0] is source
+        assert read(stream) is source
+        assert stream.tell() == len(source)
+
+        stream.seek(0)
+        with stream.getbuffer() as view:
+            view[0] = 121
+            assert stream.getvalue() is not stream.getvalue()
+        detached = read(stream)
+        assert detached is stream.getvalue()
+        assert detached == b"y" + source[1:]
+
+    stream = BytesIO(source)
+    assert stream.write(b"x") == 1
+    snapshot = stream.getvalue()
+    assert snapshot == b"x" + source[1:]
+    assert stream.getvalue() is snapshot
+    assert stream.__getstate__()[0] is snapshot
+    with stream.getbuffer() as view:
+        exported_snapshot = stream.getvalue()
+        assert exported_snapshot == snapshot
+        assert exported_snapshot is not snapshot
+        assert stream.__getstate__()[0] is not exported_snapshot
+        view[0] = 121
+        assert stream.getvalue() == b"y" + source[1:]
+        assert snapshot == exported_snapshot == b"x" + source[1:]
+    refreshed = stream.getvalue()
+    assert stream.getvalue() is refreshed
+    assert stream.truncate(3) == 3
+    assert stream.getvalue() == b"y" + source[1:3]
+    assert refreshed == b"y" + source[1:]
+    assert source[0] == 11
+
+
+test_shared_bytes_snapshots()

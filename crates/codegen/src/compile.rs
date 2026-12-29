@@ -3377,28 +3377,6 @@ impl<'warnings> Compiler<'warnings> {
             )
         };
 
-        // Special handling for class scope implicit cell variables.
-        // __classdict__: only LOAD uses Cell (stores go to class namespace)
-        // __conditional_annotations__: both LOAD and STORE use Cell (it's a mutable set
-        // that the annotation scope accesses through the closure)
-        let symbol_scope = {
-            let current_table = self.current_symbol_table();
-            if current_table.typ == CompilerScope::Class
-                && !self.current_code_info().in_inlined_comp
-                && ((usage == NameUsage::Load
-                    && (matches!(
-                        name.as_str(),
-                        "__classdict__" | "__conditional_annotations__"
-                    )))
-                    || (name.as_str() == "__conditional_annotations__"
-                        && usage == NameUsage::Store))
-            {
-                Some(SymbolScope::Cell)
-            } else {
-                symbol_scope
-            }
-        };
-
         // In annotation or type params scope, missing symbols are treated as global implicit
         // This allows referencing global names like Union, Optional, etc. that are imported
         // at module level but not explicitly bound in the function scope
@@ -5918,11 +5896,13 @@ impl<'warnings> Compiler<'warnings> {
             emit!(self, Instruction::StoreDeref { i: classdict_idx })?;
         }
 
-        // Handle class annotation bookkeeping in CPython order.
+        // The guard set lives in a compiler-generated cell, separate
+        // from source names in the class namespace.
         let annotations_used = self.current_symbol_table().annotations_used;
         if Self::scope_needs_conditional_annotations_cell(self.current_symbol_table()) {
             emit!(self, Instruction::BuildSet { count: 0 })?;
-            self.store_name(&"__conditional_annotations__".into())?;
+            let i = self.get_cell_var_index("__conditional_annotations__")?;
+            emit!(self, Instruction::StoreDeref { i })?;
         }
 
         if self.future_annotations && annotations_used {
@@ -31834,6 +31814,81 @@ def f():
             "expected outer explicit global in class annotation to use LOAD_FROM_DICT_OR_GLOBALS, got instructions={:?}",
             annotate.instructions
         );
+    }
+
+    #[test]
+    fn bound_classdict_annotation_uses_namespace_then_globals() {
+        let code = compile_exec(
+            "class C:\n    __classdict__ = 'shadow'\n    del __classdict__\n    value: __classdict__\n",
+        );
+        let evaluator = find_code(&code, "__annotate__").expect("missing annotation evaluator");
+        assert_eq!(
+            evaluator
+                .freevars
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>(),
+            ["__classdict__"]
+        );
+        assert!(
+            evaluator
+                .instructions
+                .iter()
+                .any(|unit| { matches!(unit.op, Instruction::LoadFromDictOrGlobals { .. }) }),
+            "a deleted class binding must fall back to globals, not the synthetic cell",
+        );
+    }
+
+    #[test]
+    fn class_annotation_classdict_global_is_separate_from_namespace_cell() {
+        for (expression, freevars, loads_global) in [
+            ("__classdict__", &[][..], true),
+            ("(__classdict__, tag)", &["__classdict__"][..], true),
+            ("(lambda: __classdict__)()", &["__classdict__"][..], false),
+        ] {
+            let code = compile_exec(&format!(
+                "class C:\n    global __classdict__\n    tag = int\n    value: {expression}\n"
+            ));
+            let class = find_code(&code, "C").expect("missing class code");
+            assert!(
+                class
+                    .cellvars
+                    .iter()
+                    .any(|name| name.as_str() == "__classdict__")
+            );
+            let evaluator = find_code(class, "__annotate__").expect("missing annotation evaluator");
+            assert_eq!(
+                evaluator
+                    .freevars
+                    .iter()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>(),
+                freevars,
+                "{expression}"
+            );
+            assert_eq!(
+                evaluator
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::LoadGlobal { .. })),
+                loads_global,
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn class_source_names_do_not_access_synthetic_annotation_cells() {
+        for name in ["__classdict__", "__conditional_annotations__"] {
+            let code = compile_exec(&format!(
+                "class C:\n    if enabled:\n        item: int\n    {name} = 42\n    value = {name}\n"
+            ));
+            let class = find_code(&code, "C").expect("missing class code");
+            assert!(class.cellvars.iter().any(|cell| cell.as_str() == name));
+            assert!(class.instructions.iter().any(|unit| matches!(
+                unit.op, Instruction::LoadName { namei } if class.names[namei.get(OpArg::new(u32::from(u8::from(unit.arg))))].as_str() == name
+            )), "{name} must be read from the class namespace");
+        }
     }
 
     #[test]
