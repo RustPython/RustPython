@@ -256,3 +256,25 @@ for declaration in ("class C:", "class C[T]:"):
         exec(source, namespace)
         with assert_raises(NameError):
             namespace["C"].__annotations__
+
+
+# Source-level reads and writes in the class body must not use
+# either of the compiler's private annotation cells.
+for private_name in ("__classdict__", "__conditional_annotations__"):
+    namespace = {private_name: "global", "enabled": True}
+    source = f"""\
+class C[T]:
+    if enabled:
+        value: int
+    {private_name} = "local"
+    before = {private_name}
+    del {private_name}
+    after = {private_name}
+"""
+    exec(source, namespace)
+    cls = namespace["C"]
+    assert (cls.before, cls.after, cls.__annotations__) == (
+        "local",
+        "global",
+        {"value": int},
+    )
