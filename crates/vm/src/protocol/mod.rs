@@ -1,3 +1,4 @@
+mod attr_lookup;
 mod buffer;
 mod callable;
 mod iter;
@@ -6,6 +7,7 @@ mod number;
 mod object;
 mod sequence;
 
+pub use attr_lookup::{AttrLookup, AttrLookupError, AttrLookupResult, MissingAttr, MissingAttrFn};
 pub use buffer::{
     BufferDescriptor, BufferFlags, BufferMethods, BufferResizeGuard, PyBuffer, VecBuffer,
 };

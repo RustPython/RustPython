@@ -1,4 +1,4 @@
-use super::{PyDict, PyDictRef, PyStr, PyStrRef, PyType, PyTypeRef, PyUtf8Str};
+use super::{PyBaseExceptionRef, PyDict, PyDictRef, PyStr, PyStrRef, PyType, PyTypeRef, PyUtf8Str};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     builtins::{PyStrInterned, pystr::AsPyStr},
@@ -9,6 +9,7 @@ use crate::{
         get_spec_file_origin, is_possibly_shadowing_path, is_spec_initializing,
         is_stdlib_module_name,
     },
+    protocol::{AttrLookup, AttrLookupError, AttrLookupResult, MissingAttr},
     types::{GetAttr, Initializer},
 };
 use rustpython_common::wtf8::wtf8_concat;
@@ -186,11 +187,24 @@ impl Py<PyModule> {
         name: &Py<PyStr>,
         suppress_cycle: bool,
         vm: &VirtualMachine,
-    ) -> PyResult {
-        let mut attr = match self.as_object().generic_getattr_opt(name, None, vm) {
-            Err(exc) if exc.fast_isinstance(vm.ctx.exceptions.attribute_error) => None,
-            result => result?,
-        };
+    ) -> AttrLookupResult {
+        #[cold]
+        fn attribute_error(
+            zelf: &PyObject,
+            name: &Py<PyStr>,
+            vm: &VirtualMachine,
+        ) -> PyBaseExceptionRef {
+            let Some(zelf) = zelf.downcast_ref::<PyModule>() else {
+                return vm.new_no_attribute_error(zelf.to_owned(), name.to_owned());
+            };
+            zelf.new_missing_attribute_error(name, vm)
+                .unwrap_or_else(|exc| exc)
+        }
+
+        let mut attr = self
+            .as_object()
+            .generic_getattro(name, None, vm)
+            .optional(vm)?;
         if attr.is_none() {
             if let Some(value) =
                 crate::lazy_import::try_load_submodule(self, name, suppress_cycle, vm)?
@@ -212,20 +226,32 @@ impl Py<PyModule> {
                 attr.downcast_ref_if_exact::<crate::lazy_import::PyLazyImport>(vm)
             {
                 if suppress_cycle && crate::lazy_import::is_resolving(deferred, vm) {
-                    return Err(vm.new_attribute_error(format!("module has no attribute '{name}'")));
+                    return Err(AttrLookupError::missing(&MissingAttr(attribute_error)));
                 }
-                return crate::lazy_import::reify(deferred, name, self.dict().as_object(), vm);
+                return Ok(crate::lazy_import::reify(
+                    deferred,
+                    name,
+                    self.dict().as_object(),
+                    vm,
+                )?);
             }
             return Ok(attr);
         }
         if let Some(getattr) =
             crate::lazy_import::resolved_dict_item(&self.dict(), identifier!(vm, __getattr__), vm)?
         {
-            return getattr.call((name.to_owned(),), vm);
+            return Ok(getattr.call((name.to_owned(),), vm)?);
         }
-        if suppress_cycle {
-            return Err(vm.new_attribute_error(format!("module has no attribute '{name}'")));
-        }
+        Err(AttrLookupError::missing(&MissingAttr(attribute_error)))
+    }
+
+    /// The `AttributeError` for a name that `getattr_inner` did not find, or
+    /// what working out its message raised.
+    fn new_missing_attribute_error(
+        &self,
+        name: &Py<PyStr>,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyBaseExceptionRef> {
         let dict = self.dict();
 
         // Get the raw __name__ object (may be a str subclass)
@@ -236,7 +262,7 @@ impl Py<PyModule> {
 
         // If __name__ is not set or not a string, use a simpler error message
         let Some(mod_display) = mod_name.map(|s| s.as_str()) else {
-            return Err(vm.new_attribute_error(format!("module has no attribute '{name}'")));
+            return Ok(vm.new_attribute_error(format!("module has no attribute '{name}'")));
         };
 
         let spec = dict.inner_getitem_opt(vm.ctx.intern_str("__spec__"), vm)?;
@@ -260,7 +286,7 @@ impl Py<PyModule> {
 
         if is_possibly_shadowing_stdlib {
             let origin = origin.as_ref().unwrap();
-            Err(vm.new_attribute_error(format!(
+            Ok(vm.new_attribute_error(format!(
                 "module '{mod_display}' has no attribute '{name}' \
                  (consider renaming '{origin}' since it has the same \
                  name as the standard library module named '{mod_display}' \
@@ -271,19 +297,19 @@ impl Py<PyModule> {
             if is_initializing {
                 if is_possibly_shadowing {
                     let origin = origin.as_ref().unwrap();
-                    Err(vm.new_attribute_error(format!(
+                    Ok(vm.new_attribute_error(format!(
                         "module '{mod_display}' has no attribute '{name}' \
                          (consider renaming '{origin}' if it has the same name \
                          as a library you intended to import)"
                     )))
                 } else if let Some(ref origin) = origin {
-                    Err(vm.new_attribute_error(format!(
+                    Ok(vm.new_attribute_error(format!(
                         "partially initialized module '{mod_display}' from '{origin}' \
                          has no attribute '{name}' \
                          (most likely due to a circular import)"
                     )))
                 } else {
-                    Err(vm.new_attribute_error(format!(
+                    Ok(vm.new_attribute_error(format!(
                         "partially initialized module '{mod_display}' \
                          has no attribute '{name}' \
                          (most likely due to a circular import)"
@@ -293,12 +319,12 @@ impl Py<PyModule> {
                 // Check for uninitialized submodule
                 let submodule_initializing = is_uninitialized_submodule(spec.as_deref(), name, vm)?;
                 if submodule_initializing {
-                    Err(vm.new_attribute_error(format!(
+                    Ok(vm.new_attribute_error(format!(
                         "cannot access submodule '{name}' of module '{mod_display}' \
                          (most likely due to a circular import)"
                     )))
                 } else {
-                    Err(vm.new_attribute_error(format!(
+                    Ok(vm.new_attribute_error(format!(
                         "module '{mod_display}' has no attribute '{name}'"
                     )))
                 }
@@ -329,6 +355,7 @@ impl Py<PyModule> {
     pub fn get_attr<'a>(&self, attr_name: impl AsPyStr<'a>, vm: &VirtualMachine) -> PyResult {
         let attr_name = attr_name.as_pystr(&vm.ctx);
         self.getattr_inner(attr_name, false, vm)
+            .or_raise(self.as_object(), attr_name, vm)
     }
 
     pub fn set_attr<'a>(
@@ -502,7 +529,7 @@ impl Initializer for PyModule {
 }
 
 impl GetAttr for PyModule {
-    fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
+    fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> AttrLookupResult {
         zelf.getattr_inner(name, false, vm)
     }
 }

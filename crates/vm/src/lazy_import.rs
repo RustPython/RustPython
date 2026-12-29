@@ -3,7 +3,8 @@
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     builtins::{
-        PyBaseException, PyCode, PyDict, PyModule, PySet, PyStr, PyStrRef, PyTuple, PyType,
+        PyBaseException, PyBaseExceptionRef, PyCode, PyDict, PyModule, PySet, PyStr, PyStrRef,
+        PyTuple, PyType,
     },
     class::PyClassImpl,
     common::{
@@ -11,6 +12,7 @@ use crate::{
         wtf8::{Wtf8, Wtf8Buf, wtf8_concat},
     },
     frame,
+    protocol::{AttrLookupResult, MissingAttr},
     types::{Constructor, GetAttr},
 };
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -256,16 +258,29 @@ impl Constructor for PyLazyImport {
 }
 
 impl GetAttr for PyLazyImport {
-    fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
-        if let Some(value) = zelf.as_object().generic_getattr_opt(name, None, vm)? {
-            return Ok(value);
+    fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> AttrLookupResult {
+        fn attribute_error(
+            zelf: &PyObject,
+            name: &Py<PyStr>,
+            vm: &VirtualMachine,
+        ) -> PyBaseExceptionRef {
+            let Some(zelf) = zelf.downcast_ref::<PyLazyImport>() else {
+                return vm.new_no_attribute_error(zelf.to_owned(), name.to_owned());
+            };
+            let message = || -> PyResult<Wtf8Buf> {
+                Ok(wtf8_concat!(
+                    "cannot access attribute ",
+                    name.as_object().repr(vm)?.as_wtf8(),
+                    " on unresolved lazy import ",
+                    vm.ctx.new_str(zelf.display_name()).repr(vm)?,
+                ))
+            };
+            message().map_or_else(|exc| exc, |message| vm.new_attribute_error(message))
         }
-        Err(vm.new_attribute_error(wtf8_concat!(
-            "cannot access attribute ",
-            name.as_object().repr(vm)?.as_wtf8(),
-            " on unresolved lazy import ",
-            vm.ctx.new_str(zelf.display_name()).repr(vm)?,
-        )))
+
+        zelf.as_object()
+            .generic_getattro(name, None, vm)
+            .map_err(|err| err.or_missing(&MissingAttr(attribute_error)))
     }
 }
 

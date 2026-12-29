@@ -11,6 +11,7 @@ use crate::{
     class::PyClassImpl,
     function::{FuncArgs, IntoFuncArgs, OptionalArg},
     object::PyAtomicRef,
+    protocol::AttrLookupResult,
     types::{Callable, Constructor, GetAttr, GetDescriptor, Initializer},
 };
 
@@ -231,8 +232,8 @@ impl PySuper {
 }
 
 impl GetAttr for PySuper {
-    fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
-        let skip = |zelf: &Py<Self>, name| zelf.as_object().generic_getattr(name, vm);
+    fn getattro(zelf: &Py<Self>, name: &Py<PyStr>, vm: &VirtualMachine) -> AttrLookupResult {
+        let skip = |zelf: &Py<Self>, name| zelf.as_object().generic_getattro(name, None, vm);
         let Some(obj) = zelf.obj.load_owned() else {
             return skip(zelf, name);
         };
@@ -278,7 +279,8 @@ impl GetAttr for PySuper {
                     },
                     Some(start_type.as_object()),
                 )
-                .unwrap_or(Ok(descr));
+                .unwrap_or(Ok(descr))
+                .map_err(Into::into);
         }
         skip(zelf, name)
     }

@@ -11,7 +11,7 @@ use crate::{
     common::{hash, wtf8::Wtf8Buf},
     convert::ToPyObject,
     function::{Either, FuncArgs, PyArithmeticValue, PyComparisonValue},
-    protocol::{PyMappingMethods, PyNumberMethods},
+    protocol::{AttrLookupResult, PyMappingMethods, PyNumberMethods},
     stdlib::_typing::typing_type_repr,
     types::{
         AsMapping, AsNumber, Callable, Comparable, Constructor, GetAttr, IterNext, Iterable,
@@ -704,19 +704,19 @@ impl Comparable for PyGenericAlias {
 }
 
 impl GetAttr for PyGenericAlias {
-    fn getattro(zelf: &Py<Self>, attr: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
+    fn getattro(zelf: &Py<Self>, attr: &Py<PyStr>, vm: &VirtualMachine) -> AttrLookupResult {
         let attr_str = attr.as_wtf8();
         for exc in &ATTR_EXCEPTIONS {
             if attr_str == *exc {
-                return zelf.as_object().generic_getattr(attr, vm);
+                return zelf.as_object().generic_getattro(attr, None, vm);
             }
         }
         for blocked in &ATTR_BLOCKED {
             if attr_str == *blocked {
-                return zelf.as_object().generic_getattr(attr, vm);
+                return zelf.as_object().generic_getattro(attr, None, vm);
             }
         }
-        zelf.origin.get_attr(attr, vm)
+        Ok(zelf.origin.get_attr(attr, vm)?)
     }
 }
 

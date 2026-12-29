@@ -8,7 +8,7 @@ use crate::{
     common::{hash, wtf8::Wtf8Buf},
     convert::ToPyObject,
     function::PyComparisonValue,
-    protocol::{PyMappingMethods, PyNumberMethods},
+    protocol::{AttrLookupResult, PyMappingMethods, PyNumberMethods},
     stdlib::_typing::{TypeAliasType, call_typing_func_object, typing_type_repr},
     types::{AsMapping, AsNumber, Comparable, GetAttr, PyComparisonOp},
 };
@@ -427,13 +427,13 @@ impl Comparable for PyUnion {
 }
 
 impl GetAttr for PyUnion {
-    fn getattro(zelf: &Py<Self>, attr: &Py<PyStr>, vm: &VirtualMachine) -> PyResult {
+    fn getattro(zelf: &Py<Self>, attr: &Py<PyStr>, vm: &VirtualMachine) -> AttrLookupResult {
         for &exc in CLS_ATTRS {
             if *exc == attr.to_string() {
-                return zelf.as_object().generic_getattr(attr, vm);
+                return zelf.as_object().generic_getattro(attr, None, vm);
             }
         }
-        zelf.as_object().get_attr(attr, vm)
+        Ok(zelf.as_object().get_attr(attr, vm)?)
     }
 }
 
