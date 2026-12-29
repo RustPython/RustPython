@@ -461,30 +461,27 @@ mod _io {
     const DEFAULT_BUFFER_SIZE: usize = super::DEFAULT_BUFFER_SIZE;
 
     #[derive(Debug)]
-    struct BufferedIO {
-        cursor: Cursor<Vec<u8>>,
+    struct BufferedIO<T = Vec<u8>> {
+        cursor: Cursor<T>,
     }
 
     impl BufferedIO {
-        const fn new(cursor: Cursor<Vec<u8>>) -> Self {
-            Self { cursor }
-        }
-
-        fn write(&mut self, data: &[u8]) -> Option<u64> {
-            if data.is_empty() {
-                return Some(0);
-            }
-            let length = data.len();
-            self.cursor.write_all(data).ok()?;
-            Some(length as u64)
-        }
-
-        //return the entire contents of the underlying
         fn getvalue(&self) -> Vec<u8> {
             self.cursor.clone().into_inner()
         }
 
-        //skip to the jth position
+        fn truncate(&mut self, pos: Option<usize>) -> usize {
+            let pos = pos.unwrap_or_else(|| self.tell() as usize);
+            self.cursor.get_mut().truncate(pos);
+            pos
+        }
+    }
+
+    impl<T: AsRef<[u8]>> BufferedIO<T> {
+        const fn new(cursor: Cursor<T>) -> Self {
+            Self { cursor }
+        }
+
         fn seek(&mut self, seek: SeekFrom) -> io::Result<u64> {
             self.cursor.seek(seek)
         }
@@ -492,7 +489,7 @@ mod _io {
         //Read k bytes from the object and return.
         fn read(&mut self, bytes: Option<usize>) -> Option<Vec<u8>> {
             let pos = self.cursor.position().to_usize()?;
-            let avail_slice = self.cursor.get_ref().get(pos..)?;
+            let avail_slice = self.cursor.get_ref().as_ref().get(pos..)?;
             // if we don't specify the number of bytes, or it's too big, give the whole rest of the slice
             let n = bytes.map_or(avail_slice.len(), |n| core::cmp::min(n, avail_slice.len()));
             let b = avail_slice[..n].to_vec();
@@ -540,12 +537,6 @@ mod _io {
             };
             self.cursor.consume(buf.len());
             Ok(buf)
-        }
-
-        fn truncate(&mut self, pos: Option<usize>) -> usize {
-            let pos = pos.unwrap_or_else(|| self.tell() as usize);
-            self.cursor.get_mut().truncate(pos);
-            pos
         }
     }
 
@@ -6419,12 +6410,134 @@ mod _io {
         initial_bytes: Option<PyObjectRef>,
     }
 
+    #[derive(Debug)]
+    enum BytesIOStorage {
+        // Only exact bytes, so this leaf reference cannot own the stream or
+        // invoke user code when released.
+        Shared(PyBytesRef),
+        Owned { data: Vec<u8>, exact: bool },
+    }
+
+    impl Default for BytesIOStorage {
+        fn default() -> Self {
+            Self::Owned {
+                data: Vec::new(),
+                exact: false,
+            }
+        }
+    }
+
+    impl AsRef<[u8]> for BytesIOStorage {
+        fn as_ref(&self) -> &[u8] {
+            match self {
+                Self::Shared(data) => data.as_bytes(),
+                Self::Owned { data, .. } => data,
+            }
+        }
+    }
+
+    impl BytesIOStorage {
+        fn clear(&mut self) {
+            match self {
+                Self::Shared(_) => *self = Self::default(),
+                Self::Owned { data, exact } => {
+                    data.clear();
+                    *exact = false;
+                }
+            }
+        }
+
+        fn copy_data(data: &[u8], capacity: usize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+            let mut owned = Vec::new();
+            owned
+                .try_reserve_exact(capacity)
+                .map_err(|_| vm.no_memory_error())?;
+            owned.extend_from_slice(data);
+            Ok(owned)
+        }
+
+        fn make_owned(&mut self, required: usize, vm: &VirtualMachine) -> PyResult<&mut Vec<u8>> {
+            if let Self::Shared(bytes) = self {
+                let data = bytes.as_bytes();
+                *self = Self::Owned {
+                    data: Self::copy_data(data, required.max(data.len()), vm)?,
+                    exact: required <= data.len(),
+                };
+            }
+            let Self::Owned { data, exact } = self else {
+                unreachable!()
+            };
+            if required > data.len() {
+                data.try_reserve(required - data.len())
+                    .map_err(|_| vm.no_memory_error())?;
+                *exact = false;
+            }
+            Ok(data)
+        }
+
+        fn snapshot(&mut self, exports: usize, vm: &VirtualMachine) -> PyResult<PyBytesRef> {
+            let data = self.as_ref();
+            if exports != 0 || data.len() <= 1 {
+                return Ok(vm.ctx.new_bytes(Self::copy_data(data, data.len(), vm)?));
+            }
+            match self {
+                Self::Shared(bytes) => Ok(bytes.clone()),
+                Self::Owned { data, .. } => {
+                    let bytes = vm.ctx.new_bytes(core::mem::take(data));
+                    *self = Self::Shared(bytes.clone());
+                    Ok(bytes)
+                }
+            }
+        }
+
+        fn exported_bytes_mut(&mut self) -> &mut [u8] {
+            match self {
+                Self::Owned { data, .. } => data,
+                Self::Shared(_) => unreachable!("exported BytesIO must own its storage"),
+            }
+        }
+    }
+
+    type BytesIOBuffer = BufferedIO<BytesIOStorage>;
+
+    impl BytesIOBuffer {
+        fn consume_shared(
+            &mut self,
+            size: Option<usize>,
+            line: bool,
+            exports: usize,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<PyBytesRef>> {
+            if self.tell() != 0 || exports != 0 {
+                return Ok(None);
+            }
+            // A first writable export of shared bytes detaches into an
+            // exact-length allocation. Once the last view is released,
+            // a full read may publish that allocation again.
+            let data = match self.cursor.get_ref() {
+                BytesIOStorage::Shared(data) => data.as_bytes(),
+                BytesIOStorage::Owned { data, exact: true } => data,
+                _ => return Ok(None),
+            };
+            let len = data.len();
+            if len <= 1 || size.is_some_and(|size| size < len) {
+                return Ok(None);
+            }
+            if line && data.find_byte(b'\n').is_some_and(|end| end + 1 != len) {
+                return Ok(None);
+            }
+            let result = self.cursor.get_mut().snapshot(0, vm)?;
+            self.cursor.set_position(len as u64);
+            Ok(Some(result))
+        }
+    }
+
     #[pyattr]
     #[pyclass(name = "BytesIO", base = _BufferedIOBase)]
     #[derive(Debug)]
     struct BytesIO {
         _base: _BufferedIOBase,
-        buffer: PyRwLock<BufferedIO>,
+        buffer: PyRwLock<BytesIOBuffer>,
         closed: AtomicCell<bool>,
         exports: AtomicCell<usize>,
     }
@@ -6441,7 +6554,7 @@ mod _io {
         fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
             Ok(Self {
                 _base: Default::default(),
-                buffer: PyRwLock::new(BufferedIO::new(Cursor::new(Vec::new()))),
+                buffer: PyRwLock::new(BytesIOBuffer::new(Cursor::new(BytesIOStorage::default()))),
                 closed: AtomicCell::new(false),
                 exports: AtomicCell::new(0),
             })
@@ -6462,10 +6575,9 @@ mod _io {
                     .as_ref()
                     .and_then(|obj| obj.downcast_ref_if_exact::<PyBytes>(vm))
                 {
-                    storage
-                        .try_reserve_exact(bytes.as_bytes().len())
-                        .map_err(|_| vm.no_memory_error())?;
-                    storage.extend_from_slice(bytes.as_bytes());
+                    if !bytes.as_bytes().is_empty() {
+                        *storage = BytesIOStorage::Shared(bytes.to_owned());
+                    }
                     zelf.closed.store(false);
                     return Ok(());
                 }
@@ -6490,7 +6602,7 @@ mod _io {
             }
         }
 
-        fn buffer(&self, vm: &VirtualMachine) -> PyResult<PyRwLockWriteGuard<'_, BufferedIO>> {
+        fn buffer(&self, vm: &VirtualMachine) -> PyResult<PyRwLockWriteGuard<'_, BytesIOBuffer>> {
             let buffer = self.buffer.write();
             if !self.closed.load() {
                 Ok(buffer)
@@ -6510,10 +6622,10 @@ mod _io {
         fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
             let stream = zelf.downcast_ref::<BytesIO>().unwrap();
             let line = stream.readline(OptionalSize { size: None }, vm)?;
-            Ok(if line.is_empty() {
+            Ok(if line.as_bytes().is_empty() {
                 PyIterReturn::StopIteration(None)
             } else {
-                PyIterReturn::Return(vm.ctx.new_bytes(line).into())
+                PyIterReturn::Return(line.into())
             })
         }
 
@@ -6550,20 +6662,21 @@ mod _io {
                 drop(buffer);
                 return Err(vm.new_value_error("I/O operation on closed file."));
             }
-            if !b.is_empty() {
-                let end = buffer
-                    .tell()
-                    .checked_add(b.len() as u64)
-                    .filter(|&position| isize::try_from(position).is_ok())
-                    .ok_or_else(|| vm.new_overflow_error("new buffer size too large"))?;
-                // The position can be far past the end. Reserve here, because
-                // the cursor aborts the process when it cannot allocate.
-                let data = buffer.cursor.get_mut();
-                data.try_reserve((end as usize).saturating_sub(data.len()))
-                    .map_err(|_| vm.no_memory_error())?;
+            if b.is_empty() {
+                return Ok(0);
             }
-            b.with_ref(|bytes| buffer.write(bytes))
-                .ok_or_else(|| vm.new_type_error("Error Writing Bytes"))
+            let pos = buffer.tell();
+            let end = pos
+                .checked_add(b.len() as u64)
+                .filter(|&position| isize::try_from(position).is_ok())
+                .ok_or_else(|| vm.new_overflow_error("new buffer size too large"))?;
+            let data = buffer.cursor.get_mut().make_owned(end as usize, vm)?;
+            let mut writer = Cursor::new(data);
+            writer.set_position(pos);
+            b.with_ref(|bytes| writer.write_all(bytes))
+                .map_err(|err| os_err(vm, err))?;
+            buffer.cursor.set_position(end);
+            Ok(b.len() as u64)
         }
 
         #[pymethod]
@@ -6580,8 +6693,10 @@ mod _io {
         // Retrieves the entire bytes object value from the underlying buffer
         #[pymethod]
         fn getvalue(&self, vm: &VirtualMachine) -> PyResult<PyBytesRef> {
-            let bytes = self.buffer(vm)?.getvalue();
-            Ok(vm.ctx.new_bytes(bytes))
+            self.buffer(vm)?
+                .cursor
+                .get_mut()
+                .snapshot(self.exports.load(), vm)
         }
 
         // Takes an integer k (bytes) and returns them from the underlying buffer
@@ -6589,9 +6704,13 @@ mod _io {
         // This also increments the stream position by the value of k
         #[pymethod]
         #[pymethod(name = "read1")]
-        fn read(&self, size: OptionalSize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-            let buf = self.buffer(vm)?.read(size.to_usize()).unwrap_or_default();
-            Ok(buf)
+        fn read(&self, size: OptionalSize, vm: &VirtualMachine) -> PyResult<PyBytesRef> {
+            let mut buffer = self.buffer(vm)?;
+            let size = size.to_usize();
+            if let Some(shared) = buffer.consume_shared(size, false, self.exports.load(), vm)? {
+                return Ok(shared);
+            }
+            Ok(vm.ctx.new_bytes(buffer.read(size).unwrap_or_default()))
         }
 
         #[pymethod]
@@ -6627,7 +6746,7 @@ mod _io {
                 }
                 0 => 0,
                 1 => buffer.tell(),
-                2 => buffer.cursor.get_ref().len() as u64,
+                2 => buffer.cursor.get_ref().as_ref().len() as u64,
                 how => {
                     return Err(
                         vm.new_value_error(format!("invalid whence ({how}, should be 0, 1 or 2)"))
@@ -6652,8 +6771,13 @@ mod _io {
         }
 
         #[pymethod]
-        fn readline(&self, size: OptionalSize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-            self.buffer(vm)?.readline(size.to_usize(), vm)
+        fn readline(&self, size: OptionalSize, vm: &VirtualMachine) -> PyResult<PyBytesRef> {
+            let mut buffer = self.buffer(vm)?;
+            let size = size.to_usize();
+            if let Some(shared) = buffer.consume_shared(size, true, self.exports.load(), vm)? {
+                return Ok(shared);
+            }
+            Ok(vm.ctx.new_bytes(buffer.readline(size, vm)?))
         }
 
         #[pymethod]
@@ -6706,7 +6830,21 @@ mod _io {
                 drop(buffer);
                 return Err(vm.new_value_error("I/O operation on closed file."));
             }
-            Ok(buffer.truncate(pos))
+            let pos = pos.unwrap_or_else(|| buffer.tell() as usize);
+            let storage = buffer.cursor.get_mut();
+            if pos < storage.as_ref().len() {
+                match storage {
+                    BytesIOStorage::Shared(bytes) => {
+                        let data = BytesIOStorage::copy_data(&bytes.as_bytes()[..pos], pos, vm)?;
+                        *storage = BytesIOStorage::Owned { data, exact: false };
+                    }
+                    BytesIOStorage::Owned { data, exact } => {
+                        data.truncate(pos);
+                        *exact = false;
+                    }
+                }
+            }
+            Ok(pos)
         }
 
         #[pygetset]
@@ -6729,25 +6867,23 @@ mod _io {
                 );
             }
             self.closed.store(true);
-            *buffer = BufferedIO::new(Cursor::new(Vec::new()));
+            *buffer = BytesIOBuffer::new(Cursor::new(BytesIOStorage::default()));
             Ok(())
         }
 
         #[pymethod]
         fn __getstate__(zelf: PyRef<BytesIO>, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
-            let buffer = zelf.buffer(vm)?;
-            let content = buffer.getvalue();
+            let mut buffer = zelf.buffer(vm)?;
+            let content = buffer.cursor.get_mut().snapshot(zelf.exports.load(), vm)?;
             let pos = buffer.tell();
             drop(buffer);
 
             let dict_obj = memory_state_dict(zelf.as_object(), vm);
 
             // Return (content, position, dict)
-            Ok(vm.ctx.new_tuple(vec![
-                vm.ctx.new_bytes(content).into(),
-                vm.ctx.new_int(pos).into(),
-                dict_obj,
-            ]))
+            Ok(vm
+                .ctx
+                .new_tuple(vec![content.into(), vm.ctx.new_int(pos).into(), dict_obj]))
         }
 
         #[pymethod]
@@ -6769,7 +6905,7 @@ mod _io {
 
             // CPython resets the stream before writing the new buffer, even if
             // validating the content or position subsequently fails.
-            *zelf.try_resizable(vm)? = BufferedIO::new(Cursor::new(Vec::new()));
+            *zelf.try_resizable(vm)? = BytesIOBuffer::new(Cursor::new(BytesIOStorage::default()));
             let content = ArgContiguousBytesLike::try_from_object(vm, state.as_slice()[0].clone())?;
             zelf.write(content, vm)?;
 
@@ -6807,12 +6943,12 @@ mod _io {
     impl PyRef<BytesIO> {
         #[pymethod]
         fn getbuffer(self, vm: &VirtualMachine) -> PyResult<PyMemoryView> {
-            let storage = self.buffer.read();
+            let mut storage = self.buffer.write();
             if self.closed.load() {
                 drop(storage);
                 return Err(vm.new_value_error("I/O operation on closed file."));
             }
-            let len = storage.cursor.get_ref().len();
+            let len = storage.cursor.get_mut().make_owned(0, vm)?.len();
             let buffer = PyBuffer::new(
                 self.clone().into(),
                 BufferDescriptor::simple(len, false),
@@ -6827,12 +6963,14 @@ mod _io {
     static BYTES_IO_BUFFER_METHODS: BufferMethods = BufferMethods {
         obj_bytes: |buffer| {
             let zelf = buffer.obj_as::<BytesIO>();
-            PyRwLockReadGuard::map(zelf.buffer.read(), |x| x.cursor.get_ref().as_slice()).into()
+            PyRwLockReadGuard::map(zelf.buffer.read(), |x| x.cursor.get_ref().as_ref()).into()
         },
         obj_bytes_mut: |buffer| {
             let zelf = buffer.obj_as::<BytesIO>();
-            PyRwLockWriteGuard::map(zelf.buffer.write(), |x| x.cursor.get_mut().as_mut_slice())
-                .into()
+            PyRwLockWriteGuard::map(zelf.buffer.write(), |x| {
+                x.cursor.get_mut().exported_bytes_mut()
+            })
+            .into()
         },
 
         release: |buffer| {
@@ -6845,7 +6983,7 @@ mod _io {
     };
 
     impl BufferResizeGuard for BytesIO {
-        type Resizable<'a> = PyRwLockWriteGuard<'a, BufferedIO>;
+        type Resizable<'a> = PyRwLockWriteGuard<'a, BytesIOBuffer>;
 
         fn try_resizable_opt(&self) -> Option<Self::Resizable<'_>> {
             let w = self.buffer.write();
@@ -7340,15 +7478,22 @@ mod _io {
                 text.close();
                 assert_eq!(text.buffer.read().bytes.cursor.get_ref().capacity(), 0);
 
+                let storage = BytesIOStorage::Owned {
+                    data: vec![0; 1024],
+                    exact: false,
+                };
                 let bytes = BytesIO {
                     _base: Default::default(),
-                    buffer: PyRwLock::new(BufferedIO::new(Cursor::new(vec![0; 1024]))),
+                    buffer: PyRwLock::new(BytesIOBuffer::new(Cursor::new(storage))),
                     closed: AtomicCell::new(false),
                     exports: AtomicCell::new(0),
                 };
                 let bytes = bytes.into_ref(&vm.ctx);
                 bytes.close(vm).unwrap();
-                assert_eq!(bytes.buffer.read().cursor.get_ref().capacity(), 0);
+                assert!(matches!(
+                    bytes.buffer.read().cursor.get_ref(),
+                    BytesIOStorage::Owned { data, .. } if data.capacity() == 0
+                ));
             });
         }
 
