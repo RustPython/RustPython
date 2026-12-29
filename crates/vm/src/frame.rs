@@ -603,6 +603,16 @@ impl LocalsPlus {
             .expect("stack overflow in push_stack");
     }
 
+    /// Push the NULL that separates a callable from its arguments.
+    /// Panics on overflow.
+    ///
+    /// Used to rebuild the stack of a function that compiled code couldn't finish.
+    #[cfg(feature = "jit")]
+    pub(crate) fn push_null(&mut self) {
+        self.stack_try_push(None)
+            .expect("stack overflow in push_null");
+    }
+
     /// Pop a value from the evaluation stack.
     #[inline(always)]
     fn stack_pop(&mut self) -> Option<PyStackRef> {

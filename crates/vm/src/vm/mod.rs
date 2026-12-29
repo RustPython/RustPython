@@ -2286,11 +2286,56 @@ impl VirtualMachine {
     /// frame without adding a Rust stack frame.
     #[inline(always)]
     pub fn run_frame_fast(&self, iframe: &mut crate::frame::InterpreterFrame) -> PyResult {
-        use crate::frame::ExecutionResult;
-
         let entry_state = self.enter_iframe(iframe)?;
         let result =
             crate::frame::run_iframe(iframe, crate::frame::Flatten::CallAndGenResume, self);
+        self.finish_frame_fast(iframe, entry_state, result)
+    }
+
+    /// Continue a frame in the middle of its bytecode, like `run_frame_fast`
+    /// runs one from the start. If the frame stopped right after a call,
+    /// `callee_result` is what that call returned or raised.
+    ///
+    /// Used for functions that compiled code couldn't finish.
+    #[cfg(feature = "jit")]
+    pub(crate) fn resume_frame_fast(
+        &self,
+        iframe: &mut crate::frame::InterpreterFrame,
+        callee_result: Option<PyResult>,
+    ) -> PyResult {
+        let entry_state = self.enter_iframe(iframe)?;
+        // Deliver the outcome the way `run_trampoline` does.
+        let finished = match callee_result {
+            None => Ok(None),
+            Some(Ok(value)) => {
+                iframe.localsplus.push_stack(value);
+                Ok(None)
+            }
+            Some(Err(exc)) => {
+                crate::frame::park_at_call(iframe);
+                crate::frame::trampoline_handle_exception(iframe, &exc, true, self)
+            }
+        };
+        let result = match finished {
+            Ok(None) => {
+                crate::frame::run_iframe(iframe, crate::frame::Flatten::CallAndGenResume, self)
+            }
+            Ok(Some(result)) => Ok(result),
+            Err(exc) => Err(exc),
+        };
+        self.finish_frame_fast(iframe, entry_state, result)
+    }
+
+    /// Take a frame that `enter_iframe` entered from its first `run_iframe`
+    /// result to its end. Shared by `run_frame_fast` and `resume_frame_fast`.
+    #[inline(always)]
+    fn finish_frame_fast(
+        &self,
+        iframe: &mut crate::frame::InterpreterFrame,
+        entry_state: IframeEntryState,
+        result: PyResult<ExecutionResult>,
+    ) -> PyResult {
+        use crate::frame::ExecutionResult;
 
         match result {
             Ok(ExecutionResult::Return(value)) => {
