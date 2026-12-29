@@ -1210,6 +1210,65 @@ def test_buffered_seekable_and_fileno_from_raw_callback():
 test_buffered_seekable_and_fileno_from_raw_callback()
 
 
+def test_buffered_reads_check_raw_closed_before_locking():
+    class Raw(BytesIO):
+        on_closed = None
+
+        @property
+        def closed(self):
+            if self.on_closed is not None:
+                self.on_closed()
+            return super().closed
+
+    def readinto(stream, method):
+        data = bytearray(2)
+        assert getattr(stream, method)(data) == len(data)
+        return bytes(data)
+
+    reads = (
+        (lambda stream: stream.read(2), b"ab", b"bc"),
+        (lambda stream: stream.read1(2), b"ab", b"bc"),
+        (lambda stream: readinto(stream, "readinto"), b"ab", b"bc"),
+        (lambda stream: readinto(stream, "readinto1"), b"ab", b"bc"),
+        (lambda stream: stream.readline(2), b"ab", b"bc"),
+        (next, b"abc\n", b"bc\n"),
+    )
+    for cls in (BufferedReader, BufferedRandom):
+        for read, first, buffered in reads:
+            raw = Raw(b"abc\ndef")
+            with cls(raw, 4) as stream:
+                seen = []
+                raw.on_closed = lambda: seen.append(stream.tell())
+                try:
+                    assert read(stream) == first
+                finally:
+                    raw.on_closed = None
+                assert seen == [0]
+
+            raw = Raw(b"abc\ndef")
+            with cls(raw, 4) as stream:
+                assert stream.read(1) == b"a"
+                raw.close()
+                assert read(stream) == buffered
+
+        raw = Raw(b"abc\ndef")
+        with cls(raw, 4) as stream:
+            seen = []
+            raw.on_closed = lambda: seen.append(stream.tell())
+            try:
+                assert stream.peek(2) == b"abc\n"
+                assert stream.read(0) == b""
+                stream.flush()
+            finally:
+                raw.on_closed = None
+            # BufferedReader.flush simply forwards to raw.flush; only the
+            # flush-and-rewind path performs its own closed check.
+            assert seen == ([0, 0] if cls is BufferedReader else [0, 0, 0])
+
+
+test_buffered_reads_check_raw_closed_before_locking()
+
+
 def test_buffered_stream_capabilities():
     from _io import BufferedRandom, BufferedReader, BufferedRWPair, BufferedWriter
 
