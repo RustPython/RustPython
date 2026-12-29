@@ -1,4 +1,5 @@
 use super::native_iter::{NativeIterKind, NativeSequenceIter};
+use super::str_writer::{self, StrWriter, new_str_object, text_at};
 use super::{
     PyAnyDict, PyBytesRef, PyDict, PyList, PyTuple, PyTupleRef, PyType, PyTypeRef, int::PyInt,
     iter::builtins_iter,
@@ -8,7 +9,7 @@ use crate::{
     TryFromBorrowedObject, TryFromObject, VirtualMachine,
     anystr::{self, AnyStr, AnyStrContainer, AnyStrWrapper, StringRange, adjust_indices},
     atomic_func,
-    bytes_inner::{swapcase_ascii, title_ascii},
+    bytes_inner::{make_ascii_swapcase, make_ascii_titlecase},
     cformat::cformat_string,
     class::{PyClassDef, PyClassImpl},
     codecs::TextCodecArgs,
@@ -24,18 +25,18 @@ use crate::{
     intern::PyInterned,
     object::{MaybeTraverse, TraverseFn},
     protocol::{PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
-    sequence::repeat_byte_slice,
     sliceable::{SequenceIndex, SliceableSequenceOp},
     types::{
         AsMapping, AsNumber, AsSequence, Comparable, Constructor, IterNext, Iterable,
         PyComparisonOp, SelfIter,
     },
+    vm::MAX_MEMORY_SIZE,
 };
 use alloc::{borrow::Cow, fmt};
 use ascii::{AsciiChar, AsciiStr, AsciiString};
 use bstr::ByteSlice;
 use core::ffi::CStr;
-use core::{char, mem, ops::Range};
+use core::{char, mem, ops::Range, ptr::NonNull};
 use itertools::Itertools;
 use memchr::memchr;
 use num_traits::ToPrimitive;
@@ -43,7 +44,6 @@ use rustpython_common::{
     atomic::{self, PyAtomic, Radium},
     format::{FormatString, FromTemplate},
     hash,
-    str::DeduceStrKind,
     wtf8::{CodePoint, Wtf8, Wtf8Buf, Wtf8Concat},
 };
 
@@ -142,6 +142,13 @@ impl Wtf8Concat for PyStr {
 }
 
 impl Wtf8Concat for Py<PyStr> {
+    #[inline]
+    fn fmt_wtf8(&self, buf: &mut Wtf8Buf) {
+        buf.push_wtf8(self.as_wtf8());
+    }
+}
+
+impl Wtf8Concat for PyStrRef {
     #[inline]
     fn fmt_wtf8(&self, buf: &mut Wtf8Buf) {
         buf.push_wtf8(self.as_wtf8());
@@ -515,14 +522,9 @@ impl Constructor for PyStr {
 }
 
 impl PyStr {
-    /// # Safety: Given `bytes` must be valid data for given `kind`
-    unsafe fn new_str_unchecked(data: Box<Wtf8>, kind: StrKind) -> Self {
-        unsafe { StrData::new_str_unchecked(data, kind) }.into()
-    }
-
-    unsafe fn new_with_char_len<T: DeduceStrKind + Into<Box<Wtf8>>>(s: T, char_len: usize) -> Self {
-        let kind = s.str_kind();
-        unsafe { StrData::new_with_char_len(s.into(), kind, char_len) }.into()
+    #[inline]
+    pub(super) const fn data(&self) -> &StrData {
+        &self.data
     }
 
     /// # Safety
@@ -538,7 +540,9 @@ impl PyStr {
         zelf.into_ref(ctx)
     }
 
-    fn new_substr(&self, s: Wtf8Buf) -> Self {
+    /// An exact `str` of `s`, a part of `self`, as `PyUnicode_Substring()` makes
+    /// it. `char_len` is the number of code points in `s`, if it is known.
+    fn new_substr(&self, s: &Wtf8, char_len: Option<usize>, ctx: &Context) -> PyRef<Self> {
         let kind = if self.kind().is_ascii() || s.is_ascii() {
             StrKind::Ascii
         } else if self.kind().is_utf8() || s.is_utf8() {
@@ -546,10 +550,8 @@ impl PyStr {
         } else {
             StrKind::Wtf8
         };
-        unsafe {
-            // SAFETY: kind is properly decided for substring
-            Self::new_str_unchecked(s.into(), kind)
-        }
+        // SAFETY: kind is properly decided for substring
+        unsafe { new_str_object(s, kind, char_len, ctx) }
     }
 
     #[inline]
@@ -643,8 +645,15 @@ impl PyStr {
             // This only works for `str` itself, not its subclasses.
             return Ok(zelf);
         }
-        repeat_byte_slice(zelf.as_wtf8().as_bytes(), value, vm)
-            .map(|x| Self::from(unsafe { Wtf8Buf::from_bytes_unchecked(x) }).into_ref(&vm.ctx))
+        let len = zelf.byte_len();
+        let n = vm.check_repeat_or_overflow_error(len, value)?;
+        if n > 1 && len >= MAX_MEMORY_SIZE / n {
+            return Err(vm.no_memory_error());
+        }
+        let mut result =
+            StrWriter::try_with_capacity(len * n).ok_or_else(|| vm.no_memory_error())?;
+        result.push_pystr_n(&zelf, n);
+        Ok(result.finish(&vm.ctx))
     }
 
     pub fn as_utf8(&self) -> Option<&PyUtf8Str> {
@@ -691,13 +700,7 @@ impl Py<PyStr> {
 impl PyStr {
     fn __add__(zelf: PyRef<Self>, other: &PyObject, vm: &VirtualMachine) -> PyResult {
         if let Some(other) = other.downcast_ref::<Self>() {
-            let bytes = zelf.as_wtf8().py_add(other.as_wtf8());
-            Ok(unsafe {
-                // SAFETY: `kind` is safely decided
-                let kind = zelf.kind() | other.kind();
-                Self::new_str_unchecked(bytes.into(), kind)
-            }
-            .to_pyobject(vm))
+            Ok(Self::concat(&zelf, other, &vm.ctx).into())
         } else {
             Err(vm.new_type_error(format!(
                 r#"can only concatenate str (not "{}") to str"#,
@@ -724,7 +727,18 @@ impl PyStr {
     fn _getitem(&self, needle: &PyObject, vm: &VirtualMachine) -> PyResult {
         let item = match SequenceIndex::try_from_str_subscript(vm, needle)? {
             SequenceIndex::Int(i) => self.getitem_by_index(vm, i)?.to_pyobject(vm),
-            SequenceIndex::Slice(slice) => self.getitem_by_slice(vm, slice)?.to_pyobject(vm),
+            SequenceIndex::Slice(slice) => {
+                let (range, step, char_len) = slice.adjust_indices(self.char_len());
+                if step == 1 && char_len != 0 {
+                    let bytes = self.data.char_range_to_bytes(range);
+                    self.new_substr(&self.as_wtf8()[bytes], Some(char_len), &vm.ctx)
+                } else {
+                    let sliced = self.getitem_by_slice(vm, slice)?;
+                    // SAFETY: a slice has as many code points as it has indices.
+                    unsafe { sliced.finish_with_char_len(char_len, &vm.ctx) }
+                }
+                .into()
+            }
         };
         Ok(item)
     }
@@ -790,12 +804,19 @@ impl PyStr {
     }
 
     #[inline]
-    pub(crate) fn repr(&self, vm: &VirtualMachine) -> PyResult<String> {
-        use crate::literal::escape::UnicodeEscape;
-        UnicodeEscape::new_repr(self.as_wtf8())
+    pub(crate) fn repr(&self, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
+        use crate::literal::escape::{Escape, UnicodeEscape};
+        let escape = UnicodeEscape::new_repr(self.as_wtf8());
+        let len = escape
+            .layout()
+            .len
+            .ok_or_else(|| vm.new_overflow_error("string is too long to generate repr"))?;
+        let mut result = StrWriter::with_capacity(len);
+        escape
             .str_repr()
-            .to_string()
-            .ok_or_else(|| vm.new_overflow_error("string is too long to generate repr"))
+            .write(&mut result)
+            .expect("a StrWriter takes any text");
+        Ok(result.finish(&vm.ctx))
     }
 
     /// Return `zelf` when it is an exact str; otherwise a new str copy.
@@ -803,11 +824,23 @@ impl PyStr {
         if zelf.class().is(vm.ctx.types.str_type) {
             zelf
         } else {
-            vm.ctx.new_str(zelf.as_wtf8())
+            zelf.copy_to_exact(&vm.ctx)
         }
     }
 
-    pub fn __mod__(&self, values: PyObjectRef, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+    /// The result of `change` on a copy of `self`.
+    ///
+    /// # Safety
+    /// `self` must be ASCII, and `change` must leave it ASCII.
+    unsafe fn map_ascii(&self, change: impl FnOnce(&mut [u8]), ctx: &Context) -> PyRef<Self> {
+        let mut result = StrWriter::with_capacity(self.byte_len());
+        result.push_pystr(self);
+        // SAFETY: forwarded from the caller.
+        change(unsafe { result.as_mut_bytes() });
+        result.finish(ctx)
+    }
+
+    pub fn __mod__(&self, values: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyRef<Self>> {
         cformat_string(vm, self.as_wtf8(), &values)
     }
 
@@ -849,17 +882,15 @@ impl PyStr {
                 return Ok(only.to_owned());
             }
         }
-        let mut joined = Wtf8Buf::new();
-        joined
-            .try_reserve_exact(len)
-            .map_err(|_| vm.new_memory_error(""))?;
+        let mut joined =
+            StrWriter::try_with_capacity(len).ok_or_else(|| vm.new_memory_error(""))?;
         for (i, obj) in items.iter().enumerate() {
-            if i > 0 {
-                joined.push_wtf8(sep);
+            if i > 0 && !sep.is_empty() {
+                joined.push_pystr(zelf);
             }
-            joined.push_wtf8(item_str(i, obj, vm)?.as_wtf8());
+            joined.push_pystr(item_str(i, obj, vm)?);
         }
-        Ok(vm.ctx.new_str(joined))
+        Ok(joined.finish(&vm.ctx))
     }
 
     /// The bytes the character range `range` spans and the byte offset it
@@ -891,12 +922,12 @@ impl PyStr {
 
     #[inline]
     fn _pad(
-        &self,
+        zelf: &Py<Self>,
         width: isize,
         fillchar: PyStrRef,
-        pad: fn(&Wtf8, usize, CodePoint, usize) -> Option<Wtf8Buf>,
+        pad: fn(&Wtf8, usize, CodePoint, usize) -> Option<StrWriter>,
         vm: &VirtualMachine,
-    ) -> PyResult<Wtf8Buf> {
+    ) -> PyResult<PyRef<Self>> {
         let fillchar = fillchar
             .as_wtf8()
             .code_points()
@@ -904,10 +935,12 @@ impl PyStr {
             .map_err(|_| {
                 vm.new_type_error("The fill character must be exactly one character long")
             })?;
-        if self.len() as isize >= width {
-            return Ok(self.as_wtf8().to_owned());
+        let len = zelf.char_len();
+        if len as isize >= width {
+            return Ok(Self::result_unchanged(zelf.to_owned(), vm));
         }
-        pad(self.as_wtf8(), width as usize, fillchar, self.len())
+        pad(zelf.as_wtf8(), width as usize, fillchar, len)
+            .map(|padded| padded.finish(&vm.ctx))
             .ok_or_else(|| vm.no_memory_error())
     }
 }
@@ -932,7 +965,7 @@ impl Py<PyStr> {
         let zelf = zelf
             .downcast_ref::<PyStr>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
-        Ok(vm.ctx.new_str(PyStr::repr_str(zelf, vm)?))
+        zelf.repr(vm)
     }
 
     // `part` is a slice of this string. A full-length slice needs no copy,
@@ -957,11 +990,14 @@ impl Py<PyStr> {
     }
 
     #[pymethod]
-    fn lower(&self) -> PyStr {
+    fn lower(&self, vm: &VirtualMachine) -> PyStrRef {
         match self.as_str_kind() {
-            PyKindStr::Ascii(s) => s.to_ascii_lowercase().into(),
-            PyKindStr::Utf8(s) => case::lowercase_str(s).into(),
-            PyKindStr::Wtf8(w) => case::lowercase_wtf8(w).into(),
+            PyKindStr::Ascii(_) => {
+                // SAFETY: it only moves letters between the cases.
+                unsafe { self.map_ascii(<[u8]>::make_ascii_lowercase, &vm.ctx) }
+            }
+            PyKindStr::Utf8(s) => vm.ctx.new_str(case::lowercase_str(s)),
+            PyKindStr::Wtf8(w) => vm.ctx.new_str(case::lowercase_wtf8(w)),
         }
     }
 
@@ -971,36 +1007,44 @@ impl Py<PyStr> {
     // differences. For ASCII, case folding is the same as lower case but other scripts have
     // their own, well-defined mappings.
     #[pymethod]
-    fn casefold(&self) -> PyStr {
+    fn casefold(&self, vm: &VirtualMachine) -> PyStrRef {
         match self.as_str_kind() {
-            PyKindStr::Ascii(s) => s.to_ascii_lowercase().into(),
-            PyKindStr::Utf8(s) => unicode::case::casefold_str(s).into(),
-            PyKindStr::Wtf8(w) => unicode::case::casefold_wtf8(w).into(),
-        }
-    }
-
-    #[pymethod]
-    fn upper(&self) -> PyStr {
-        match self.as_str_kind() {
-            PyKindStr::Ascii(s) => s.to_ascii_uppercase().into(),
-            PyKindStr::Utf8(s) => case::uppercase_str(s).into(),
-            PyKindStr::Wtf8(w) => case::uppercase_wtf8(w).into(),
-        }
-    }
-
-    #[pymethod]
-    fn capitalize(&self) -> Wtf8Buf {
-        match self.as_str_kind() {
-            PyKindStr::Ascii(s) => {
-                let mut s = s.to_owned();
-                if let [first, rest @ ..] = s.as_mut_slice() {
-                    first.make_ascii_uppercase();
-                    ascii::AsciiStr::make_ascii_lowercase(rest.into());
-                }
-                s.into()
+            PyKindStr::Ascii(_) => {
+                // SAFETY: it only moves letters between the cases.
+                unsafe { self.map_ascii(<[u8]>::make_ascii_lowercase, &vm.ctx) }
             }
-            PyKindStr::Utf8(s) => case::capitalize_str(s).into(),
-            PyKindStr::Wtf8(s) => case::capitalize_wtf8(s),
+            PyKindStr::Utf8(s) => vm.ctx.new_str(unicode::case::casefold_str(s)),
+            PyKindStr::Wtf8(w) => vm.ctx.new_str(unicode::case::casefold_wtf8(w)),
+        }
+    }
+
+    #[pymethod]
+    fn upper(&self, vm: &VirtualMachine) -> PyStrRef {
+        match self.as_str_kind() {
+            PyKindStr::Ascii(_) => {
+                // SAFETY: it only moves letters between the cases.
+                unsafe { self.map_ascii(<[u8]>::make_ascii_uppercase, &vm.ctx) }
+            }
+            PyKindStr::Utf8(s) => vm.ctx.new_str(case::uppercase_str(s)),
+            PyKindStr::Wtf8(w) => vm.ctx.new_str(case::uppercase_wtf8(w)),
+        }
+    }
+
+    #[pymethod]
+    fn capitalize(&self, vm: &VirtualMachine) -> PyStrRef {
+        match self.as_str_kind() {
+            PyKindStr::Ascii(_) => {
+                let capitalize = |s: &mut [u8]| {
+                    if let [first, rest @ ..] = s {
+                        first.make_ascii_uppercase();
+                        rest.make_ascii_lowercase();
+                    }
+                };
+                // SAFETY: it only moves letters between the cases.
+                unsafe { self.map_ascii(capitalize, &vm.ctx) }
+            }
+            PyKindStr::Utf8(s) => vm.ctx.new_str(case::capitalize_str(s)),
+            PyKindStr::Wtf8(s) => vm.ctx.new_str(case::capitalize_wtf8(s)),
         }
     }
 
@@ -1101,7 +1145,7 @@ impl Py<PyStr> {
         if zelf.byte_len() == stripped.len() {
             PyStr::result_unchanged(zelf, vm)
         } else {
-            vm.ctx.new_str(zelf.new_substr(stripped.to_owned()))
+            zelf.new_substr(stripped, None, &vm.ctx)
         }
     }
 
@@ -1206,14 +1250,14 @@ impl Py<PyStr> {
     }
 
     #[pymethod]
-    fn format(&self, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+    fn format(&self, args: FuncArgs, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let format_str =
             FormatString::from_str(self.as_wtf8()).map_err(|e| e.to_pyexception(vm))?;
         format(&format_str, &args, vm)
     }
 
     #[pymethod]
-    fn format_map(&self, mapping: PyObjectRef, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+    fn format_map(&self, mapping: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let format_string =
             FormatString::from_str(self.as_wtf8()).map_err(|err| err.to_pyexception(vm))?;
         format_map(&format_string, &mapping, vm)
@@ -1249,36 +1293,35 @@ impl Py<PyStr> {
             .checked_mul(fill.len_wtf8())
             .and_then(|padding| padding.checked_add(end))
             .ok_or_else(|| vm.no_memory_error())?;
-        let mut result = Wtf8Buf::new();
-        result
-            .try_reserve_exact(capacity)
-            .map_err(|_| vm.no_memory_error())?;
-        result.extend(core::iter::repeat_n(fill, left));
-        result.push_wtf8(&zelf.as_wtf8()[..end]);
-        result.extend(core::iter::repeat_n(fill, right));
-        Ok(vm.ctx.new_str(result))
+        let mut result =
+            StrWriter::try_with_capacity(capacity).ok_or_else(|| vm.no_memory_error())?;
+        result.push_n(fill, left);
+        result.push_part(&zelf, &zelf.as_wtf8()[..end]);
+        result.push_n(fill, right);
+        Ok(result.finish(&vm.ctx))
     }
 
     #[pymethod]
-    fn title(&self) -> Wtf8Buf {
+    fn title(&self, vm: &VirtualMachine) -> PyStrRef {
         match self.as_str_kind() {
-            PyKindStr::Ascii(_) => unsafe {
-                Wtf8Buf::from_bytes_unchecked(title_ascii(self.as_bytes()))
-            },
-            PyKindStr::Utf8(s) => case::title_str(s).into(),
-            PyKindStr::Wtf8(s) => case::title_wtf8(s),
+            PyKindStr::Ascii(_) => {
+                // SAFETY: it only moves letters between the cases.
+                unsafe { self.map_ascii(make_ascii_titlecase, &vm.ctx) }
+            }
+            PyKindStr::Utf8(s) => vm.ctx.new_str(case::title_str(s)),
+            PyKindStr::Wtf8(s) => vm.ctx.new_str(case::title_wtf8(s)),
         }
     }
 
     #[pymethod]
-    fn swapcase(&self) -> Wtf8Buf {
+    fn swapcase(&self, vm: &VirtualMachine) -> PyStrRef {
         match self.as_str_kind() {
-            PyKindStr::Ascii(s) => unsafe {
-                // SAFETY: ASCII is valid Unicode and swapcase_ascii does not produce non-ASCII.
-                Wtf8Buf::from_bytes_unchecked(swapcase_ascii(s.as_bytes()))
-            },
-            PyKindStr::Utf8(s) => case::swapcase_str(s).into(),
-            PyKindStr::Wtf8(s) => case::swapcase_wtf8(s),
+            PyKindStr::Ascii(_) => {
+                // SAFETY: it only moves letters between the cases.
+                unsafe { self.map_ascii(make_ascii_swapcase, &vm.ctx) }
+            }
+            PyKindStr::Utf8(s) => vm.ctx.new_str(case::swapcase_str(s)),
+            PyKindStr::Wtf8(s) => vm.ctx.new_str(case::swapcase_wtf8(s)),
         }
     }
 
@@ -1315,26 +1358,39 @@ impl Py<PyStr> {
         } else {
             s.len()
         };
-        let replaced = if old.is_empty() {
-            s.replacen(old.as_wtf8(), new.as_wtf8(), limit)
+        let mut result;
+        if old.is_empty() {
+            result = StrWriter::with_capacity(capacity);
+            let mut limit = limit;
+            for ch in s.code_points() {
+                if limit > 0 {
+                    result.push_pystr(&new);
+                    limit -= 1;
+                }
+                result.push(ch);
+            }
+            if limit > 0 {
+                result.push_pystr(&new);
+            }
         } else {
             let mut matches = s.find_iter(old.as_wtf8()).take(limit);
             let Some(first) = matches.next() else {
                 drop(matches);
                 return Ok(PyStr::result_unchanged(zelf, vm));
             };
-            let mut result = Vec::with_capacity(capacity);
+            // SAFETY: A nonempty WTF-8 needle matches only at code point boundaries.
+            let part =
+                |range: Range<usize>| unsafe { Wtf8::from_bytes_unchecked(&s.as_bytes()[range]) };
+            result = StrWriter::with_capacity(capacity);
             let mut last = 0;
             for start in core::iter::once(first).chain(matches) {
-                result.extend_from_slice(&s.as_bytes()[last..start]);
-                result.extend_from_slice(new.as_bytes());
+                result.push_part(&zelf, part(last..start));
+                result.push_pystr(&new);
                 last = start + old.byte_len();
             }
-            result.extend_from_slice(&s.as_bytes()[last..]);
-            // SAFETY: A nonempty WTF-8 needle matches only at code point boundaries.
-            unsafe { Wtf8Buf::from_bytes_unchecked(result) }
-        };
-        Ok(vm.ctx.new_str(replaced))
+            result.push_part(&zelf, part(last..s.len()));
+        }
+        Ok(result.finish(&vm.ctx))
     }
 
     #[pymethod]
@@ -1373,7 +1429,7 @@ impl Py<PyStr> {
         args: anystr::SplitLinesArgs,
         vm: &VirtualMachine,
     ) -> Vec<PyObjectRef> {
-        let into_wrapper = |s: &Wtf8| self.new_substr(s.to_owned()).to_pyobject(vm);
+        let into_wrapper = |s: &Wtf8| self.new_substr(s, None, &vm.ctx).into();
         let mut elements = Vec::new();
         let mut last_i = 0;
         let self_str = self.as_wtf8();
@@ -1528,44 +1584,51 @@ impl Py<PyStr> {
     }
 
     #[pymethod]
-    fn zfill(&self, width: PySsize, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
-        let filled = self
-            .as_wtf8()
-            .py_zfill(width)
+    fn zfill(&self, width: PySsize, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let fill = width.to_usize().unwrap_or(0).saturating_sub(self.len());
+        if fill == 0 {
+            return Ok(PyStr::result_unchanged(self.to_owned(), vm));
+        }
+        let mut result = self
+            .byte_len()
+            .checked_add(fill)
+            .and_then(StrWriter::try_with_capacity)
             .ok_or_else(|| vm.no_memory_error())?;
-        // SAFETY: this is safe-guaranteed because the original self.as_wtf8() is valid wtf8
-        Ok(unsafe { Wtf8Buf::from_bytes_unchecked(filled) })
+        // The zeros go behind the sign.
+        let sign = usize::from(matches!(self.as_bytes(), [b'+' | b'-', ..]));
+        result.push_part(self, &self.as_wtf8()[..sign]);
+        result.push_n(CodePoint::from('0'), fill);
+        result.push_part(self, &self.as_wtf8()[sign..]);
+        Ok(result.finish(&vm.ctx))
     }
 
     #[pymethod]
-    fn center(&self, args: PadArgs, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
-        self._pad(args.width, args.fillchar, AnyStr::py_center, vm)
+    fn center(&self, args: PadArgs, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        PyStr::_pad(self, args.width, args.fillchar, AnyStr::py_center, vm)
     }
 
     #[pymethod]
-    fn ljust(&self, args: PadArgs, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
-        self._pad(args.width, args.fillchar, AnyStr::py_ljust, vm)
+    fn ljust(&self, args: PadArgs, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        PyStr::_pad(self, args.width, args.fillchar, AnyStr::py_ljust, vm)
     }
 
     #[pymethod]
-    fn rjust(&self, args: PadArgs, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
-        self._pad(args.width, args.fillchar, AnyStr::py_rjust, vm)
+    fn rjust(&self, args: PadArgs, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        PyStr::_pad(self, args.width, args.fillchar, AnyStr::py_rjust, vm)
     }
 
     #[pymethod]
-    fn expandtabs(&self, args: anystr::ExpandTabsArgs, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+    fn expandtabs(&self, args: anystr::ExpandTabsArgs, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let capacity = anystr::checked_expandtabs_len(
             self.byte_len(),
             self.as_wtf8().code_points().map(|ch| ch.to_u32()),
             args.tabsize(),
         )
         .ok_or_else(|| vm.new_overflow_error("new string is too long"))?;
-        let mut result = Wtf8Buf::new();
-        result
-            .try_reserve_exact(capacity)
-            .map_err(|_| vm.new_memory_error(""))?;
+        let mut result =
+            StrWriter::try_with_capacity(capacity).ok_or_else(|| vm.new_memory_error(""))?;
         rustpython_common::str::expandtabs_into(self.as_wtf8(), args.tabsize(), &mut result);
-        Ok(result)
+        Ok(result.finish(&vm.ctx))
     }
 
     #[pymethod]
@@ -1581,9 +1644,9 @@ impl Py<PyStr> {
 
     // https://docs.python.org/3/library/stdtypes.html#str.translate
     #[pymethod]
-    pub fn translate(&self, table: PyObjectRef, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+    pub fn translate(&self, table: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         let dict = table.downcast_ref_if_exact::<PyDict>(vm);
-        let mut translated = Wtf8Buf::with_capacity(self.as_wtf8().len());
+        let mut translated = StrWriter::with_capacity(self.byte_len());
         // What an exact dict answered for each ASCII character. Like CPython's
         // unicode_fast_translate(), reuse the answers only while both text and
         // replacements are single ASCII characters: a lookup may run a key's
@@ -1616,7 +1679,7 @@ impl Py<PyStr> {
                 ascii[cp.to_u32() as usize] = Some(result);
             }
         }
-        Ok(translated)
+        Ok(translated.finish(&vm.ctx))
     }
 
     #[pystaticmethod]
@@ -1714,7 +1777,7 @@ impl Py<PyStr> {
             zelf.to_owned()
         } else {
             // Subclass, create a new exact str
-            PyStr::from(zelf.data.clone()).into_ref(&vm.ctx)
+            zelf.copy_to_exact(&vm.ctx)
         }
     }
 }
@@ -1756,10 +1819,10 @@ impl Translated {
         }
     }
 
-    fn push_to(&self, out: &mut Wtf8Buf) {
+    fn push_to(&self, out: &mut StrWriter) {
         match self {
             Self::Char(ch) => out.push(*ch),
-            Self::Text(text) => out.push_wtf8(text.as_wtf8()),
+            Self::Text(text) => out.push_pystr(text),
             Self::Deleted => {}
         }
     }
@@ -1772,37 +1835,21 @@ impl PyRef<PyStr> {
     }
 
     pub fn concat_in_place(&mut self, other: &Wtf8, vm: &VirtualMachine) {
-        if other.is_empty() {
-            return;
-        }
-        if self.as_object().strong_count() == 1 {
-            // SAFETY: strong_count()==1 guarantees unique ownership of this PyStr.
-            // Mutating payload in place preserves semantics while avoiding PyObject reallocation.
-            unsafe {
-                let payload = self.payload() as *const PyStr as *mut PyStr;
-                (*payload).data.push_wtf8(other);
-                (*payload)
-                    .hash
-                    .store(hash::SENTINEL, atomic::Ordering::Relaxed);
-            }
-        } else {
-            let mut s = Wtf8Buf::with_capacity(self.byte_len() + other.len());
-            s.push_wtf8(self.as_ref());
-            s.push_wtf8(other);
-            *self = PyStr::from(s).into_ref(&vm.ctx);
-        }
+        str_writer::append(self, other, &vm.ctx);
     }
 
     pub fn try_into_utf8(self, vm: &VirtualMachine) -> PyResult<PyRef<PyUtf8Str>> {
         self.ensure_valid_utf8(vm)?;
-        Ok(unsafe { mem::transmute::<Self, PyRef<PyUtf8Str>>(self) })
+        // SAFETY: just checked.
+        Ok(unsafe { self.into_utf8_unchecked() })
     }
-}
 
-impl PyStr {
-    #[inline]
-    fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-        zelf.repr(vm)
+    /// # Safety
+    /// The string must be valid UTF-8.
+    pub(crate) unsafe fn into_utf8_unchecked(self) -> PyRef<PyUtf8Str> {
+        debug_assert!(self.is_utf8());
+        // SAFETY: `PyUtf8Str` is a transparent wrapper of `PyStr`.
+        unsafe { mem::transmute::<Self, PyRef<PyUtf8Str>>(self) }
     }
 }
 
@@ -1934,6 +1981,29 @@ impl PyPayload for PyStr {
     fn class(ctx: &Context) -> &'static Py<PyType> {
         ctx.types.str_type
     }
+
+    const HAS_TRAILING_DATA: bool = true;
+
+    #[inline(always)]
+    fn trailing_data(&self) -> &[u8] {
+        self.as_bytes()
+    }
+
+    #[inline]
+    unsafe fn set_trailing_data(&mut self, data: NonNull<u8>) {
+        let text = text_at(data, self.byte_len());
+        // SAFETY: forwarded from the caller.
+        unsafe { self.data.make_compact(text) };
+    }
+
+    #[inline(always)]
+    fn trailing_size(&self) -> usize {
+        if self.data.is_compact() {
+            self.byte_len()
+        } else {
+            0
+        }
+    }
 }
 
 impl ToPyObject for String {
@@ -1976,7 +2046,7 @@ impl ToPyObject for &str {
 
 impl ToPyObject for &String {
     fn to_pyobject(self, vm: &VirtualMachine) -> PyObjectRef {
-        vm.ctx.new_str(self.clone()).into()
+        vm.ctx.new_str(self).into()
     }
 }
 
@@ -1995,7 +2065,7 @@ impl ToPyObject for &Wtf8 {
 
 impl ToPyObject for &Wtf8Buf {
     fn to_pyobject(self, vm: &VirtualMachine) -> PyObjectRef {
-        vm.ctx.new_str(self.clone()).into()
+        vm.ctx.new_str(self).into()
     }
 }
 
@@ -2082,12 +2152,10 @@ impl PyStr {
     ///
     /// Each index is resolved through the string's own index table, so the
     /// cost is one lookup per collected character rather than a walk to the
-    /// furthest one. The iterator's length is the result's character count,
-    /// which is why it has to be exact.
-    fn gather_chars(&self, indices: impl ExactSizeIterator<Item = usize>) -> Self {
-        let char_len = indices.len();
+    /// furthest one.
+    fn gather_chars(&self, indices: impl ExactSizeIterator<Item = usize>) -> StrWriter {
         // Not ascii, so the code points are at least two bytes each.
-        let mut out = Wtf8Buf::with_capacity(2 * char_len);
+        let mut out = StrWriter::with_capacity(2 * indices.len());
         let s = self.as_wtf8();
         for index in indices {
             out.push(
@@ -2097,14 +2165,21 @@ impl PyStr {
                     .expect("index is below the character count"),
             );
         }
-        // SAFETY: char_len is accurate
-        unsafe { Self::new_with_char_len(out, char_len) }
+        out
     }
+}
+
+fn gather_ascii(chars: impl ExactSizeIterator<Item = AsciiChar>) -> StrWriter {
+    let mut out = StrWriter::with_capacity(chars.len());
+    for ch in chars {
+        out.push(CodePoint::from(ch.as_char()));
+    }
+    out
 }
 
 impl SliceableSequenceOp for PyStr {
     type Item = CodePoint;
-    type Sliced = Self;
+    type Sliced = StrWriter;
 
     fn do_get(&self, index: usize) -> Self::Item {
         self.data.nth_char(index)
@@ -2118,60 +2193,44 @@ impl SliceableSequenceOp for PyStr {
     }
 
     fn do_slice(&self, range: Range<usize>) -> Self::Sliced {
-        if let PyKindStr::Ascii(s) = self.as_str_kind() {
-            return s[range].into();
-        }
         // Both ends resolve through the string's own index, so the slice is a
         // byte reslice rather than a walk to `range.start` and another to
         // `range.end`.
-        let char_len = range.len();
-        let bytes = self.data.char_range_to_bytes(range);
-        let out = &self.as_wtf8()[bytes];
-        // SAFETY: char_len is accurate
-        unsafe { Self::new_with_char_len(out.to_owned(), char_len) }
+        let text = &self.as_wtf8()[self.data.char_range_to_bytes(range)];
+        let mut out = StrWriter::with_capacity(text.len());
+        out.push_part(self, text);
+        out
     }
 
     fn do_slice_reverse(&self, range: Range<usize>) -> Self::Sliced {
-        if let PyKindStr::Ascii(s) = self.as_str_kind() {
-            let mut out = s[range].to_owned();
-            out.as_mut_slice().reverse();
-            return out.into();
+        if self.kind().is_ascii() {
+            let mut out = self.do_slice(range);
+            // SAFETY: any order of ASCII characters is ASCII.
+            unsafe { out.as_mut_bytes() }.reverse();
+            return out;
         }
-        let char_len = range.len();
         let bytes = self.data.char_range_to_bytes(range);
-        let mut out = Wtf8Buf::with_capacity(bytes.len());
+        let mut out = StrWriter::with_capacity(bytes.len());
         out.extend(self.as_wtf8()[bytes].code_points().rev());
-        // SAFETY: char_len is accurate
-        unsafe { Self::new_with_char_len(out, char_len) }
+        out
     }
 
     fn do_stepped_slice(&self, range: Range<usize>, step: usize) -> Self::Sliced {
         if let PyKindStr::Ascii(s) = self.as_str_kind() {
-            return s[range]
-                .as_slice()
-                .iter()
-                .copied()
-                .step_by(step)
-                .collect::<AsciiString>()
-                .into();
+            return gather_ascii(s[range].as_slice().iter().copied().step_by(step));
         }
         self.gather_chars(range.step_by(step))
     }
 
     fn do_stepped_slice_reverse(&self, range: Range<usize>, step: usize) -> Self::Sliced {
         if let PyKindStr::Ascii(s) = self.as_str_kind() {
-            return s[range]
-                .chars()
-                .rev()
-                .step_by(step)
-                .collect::<AsciiString>()
-                .into();
+            return gather_ascii(s[range].as_slice().iter().copied().rev().step_by(step));
         }
         self.gather_chars(range.rev().step_by(step))
     }
 
     fn empty() -> Self::Sliced {
-        Self::default()
+        StrWriter::new()
     }
 
     fn len(&self) -> usize {
@@ -2263,6 +2322,24 @@ impl PyPayload for PyUtf8Str {
     #[inline]
     fn class(ctx: &Context) -> &'static Py<PyType> {
         ctx.types.str_type
+    }
+
+    const HAS_TRAILING_DATA: bool = true;
+
+    #[inline(always)]
+    fn trailing_data(&self) -> &[u8] {
+        self.as_bytes()
+    }
+
+    #[inline]
+    unsafe fn set_trailing_data(&mut self, data: NonNull<u8>) {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.0.set_trailing_data(data) };
+    }
+
+    #[inline(always)]
+    fn trailing_size(&self) -> usize {
+        self.0.trailing_size()
     }
 
     const PAYLOAD_TYPE_ID: core::any::TypeId = core::any::TypeId::of::<PyStr>();
@@ -2376,6 +2453,10 @@ impl PyUtf8Str {
         unsafe { self.0.to_str().unwrap_unchecked() }
     }
 
+    pub(super) fn into_pystr(self) -> PyStr {
+        self.0
+    }
+
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         self.as_str().as_bytes()
@@ -2455,6 +2536,10 @@ impl AnyStrContainer<str> for String {
 
     fn push_str(&mut self, other: &str) {
         Self::push_str(self, other)
+    }
+
+    fn push_n(&mut self, ch: char, n: usize) {
+        self.extend(core::iter::repeat_n(ch, n));
     }
 }
 
@@ -2557,26 +2642,6 @@ impl AnyStr for str {
     }
 }
 
-impl AnyStrContainer<Wtf8> for Wtf8Buf {
-    fn new() -> Self {
-        Self::new()
-    }
-
-    fn with_capacity(capacity: usize) -> Self {
-        Self::with_capacity(capacity)
-    }
-
-    fn try_with_capacity(capacity: usize) -> Option<Self> {
-        let mut s = Self::new();
-        s.try_reserve_exact(capacity).ok()?;
-        Some(s)
-    }
-
-    fn push_str(&mut self, other: &Wtf8) {
-        self.push_wtf8(other)
-    }
-}
-
 impl anystr::AnyChar for CodePoint {
     fn bytes_len(self) -> usize {
         self.len_wtf8()
@@ -2585,10 +2650,12 @@ impl anystr::AnyChar for CodePoint {
 
 impl AnyStr for Wtf8 {
     type Char = CodePoint;
-    type Container = Wtf8Buf;
+    type Container = StrWriter;
 
     fn to_container(&self) -> Self::Container {
-        self.to_owned()
+        let mut container = StrWriter::with_capacity(self.len());
+        container.push_wtf8(self);
+        container
     }
 
     fn as_bytes(&self) -> &[u8] {
@@ -2700,6 +2767,10 @@ impl AnyStrContainer<AsciiStr> for AsciiString {
 
     fn push_str(&mut self, other: &AsciiStr) {
         Self::push_str(self, other)
+    }
+
+    fn push_n(&mut self, ch: AsciiChar, n: usize) {
+        self.extend(core::iter::repeat_n(ch, n));
     }
 }
 
@@ -2863,7 +2934,6 @@ impl AsRef<str> for PyUtf8StrInterned {
 mod tests {
     use super::*;
     use crate::{Context, Interpreter, Py};
-    use rustpython_common::wtf8::Wtf8Buf;
 
     #[test]
     fn str_title() {
@@ -2883,12 +2953,11 @@ mod tests {
             ("\u{01F2}", "\u{01F1}"),
             ("\u{01C5}", "\u{01C4}"),
         ];
-        for (title, input) in tests {
-            assert_eq!(
-                Context::genesis().new_str(input).title().as_str(),
-                Ok(title)
-            );
-        }
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            for (title, input) in tests {
+                assert_eq!(vm.ctx.new_str(input).title(vm).to_str(), Some(title));
+            }
+        });
     }
 
     #[test]
@@ -2946,7 +3015,7 @@ mod tests {
             .unwrap();
             let text = vm.ctx.new_str("abc");
             let translated = text.translate(translated, vm).unwrap();
-            assert_eq!(translated, Wtf8Buf::from("🎅xda"));
+            assert_eq!(translated.to_str(), Some("🎅xda"));
             let translated = text.translate(vm.ctx.new_int(3).into(), vm);
             assert_eq!("TypeError", &*translated.unwrap_err().class().name(),);
         })

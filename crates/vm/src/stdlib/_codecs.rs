@@ -236,8 +236,16 @@ mod _codecs {
     }
 
     #[pyfunction]
-    fn utf_8_decode(args: DecodeArgs, vm: &VirtualMachine) -> DecodeResult {
-        do_codec!(utf8::decode, args, vm)
+    fn utf_8_decode(args: DecodeArgs, vm: &VirtualMachine) -> PyResult<(PyStrRef, usize)> {
+        let valid = args.data.with_ref(|data| {
+            let text = core::str::from_utf8(data).ok()?;
+            Some((vm.ctx.new_str(text), data.len()))
+        });
+        if let Some(decoded) = valid {
+            return Ok(decoded);
+        }
+        let (text, consumed) = do_codec!(utf8::decode, args, vm)?;
+        Ok((vm.ctx.new_str(text), consumed))
     }
 
     #[pyfunction]

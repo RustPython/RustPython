@@ -114,6 +114,35 @@ pub trait PyPayload: MaybeTraverse + PyThreadingConstraint + Sized + 'static {
     /// reference-counted destruction, as required by tuple deallocation.
     const REVERSE_DEALLOC: bool = false;
 
+    /// Whether an exact instance keeps its data right behind the payload, in
+    /// the allocation of the object, as CPython's compact strings do.
+    ///
+    /// Such a payload is not in its final form before it is in an object: the
+    /// object is created with a copy of `trailing_data`, and the payload is
+    /// told where the copy is.
+    const HAS_TRAILING_DATA: bool = false;
+
+    /// The data to put behind the object.
+    #[inline(always)]
+    fn trailing_data(&self) -> &[u8] {
+        &[]
+    }
+
+    /// Use the copy of `trailing_data` at `data`, and free the original.
+    ///
+    /// # Safety
+    /// `data` must hold a copy of `trailing_data` that lives as long as the
+    /// payload does.
+    #[inline(always)]
+    unsafe fn set_trailing_data(&mut self, _data: NonNull<u8>) {}
+
+    /// How many bytes behind the payload belong to the object. It is zero for
+    /// an instance of a heap type, which owns its data in another allocation.
+    #[inline(always)]
+    fn trailing_size(&self) -> usize {
+        0
+    }
+
     /// Whether this type has a freelist. Types with freelists require
     /// immediate (non-deferred) GC untracking during dealloc to prevent
     /// race conditions when the object is reused.

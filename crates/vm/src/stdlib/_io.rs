@@ -166,7 +166,7 @@ mod _io {
         builtins::{
             PyBaseExceptionRef, PyByteArray, PyBytes, PyBytesRef, PyDict, PyInt, PyListRef,
             PyMemoryView, PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str,
-            PyUtf8StrRef,
+            PyUtf8StrRef, str_writer::StrWriter,
         },
         class::StaticType,
         common::lock::{
@@ -3299,7 +3299,7 @@ mod _io {
                 })?;
                 let wtf8 = s.as_wtf8();
                 if !wtf8.is_utf8() {
-                    let repr = s.repr(vm)?.as_str().to_owned();
+                    let repr = s.repr(vm)?;
                     return Err(vm.new_value_error(format!("illegal newline value: {repr}")));
                 }
                 let s_str = wtf8.as_str().expect("checked utf8");
@@ -3892,12 +3892,12 @@ mod _io {
             }
             // TODO: in-place editing of `str` when refcount == 1
             let decoded_chars_unused = &decoded_chars.as_wtf8()[chars_pos..];
-            let mut s = Wtf8Buf::with_capacity(decoded_chars_unused.len() + append_len);
+            let mut s = StrWriter::with_capacity(decoded_chars_unused.len() + append_len);
             s.push_wtf8(decoded_chars_unused);
             if let Some(append) = append {
-                s.push_wtf8(append.as_wtf8())
+                s.push_pystr(&append)
             }
-            Ok(PyStr::from(s).into_ref(&vm.ctx))
+            Ok(s.finish(&vm.ctx))
         }
 
         fn write_pending(&self, vm: &VirtualMachine) -> PyResult<()> {
@@ -4780,11 +4780,11 @@ mod _io {
                 } else if chunks.len() == 1 {
                     chunks.pop().unwrap()
                 } else {
-                    let mut ret = Wtf8Buf::with_capacity(chunks_bytes);
+                    let mut ret = StrWriter::with_capacity(chunks_bytes);
                     for chunk in chunks {
-                        ret.push_wtf8(chunk.as_wtf8())
+                        ret.push_pystr(&chunk)
                     }
-                    PyStr::from(ret).into_ref(&vm.ctx)
+                    ret.finish(&vm.ctx)
                 }
             } else {
                 drop(textio);
@@ -4840,7 +4840,8 @@ mod _io {
             let flush = line_buffering && (has_lf || data.contains_code_point('\r'.into()));
             let chunk = if let Some(replace_nl) = replace_nl {
                 if has_lf {
-                    PyStr::from(data.replace("\n".as_ref(), replace_nl.as_ref())).into_ref(&vm.ctx)
+                    vm.ctx
+                        .new_str(data.replace("\n".as_ref(), replace_nl.as_ref()))
                 } else {
                     text
                 }
@@ -4974,7 +4975,7 @@ mod _io {
                         // CPython's PyUnicode_Substring returns an exact str,
                         // not a view retaining the original subclass. Retaining
                         // it would delay its finalizer until after the next read.
-                        let string = PyStr::from(&line.as_wtf8()[range]).into_ref(&vm.ctx);
+                        let string = vm.ctx.new_str(&line.as_wtf8()[range]);
                         let length = string.byte_len();
                         Self(string, 0..length)
                     }
@@ -5010,7 +5011,7 @@ mod _io {
                         self.0
                     } else {
                         // TODO: try to use Arc::get_mut() on the str?
-                        PyStr::from(self.slice()).into_ref(&vm.ctx)
+                        vm.ctx.new_str(self.slice())
                     }
                 }
 
@@ -5022,10 +5023,10 @@ mod _io {
                     } else {
                         let remaining = self.slice();
                         let mut joined =
-                            Wtf8Buf::with_capacity(remaining.len() + decoded.byte_len());
+                            StrWriter::with_capacity(remaining.len() + decoded.byte_len());
                         joined.push_wtf8(remaining);
-                        joined.push_wtf8(decoded.as_wtf8());
-                        PyStr::from(joined).into_ref(&vm.ctx)
+                        joined.push_pystr(&decoded);
+                        joined.finish(&vm.ctx)
                     }
                 }
 
@@ -5139,11 +5140,11 @@ mod _io {
                     chunked += cur_line.byte_len();
                     chunks.push(cur_line);
                 }
-                let mut s = Wtf8Buf::with_capacity(chunked);
+                let mut s = StrWriter::with_capacity(chunked);
                 for chunk in chunks {
                     s.push_wtf8(chunk.slice())
                 }
-                PyStr::from(s).into_ref(&vm.ctx)
+                s.finish(&vm.ctx)
             } else if let Some(cur_line) = cur_line {
                 cur_line.slice_pystr(vm)
             } else {
@@ -5285,11 +5286,11 @@ mod _io {
                 if self.decoded_chars_used.bytes == 0 {
                     (decoded_chars.clone(), avail_chars)
                 } else {
-                    (PyStr::from(avail).into_ref(&vm.ctx), avail_chars)
+                    (vm.ctx.new_str(avail), avail_chars)
                 }
             } else {
                 let s = crate::common::str::get_codepoints(avail, 0..n);
-                (PyStr::from(s).into_ref(&vm.ctx), n)
+                (vm.ctx.new_str(s), n)
             };
             self.decoded_chars_used += Utf8size {
                 bytes: chars.byte_len(),
@@ -7252,7 +7253,7 @@ mod _io {
             EncodeMode::Text => {
                 let encoding = if is_console {
                     // Console IO always uses utf-8
-                    Some(PyUtf8Str::from("utf-8").into_ref(&vm.ctx))
+                    Some(vm.ctx.new_utf8_str("utf-8"))
                 } else {
                     match opts.encoding {
                         Some(enc) => Some(enc),
@@ -7470,8 +7471,8 @@ mod fileio {
         os::ErrorExt,
     };
     use crate::{
-        AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, TryFromObject, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyUtf8Str, PyUtf8StrRef},
+        AsObject, Py, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
+        builtins::{PyBaseExceptionRef, PyUtf8StrRef},
         convert::{IntoPyException, ToPyException},
         exceptions::ToOSErrorBuilder,
         function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer},
@@ -7575,9 +7576,7 @@ mod fileio {
                 None
             };
 
-            let mode_obj = args
-                .mode
-                .unwrap_or_else(|| PyUtf8Str::from("r").into_ref(&vm.ctx));
+            let mode_obj = args.mode.unwrap_or_else(|| vm.ctx.new_utf8_str("r"));
             let mode_str = mode_obj.as_str();
             let parsed = host_io::parse_fileio_mode(mode_str, zelf.mode.load())
                 .map_err(|e| vm.new_value_error(e.error_msg(mode_str)))?;

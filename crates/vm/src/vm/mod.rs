@@ -2009,7 +2009,7 @@ impl VirtualMachine {
             self.ctx
                 .new_str(value)
                 .repr(self)
-                .unwrap_or_else(|_| "?".to_owned())
+                .map_or_else(|_| "?".to_owned(), |repr| repr.to_string())
         };
         vm_eprintln!(self, "Python path configuration:");
         vm_eprintln!(
@@ -2034,7 +2034,7 @@ impl VirtualMachine {
             let value = self
                 .fsdecode(path.clone())
                 .and_then(|path| path.repr(self))
-                .unwrap_or_else(|_| "?".to_owned());
+                .map_or_else(|_| "?".to_owned(), |repr| repr.to_string());
             vm_eprintln!(self, "    {value},");
         }
         vm_eprintln!(self, "  ]");

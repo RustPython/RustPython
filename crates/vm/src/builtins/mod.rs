@@ -67,7 +67,9 @@ pub(crate) mod bool_;
 pub use bool_::PyBool;
 #[path = "str.rs"]
 pub(crate) mod pystr;
+pub(crate) mod str_writer;
 pub use pystr::{PyStr, PyStrInterned, PyStrRef, PyUtf8Str, PyUtf8StrInterned, PyUtf8StrRef};
+pub use str_writer::{IntoStrObject, IntoUtf8StrObject};
 #[path = "super.rs"]
 pub(crate) mod super_;
 pub use super_::PySuper;

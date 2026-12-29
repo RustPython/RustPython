@@ -2,11 +2,10 @@ use rustpython_common::wtf8::{Wtf8, Wtf8Buf};
 
 use crate::{
     AsObject, Py, PyExact, PyObject, PyObjectRef, PyPayload, PyRef, PyRefExact, VirtualMachine,
-    builtins::{PyStr, PyStrInterned, PyTypeRef},
+    builtins::{PyStr, PyStrInterned, PyTypeRef, str_writer::new_exact_str},
     common::lock::PyRwLock,
     convert::ToPyObject,
 };
-use alloc::borrow::ToOwned;
 use core::{borrow::Borrow, ops::Deref};
 
 #[derive(Debug)]
@@ -272,7 +271,7 @@ impl InternableString for String {
     #[inline]
     fn into_pyref_exact(self, str_type: PyTypeRef) -> PyRefExact<PyStr> {
         // SAFETY: the callers pass the str type.
-        unsafe { PyRefExact::new_unchecked(PyRef::new_ref(PyStr::from(self), str_type, None)) }
+        unsafe { new_exact_str(&*self, str_type) }
     }
 }
 
@@ -281,7 +280,8 @@ impl InternableString for &str {
 
     #[inline]
     fn into_pyref_exact(self, str_type: PyTypeRef) -> PyRefExact<PyStr> {
-        self.to_owned().into_pyref_exact(str_type)
+        // SAFETY: the callers pass the str type.
+        unsafe { new_exact_str(self, str_type) }
     }
 }
 
@@ -290,7 +290,7 @@ impl InternableString for Wtf8Buf {
 
     fn into_pyref_exact(self, str_type: PyTypeRef) -> PyRefExact<PyStr> {
         // SAFETY: the callers pass the str type.
-        unsafe { PyRefExact::new_unchecked(PyRef::new_ref(PyStr::from(self), str_type, None)) }
+        unsafe { new_exact_str(&*self, str_type) }
     }
 }
 
@@ -298,7 +298,8 @@ impl InternableString for &Wtf8 {
     type Interned = Wtf8;
 
     fn into_pyref_exact(self, str_type: PyTypeRef) -> PyRefExact<PyStr> {
-        self.to_owned().into_pyref_exact(str_type)
+        // SAFETY: the callers pass the str type.
+        unsafe { new_exact_str(self, str_type) }
     }
 }
 

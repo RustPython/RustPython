@@ -1,7 +1,5 @@
 // spell-checker: ignore compactlong compactlongs
 
-use crate::anystr::AnyStr;
-
 use crate::{
     AsObject, Py, PyExact, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, PyStackRef,
     TryFromObject, VirtualMachine,
@@ -16,6 +14,7 @@ use crate::{
         function::{PyBoundMethod, PyCell, PyCellRef, PyFunction, vectorcall_function},
         list::PyListIterator,
         range::PyRangeIterator,
+        str_writer::StrWriter,
         tuple::{PyTuple, PyTupleIterator, PyTupleRef},
     },
     bytecode::{
@@ -23,7 +22,7 @@ use crate::{
         SpecialMethod,
         oparg::{ResumeContext, ResumeLocation},
     },
-    convert::{ToPyObject, ToPyResult},
+    convert::ToPyResult,
     coroutine::Coro,
     exceptions::ExceptionCtor,
     function::{ArgMapping, Callee, Either, FuncArgs, PyMethodFlags},
@@ -4912,12 +4911,23 @@ impl ExecutingFrame<'_> {
             }
             */
             Instruction::BuildString { count: size } => {
-                let s = self
-                    .pop_multiple(size.get(arg) as usize)
-                    .map(|pyobj| pyobj.downcast::<PyStr>().ok())
-                    .collect::<Option<Wtf8Buf>>()
-                    .ok_or_else(|| bad_operand("BUILD_STRING expects strings", vm))?;
-                self.push_value(vm.ctx.new_str(s).into());
+                let count = size.get(arg) as usize;
+                let piece = |i| {
+                    self.nth_value((count - 1 - i) as u32)
+                        .downcast_ref::<PyStr>()
+                        .ok_or_else(|| bad_operand("BUILD_STRING expects strings", vm))
+                };
+                let mut len = 0;
+                for i in 0..count {
+                    len += piece(i)?.byte_len();
+                }
+                let mut joined = StrWriter::with_capacity(len);
+                for i in 0..count {
+                    joined.push_pystr(piece(i)?);
+                }
+                let joined = joined.finish(&vm.ctx);
+                self.pop_multiple(count).for_each(drop);
+                self.push_value(joined.into());
                 Ok(None)
             }
             Instruction::BuildTuple { count: size } => {
@@ -7037,10 +7047,10 @@ impl ExecutingFrame<'_> {
                     a.downcast_ref_if_exact::<PyStr>(vm),
                     b.downcast_ref_if_exact::<PyStr>(vm),
                 ) {
-                    let result = a_str.as_wtf8().py_add(b_str.as_wtf8());
+                    let result = PyStr::concat(a_str, b_str, &vm.ctx);
                     self.pop_stackref();
                     self.pop_stackref();
-                    self.push_value(result.to_pyobject(vm));
+                    self.push_value(result.into());
                     Ok(None)
                 } else {
                     self.execute_bin_op(vm, bytecode::BinaryOperator::Add)

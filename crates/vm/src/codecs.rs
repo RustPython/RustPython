@@ -20,7 +20,7 @@ use crate::{
     VirtualMachine,
     builtins::{
         PyBaseExceptionRef, PyByteArray, PyBytes, PyBytesRef, PyMemoryView, PyStr, PyStrRef,
-        PyTuple, PyTupleRef, PyUtf8Str, PyUtf8StrRef,
+        PyTuple, PyTupleRef, PyUtf8Str, PyUtf8StrRef, str_writer,
     },
     convert::ToPyObject,
     function::{ArgBytesLike, ArgNulFreeStr, OptionalArg, PyMethodDef},
@@ -574,13 +574,7 @@ impl CodecsRegistry {
             .downcast::<PyStr>()
             .map(|text| {
                 // _PyUnicode_Result canonicalizes only empty/Latin-1 singletons.
-                if text.is_empty() {
-                    vm.ctx.empty_str.to_owned()
-                } else if let Some(ch) = Context::latin1_singleton_index(&text) {
-                    vm.ctx.latin1_char(ch)
-                } else {
-                    text
-                }
+                str_writer::singleton(text.as_bytes(), &vm.ctx).unwrap_or(text)
             })
             .map_err(|obj| {
                 vm.new_type_error(format!(
@@ -636,6 +630,14 @@ impl CodecsRegistry {
             data = buffer;
             PyDecodeContext::new(encoding, &data, vm)
         };
+        // Text without errors is ASCII or UTF-8 already, and is copied right
+        // into the object. A lone surrogate is not valid UTF-8.
+        if matches!(fast, FastCodec::Utf8 | FastCodec::Ascii)
+            && let Ok(text) = core::str::from_utf8(&ctx.data)
+            && (fast == FastCodec::Utf8 || text.is_ascii())
+        {
+            return Ok(Some(vm.ctx.new_str(text)));
+        }
         let errors_handler = ErrorsHandler::new(errors, vm);
         let (decoded, _consumed) = match fast {
             FastCodec::Utf8 => crate::common::encodings::utf8::decode(ctx, &errors_handler, true)?,
