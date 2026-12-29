@@ -968,22 +968,6 @@ impl SymbolTableAnalyzer {
         {
             self.validate_nonlocal(symbol)?;
         }
-        // AnnAssign's evaluator closes over the synthetic namespace cell.
-        // A class-local spelling of __classdict__ still resolves through
-        // that namespace (then globals), not through the synthetic cell
-        // as a fallback value. Keep the closure slot independent of lookup.
-        if st_typ == CompilerScope::Annotation
-            && symbol.name == "__classdict__"
-            && symbol.scope == SymbolScope::Free
-            && let Some(class_symbol) = class_entry.and_then(|symbols| symbols.get(&symbol.name))
-            && class_symbol.is_bound()
-            && !class_symbol.flags.intersects(
-                SymbolFlags::DEF_NONLOCAL | SymbolFlags::DEF_GLOBAL | SymbolFlags::DEF_COMP_ITER,
-            )
-        {
-            symbol.scope = SymbolScope::GlobalImplicit;
-            symbol.flags.insert(SymbolFlags::DEF_FREE_CLASS);
-        }
         match symbol.scope {
             SymbolScope::Free if symbol.flags.contains(SymbolFlags::DEF_NONLOCAL) => {
                 self.found_in_outer_scope(&symbol.name);
@@ -1425,8 +1409,21 @@ impl SymbolTableBuilder<'_> {
             .unwrap();
         self.tables.push(*annotation_table);
 
-        if can_see_class_scope && !self.future_annotations {
-            self.add_classdict_freevar();
+        if needs_annotation_block && can_see_class_scope && !self.future_annotations {
+            // Keep the class cell independently of how the annotation's
+            // __classdict__ name resolves (including an explicit global).
+            let parent = self.tables.len() - 2;
+            if self.tables[parent].typ == CompilerScope::Class {
+                self.tables[parent].needs_classdict = true;
+            }
+            let table = self.tables.last_mut().unwrap();
+            let name = Name::new_static("__classdict__");
+            table
+                .symbols
+                .entry(name.clone())
+                .or_insert_with(|| Symbol::new(name))
+                .flags
+                .insert(SymbolFlags::USE);
         }
     }
 
@@ -1440,17 +1437,6 @@ impl SymbolTableBuilder<'_> {
         // Store back to parent's annotation_block (not sub_tables)
         let parent = self.tables.last_mut().unwrap();
         parent.annotation_block = Some(Box::new(table));
-    }
-
-    fn add_classdict_freevar(&mut self) {
-        let table = self.tables.last_mut().unwrap();
-        let name = Name::new_static("__classdict__");
-        let symbol = table
-            .symbols
-            .entry(name.clone())
-            .or_insert_with(|| Symbol::new(name));
-        symbol.scope = SymbolScope::Free;
-        symbol.flags.insert(SymbolFlags::USE);
     }
 
     /// Walk up the scope chain to determine if we're inside an async function.

@@ -240,3 +240,19 @@ for declaration in ("class C:", "class C[T]:"):
     exec(source, namespace)
     with assert_raises(NameError):
         namespace["C"].__annotations__
+
+    # An explicit global bypasses the class dictionary; the same evaluator
+    # may still use the cell to resolve a different, class-local name.
+    for branch in ("    ", "        "):
+        source = declaration + "\n    global __classdict__\n    tag = 'local'\n"
+        if branch == "        ":
+            source += "    if True:\n"
+        source += branch + "value: (__classdict__, tag)"
+        namespace = {"__classdict__": "global"}
+        exec(source, namespace)
+        assert namespace["C"].__annotations__["value"] == ("global", "local")
+
+        namespace = {}
+        exec(source, namespace)
+        with assert_raises(NameError):
+            namespace["C"].__annotations__

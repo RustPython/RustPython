@@ -31860,6 +31860,45 @@ def f():
     }
 
     #[test]
+    fn class_annotation_classdict_global_is_separate_from_namespace_cell() {
+        for (expression, freevars, loads_global) in [
+            ("__classdict__", &[][..], true),
+            ("(__classdict__, tag)", &["__classdict__"][..], true),
+            ("(lambda: __classdict__)()", &["__classdict__"][..], false),
+        ] {
+            let code = compile_exec(&format!(
+                "class C:\n    global __classdict__\n    tag = int\n    value: {expression}\n"
+            ));
+            let class = find_code(&code, "C").expect("missing class code");
+            assert!(
+                class
+                    .cellvars
+                    .iter()
+                    .any(|name| name.as_str() == "__classdict__")
+            );
+            let evaluator =
+                find_code(&class, "__annotate__").expect("missing annotation evaluator");
+            assert_eq!(
+                evaluator
+                    .freevars
+                    .iter()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>(),
+                freevars,
+                "{expression}"
+            );
+            assert_eq!(
+                evaluator
+                    .instructions
+                    .iter()
+                    .any(|unit| matches!(unit.op, Instruction::LoadGlobal { .. })),
+                loads_global,
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
     fn class_comprehension_target_does_not_hide_synthetic_classdict() {
         let comp = "    xs = [__classdict__ for __classdict__ in ()]\n";
         for body in [
