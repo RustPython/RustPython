@@ -209,10 +209,10 @@ rustpython-doc = { path = "crates/doc", version = "0.6.1" }
 
 # Use the RustPython Ruff fork for RustPython public `_ast` metadata.
 # Pin the registry versions to the Git revision's release so Cargo packages use the same AST API.
-ruff_python_parser = { package = "rustpython-ruff_python_parser", version = "=0.17.7", features = ["stacker"], git = "https://github.com/RustPython/ruff.git", rev = "9b0a8c64be56884f80416a8b5eccc0ab8c3afecf" }
-ruff_python_ast = { package = "rustpython-ruff_python_ast", version = "=0.17.7", git = "https://github.com/RustPython/ruff.git", rev = "9b0a8c64be56884f80416a8b5eccc0ab8c3afecf" }
-ruff_text_size = { package = "rustpython-ruff_text_size", version = "=0.17.7", git = "https://github.com/RustPython/ruff.git", rev = "9b0a8c64be56884f80416a8b5eccc0ab8c3afecf" }
-ruff_source_file = { package = "rustpython-ruff_source_file", version = "=0.17.7", git = "https://github.com/RustPython/ruff.git", rev = "9b0a8c64be56884f80416a8b5eccc0ab8c3afecf" }
+ruff_python_parser = { package = "rustpython-ruff_python_parser", version = "=0.17.7", features = ["stacker"], git = "https://github.com/RustPython/ruff.git", rev = "763a5b463ac4a0c019de64ab68f9a778edb27efe" }
+ruff_python_ast = { package = "rustpython-ruff_python_ast", version = "=0.17.7", git = "https://github.com/RustPython/ruff.git", rev = "763a5b463ac4a0c019de64ab68f9a778edb27efe" }
+ruff_text_size = { package = "rustpython-ruff_text_size", version = "=0.17.7", git = "https://github.com/RustPython/ruff.git", rev = "763a5b463ac4a0c019de64ab68f9a778edb27efe" }
+ruff_source_file = { package = "rustpython-ruff_source_file", version = "=0.17.7", git = "https://github.com/RustPython/ruff.git", rev = "763a5b463ac4a0c019de64ab68f9a778edb27efe" }
 
 der = { version = "0.8", features = ["alloc", "oid", "pem", "zeroize"] }
 phf = { version = "0.14.0", default-features = false, features = ["macros"]}
@@ -256,8 +256,8 @@ lexical-parse-float = "1.0.6"
 libc = "0.2.186"
 libffi = "5"
 libloading = "0.9"
-xz = { version = "0.4.6-rc.0", git = "https://github.com/simnalamburt/xz-rs.git", rev = "9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9" }
-xz-sys = { version = "0.4.6-rc.0", git = "https://github.com/simnalamburt/xz-rs.git", rev = "9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9" }
+xz = { version = "0.4.6-rc.1", git = "https://github.com/simnalamburt/xz-rs.git", rev = "8933858437a3c772ae7cee70d5fd8f1999a7f4b5" }
+xz-sys = { version = "0.4.6-rc.1", git = "https://github.com/simnalamburt/xz-rs.git", rev = "8933858437a3c772ae7cee70d5fd8f1999a7f4b5" }
 libsqlite3-sys = "0.40"
 libz-rs-sys = "0.6"
 zlib-rs = { version = "=0.6.8", default-features = false, features = ["rust-allocator", "__internal-api"] }

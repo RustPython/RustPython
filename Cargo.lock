@@ -3572,7 +3572,7 @@ dependencies = [
 [[package]]
 name = "ruff_unicode_names2"
 version = "0.0.24"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "phf 0.14.0",
  "ruff_unicode_names2_generator",
@@ -3581,7 +3581,7 @@ dependencies = [
 [[package]]
 name = "ruff_unicode_names2_generator"
 version = "0.0.24"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "phf_codegen 0.14.0",
  "rand 0.10.4",
@@ -4001,7 +4001,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_python_ast"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "aho-corasick",
  "arrayvec",
@@ -4022,7 +4022,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_python_parser"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -4046,7 +4046,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_python_trivia"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "bstr",
  "itertools 0.15.0",
@@ -4061,7 +4061,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_source_file"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "memchr",
  "rustpython-ruff_text_size",
@@ -4070,7 +4070,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_text_size"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
+source = "git+https://github.com/RustPython/ruff.git?rev=763a5b463ac4a0c019de64ab68f9a778edb27efe#763a5b463ac4a0c019de64ab68f9a778edb27efe"
 dependencies = [
  "get-size2",
 ]
@@ -5408,16 +5408,16 @@ checksum = "2f45bb2c13fec6a6cb4c0f76a7e94839e110a14ec803ec2940777a94c347bc52"
 
 [[package]]
 name = "xz"
-version = "0.4.6-rc.0"
-source = "git+https://github.com/simnalamburt/xz-rs.git?rev=9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9#9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9"
+version = "0.4.6-rc.1"
+source = "git+https://github.com/simnalamburt/xz-rs.git?rev=8933858437a3c772ae7cee70d5fd8f1999a7f4b5#8933858437a3c772ae7cee70d5fd8f1999a7f4b5"
 dependencies = [
  "xz-core",
 ]
 
 [[package]]
 name = "xz-core"
-version = "0.1.0-rc.0"
-source = "git+https://github.com/simnalamburt/xz-rs.git?rev=9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9#9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9"
+version = "0.1.0-rc.1"
+source = "git+https://github.com/simnalamburt/xz-rs.git?rev=8933858437a3c772ae7cee70d5fd8f1999a7f4b5#8933858437a3c772ae7cee70d5fd8f1999a7f4b5"
 dependencies = [
  "libc",
  "memchr",
@@ -5426,8 +5426,8 @@ dependencies = [
 
 [[package]]
 name = "xz-sys"
-version = "0.4.6-rc.0"
-source = "git+https://github.com/simnalamburt/xz-rs.git?rev=9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9#9a7ed11ad9cf6f7e74f476e8735a95b09be52ba9"
+version = "0.4.6-rc.1"
+source = "git+https://github.com/simnalamburt/xz-rs.git?rev=8933858437a3c772ae7cee70d5fd8f1999a7f4b5#8933858437a3c772ae7cee70d5fd8f1999a7f4b5"
 dependencies = [
  "libc",
  "xz-core",

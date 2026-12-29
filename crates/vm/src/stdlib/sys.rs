@@ -6,7 +6,7 @@ use crate::{Py, PyPayload, PyResult, VirtualMachine, builtins::PyModule, convert
 pub(crate) use sys::SandboxStdio;
 pub(crate) use sys::clear_tracing;
 pub use sys::{COPYRIGHT, PLATFORM};
-pub(crate) use sys::{DOC, MAXSIZE, RUST_MULTIARCH, UnraisableHookArgsData, module_def, multiarch};
+pub(crate) use sys::{DOC, MAXSIZE, MULTIARCH, RUST_MULTIARCH, UnraisableHookArgsData, module_def};
 
 #[pymodule(name = "_jit")]
 mod sys_jit {
@@ -64,9 +64,7 @@ pub mod sys {
 
     /// Convert Rust target triple to CPython-style multiarch
     /// e.g., "x86_64-unknown-linux-gnu" -> "x86_64-linux-gnu"
-    pub(crate) fn multiarch() -> String {
-        RUST_MULTIARCH.replace("-unknown", "")
-    }
+    pub(crate) const MULTIARCH: &str = env!("RUSTPYTHON_CPYTHON_MULTIARCH");
 
     #[pymodule(name = "monitoring", with(super::monitoring::sys_monitoring))]
     pub(super) mod monitoring {}
@@ -97,7 +95,7 @@ pub mod sys {
     }
 
     // Lightweight stdio wrapper for sandbox mode (no host_env).
-    // Directly uses Rust's std::io for stdin/stdout/stderr without FileIO.
+    // Directly uses Rust's std::io for stdout/stderr without FileIO.
     #[cfg(not(native_host_io))]
     #[pyclass(no_attr, name = "_SandboxStdio")]
     #[derive(Debug, PyPayload)]
@@ -133,22 +131,8 @@ pub mod sys {
         }
 
         #[pymethod]
-        fn readline(&self, size: OptionalArg<isize>, vm: &VirtualMachine) -> PyResult<String> {
-            if self.fd != 0 {
-                return Err(vm.new_os_error("not readable"));
-            }
-            let size = size.unwrap_or(-1);
-            if size == 0 {
-                return Ok(String::new());
-            }
-            let mut line = String::new();
-            std::io::stdin()
-                .read_line(&mut line)
-                .map_err(|e| vm.new_os_error(e.to_string()))?;
-            if size > 0 {
-                line.truncate(size as usize);
-            }
-            Ok(line)
+        fn readline(&self, _size: OptionalArg<isize>, vm: &VirtualMachine) -> PyResult<String> {
+            Err(vm.new_os_error("not readable"))
         }
 
         #[pymethod]
@@ -250,7 +234,7 @@ pub mod sys {
     #[pyattr(name = "maxsize")]
     pub(crate) const MAXSIZE: isize = isize::MAX;
     #[pyattr(name = "maxunicode")]
-    const MAXUNICODE: u32 = core::char::MAX as u32;
+    const MAXUNICODE: u32 = char::MAX as u32;
 
     #[pyattr(name = "platform")]
     pub const PLATFORM: &CStr = cfg_select! {
@@ -696,7 +680,7 @@ pub mod sys {
         py_namespace!(vm, {
             "name" => ctx.new_str(NAME),
             "cache_tag" => ctx.new_str(cache_tag),
-            "_multiarch" => ctx.new_str(multiarch()),
+            "_multiarch" => ctx.new_str(MULTIARCH),
             "version" => PyVersionInfo::from_data(VersionInfoData::IMPLEMENTATION, vm),
             "hexversion" => ctx.new_int(version::VERSION_HEX_IMPL),
             "supports_isolated_interpreters" =>
@@ -743,6 +727,18 @@ pub mod sys {
             .clone()
             .map(|value| vm.fsdecode(value))
             .transpose()
+    }
+
+    #[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+    #[pyfunction]
+    pub fn getdlopenflags(vm: &VirtualMachine) -> i32 {
+        vm.state.dlopen_flags.load(Ordering::Relaxed)
+    }
+
+    #[cfg(all(unix, not(target_os = "wasi"), feature = "host_env"))]
+    #[pyfunction]
+    pub fn setdlopenflags(flags: i32, vm: &VirtualMachine) {
+        vm.state.dlopen_flags.store(flags, Ordering::Relaxed);
     }
 
     #[pyattr(name = "version")]
@@ -2313,6 +2309,6 @@ pub(crate) fn sysconfigdata_name() -> String {
         "_sysconfigdata_{}_{}_{}",
         sys::ABIFLAGS,
         sys::PLATFORM.to_string_lossy(),
-        sys::multiarch()
+        sys::MULTIARCH
     )
 }

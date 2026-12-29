@@ -626,8 +626,10 @@ fn run_repl(vm: &VirtualMachine, startup: bool) -> PyResult<u32> {
     vm.check_signals()?;
     vm.audit("cpython.run_stdin", || ())?;
 
-    let tty = std::io::stdin().is_terminal();
-    if tty
+    // _pyrepl needs os for its terminal backend, even to decide whether
+    // to fall back to the basic REPL.
+    if cfg!(feature = "host_env")
+        && std::io::stdin().is_terminal()
         && (vm.state.config.settings.ignore_environment
             || env::var_os("PYTHON_BASIC_REPL").is_none_or(|value| value.is_empty()))
     {

@@ -400,13 +400,15 @@ impl RawMemoryView {
 }
 
 #[cfg(unix)]
-pub use libc::{RTLD_GLOBAL, RTLD_LOCAL};
+pub use libc::{RTLD_GLOBAL, RTLD_LOCAL, RTLD_NOW};
 
 #[cfg(not(unix))]
 pub const RTLD_LOCAL: i32 = 0;
 #[cfg(not(unix))]
 pub const RTLD_GLOBAL: i32 = 0;
 pub const SIZEOF_TIME_T: usize = core::mem::size_of::<TimeT>();
+#[cfg(all(unix, not(target_os = "wasi")))]
+pub const DLOPEN_DEFAULT_FLAGS: i32 = RTLD_NOW | RTLD_LOCAL;
 
 /// `_ctypes` call flags (`_flags_` on a function pointer).
 pub const FUNCFLAG_STDCALL: u32 = 0x0;
@@ -421,11 +423,13 @@ pub const DICTFLAG_FINAL: u32 = 0x1000;
 pub const CTYPES_MAX_ARGCOUNT: usize = 1024;
 
 #[cfg(all(unix, not(target_os = "wasi")))]
+#[inline]
 pub fn dlopen_mode(load_flags: Option<i32>) -> i32 {
-    load_flags.unwrap_or(libc::RTLD_NOW | libc::RTLD_LOCAL) | libc::RTLD_NOW
+    load_flags.unwrap_or(DLOPEN_DEFAULT_FLAGS) | libc::RTLD_NOW
 }
 
 #[cfg(not(all(unix, not(target_os = "wasi"))))]
+#[inline]
 pub fn dlopen_mode(load_flags: Option<i32>) -> i32 {
     load_flags.unwrap_or(0)
 }

@@ -13,9 +13,9 @@ fn unrelated_thread_states_preserve_user_signal_wakeup() {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     let (sender, receiver) = rustpython_vm::signal::user_signal_channel();
-    let interp = Interpreter::with_init(Default::default(), |vm| {
-        vm.set_user_signal_channel(receiver);
-    });
+    let interp = Interpreter::builder(Default::default())
+        .user_signal_channel(receiver)
+        .build();
     let worker = interp.enter(|vm| vm.new_thread());
     let helper = interp.enter(|vm| vm.new_thread());
     let called = Arc::new(AtomicBool::new(false));
@@ -40,9 +40,9 @@ fn unrelated_thread_states_preserve_user_signal_wakeup() {
 
     // A different receiver must not consume this channel's wakeup either.
     let (other_sender, other_receiver) = rustpython_vm::signal::user_signal_channel();
-    let other = Interpreter::with_init(Default::default(), |vm| {
-        vm.set_user_signal_channel(other_receiver);
-    });
+    let other = Interpreter::builder(Default::default())
+        .user_signal_channel(other_receiver)
+        .build();
     called.store(false, Ordering::Release);
     let callback_called = called.clone();
     sender

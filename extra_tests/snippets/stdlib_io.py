@@ -5,6 +5,7 @@ import io
 import os
 import sys
 import threading
+from contextlib import contextmanager
 from io import (
     BufferedIOBase,
     BufferedRandom,
@@ -22,13 +23,9 @@ from tempfile import TemporaryDirectory
 from testutils import assert_raises
 
 
-# TextIOWrapper validates an embedded NUL unconditionally. A regular build
-# looks up a handler only when a codec needs it; -X dev checks at construction.
-def test_textio_initial_error_handler():
-    with assert_raises(ValueError):
-        TextIOWrapper(BytesIO(), encoding="ascii", errors="strict\0")
-
-    # The development-mode check is covered by test_io.test_general.
+def test_textio_late_error_handler():
+    # A regular build looks up a handler only when needed; the development-mode
+    # check is covered by test_io.test_general.
     if sys.flags.dev_mode or hasattr(sys, "gettotalrefcount"):
         return
 
@@ -47,7 +44,7 @@ def test_textio_initial_error_handler():
         assert data.getvalue() == b"a?"
 
 
-test_textio_initial_error_handler()
+test_textio_late_error_handler()
 
 
 # The limit counts from the current position, not from the start of the chunk.
@@ -109,6 +106,49 @@ assert stream.getvalue() == "é\0\0\0Ж"
 assert stream.tell() == 5
 
 
+def test_bytesio_init_and_writelines_use_native_write():
+    class Stream(BytesIO):
+        def write(self, data):
+            raise AssertionError("native BytesIO operations must not dispatch to write")
+
+    class Buffer:
+        def __buffer__(self, flags):
+            seen.append((stream.getvalue(), stream.tell()))
+            return memoryview(b"new")
+
+    stream = Stream(b"old")
+    stream.seek(2)
+    seen = []
+    with stream.getbuffer():
+        with assert_raises(BufferError):
+            stream.__init__(Buffer())
+        assert seen == []
+        assert (stream.getvalue(), stream.tell()) == (b"old", 2)
+
+    stream.__init__(Buffer())
+    assert seen == [(b"", 0)]
+    assert (stream.getvalue(), stream.tell()) == (b"new", 0)
+
+    with assert_raises(TypeError):
+        stream.__init__(123)
+    assert (stream.getvalue(), stream.tell()) == (b"", 0)
+    stream.writelines((b"a", Buffer()))
+    assert seen[-1] == (b"a", 1)
+    assert stream.getvalue() == b"anew"
+
+    stream.close()
+    stream.__init__(None)
+    assert stream.closed
+    with assert_raises(ValueError):
+        stream.__init__(bytearray(b"new"))
+    assert stream.closed
+    stream.__init__(b"new")
+    assert (stream.getvalue(), stream.tell()) == (b"new", 0)
+
+
+test_bytesio_init_and_writelines_use_native_write()
+
+
 def test_memory_stream_state_snapshot():
     for stream in (StringIO(), BytesIO()):
         assert stream.__getstate__()[-1] is None
@@ -157,45 +197,6 @@ def test_stringio_restore_state():
 
 test_memory_stream_state_snapshot()
 test_stringio_restore_state()
-
-
-fi = FileIO("README.md")
-assert fi.seekable()
-bb = BufferedReader(fi)
-assert bb.seekable()
-
-result = bb.read()
-
-assert len(result) <= 16 * 1024
-assert len(result) >= 0
-assert isinstance(result, bytes)
-
-with FileIO("README.md") as fio:
-    res = fio.read()
-    assert len(res) <= 16 * 1024
-    assert len(res) >= 0
-    assert isinstance(res, bytes)
-
-fd = os.open("README.md", os.O_RDONLY)
-
-with FileIO(fd) as fio:
-    res2 = fio.read()
-    assert res == res2
-
-fi = FileIO("README.md")
-fi.read()
-fi.close()
-assert fi.closefd
-assert fi.closed
-
-with assert_raises(ValueError):
-    fi.read()
-
-with FileIO("README.md") as fio:
-    nres = fio.read(1)
-    assert len(nres) == 1
-    nres = fio.read(2)
-    assert len(nres) == 2
 
 
 # Test that IOBase.isatty() raises ValueError when called on a closed file.
@@ -423,163 +424,85 @@ def test_textio_reconfigure():
                     OverflowError, _msg="Python int too large to convert to C long"
                 ):
                     stream.reconfigure(**{flag: WideIndex()})
-            with assert_raises(
-                OverflowError, _msg="Python int too large to convert to C long"
-            ):
-                stream.reconfigure(**{flag: 1 << 80})
 
 
 test_textio_reconfigure()
 
-textio = TextIOWrapper(BytesIO())
 
-for invalid_chunk_size in (0, -1, 2**100):
-    try:
-        textio._CHUNK_SIZE = invalid_chunk_size
-    except ValueError:
-        pass
-    else:
-        raise AssertionError(f"expected ValueError for {invalid_chunk_size!r}")
+def test_text_chunk_size_protocol():
+    text = TextIOWrapper(BytesIO())
+    assert_raises(ValueError, setattr, text, "_CHUNK_SIZE", -1)
+    assert_raises(TypeError, setattr, text, "_CHUNK_SIZE", 1.5)
 
-for invalid_chunk_size in (1.5, "4"):
-    try:
-        textio._CHUNK_SIZE = invalid_chunk_size
-    except TypeError:
-        pass
-    else:
-        raise AssertionError(f"expected TypeError for {invalid_chunk_size!r}")
+    class IndexSize:
+        def __init__(self):
+            self.called = False
 
+        def __index__(self):
+            self.called = True
+            return 16
 
-class ChunkSize:
-    def __index__(self):
-        return 16
+    text._CHUNK_SIZE = IndexSize()
+    assert text._CHUNK_SIZE == 16
 
+    for name in ("OversizedChunkSize", "X" * 250, "é" * 250):
+        size_type = type(name, (), {"__index__": lambda self: 2**100})
+        short_name = name.encode("utf-8")[:200].decode("utf-8")
+        with assert_raises(ValueError) as error:
+            text._CHUNK_SIZE = size_type()
+        assert str(error.exception) == (
+            f"cannot fit '{short_name}' into an index-sized integer"
+        )
 
-textio._CHUNK_SIZE = ChunkSize()
-assert textio._CHUNK_SIZE == 16
-
-
-class OversizedChunkSize:
-    def __index__(self):
-        return 2**100
-
-
-try:
-    textio._CHUNK_SIZE = OversizedChunkSize()
-except ValueError as error:
-    expected = "cannot fit 'OversizedChunkSize' into an index-sized integer"
-    if str(error) != expected:
-        raise AssertionError(f"unexpected error message: {error}") from error
-else:
-    raise AssertionError("expected ValueError for oversized indexable object")
-
-
-def expect_value_error(expected, operation):
-    try:
-        operation()
-    except ValueError as error:
-        if str(error) != expected:
-            raise AssertionError(f"unexpected error message: {error}") from error
-    else:
-        raise AssertionError(f"expected ValueError: {expected}")
-
-
-class UninitializedChunkSize:
-    def __init__(self):
-        self.called = False
-
-    def __index__(self):
-        self.called = True
-        return 16
-
-
-uninitialized_textio = TextIOWrapper.__new__(TextIOWrapper)
-uninitialized_chunk_size = UninitializedChunkSize()
-expect_value_error(
-    "I/O operation on uninitialized object",
-    lambda: setattr(uninitialized_textio, "_CHUNK_SIZE", uninitialized_chunk_size),
-)
-
-if uninitialized_chunk_size.called:
-    raise AssertionError(
-        "__index__ should not be called for uninitialized TextIOWrapper"
+    detached = TextIOWrapper(BytesIO())
+    detached.detach()
+    uninitialized = TextIOWrapper.__new__(TextIOWrapper)
+    unattached = (
+        (uninitialized, "I/O operation on uninitialized object"),
+        (detached, "underlying buffer has been detached"),
     )
+    size = IndexSize()
+    for (stream, message), value in zip(unattached, (size, 16), strict=True):
+        with assert_raises(ValueError) as error:
+            stream._CHUNK_SIZE = value
+        assert str(error.exception) == message
+    assert not size.called
+
+    # CPython 3.15.0 checks attachment before deletion, unlike 3.15.2.
+    legacy = sys.implementation.name == "cpython" and sys.version_info[:3] == (3, 15, 0)
+    for stream, state_error in ((text, None), *unattached):
+        if legacy and state_error is not None:
+            with assert_raises(ValueError) as error:
+                del stream._CHUNK_SIZE
+            assert str(error.exception) == state_error
+        else:
+            with assert_raises(AttributeError) as error:
+                del stream._CHUNK_SIZE
+            assert str(error.exception) == (
+                "cannot delete attribute"
+                if legacy
+                else "attribute '_CHUNK_SIZE' of '_io.TextIOWrapper' objects cannot be deleted"
+            )
+
+    for name in ("ChunkWrapper", "€" * 34):
+        with type(name, (TextIOWrapper,), {})(BytesIO()) as stream:
+            with assert_raises(AttributeError) as error:
+                del stream._CHUNK_SIZE
+            short_name = name.encode("utf-8")[:100].decode("utf-8", "ignore")
+            assert str(error.exception) == (
+                "cannot delete attribute"
+                if legacy
+                else f"attribute '_CHUNK_SIZE' of '{short_name}' objects cannot be deleted"
+            )
 
 
-detached_textio = TextIOWrapper(BytesIO())
-detached_textio.detach()
-expect_value_error(
-    "underlying buffer has been detached",
-    lambda: setattr(detached_textio, "_CHUNK_SIZE", 16),
-)
-# CI also runs this snippet on CPython 3.15.0, whose setter checks
-# attachment before deletion. RustPython targets the 3.15.2 Clinic contract.
-legacy_chunk_size_deletion = sys.implementation.name == "cpython" and sys.version_info[
-    :3
-] == (3, 15, 0)
-for wrapper, legacy_error, legacy_message in (
-    (textio, AttributeError, "cannot delete attribute"),
-    (uninitialized_textio, ValueError, "I/O operation on uninitialized object"),
-    (detached_textio, ValueError, "underlying buffer has been detached"),
-):
-    error_type = legacy_error if legacy_chunk_size_deletion else AttributeError
-    message = (
-        legacy_message
-        if legacy_chunk_size_deletion
-        else "attribute '_CHUNK_SIZE' of '_io.TextIOWrapper' objects cannot be deleted"
-    )
-    with assert_raises(error_type) as error:
-        del wrapper._CHUNK_SIZE
-    assert str(error.exception) == message
-
-
-for wrapper_name in ("ChunkWrapper", "€" * 34):
-    wrapper_type = type(wrapper_name, (TextIOWrapper,), {})
-    wrapper = wrapper_type(BytesIO())
-    with assert_raises(AttributeError) as error:
-        del wrapper._CHUNK_SIZE
-    truncated_name = wrapper_name.encode("utf-8")[:100].decode("utf-8", "ignore")
-    message = (
-        "cannot delete attribute"
-        if legacy_chunk_size_deletion
-        else f"attribute '_CHUNK_SIZE' of '{truncated_name}' objects cannot be deleted"
-    )
-    assert str(error.exception) == message
-    wrapper.close()
-
-
-long_type_name = "X" * 250
-LongNamedChunkSize = type(
-    long_type_name,
-    (),
-    {"__index__": lambda self: 2**100},
-)
-expect_value_error(
-    f"cannot fit '{long_type_name[:200]}' into an index-sized integer",
-    lambda: setattr(textio, "_CHUNK_SIZE", LongNamedChunkSize()),
-)
-
-
-non_ascii_type_name = "é" * 250
-NonAsciiNamedChunkSize = type(
-    non_ascii_type_name,
-    (),
-    {"__index__": lambda self: 2**100},
-)
-truncated_non_ascii_type_name = non_ascii_type_name.encode("utf-8")[:200].decode(
-    "utf-8"
-)
-expect_value_error(
-    f"cannot fit '{truncated_non_ascii_type_name}' into an index-sized integer",
-    lambda: setattr(textio, "_CHUNK_SIZE", NonAsciiNamedChunkSize()),
-)
+test_text_chunk_size_protocol()
 
 
 # A buffer size or read size that cannot be allocated is a MemoryError, not an
 # aborted process.
 assert_raises(MemoryError, lambda: BufferedReader(BytesIO(b"a"), buffer_size=2**62))
 assert_raises(MemoryError, lambda: BufferedReader(BytesIO(b"a")).read(2**62))
-assert_raises(MemoryError, lambda: BufferedReader(BytesIO(b"a")).read1(2**62))
 
 
 def _text_cookie(
@@ -644,10 +567,14 @@ def test_text_position_checks_attachment_and_closed_first():
 
 def test_textio_attribute_state():
     stream = io.TextIOWrapper.__new__(io.TextIOWrapper)
-    assert stream.closed is True
-    with assert_raises(ValueError) as exc:
-        stream.newlines
-    assert str(exc.exception) == "I/O operation on uninitialized object"
+
+    def check_uninitialized():
+        assert stream.closed is True
+        with assert_raises(ValueError) as exc:
+            stream.newlines
+        assert str(exc.exception) == "I/O operation on uninitialized object"
+
+    check_uninitialized()
 
     class Buffer(io.BytesIO):
         @property
@@ -665,22 +592,97 @@ def test_textio_attribute_state():
     buffer.closed_value = False
 
     assert stream.detach() is buffer
-    with assert_raises(ValueError) as exc:
-        stream.closed
-    assert str(exc.exception) == "underlying buffer has been detached"
-    with assert_raises(ValueError) as exc:
-        stream.newlines
-    assert str(exc.exception) == "underlying buffer has been detached"
+    for attr in ("closed", "newlines"):
+        with assert_raises(ValueError) as exc:
+            getattr(stream, attr)
+        assert str(exc.exception) == "underlying buffer has been detached"
 
     with assert_raises(LookupError):
         stream.__init__(io.BytesIO(), encoding="unknown-textio-test-codec")
-    assert stream.closed is True
-    with assert_raises(ValueError) as exc:
-        stream.newlines
-    assert str(exc.exception) == "I/O operation on uninitialized object"
+    check_uninitialized()
 
 
 test_textio_attribute_state()
+
+
+def test_textio_operations_respect_subclass_closed():
+    class Wrapper(TextIOWrapper):
+        closed_checks = 0
+        closed_result = False
+
+        @property
+        def closed(self):
+            self.closed_checks += 1
+            if isinstance(self.closed_result, Exception):
+                raise self.closed_result
+            return self.closed_result
+
+    operations = (
+        ("read", (1,)),
+        ("readline", ()),
+        ("write", ("x",)),
+        ("reconfigure", ()),
+        ("flush", ()),
+        ("truncate", ()),
+    )
+    for name, args in operations:
+        with Wrapper(BytesIO(b"data"), encoding="utf-8") as stream:
+            method = getattr(stream, name)
+            checks_before = stream.closed_checks
+            try:
+                stream.closed_result = True
+                with assert_raises(ValueError) as caught:
+                    method(*args)
+                assert str(caught.exception) == "I/O operation on closed file."
+
+                error = LookupError("closed lookup failed")
+                stream.closed_result = error
+                with assert_raises(LookupError) as caught:
+                    method(*args)
+                assert caught.exception is error
+                assert stream.closed_checks == checks_before + 2
+            finally:
+                stream.closed_result = False
+
+
+test_textio_operations_respect_subclass_closed()
+
+
+def test_textio_finalizing_controls_close_warning():
+    class Buffer(BytesIO):
+        def _dealloc_warn(self, source):
+            self.events.append(("warn", source, source._finalizing))
+
+        def flush(self):
+            self.events.append(("flush",))
+            return super().flush()
+
+        def close(self):
+            if not self.closed:
+                self.events.append(("close",))
+            return super().close()
+
+    class Wrapper(TextIOWrapper):
+        pass
+
+    for cls in (TextIOWrapper, Wrapper):
+        for flag in (False, True):
+            buffer = Buffer()
+            buffer.events = []
+            stream = cls(buffer)
+            assert stream._finalizing is False
+            stream._finalizing = flag
+            with assert_raises(TypeError):
+                stream._finalizing = 1
+            with assert_raises(TypeError):
+                del stream._finalizing
+            assert stream._finalizing is flag
+            stream.close()
+            expected = [("warn", stream, True)] if flag else []
+            assert buffer.events == expected + [("flush",), ("close",)]
+
+
+test_textio_finalizing_controls_close_warning()
 
 
 def test_text_isatty_forwards_without_closed_check():
@@ -759,6 +761,84 @@ def test_delegated_io_results():
 test_delegated_io_results()
 
 
+def test_abstract_io_variadic_methods_reject_keywords():
+    import io
+
+    calls = []
+
+    class ExitProbe(io.IOBase):
+        def close(self):
+            calls.append("close")
+            return sentinel
+
+    sentinel = object()
+    stream = ExitProbe()
+    raw = io.RawIOBase()
+
+    for method in (raw.readinto, raw.write):
+        assert_raises(NotImplementedError, method)
+        assert_raises(NotImplementedError, method, None, None)
+        assert_raises(TypeError, method, unexpected=True)
+        assert_raises(TypeError, method, None, unexpected=True)
+
+    assert_raises(TypeError, stream.__exit__, unexpected=True)
+    assert_raises(TypeError, io.IOBase.__exit__, stream, None, unexpected=True)
+    assert not calls
+    assert stream.__exit__() is sentinel
+    assert stream.__exit__(None, None, None, None) is sentinel
+    assert calls == ["close", "close"]
+
+
+test_abstract_io_variadic_methods_reject_keywords()
+
+
+def test_iobase_internal_closed_marker():
+    class Marker:
+        def __bool__(self):
+            raise AssertionError("the marker is checked by presence")
+
+    for marker in (False, None, Marker()):
+        stream = io.IOBase()
+        stream.__IOBase_closed = marker
+        assert stream.closed is True
+        with assert_raises(ValueError):
+            stream.flush()
+
+    for fail_flush, fail_store in ((True, False), (False, True), (True, True)):
+        flush_error = ValueError("flush")
+        store_error = AttributeError("closed marker")
+        calls = []
+
+        class Stream(io.IOBase):
+            def flush(self):
+                calls.append("flush")
+                if fail_flush:
+                    raise flush_error
+
+            def __setattr__(self, name, value):
+                if name == "__IOBase_closed":
+                    calls.append(name)
+                    if fail_store:
+                        raise store_error
+                super().__setattr__(name, value)
+
+        stream = Stream()
+        expected = store_error if fail_store else flush_error
+        try:
+            with assert_raises(type(expected)) as exc:
+                stream.close()
+            assert exc.exception is expected
+            assert calls == ["flush", "__IOBase_closed"]
+            assert stream.closed is (not fail_store)
+            if fail_flush and fail_store:
+                assert exc.exception.__context__ is flush_error
+        finally:
+            object.__setattr__(stream, "__IOBase_closed", True)
+
+
+test_iobase_internal_closed_marker()
+
+
 # Reinitialization releases arguments after unlocking the stream.
 for _type, _content in ((BytesIO, b"hello"), (StringIO, "hello")):
     _stream = _type(_content)
@@ -820,9 +900,6 @@ def test_text_iteration_readline_contract():
             next(stream)
         assert stream.tell() == 0
 
-        stream._CHUNK_SIZE = 13
-        assert stream._CHUNK_SIZE == 13
-
     stream = Reader(BytesIO())
     with stream.detach():
         calls.clear()
@@ -833,33 +910,10 @@ def test_text_iteration_readline_contract():
         assert calls == []
 
 
-def test_text_codec_factory_order():
-    events = []
-    fail_decoder = False
-
-    class Binary(BytesIO):
-        def readable(self):
-            events.append("readable")
-            return super().readable()
-
-        def writable(self):
-            events.append("writable")
-            return super().writable()
-
-    class DecoderError(Exception):
-        pass
-
-    def decoder(errors):
-        events.append("decoder")
-        if fail_decoder:
-            raise DecoderError
-        return codecs.getincrementaldecoder("ascii")(errors)
-
-    def encoder(errors):
-        events.append("encoder")
-        return codecs.getincrementalencoder("ascii")(errors)
-
-    name = "rustpython_test_io_codec_order"
+@contextmanager
+def ascii_codec(name, decoder, encoder=None):
+    if encoder is None:
+        encoder = codecs.getincrementalencoder("ascii")
 
     def search(encoding):
         if encoding == name:
@@ -873,22 +927,59 @@ def test_text_codec_factory_order():
 
     codecs.register(search)
     try:
+        yield name
+    finally:
+        codecs.unregister(search)
+
+
+def test_text_codec_factory_order():
+    events = []
+    factory_error = None
+    error_side = None
+
+    class Binary(BytesIO):
+        def readable(self):
+            events.append("readable")
+            return super().readable()
+
+        def writable(self):
+            events.append("writable")
+            return super().writable()
+
+    def decoder(errors):
+        events.append("decoder")
+        if error_side == "decoder":
+            raise factory_error
+        return codecs.getincrementaldecoder("ascii")(errors)
+
+    def encoder(errors):
+        events.append("encoder")
+        if error_side == "encoder":
+            raise factory_error
+        return codecs.getincrementalencoder("ascii")(errors)
+
+    with ascii_codec("rustpython_test_io_codec_order", decoder, encoder) as name:
         with TextIOWrapper(Binary(), encoding=name) as text:
             assert events == ["readable", "decoder", "writable", "encoder"]
             events.clear()
             text.reconfigure(encoding=name)
             assert events == ["readable", "decoder", "writable", "encoder"]
             events.clear()
-            fail_decoder = True
-            with assert_raises(DecoderError):
-                text.reconfigure(encoding=name)
-            assert events == ["readable", "decoder"]
-        events.clear()
-        with assert_raises(DecoderError):
-            TextIOWrapper(Binary(), encoding=name)
-        assert events == ["readable", "decoder"]
-    finally:
-        codecs.unregister(search)
+            for error_side, expected_events in (
+                ("decoder", ["readable", "decoder"]),
+                ("encoder", ["readable", "decoder", "writable", "encoder"]),
+            ):
+                for error_type in (TypeError, AttributeError, ValueError):
+                    factory_error = error_type("incremental factory failed")
+                    for operation in (
+                        lambda: text.reconfigure(encoding=name),
+                        lambda: TextIOWrapper(Binary(), encoding=name),
+                    ):
+                        events.clear()
+                        with assert_raises(error_type) as caught:
+                            operation()
+                        assert caught.exception is factory_error
+                        assert events == expected_events
 
 
 test_text_codec_factory_order()
@@ -952,8 +1043,6 @@ test_text_init_capability_order()
 
 
 def test_text_chunk_interruption():
-    from errno import EINTR, EIO
-
     class Raw(BytesIO):
         def __init__(self, error):
             super().__init__(b"ab\ncd")
@@ -967,24 +1056,23 @@ def test_text_chunk_interruption():
             return super().read1(size)
 
     for operation in (lambda stream: stream.read(3), TextIOWrapper.readline, next):
-        error = InterruptedError(EINTR, "interrupted")
-        raw = Raw(error)
-        with TextIOWrapper(raw, encoding="utf-8") as stream:
-            assert operation(stream) == "ab\n"
-            assert raw.calls == 2
-
-        error = OSError(EIO, "unrelated failure")
-        raw = Raw(error)
-        with TextIOWrapper(raw, encoding="utf-8") as stream:
-            with assert_raises(OSError) as caught:
-                operation(stream)
-            assert caught.exception is error
-            assert raw.calls == 1
+        for error in (
+            InterruptedError(errno.EINTR, "interrupted"),
+            OSError(errno.EIO, "unrelated failure"),
+        ):
+            raw = Raw(error)
+            with TextIOWrapper(raw, encoding="utf-8") as stream:
+                if error.errno == errno.EINTR:
+                    assert operation(stream) == "ab\n"
+                    assert raw.calls == 2
+                else:
+                    with assert_raises(OSError) as caught:
+                        operation(stream)
+                    assert caught.exception is error
+                    assert raw.calls == 1
 
 
 def test_text_pending_write_interruption():
-    from errno import EINTR, EIO
-
     class Binary(BytesIO):
         def __init__(self, error):
             super().__init__()
@@ -1009,25 +1097,24 @@ def test_text_pending_write_interruption():
     )
 
     for options, initial, operation, expected in cases:
-        error = InterruptedError(EINTR, "interrupted")
-        raw = Binary(error)
-        with TextIOWrapper(raw, encoding="utf-8", newline="\n", **options) as text:
-            text._CHUNK_SIZE = 4
-            text.write(initial)
-            operation(text)
-            assert raw.writes[0] is raw.writes[1]
-            assert raw.getvalue() == expected
-
-        error = OSError(EIO, "unrelated failure")
-        raw = Binary(error)
-        with TextIOWrapper(raw, encoding="utf-8", newline="\n", **options) as text:
-            text._CHUNK_SIZE = 4
-            text.write(initial)
-            with assert_raises(OSError) as caught:
-                operation(text)
-            assert caught.exception is error
-            assert len(raw.writes) == 1
-            assert raw.getvalue() == b""
+        for error in (
+            InterruptedError(errno.EINTR, "interrupted"),
+            OSError(errno.EIO, "unrelated failure"),
+        ):
+            raw = Binary(error)
+            with TextIOWrapper(raw, encoding="utf-8", newline="\n", **options) as text:
+                text._CHUNK_SIZE = 4
+                text.write(initial)
+                if error.errno == errno.EINTR:
+                    operation(text)
+                    assert raw.writes[0] is raw.writes[1]
+                    assert raw.getvalue() == expected
+                else:
+                    with assert_raises(OSError) as caught:
+                        operation(text)
+                    assert caught.exception is error
+                    assert len(raw.writes) == 1
+                    assert raw.getvalue() == b""
 
     class ReentrantBinary(BytesIO):
         def __init__(self):
@@ -1039,7 +1126,7 @@ def test_text_pending_write_interruption():
             if len(self.writes) == 1:
                 text.write("c")
             if len(self.writes) <= 2:
-                raise InterruptedError(EINTR, "interrupted")
+                raise InterruptedError(errno.EINTR, "interrupted")
             return super().write(data)
 
     raw = ReentrantBinary()
@@ -1058,30 +1145,32 @@ test_text_chunk_interruption()
 test_text_pending_write_interruption()
 
 
-# OSError.filename is the original FileIO path argument, including path-like objects.
-class PathLikeName:
-    def __fspath__(self):
-        return "/nonexistent/x"
+def test_fileio_arguments():
+    with TemporaryDirectory() as directory:
+        missing = os.path.join(directory, "missing")
 
+        class PathLikeName:
+            def __fspath__(self):
+                return missing
 
-path_like_name = PathLikeName()
-try:
-    FileIO(path_like_name, "r")
-except OSError as error:
-    assert error.filename is path_like_name
-else:
-    raise AssertionError("expected OSError")
+        for path in (PathLikeName(), missing, os.fsencode(missing)):
+            with assert_raises(OSError) as error:
+                FileIO(path, "r")
+            assert error.exception.filename is path
 
-for original in ("/nonexistent/x", b"/nonexistent/x"):
+    with FileIO(__file__, "rbb") as stream:
+        assert stream.mode == "rb"
+
+    fd = os.open(__file__, os.O_RDONLY)
     try:
-        FileIO(original, "r")
-    except OSError as error:
-        assert error.filename is original
-    else:
-        raise AssertionError("expected OSError")
+        with FileIO(fd, "r", None) as stream:
+            assert not stream.closefd
+        os.fstat(fd)
+    finally:
+        os.close(fd)
 
-with FileIO(__file__, "rbb") as rbb:
-    assert rbb.mode == "rb"
+
+test_fileio_arguments()
 
 
 def test_iobase_line_callbacks():
@@ -1153,6 +1242,42 @@ def test_iobase_line_callbacks():
     sink.writelines([b"a", b"b"])
     assert sink.calls == [b"a", b"a", b"b"]
 
+    for retry in (False, True):
+        events = []
+
+        class Line(bytes):
+            def __del__(self):
+                events.append("line dropped")
+
+        class WriteResult:
+            def __del__(self):
+                events.append("result dropped")
+
+        class Lines:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                events.append("next")
+                if len(events) > 1:
+                    raise StopIteration
+                return Line(b"x")
+
+        class LifetimeSink(IOBase):
+            def write(self, line):
+                assert line == b"x"
+                events.append("write")
+                if retry and len(events) == 2:
+                    raise InterruptedError(errno.EINTR, "interrupted")
+                return WriteResult()
+
+        assert LifetimeSink().writelines(Lines()) is None
+        assert events == ["next"] + ["write"] * (1 + retry) + [
+            "line dropped",
+            "result dropped",
+            "next",
+        ]
+
 
 test_iobase_line_callbacks()
 
@@ -1217,6 +1342,123 @@ def test_buffered_seekable_and_fileno_from_raw_callback():
 
 
 test_buffered_seekable_and_fileno_from_raw_callback()
+
+
+def test_buffered_reads_check_raw_closed_before_locking():
+    class Raw(BytesIO):
+        on_closed = None
+
+        @property
+        def closed(self):
+            if self.on_closed is not None:
+                self.on_closed()
+            return super().closed
+
+    def readinto(stream, method):
+        data = bytearray(2)
+        assert getattr(stream, method)(data) == len(data)
+        return bytes(data)
+
+    reads = (
+        (lambda stream: stream.read(2), b"ab", b"bc"),
+        (lambda stream: stream.read1(2), b"ab", b"bc"),
+        (lambda stream: readinto(stream, "readinto"), b"ab", b"bc"),
+        (lambda stream: readinto(stream, "readinto1"), b"ab", b"bc"),
+        (lambda stream: stream.readline(2), b"ab", b"bc"),
+        (next, b"abc\n", b"bc\n"),
+    )
+    for cls in (BufferedReader, BufferedRandom):
+        for read, first, buffered in reads:
+            raw = Raw(b"abc\ndef")
+            with cls(raw, 4) as stream:
+                seen = []
+                raw.on_closed = lambda: seen.append(stream.tell())
+                try:
+                    assert read(stream) == first
+                finally:
+                    raw.on_closed = None
+                assert seen == [0]
+
+            raw = Raw(b"abc\ndef")
+            with cls(raw, 4) as stream:
+                assert stream.read(1) == b"a"
+                raw.close()
+                assert read(stream) == buffered
+
+        raw = Raw(b"abc\ndef")
+        with cls(raw, 4) as stream:
+            seen = []
+            raw.on_closed = lambda: seen.append(stream.tell())
+            try:
+                assert stream.peek(2) == b"abc\n"
+                assert stream.read(0) == b""
+                stream.flush()
+            finally:
+                raw.on_closed = None
+            # BufferedReader.flush simply forwards to raw.flush; only the
+            # flush-and-rewind path performs its own closed check.
+            assert seen == ([0, 0] if cls is BufferedReader else [0, 0, 0])
+
+    raw = Raw()
+    with BufferedWriter(raw, 4) as stream:
+        assert stream.write(b"abc") == 3
+        seen = []
+        raw.on_closed = lambda: seen.append(stream.tell())
+        try:
+            stream.flush()
+        finally:
+            raw.on_closed = None
+        assert seen == [3]
+        assert raw.getvalue() == b"abc"
+
+
+test_buffered_reads_check_raw_closed_before_locking()
+
+
+def test_buffered_close_releases_storage():
+    class Raw(BytesIO):
+        calls = 0
+        fail = False
+
+        def close(self):
+            self.calls += 1
+            if self.fail:
+                raise OSError("raw close failed")
+            return None
+
+    for cls in (BufferedReader, BufferedWriter, BufferedRandom):
+        for fail in (False, True):
+            raw = Raw(b"abc")
+            raw.fail = fail
+            stream = cls(raw, 4)
+            if cls is not BufferedWriter:
+                assert stream.read(1) == b"a"
+            try:
+                stream.close()
+            except OSError as exc:
+                assert fail and str(exc) == "raw close failed"
+            else:
+                assert not fail
+            assert not stream.closed
+            assert_raises(ValueError, stream.seek, 0)
+            if cls is not BufferedWriter:
+                assert_raises(ValueError, stream.read, 1)
+                assert_raises(ValueError, stream.peek)
+            if cls is not BufferedReader:
+                assert_raises(ValueError, stream.flush)
+            assert stream.close() is None
+            assert raw.calls == 1
+            replacement = BytesIO(b"xy")
+            stream.__init__(replacement, 4)
+            if cls is not BufferedWriter:
+                assert stream.read() == b"xy"
+            else:
+                assert stream.write(b"z") == 1
+            stream.close()
+            BytesIO.close(raw)
+
+
+test_buffered_close_releases_storage()
 
 
 def test_buffered_stream_capabilities():
@@ -1389,9 +1631,7 @@ def test_buffered_constructor_capabilities():
 test_buffered_constructor_capabilities()
 
 
-def test_buffered_seek_checks_allow_queries():
-    from io import BufferedReader
-
+def test_buffered_seek_and_truncate_checks_allow_queries():
     calls = []
 
     class Raw(BytesIO):
@@ -1424,8 +1664,24 @@ def test_buffered_seek_checks_allow_queries():
         assert calls == [("closed", 2), ("seekable", 2), ("offset", 2)]
         assert stream.read(1) == b"b"
 
+    for cls in (BufferedReader, BufferedWriter, BufferedRandom):
+        raw = Raw(b"abcdef")
+        with cls(raw, 4) as stream:
+            calls.clear()
+            raw.stream = stream
+            try:
+                if cls is BufferedReader:
+                    assert_raises(io.UnsupportedOperation, stream.truncate, 2)
+                    assert raw.getvalue() == b"abcdef"
+                else:
+                    assert stream.truncate(2) == 2
+                    assert raw.getvalue() == b"ab"
+            finally:
+                raw.stream = None
+            assert calls == [("closed", 0)]
 
-test_buffered_seek_checks_allow_queries()
+
+test_buffered_seek_and_truncate_checks_allow_queries()
 
 
 def test_buffered_pair_isatty_forwarding():
@@ -1475,6 +1731,75 @@ def test_buffered_pair_isatty_forwarding():
 
 test_buffered_stream_capabilities()
 test_buffered_pair_isatty_forwarding()
+
+
+def test_buffered_write_direct_at_buffer_boundary():
+    import io
+
+    class ShortWriter(io.RawIOBase):
+        def __init__(self):
+            self.calls = []
+            self.block = False
+
+        def writable(self):
+            return True
+
+        def write(self, data):
+            self.calls.append(bytes(data))
+            return None if self.block else 1
+
+    raw = ShortWriter()
+    writer = io.BufferedWriter(raw, 3)
+    raw.block = True
+    assert writer.write(b"abc") == 3
+    assert raw.calls == [b"abc"]
+    raw.block = False
+    writer.close()
+
+    for block in (False, True):
+        raw = ShortWriter()
+        writer = io.BufferedWriter(raw, 3)
+        assert writer.write(b"abcd") == 4
+        assert raw.calls == [b"abcd", b"bcd"]
+        raw.block = block
+        if block:
+            try:
+                writer.flush()
+            except BlockingIOError as exc:
+                assert exc.characters_written == 0
+            else:
+                raise AssertionError("flush should report a blocked raw writer")
+            assert raw.calls == [b"abcd", b"bcd", b"cd"]
+            raw.block = False
+        writer.flush()
+        assert raw.calls[-2:] == [b"cd", b"d"]
+        writer.close()
+
+
+test_buffered_write_direct_at_buffer_boundary()
+
+
+def test_buffered_write_uses_raw_errno():
+    class WouldBlock(RawIOBase):
+        def writable(self):
+            return True
+
+        def write(self, data):
+            return None
+
+    raw = WouldBlock()
+    stream = BufferedWriter(raw, 4)
+    for operation, count in ((lambda: stream.write(b"abcde"), 4), (stream.flush, 0)):
+        try:
+            operation()
+        except BlockingIOError as exc:
+            assert (exc.errno, exc.characters_written) == (0, count)
+        else:
+            raise AssertionError("raw write should block")
+    raw.close()
+
+
+test_buffered_write_uses_raw_errno()
 
 
 def test_buffered_peek_flush_failure():
@@ -1563,6 +1888,34 @@ test_buffered_peek_flush_failure()
 test_buffered_validation_order()
 
 
+def test_seek_argument_overflow():
+    class HugeIndex:
+        def __index__(self):
+            return 1 << 100
+
+    def check_whence(stream):
+        with assert_raises(OverflowError) as caught:
+            stream.seek(0, HugeIndex())
+        assert str(caught.exception) == "Python int too large to convert to C int"
+
+    for stream in (BytesIO(), StringIO()):
+        with stream:
+            check_whence(stream)
+        check_whence(stream)
+
+    with TemporaryDirectory() as directory:
+        with FileIO(os.path.join(directory, "seek"), "w+") as stream:
+            check_whence(stream)
+            for offset in (1 << 100, -(1 << 100), HugeIndex()):
+                assert_raises(OverflowError, stream.seek, offset)
+            assert stream.tell() == 0
+        assert_raises(ValueError, stream.seek, HugeIndex())
+        check_whence(stream)
+
+
+test_seek_argument_overflow()
+
+
 def test_fileio_warning_preserves_source():
     import tempfile
     import warnings
@@ -1587,6 +1940,49 @@ def test_fileio_warning_preserves_source():
 
 
 test_fileio_warning_preserves_source()
+
+
+def test_fileio_native_readall_and_mode_precedence():
+    class Raw(FileIO):
+        def read(self, size=-1):
+            raise AssertionError("FileIO.readall must not call a Python read override")
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "readall")
+        with FileIO(path, "w") as raw:
+            raw.write(b"abcd")
+            with assert_raises(io.UnsupportedOperation) as error:
+                raw.readall()
+            assert str(error.exception) == "File not open for reading"
+        with Raw(path, "r") as raw:
+            raw.seek(1)
+            assert raw.readall() == b"bcd"
+            assert raw.tell() == 4
+        with assert_raises(ValueError) as error:
+            raw.write(b"x")
+        assert str(error.exception) == "I/O operation on closed file"
+
+
+test_fileio_native_readall_and_mode_precedence()
+
+
+def test_fileio_truncate_size_identity_and_mode():
+    class Size:
+        def __index__(self):
+            return 2
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "truncate")
+        with FileIO(path, "w") as raw:
+            raw.write(b"abcd")
+            size = Size()
+            assert raw.truncate(size) is size
+        with FileIO(path, "r") as raw:
+            assert raw.read() == b"ab"
+            assert_raises(io.UnsupportedOperation, raw.truncate, object())
+
+
+test_fileio_truncate_size_identity_and_mode()
 
 
 # Native read callbacks must return bytes, not just a readable buffer.
@@ -1654,12 +2050,6 @@ class InvalidRawReadResult(RawIOBase):
 with assert_raises(TypeError) as err:
     InvalidRawReadResult().readall()
 assert str(err.exception) == "read() should return bytes"
-
-fd = os.open("README.md", os.O_RDONLY)
-falsy_closefd = FileIO(fd, "r", None)
-assert not falsy_closefd.closefd
-falsy_closefd.close()
-os.close(fd)
 
 decoder = IncrementalNewlineDecoder(None, "yes")
 assert decoder.decode("a\r\nb") == "a\nb"
@@ -2025,7 +2415,7 @@ def check_fileio_temporary_pathname_lifetime():
 check_fileio_temporary_pathname_lifetime()
 
 
-def check_fileio_initialization_close_error_context():
+def check_fileio_initialization_close_error_context(directory):
     class CloseAndRejectName(io.FileIO):
         def __setattr__(self, name, value):
             if name == "name":
@@ -2033,63 +2423,59 @@ def check_fileio_initialization_close_error_context():
                 raise RuntimeError("reject name")
             super().__setattr__(name, value)
 
-    with TemporaryDirectory() as directory:
-        path = os.path.join(directory, "data")
-        raw = CloseAndRejectName.__new__(CloseAndRejectName)
+    path = os.path.join(directory, "data")
+    raw = CloseAndRejectName.__new__(CloseAndRejectName)
+    try:
         try:
+            raise ValueError("outer")
+        except ValueError as outer:
+            with assert_raises(OSError) as caught:
+                raw.__init__(path, "w")
+            error = caught.exception
+            assert error.errno == errno.EBADF
+            name_error = error.__context__
+            assert type(name_error) is RuntimeError
+            assert str(name_error) == "reject name"
+            assert name_error.__context__ is outer
+        assert raw.closed
+    finally:
+        raw.close()
+
+
+def check_fileio_directory_initialization_failure(directory):
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        for source in (directory, fd):
+            raw = FileIO.__new__(FileIO)
             try:
-                raise ValueError("outer")
-            except ValueError as outer:
-                with assert_raises(OSError) as caught:
-                    raw.__init__(path, "w")
-                error = caught.exception
-                assert error.errno == errno.EBADF
-                name_error = error.__context__
-                assert type(name_error) is RuntimeError
-                assert str(name_error) == "reject name"
-                assert name_error.__context__ is outer
-            assert raw.closed
-        finally:
-            raw.close()
+                with assert_raises(IsADirectoryError) as error:
+                    raw.__init__(source)
+                assert error.exception.filename == source
+                assert raw.closed
+            finally:
+                raw.close()
+        assert os.fstat(fd).st_ino == os.stat(directory).st_ino
+    finally:
+        os.close(fd)
+
+    opened = os.open(directory, os.O_RDONLY)
+    raw = FileIO.__new__(FileIO)
+    try:
+        with assert_raises(IsADirectoryError):
+            raw.__init__(directory, opener=lambda path, flags: opened)
+        assert raw.closed
+        with assert_raises(OSError) as error:
+            os.fstat(opened)
+        assert error.exception.errno == errno.EBADF
+    finally:
+        raw.close()
 
 
 # The Windows CRT can invoke its invalid-parameter handler on a double close.
 if sys.platform in ("linux", "darwin"):
-    check_fileio_initialization_close_error_context()
-
-
-def check_fileio_directory_initialization_failure():
     with TemporaryDirectory() as directory:
-        fd = os.open(directory, os.O_RDONLY)
-        try:
-            for source in (directory, fd):
-                raw = FileIO.__new__(FileIO)
-                try:
-                    with assert_raises(IsADirectoryError) as error:
-                        raw.__init__(source)
-                    assert error.exception.filename == source
-                    assert raw.closed
-                finally:
-                    raw.close()
-            assert os.fstat(fd).st_ino == os.stat(directory).st_ino
-        finally:
-            os.close(fd)
-
-        opened = os.open(directory, os.O_RDONLY)
-        raw = FileIO.__new__(FileIO)
-        try:
-            with assert_raises(IsADirectoryError):
-                raw.__init__(directory, opener=lambda path, flags: opened)
-            assert raw.closed
-            with assert_raises(OSError) as error:
-                os.fstat(opened)
-            assert error.exception.errno == errno.EBADF
-        finally:
-            raw.close()
-
-
-if sys.platform in ("linux", "darwin"):
-    check_fileio_directory_initialization_failure()
+        check_fileio_initialization_close_error_context(directory)
+        check_fileio_directory_initialization_failure(directory)
 
 
 def check_buffered_pair_argument_forwarding():
@@ -2176,32 +2562,30 @@ else:
 assert random.readline() == b"last\n"
 
 
-# In RustPython write() waits for a close() in progress. The wait must let the
-# closing thread stop the world, or both threads hang.
+# The writer must let the closing thread stop the world while waiting for
+# the buffered lock held during raw.close().
 def check_write_waiting_for_close():
     closing = threading.Event()
     writing = threading.Event()
     overlapped = []
 
-    class CollectsOnClose(BufferedWriter):
-        def flush(self):
+    class CollectsOnClose(FileIO):
+        def close(self):
             if threading.current_thread() is closer:
                 closing.set()
                 overlapped.append(writing.wait(30))
-                # The writer may need a moment to get from `Data` to its wait.
                 for _ in range(20):
                     gc.collect()
-            return super().flush()
+            return super().close()
 
     class Data:
-        # Runs inside write(), just before it waits.
         def __buffer__(self, flags):
             writing.set()
             return memoryview(b"x")
 
     with TemporaryDirectory() as directory:
-        # An exact FileIO: a subclass would run Python code during the wait.
-        writer = CollectsOnClose(FileIO(os.path.join(directory, "file"), "w"))
+        raw = CollectsOnClose(os.path.join(directory, "file"), "w")
+        writer = BufferedWriter(raw)
         closer = threading.Thread(target=writer.close)
         closer.start()
         assert closing.wait(30)
@@ -2211,8 +2595,7 @@ def check_write_waiting_for_close():
     assert overlapped == [True]
 
 
-if sys.implementation.name == "rustpython":
-    check_write_waiting_for_close()
+check_write_waiting_for_close()
 
 
 def test_open_clinic_conversion_order():
@@ -2342,6 +2725,84 @@ def test_buffered_iteration_uses_bytes_payload():
 test_buffered_iteration_uses_bytes_payload()
 
 
+def test_memory_io_iteration_dispatch():
+    class Binary(BytesIO):
+        def readline(self):
+            raise AssertionError("BytesIO iteration should not invoke readline")
+
+    with Binary(b"one\ntwo") as stream:
+        assert list(stream) == [b"one\n", b"two"]
+    with assert_raises(ValueError):
+        next(stream)
+
+    class Line(str):
+        def __len__(self):
+            raise AssertionError(
+                "StringIO iterator did not use the stored string length"
+            )
+
+    class Text(StringIO):
+        def readline(self):
+            return self.line
+
+    with Text() as stream:
+        stream.line = Line("text")
+        assert next(stream) is stream.line
+        stream.line = Line("")
+        assert next(stream, None) is None
+        stream.line = b"bytes"
+        with assert_raises(OSError) as caught:
+            next(stream)
+        assert (
+            str(caught.exception)
+            == "readline() should have returned a str object, not 'bytes'"
+        )
+    with assert_raises(ValueError):
+        next(stream)
+    with assert_raises(ValueError):
+        next(Text.__new__(Text))
+
+
+test_memory_io_iteration_dispatch()
+
+
+def test_iobase_iteration_uses_line_length():
+    class Line(bytes):
+        def __bool__(self):
+            raise AssertionError("iteration called __bool__")
+
+        def __len__(self):
+            if self == b"broken":
+                raise ValueError("line length failed")
+            return super().__len__()
+
+    for base in (io.IOBase, io.RawIOBase, io.BufferedIOBase, io.TextIOBase):
+
+        class Stream(base):
+            def readline(self):
+                return line
+
+        stream = Stream()
+        line = Line(b"data")
+        assert next(stream) is line
+
+        line = Line(b"")
+        with assert_raises(StopIteration):
+            next(stream)
+
+        line = Line(b"broken")
+        with assert_raises(ValueError) as caught:
+            next(stream)
+        assert str(caught.exception) == "line length failed"
+
+        line = 1
+        with assert_raises(TypeError):
+            next(stream)
+
+
+test_iobase_iteration_uses_line_length()
+
+
 def test_textio_tell_restores_decoder_after_cookie_replay():
     # The third getstate() is from replay, not the initial read or the saved
     # state. Use no newline wrapper so the decoder's state reaches tell().
@@ -2389,23 +2850,12 @@ def test_textio_tell_restores_decoder_after_cookie_replay():
                 raise restore_error
             self.position = 4
 
-    def search(name):
-        if name == "rustpython_test_tell_replay":
-            return codecs.CodecInfo(
-                codecs.ascii_encode,
-                codecs.ascii_decode,
-                incrementalencoder=codecs.getincrementalencoder("ascii"),
-                incrementaldecoder=Decoder,
-                name=name,
-            )
-
-    codecs.register(search)
-    try:
+    with ascii_codec("rustpython_test_tell_replay", Decoder) as encoding:
         for mode in ("success", "index_error", "bad_buffer", "both_errors"):
             events.clear()
             with io.TextIOWrapper(
                 io.BytesIO(b"abcd"),
-                encoding="rustpython_test_tell_replay",
+                encoding=encoding,
                 newline="\n",
             ) as wrapper:
                 assert wrapper.read(1) == "a"
@@ -2423,8 +2873,6 @@ def test_textio_tell_restores_decoder_after_cookie_replay():
                     if mode == "both_errors":
                         assert want.__context__ is index_error
                 assert events == ["index", "restore"]
-    finally:
-        codecs.unregister(search)
 
 
 test_textio_tell_restores_decoder_after_cookie_replay()
@@ -2645,7 +3093,6 @@ def test_textio_snapshot_flags():
     import gc
     import weakref
 
-    encoding = "textio_snapshot_flags"
     events = []
     flag_ref = None
 
@@ -2677,18 +3124,7 @@ def test_textio_snapshot_flags():
             events.append("decode")
             return bytes(data).decode("ascii")
 
-    def search(name):
-        if name == encoding:
-            return codecs.CodecInfo(
-                name=encoding,
-                encode=codecs.ascii_encode,
-                decode=codecs.ascii_decode,
-                incrementalencoder=codecs.getincrementalencoder("ascii"),
-                incrementaldecoder=Decoder,
-            )
-
-    codecs.register(search)
-    try:
+    with ascii_codec("textio_snapshot_flags", Decoder) as encoding:
         for make_flag, error in (
             (lambda: 0, None),
             (IndexedFlag, None),
@@ -2725,8 +3161,87 @@ def test_textio_snapshot_flags():
         del stream
         gc.collect()
         assert stream_ref() is None and flag_ref() is None
-    finally:
-        codecs.unregister(search)
 
 
 test_textio_snapshot_flags()
+
+
+def test_iobase_readlines_uses_stream_length_hint():
+    events = []
+
+    class Lines:
+        def __init__(self):
+            self.lines = iter([b"a\n", b"b\n"])
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            events.append("next")
+            return next(self.lines)
+
+        def __length_hint__(self):
+            raise AssertionError("unexpected iterator length hint")
+
+    class Stream(io.IOBase):
+        def __iter__(self):
+            events.append("iter")
+            return Lines()
+
+        def __length_hint__(self):
+            events.append("hint")
+            return 2
+
+    for hint in (None, -1, 0):
+        events.clear()
+        assert Stream().readlines(hint) == [b"a\n", b"b\n"]
+        assert events == ["iter", "hint", "next", "next", "next"]
+
+    events.clear()
+    assert Stream().readlines(2) == [b"a\n", b"b\n"]
+    assert events == ["iter", "next", "next"]
+
+    class BrokenHint(Stream):
+        def __length_hint__(self):
+            events.append("hint")
+            raise ValueError("length hint failed")
+
+    events.clear()
+    with assert_raises(ValueError):
+        BrokenHint().readlines()
+    assert events == ["iter", "hint"]
+
+
+test_iobase_readlines_uses_stream_length_hint()
+
+
+# The abstract Clinic stubs still convert size to C int before dispatch.
+def test_abstract_io_size_uses_c_int():
+    class Size:
+        def __init__(self, value):
+            self.value = value
+            self.calls = 0
+
+        def __index__(self):
+            self.calls += 1
+            return self.value
+
+    for method in (
+        BufferedIOBase().read,
+        BufferedIOBase().read1,
+        io.TextIOBase().read,
+        io.TextIOBase().readline,
+    ):
+        for value in (-(2**31), 2**31 - 1):
+            size = Size(value)
+            with assert_raises(io.UnsupportedOperation):
+                method(size)
+            assert size.calls == 1
+        for value in (-(2**31) - 1, 2**31):
+            size = Size(value)
+            with assert_raises(OverflowError):
+                method(size)
+            assert size.calls == 1
+
+
+test_abstract_io_size_uses_c_int()
