@@ -2090,7 +2090,7 @@ mod _io {
 
         fn data(&self) -> &PyThreadMutex<BufferedData>;
         fn raw_cell(&self) -> &RawCell;
-        fn closing(&self) -> &AtomicBool;
+        fn buffer_released(&self) -> &AtomicBool;
         fn finalizing(&self) -> &AtomicBool;
 
         fn lock(&self, vm: &VirtualMachine) -> PyResult<PyThreadMutexGuard<'_, BufferedData>> {
@@ -2153,6 +2153,7 @@ mod _io {
             let buffer_size = buffer_size as usize;
 
             data.buffer = vm.new_zeroed_bytes(buffer_size)?;
+            self.buffer_released().store(false, Ordering::Release);
 
             // CPython's _buffered_init seeds the absolute position if the
             // raw stream can tell, without making that a condition of init.
@@ -2187,6 +2188,9 @@ mod _io {
             if !validate_whence(whence) {
                 return Err(vm.new_value_error(format!("whence value {whence} unsupported")));
             }
+            if zelf.buffer_released().load(Ordering::Acquire) {
+                return Err(vm.new_value_error("seek of closed file"));
+            }
             ensure_unclosed(&raw, "seek of closed file", vm)?;
             check_stream_capability(&raw, "seekable", vm)?;
             let target = get_offset(&target, vm)?;
@@ -2196,6 +2200,9 @@ mod _io {
             // a seek checked against one raw stream to a replacement stream.
             if !raw.is(data.check_init(zelf.raw_cell(), vm)?) {
                 return Err(vm.new_runtime_error("raw stream changed while preparing seek"));
+            }
+            if data.buffer.is_empty() {
+                return Err(vm.new_value_error("seek of closed file"));
             }
             data.seek(zelf.raw_cell(), target, whence, vm)
         }
@@ -2219,11 +2226,17 @@ mod _io {
             // Like seek, check closed before locking: raw.closed may query
             // this buffer while it is preparing the operation.
             let raw = zelf.get_raw_unlocked(vm)?;
+            if zelf.buffer_released().load(Ordering::Acquire) {
+                return Err(vm.new_value_error("truncate of closed file"));
+            }
             ensure_unclosed(&raw, "truncate of closed file", vm)?;
             let mut data = zelf.lock(vm)?;
             let raw_obj = data.check_init(zelf.raw_cell(), vm)?;
             if !raw.is(raw_obj) {
                 return Err(vm.new_runtime_error("raw stream changed while preparing truncate"));
+            }
+            if data.buffer.is_empty() {
+                return Err(vm.new_value_error("truncate of closed file"));
             }
             if !data.writable() {
                 return Err(new_unsupported_operation("truncate", vm));
@@ -2263,6 +2276,84 @@ mod _io {
             // raw lookup under the lock in case initialization raced us.
             let data = self.lock(vm)?;
             data.raw_owned(self.raw_cell(), vm)
+        }
+
+        // A raw stream's closed property can call back into this buffer.
+        // Check it before taking the buffered I/O lock, but keep buffered
+        // data readable after the raw stream closes, as in CHECK_CLOSED.
+        fn lock_after_closed_check(
+            &self,
+            raw: &PyObject,
+            msg: &str,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyThreadMutexGuard<'_, BufferedData>> {
+            let closed = self.buffer_released().load(Ordering::Acquire) || file_closed(raw, vm)?;
+            let data = self.lock(vm)?;
+            if !raw.is(data.check_init(self.raw_cell(), vm)?) {
+                return Err(vm.new_runtime_error("raw stream changed while checking closed"));
+            }
+            if data.buffer.is_empty() || (closed && data.readahead() == 0) {
+                return Err(vm.new_value_error(msg));
+            }
+            Ok(data)
+        }
+
+        fn lock_check_closed(
+            &self,
+            msg: &str,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyThreadMutexGuard<'_, BufferedData>> {
+            self.lock_check_closed_for_read(msg, false, vm)
+        }
+
+        fn lock_check_closed_for_read(
+            &self,
+            msg: &str,
+            invalid_size: bool,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyThreadMutexGuard<'_, BufferedData>> {
+            let invalid_size_error =
+                || vm.new_value_error("read length must be non-negative or -1");
+
+            // On exact native streams, closed cannot call into Python. Avoid
+            // owning a raw reference or locking twice in this common case.
+            #[cfg(feature = "threading")]
+            let finalizing = vm.state.finalizing.load(Ordering::Acquire);
+            #[cfg(not(feature = "threading"))]
+            let finalizing = false;
+            if !finalizing && let Ok(data) = self.data().try_lock() {
+                let raw = data.check_init(self.raw_cell(), vm)?;
+                if invalid_size {
+                    return Err(invalid_size_error());
+                }
+                if data.buffer.is_empty() {
+                    return Err(vm.new_value_error(msg));
+                }
+                #[cfg(feature = "host_io")]
+                let native_closed = raw
+                    .downcast_ref_if_exact::<super::fileio::FileIO>(vm)
+                    .map(|file| file.closed());
+                #[cfg(not(feature = "host_io"))]
+                let native_closed: Option<bool> = None;
+                if let Some(closed) = native_closed.or_else(|| {
+                    raw.downcast_ref_if_exact::<BytesIO>(vm)
+                        .map(|file| file.closed())
+                }) {
+                    if closed && data.readahead() == 0 {
+                        return Err(vm.new_value_error(msg));
+                    }
+                    return Ok(data);
+                }
+                let raw = raw.to_owned();
+                drop(data);
+                return self.lock_after_closed_check(&raw, msg, vm);
+            }
+
+            let raw = self.get_raw_unlocked(vm)?;
+            if invalid_size {
+                return Err(invalid_size_error());
+            }
+            self.lock_after_closed_check(&raw, msg, vm)
         }
 
         // Also used by BufferedRWPair when forwarding to its writer.
@@ -2320,36 +2411,46 @@ mod _io {
             Self::slot_repr(&zelf, vm)
         }
 
+        fn release_buffer(&self, data: &mut BufferedData) {
+            data.buffer = Vec::new();
+            data.reset_read();
+            data.reset_write();
+            data.pos = 0;
+            self.buffer_released().store(true, Ordering::Release);
+        }
+
         fn close_strict(&self, vm: &VirtualMachine) -> PyResult {
             let mut data = self.lock(vm)?;
             let raw = data.check_init(self.raw_cell(), vm)?;
-            if file_closed(raw, vm)? {
+            if data.buffer.is_empty() || file_closed(raw, vm)? {
                 return Ok(vm.ctx.none());
             }
             let flush_res = data.flush(self.raw_cell(), vm);
             let close_res = vm.call_method(raw, "close", ());
+            self.release_buffer(&mut data);
             exception_chain(flush_res, close_res)
         }
 
         #[pymethod]
         fn close(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
-            // Don't hold the lock while calling Python code to avoid reentrant lock issues
-            let raw = {
+            {
                 let data = zelf.lock(vm)?;
-                let raw = data.raw_owned(zelf.raw_cell(), vm)?;
-                if file_closed(&raw, vm)? {
+                let raw = data.check_init(zelf.raw_cell(), vm)?;
+                if data.buffer.is_empty() || file_closed(raw, vm)? {
                     return Ok(vm.ctx.none());
                 }
-                raw
-            };
-            if zelf.finalizing().load(Ordering::Relaxed) {
-                // _dealloc_warn: delegate to raw._dealloc_warn(source)
-                let _ = vm.call_method(&raw, "_dealloc_warn", (zelf.as_object().to_owned(),));
+                if zelf.finalizing().load(Ordering::Relaxed) {
+                    let _ = vm.call_method(raw, "_dealloc_warn", (zelf.as_object().to_owned(),));
+                }
             }
-            // Set closing flag so that concurrent write() calls will fail
-            zelf.closing().store(true, Ordering::Release);
+            // The overridable flush may acquire the lock. Re-enter before
+            // closing the current raw stream and disposing of the buffer.
             let flush_res = vm.call_method(zelf.as_object(), "flush", ()).map(drop);
-            let close_res = vm.call_method(&raw, "close", ());
+            let mut data = zelf.lock(vm)?;
+            let close_res = data
+                .check_init(zelf.raw_cell(), vm)
+                .and_then(|raw| vm.call_method(raw, "close", ()));
+            zelf.release_buffer(&mut data);
             exception_chain(flush_res, close_res)
         }
 
@@ -2417,14 +2518,10 @@ mod _io {
             size: OptionalSize,
             vm: &VirtualMachine,
         ) -> PyResult<Option<PyBytesRef>> {
-            let mut data = zelf.reader().lock(vm)?;
-            let raw_cell = zelf.reader().raw_cell();
-            let raw = data.check_init(raw_cell, vm)?;
+            let reader = zelf.reader();
             let n = size.size.unwrap_or(-1);
-            if n < -1 {
-                return Err(vm.new_value_error("read length must be non-negative or -1"));
-            }
-            ensure_unclosed(raw, "read of closed file", vm)?;
+            let mut data = reader.lock_check_closed_for_read("read of closed file", n < -1, vm)?;
+            let raw_cell = reader.raw_cell();
             match n.to_usize() {
                 Some(n) => data
                     .read_generic(raw_cell, n, vm)
@@ -2435,10 +2532,9 @@ mod _io {
 
         #[pymethod]
         fn peek(zelf: &Py<Self>, _size: PeekSize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-            let mut data = zelf.reader().lock(vm)?;
-            let raw_cell = zelf.reader().raw_cell();
-            let raw = data.check_init(raw_cell, vm)?;
-            ensure_unclosed(raw, "peek of closed file", vm)?;
+            let reader = zelf.reader();
+            let mut data = reader.lock_check_closed("peek of closed file", vm)?;
+            let raw_cell = reader.raw_cell();
 
             if data.writable() {
                 data.flush_rewind(raw_cell, vm)?;
@@ -2448,10 +2544,9 @@ mod _io {
 
         #[pymethod]
         fn read1(zelf: &Py<Self>, size: Read1Size, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-            let mut data = zelf.reader().lock(vm)?;
-            let raw_cell = zelf.reader().raw_cell();
-            let raw = data.check_init(raw_cell, vm)?;
-            ensure_unclosed(raw, "read of closed file", vm)?;
+            let reader = zelf.reader();
+            let mut data = reader.lock_check_closed("read of closed file", vm)?;
+            let raw_cell = reader.raw_cell();
             let n = size.size.0.to_usize().unwrap_or(data.buffer.len());
             if n == 0 {
                 return Ok(Vec::new());
@@ -2481,10 +2576,9 @@ mod _io {
             buffer: ArgMemoryBuffer,
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
-            let mut data = zelf.reader().lock(vm)?;
-            let raw_cell = zelf.reader().raw_cell();
-            let raw = data.check_init(raw_cell, vm)?;
-            ensure_unclosed(raw, "readinto of closed file", vm)?;
+            let reader = zelf.reader();
+            let mut data = reader.lock_check_closed("readinto of closed file", vm)?;
+            let raw_cell = reader.raw_cell();
             data.readinto_generic(raw_cell, buffer.into(), false, vm)
         }
 
@@ -2494,10 +2588,9 @@ mod _io {
             buffer: ArgMemoryBuffer,
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
-            let mut data = zelf.reader().lock(vm)?;
-            let raw_cell = zelf.reader().raw_cell();
-            let raw = data.check_init(raw_cell, vm)?;
-            ensure_unclosed(raw, "readinto of closed file", vm)?;
+            let reader = zelf.reader();
+            let mut data = reader.lock_check_closed("readinto of closed file", vm)?;
+            let raw_cell = reader.raw_cell();
             data.readinto_generic(raw_cell, buffer.into(), true, vm)
         }
 
@@ -2517,10 +2610,9 @@ mod _io {
         size: OptionalSize,
         vm: &VirtualMachine,
     ) -> PyResult<Vec<u8>> {
-        let mut data = zelf.reader().lock(vm)?;
-        let raw_cell = zelf.reader().raw_cell();
-        let raw = data.check_init(raw_cell, vm)?;
-        ensure_unclosed(raw, "readline of closed file", vm)?;
+        let reader = zelf.reader();
+        let mut data = reader.lock_check_closed("readline of closed file", vm)?;
+        let raw_cell = reader.raw_cell();
         data.read_line(raw_cell, size.to_usize(), vm)
     }
 
@@ -2582,7 +2674,7 @@ mod _io {
         #[pymember]
         raw: RawCell,
         data: PyThreadMutex<BufferedData>,
-        closing: AtomicBool,
+        buffer_released: AtomicBool,
         finalizing: AtomicBool,
     }
 
@@ -2592,7 +2684,7 @@ mod _io {
                 _base: _BufferedIOBase::default(),
                 raw: RawCell::new_empty(),
                 data: PyThreadMutex::default(),
-                closing: AtomicBool::new(false),
+                buffer_released: AtomicBool::new(false),
                 finalizing: AtomicBool::new(false),
             }
         }
@@ -2611,8 +2703,8 @@ mod _io {
             &self.raw
         }
 
-        fn closing(&self) -> &AtomicBool {
-            &self.closing
+        fn buffer_released(&self) -> &AtomicBool {
+            &self.buffer_released
         }
 
         fn finalizing(&self) -> &AtomicBool {
@@ -2683,31 +2775,12 @@ mod _io {
 
         #[pymethod]
         fn write(zelf: &Py<Self>, buffer: ArgBytesLike, vm: &VirtualMachine) -> PyResult<usize> {
-            // Check if close() is in progress (Issue #31976)
-            // If closing, wait for close() to complete by spinning until raw is closed.
-            // Note: This spin-wait has no timeout because close() is expected to always
-            // complete (flush + fd close).
-            if zelf.writer().closing().load(Ordering::Acquire) {
-                loop {
-                    let raw = {
-                        let _data = zelf.writer().lock(vm)?;
-                        match zelf.writer().raw_cell().load_owned() {
-                            Some(raw) => raw,
-                            None => break, // detached
-                        }
-                    };
-                    if file_closed(&raw, vm)? {
-                        break;
-                    }
-                    // Yield to other threads. Detached, because close() may run
-                    // code that stops the world, such as gc.collect().
-                    vm.allow_threads(std::thread::yield_now);
-                }
-                return Err(vm.new_value_error("write to closed file"));
-            }
             let mut data = zelf.writer().lock(vm)?;
             let raw_cell = zelf.writer().raw_cell();
             let raw = data.check_init(raw_cell, vm)?;
+            if data.buffer.is_empty() {
+                return Err(vm.new_value_error("write to closed file"));
+            }
             ensure_unclosed(raw, "write to closed file", vm)?;
 
             data.write(raw_cell, buffer, vm)
@@ -2715,10 +2788,9 @@ mod _io {
 
         // Also used by BufferedRWPair when forwarding to its writer.
         fn flush_impl(&self, vm: &VirtualMachine) -> PyResult<()> {
-            let mut data = self.writer().lock(vm)?;
-            let raw_cell = self.writer().raw_cell();
-            let raw = data.check_init(raw_cell, vm)?;
-            ensure_unclosed(raw, "flush of closed file", vm)?;
+            let writer = self.writer();
+            let mut data = writer.lock_check_closed("flush of closed file", vm)?;
+            let raw_cell = writer.raw_cell();
             data.flush_rewind(raw_cell, vm)
         }
 
@@ -2736,7 +2808,7 @@ mod _io {
         #[pymember]
         raw: RawCell,
         data: PyThreadMutex<BufferedData>,
-        closing: AtomicBool,
+        buffer_released: AtomicBool,
         finalizing: AtomicBool,
     }
 
@@ -2746,7 +2818,7 @@ mod _io {
                 _base: _BufferedIOBase::default(),
                 raw: RawCell::new_empty(),
                 data: PyThreadMutex::default(),
-                closing: AtomicBool::new(false),
+                buffer_released: AtomicBool::new(false),
                 finalizing: AtomicBool::new(false),
             }
         }
@@ -2765,8 +2837,8 @@ mod _io {
             &self.raw
         }
 
-        fn closing(&self) -> &AtomicBool {
-            &self.closing
+        fn buffer_released(&self) -> &AtomicBool {
+            &self.buffer_released
         }
 
         fn finalizing(&self) -> &AtomicBool {
@@ -2827,7 +2899,7 @@ mod _io {
         #[pymember]
         raw: RawCell,
         data: PyThreadMutex<BufferedData>,
-        closing: AtomicBool,
+        buffer_released: AtomicBool,
         finalizing: AtomicBool,
     }
 
@@ -2837,7 +2909,7 @@ mod _io {
                 _base: _BufferedIOBase::default(),
                 raw: RawCell::new_empty(),
                 data: PyThreadMutex::default(),
-                closing: AtomicBool::new(false),
+                buffer_released: AtomicBool::new(false),
                 finalizing: AtomicBool::new(false),
             }
         }
@@ -2857,8 +2929,8 @@ mod _io {
             &self.raw
         }
 
-        fn closing(&self) -> &AtomicBool {
-            &self.closing
+        fn buffer_released(&self) -> &AtomicBool {
+            &self.buffer_released
         }
 
         fn finalizing(&self) -> &AtomicBool {
