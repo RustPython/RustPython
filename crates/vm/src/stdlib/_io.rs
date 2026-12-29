@@ -388,8 +388,8 @@ mod _io {
 
     #[derive(FromArgs)]
     pub(super) struct HowArg {
-        #[pyarg(positional, default)]
-        pub whence: i32,
+        #[pyarg(positional, default = ArgCInt::from(0), py_default = "0")]
+        pub whence: ArgCInt,
     }
 
     // IOBase and TextIOWrapper spell the same zero default symbolically.
@@ -6157,7 +6157,7 @@ mod _io {
         // skip to the jth position
         #[pymethod]
         fn seek(&self, pos: PySsize, whence: HowArg, vm: &VirtualMachine) -> PyResult<u64> {
-            let how = whence.whence;
+            let how = whence.whence.into_primitive();
             let mut buffer = self.buffer(vm)?;
             let char_offset = match how {
                 0 if pos >= 0 => pos as usize,
@@ -6493,7 +6493,7 @@ mod _io {
         #[pymethod]
         fn seek(&self, pos: PySsize, whence: HowArg, vm: &VirtualMachine) -> PyResult<u64> {
             let mut buffer = self.buffer(vm)?;
-            let base = match whence.whence {
+            let base = match whence.whence.into_primitive() {
                 0 if pos < 0 => {
                     return Err(vm.new_value_error(format!("negative seek value {pos}")));
                 }
@@ -7901,11 +7901,23 @@ mod fileio {
 
         #[pymethod]
         fn seek(&self, pos: PyObjectRef, whence: HowArg, vm: &VirtualMachine) -> PyResult<Offset> {
-            let how = whence.whence;
+            let how = whence.whence.into_primitive();
             let fd = self.get_fd(vm)?;
             #[cfg(native_host_io)]
             let fd = &fd;
-            let offset = get_offset(&pos, vm)?;
+            // FileIO's portable_lseek uses PyLong_AsLong or PyLong_AsLongLong,
+            // unlike the buffered stream offset conversion.
+            let offset = {
+                let index = pos.try_index(vm)?;
+                Offset::try_from(index.as_bigint()).map_err(|_| {
+                    let message = if size_of::<core::ffi::c_long>() < size_of::<Offset>() {
+                        "int too big to convert"
+                    } else {
+                        "Python int too large to convert to C long"
+                    };
+                    vm.new_overflow_error(message)
+                })?
+            };
 
             let result = host_io::seek(fd, offset, how);
             // Like portable_lseek(), let the first position probe establish

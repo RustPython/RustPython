@@ -1511,6 +1511,34 @@ test_buffered_peek_flush_failure()
 test_buffered_validation_order()
 
 
+def test_seek_argument_overflow():
+    class HugeIndex:
+        def __index__(self):
+            return 1 << 100
+
+    def check_whence(stream):
+        with assert_raises(OverflowError) as caught:
+            stream.seek(0, HugeIndex())
+        assert str(caught.exception) == "Python int too large to convert to C int"
+
+    for stream in (BytesIO(), StringIO()):
+        with stream:
+            check_whence(stream)
+        check_whence(stream)
+
+    with TemporaryDirectory() as directory:
+        with FileIO(os.path.join(directory, "seek"), "w+") as stream:
+            check_whence(stream)
+            for offset in (1 << 100, -(1 << 100), HugeIndex()):
+                assert_raises(OverflowError, stream.seek, offset)
+            assert stream.tell() == 0
+        assert_raises(ValueError, stream.seek, HugeIndex())
+        check_whence(stream)
+
+
+test_seek_argument_overflow()
+
+
 def test_fileio_warning_preserves_source():
     import tempfile
     import warnings
