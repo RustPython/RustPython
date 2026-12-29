@@ -4250,7 +4250,7 @@ mod _io {
             TextIOWrapper::repr(zelf, vm)
         }
 
-        fn check_position_open(&self, vm: &VirtualMachine) -> PyResult<()> {
+        fn check_attached_open(&self, vm: &VirtualMachine) -> PyResult<()> {
             let buffer = self.initialized_buffer(vm)?;
             let closed = if self.class().is(TextIOWrapper::class(&vm.ctx)) {
                 file_closed(&buffer, vm)?
@@ -4272,11 +4272,7 @@ mod _io {
             args: TextIOWrapperReconfigureArgs,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            let buffer = {
-                let _data = self.lock(vm)?;
-                text_buffer(&self.buffer, vm)?
-            };
-            check_closed(&buffer, vm)?;
+            self.check_attached_open(vm)?;
             let change_codec = args.encoding.is_some()
                 || args.errors.is_some()
                 || matches!(args.newline, OptionalArg::Present(_));
@@ -4496,7 +4492,7 @@ mod _io {
                 }
             };
 
-            zelf.check_position_open(vm)?;
+            zelf.check_attached_open(vm)?;
             if !zelf.lock(vm)?.seekable {
                 return Err(new_unsupported_operation(
                     "underlying stream is not seekable",
@@ -4624,7 +4620,7 @@ mod _io {
 
         #[pymethod]
         fn tell(zelf: PyRef<TextIOWrapper>, vm: &VirtualMachine) -> PyResult {
-            zelf.check_position_open(vm)?;
+            zelf.check_attached_open(vm)?;
             {
                 let data = zelf.lock(vm)?;
                 if !data.seekable {
@@ -4819,8 +4815,7 @@ mod _io {
 
         #[pymethod]
         fn read(&self, size: OptionalSize, vm: &VirtualMachine) -> PyResult<PyStrRef> {
-            let buffer = self.initialized_buffer(vm)?;
-            check_closed(&buffer, vm)?;
+            self.check_attached_open(vm)?;
             let mut textio = self.lock(vm)?;
             if textio.decoder.is_none() {
                 return Err(new_unsupported_operation("not readable", vm));
@@ -4893,8 +4888,7 @@ mod _io {
 
         #[pymethod]
         fn write(&self, text: PyStrRef, vm: &VirtualMachine) -> PyResult<usize> {
-            let buffer = self.initialized_buffer(vm)?;
-            check_closed(&buffer, vm)?;
+            self.check_attached_open(vm)?;
             let mut textio = self.lock(vm)?;
 
             let (encoder, encode_func) = textio
@@ -5002,11 +4996,7 @@ mod _io {
 
         #[pymethod]
         fn flush(&self, vm: &VirtualMachine) -> PyResult {
-            let buffer = {
-                let _data = self.lock(vm)?;
-                text_buffer(&self.buffer, vm)?
-            };
-            check_closed(&buffer, vm)?;
+            self.check_attached_open(vm)?;
             {
                 let mut data = self.lock(vm)?;
                 data.telling = data.seekable;
@@ -5037,8 +5027,7 @@ mod _io {
         #[pymethod]
         fn readline(&self, size: OptionalSize, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let limit = size.to_usize();
-            let buffer = self.initialized_buffer(vm)?;
-            check_closed(&buffer, vm)?;
+            self.check_attached_open(vm)?;
             let mut textio = self.lock(vm)?;
             if textio.pending.num_bytes > 0 {
                 let pending = core::mem::take(&mut textio.pending);
