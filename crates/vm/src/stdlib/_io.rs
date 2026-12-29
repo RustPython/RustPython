@@ -2290,7 +2290,53 @@ mod _io {
             msg: &str,
             vm: &VirtualMachine,
         ) -> PyResult<PyThreadMutexGuard<'_, BufferedData>> {
+            self.lock_check_closed_for_read(msg, false, vm)
+        }
+
+        fn lock_check_closed_for_read(
+            &self,
+            msg: &str,
+            invalid_size: bool,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyThreadMutexGuard<'_, BufferedData>> {
+            let invalid_size_error =
+                || vm.new_value_error("read length must be non-negative or -1");
+
+            // On exact native streams, closed cannot call into Python. Avoid
+            // owning a raw reference or locking twice in this common case.
+            #[cfg(feature = "threading")]
+            let finalizing = vm.state.finalizing.load(Ordering::Acquire);
+            #[cfg(not(feature = "threading"))]
+            let finalizing = false;
+            if !finalizing && let Ok(data) = self.data().try_lock() {
+                let raw = data.check_init(self.raw_cell(), vm)?;
+                if invalid_size {
+                    return Err(invalid_size_error());
+                }
+                #[cfg(feature = "host_io")]
+                let native_closed = raw
+                    .downcast_ref_if_exact::<super::fileio::FileIO>(vm)
+                    .map(|file| file.closed());
+                #[cfg(not(feature = "host_io"))]
+                let native_closed: Option<bool> = None;
+                if let Some(closed) = native_closed.or_else(|| {
+                    raw.downcast_ref_if_exact::<BytesIO>(vm)
+                        .map(|file| file.closed())
+                }) {
+                    if closed && data.readahead() == 0 {
+                        return Err(vm.new_value_error(msg));
+                    }
+                    return Ok(data);
+                }
+                let raw = raw.to_owned();
+                drop(data);
+                return self.lock_after_closed_check(&raw, msg, vm);
+            }
+
             let raw = self.get_raw_unlocked(vm)?;
+            if invalid_size {
+                return Err(invalid_size_error());
+            }
             self.lock_after_closed_check(&raw, msg, vm)
         }
 
@@ -2459,12 +2505,8 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<Option<PyBytesRef>> {
             let reader = zelf.reader();
-            let raw = reader.get_raw_unlocked(vm)?;
             let n = size.size.unwrap_or(-1);
-            if n < -1 {
-                return Err(vm.new_value_error("read length must be non-negative or -1"));
-            }
-            let mut data = reader.lock_after_closed_check(&raw, "read of closed file", vm)?;
+            let mut data = reader.lock_check_closed_for_read("read of closed file", n < -1, vm)?;
             let raw_cell = reader.raw_cell();
             match n.to_usize() {
                 Some(n) => data

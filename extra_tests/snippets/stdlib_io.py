@@ -1265,6 +1265,18 @@ def test_buffered_reads_check_raw_closed_before_locking():
             # flush-and-rewind path performs its own closed check.
             assert seen == ([0, 0] if cls is BufferedReader else [0, 0, 0])
 
+    raw = Raw()
+    with BufferedWriter(raw, 4) as stream:
+        assert stream.write(b"abc") == 3
+        seen = []
+        raw.on_closed = lambda: seen.append(stream.tell())
+        try:
+            stream.flush()
+        finally:
+            raw.on_closed = None
+        assert seen == [3]
+        assert raw.getvalue() == b"abc"
+
 
 test_buffered_reads_check_raw_closed_before_locking()
 
