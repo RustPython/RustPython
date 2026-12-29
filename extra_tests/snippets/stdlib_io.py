@@ -887,7 +887,8 @@ def ascii_codec(name, decoder, encoder=None):
 
 def test_text_codec_factory_order():
     events = []
-    fail_decoder = False
+    factory_error = None
+    error_side = None
 
     class Binary(BytesIO):
         def readable(self):
@@ -898,17 +899,16 @@ def test_text_codec_factory_order():
             events.append("writable")
             return super().writable()
 
-    class DecoderError(Exception):
-        pass
-
     def decoder(errors):
         events.append("decoder")
-        if fail_decoder:
-            raise DecoderError
+        if error_side == "decoder":
+            raise factory_error
         return codecs.getincrementaldecoder("ascii")(errors)
 
     def encoder(errors):
         events.append("encoder")
+        if error_side == "encoder":
+            raise factory_error
         return codecs.getincrementalencoder("ascii")(errors)
 
     with ascii_codec("rustpython_test_io_codec_order", decoder, encoder) as name:
@@ -918,14 +918,21 @@ def test_text_codec_factory_order():
             text.reconfigure(encoding=name)
             assert events == ["readable", "decoder", "writable", "encoder"]
             events.clear()
-            fail_decoder = True
-            with assert_raises(DecoderError):
-                text.reconfigure(encoding=name)
-            assert events == ["readable", "decoder"]
-        events.clear()
-        with assert_raises(DecoderError):
-            TextIOWrapper(Binary(), encoding=name)
-        assert events == ["readable", "decoder"]
+            for error_side, expected_events in (
+                ("decoder", ["readable", "decoder"]),
+                ("encoder", ["readable", "decoder", "writable", "encoder"]),
+            ):
+                for error_type in (TypeError, AttributeError, ValueError):
+                    factory_error = error_type("incremental factory failed")
+                    for operation in (
+                        lambda: text.reconfigure(encoding=name),
+                        lambda: TextIOWrapper(Binary(), encoding=name),
+                    ):
+                        events.clear()
+                        with assert_raises(error_type) as caught:
+                            operation()
+                        assert caught.exception is factory_error
+                        assert events == expected_events
 
 
 test_text_codec_factory_order()

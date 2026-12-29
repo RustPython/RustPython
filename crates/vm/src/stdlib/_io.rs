@@ -3594,98 +3594,6 @@ mod _io {
         }
     }
 
-    #[pyclass(module = "_io", name, no_attr)]
-    #[derive(Debug, PyPayload)]
-    struct StatelessIncrementalEncoder {
-        encode: PyObjectRef,
-        errors: Option<PyStrRef>,
-        name: Option<PyStrRef>,
-    }
-
-    #[pyclass(with(Py))]
-    impl StatelessIncrementalEncoder {}
-
-    #[pyclass]
-    impl Py<StatelessIncrementalEncoder> {
-        #[pymethod]
-        fn encode(
-            &self,
-            input: PyObjectRef,
-            _final: OptionalArg<bool>,
-            vm: &VirtualMachine,
-        ) -> PyResult {
-            let mut args: Vec<PyObjectRef> = vec![input];
-            if let Some(errors) = &self.errors {
-                args.push(errors.to_owned().into());
-            }
-            let res = self.encode.call(args, vm)?;
-            let tuple: PyTupleRef = res.try_into_value(vm)?;
-            if tuple.as_slice().len() != 2 {
-                return Err(vm.new_type_error("encoder must return a tuple (object, integer)"));
-            }
-            Ok(tuple.as_slice()[0].clone())
-        }
-
-        #[pymethod]
-        fn reset(&self) {}
-
-        #[pymethod]
-        fn setstate(&self, _state: PyObjectRef) {}
-
-        #[pymethod]
-        fn getstate(&self, vm: &VirtualMachine) -> PyObjectRef {
-            vm.ctx.new_int(0).into()
-        }
-
-        #[pygetset]
-        fn name(&self) -> Option<PyStrRef> {
-            self.name.clone()
-        }
-    }
-
-    #[pyclass(module = "_io", name, no_attr)]
-    #[derive(Debug, PyPayload)]
-    struct StatelessIncrementalDecoder {
-        decode: PyObjectRef,
-        errors: Option<PyStrRef>,
-    }
-
-    #[pyclass(with(Py))]
-    impl StatelessIncrementalDecoder {}
-
-    #[pyclass]
-    impl Py<StatelessIncrementalDecoder> {
-        #[pymethod]
-        fn decode(
-            &self,
-            input: PyObjectRef,
-            _final: OptionalArg<bool>,
-            vm: &VirtualMachine,
-        ) -> PyResult {
-            let mut args: Vec<PyObjectRef> = vec![input];
-            if let Some(errors) = &self.errors {
-                args.push(errors.to_owned().into());
-            }
-            let res = self.decode.call(args, vm)?;
-            let tuple: PyTupleRef = res.try_into_value(vm)?;
-            if tuple.as_slice().len() != 2 {
-                return Err(vm.new_type_error("decoder must return a tuple (object, integer)"));
-            }
-            Ok(tuple.as_slice()[0].clone())
-        }
-
-        #[pymethod]
-        fn getstate(&self, vm: &VirtualMachine) -> (PyBytesRef, u64) {
-            (vm.ctx.empty_bytes.to_owned(), 0)
-        }
-
-        #[pymethod]
-        fn setstate(&self, _state: PyTupleRef, _vm: &VirtualMachine) {}
-
-        #[pymethod]
-        fn reset(&self) {}
-    }
-
     #[pyattr]
     #[pyclass(name = "TextIOWrapper", base = _TextIOBase, traverse = "manual")]
     #[derive(Debug)]
@@ -4206,21 +4114,7 @@ mod _io {
             // CPython builds the decoder first: both capability checks and
             // codec factories can call Python code.
             let decoder = if vm.call_method(buffer, "readable", ())?.try_to_bool(vm)? {
-                let decoder = match codec.get_incremental_decoder(Some(errors.clone()), vm) {
-                    Ok(decoder) => decoder,
-                    Err(err)
-                        if err.fast_isinstance(vm.ctx.exceptions.type_error)
-                            || err.fast_isinstance(vm.ctx.exceptions.attribute_error) =>
-                    {
-                        StatelessIncrementalDecoder {
-                            decode: codec.get_decode_func().to_owned(),
-                            errors: Some(errors.clone()),
-                        }
-                        .into_ref(&vm.ctx)
-                        .into()
-                    }
-                    Err(err) => return Err(err),
-                };
+                let decoder = codec.get_incremental_decoder(Some(errors.clone()), vm)?;
                 if let Newlines::Universal | Newlines::Passthrough = newline {
                     let args = IncrementalNewlineDecoderArgs {
                         decoder,
@@ -4240,26 +4134,7 @@ mod _io {
             };
 
             let encoder = if vm.call_method(buffer, "writable", ())?.try_to_bool(vm)? {
-                let incremental_encoder =
-                    match codec.get_incremental_encoder(Some(errors.clone()), vm) {
-                        Ok(encoder) => encoder,
-                        Err(err)
-                            if err.fast_isinstance(vm.ctx.exceptions.type_error)
-                                || err.fast_isinstance(vm.ctx.exceptions.attribute_error) =>
-                        {
-                            let name = vm
-                                .get_attribute_opt(codec.as_tuple().as_object(), "name")?
-                                .and_then(|obj| obj.downcast::<PyStr>().ok());
-                            StatelessIncrementalEncoder {
-                                encode: codec.get_encode_func().to_owned(),
-                                errors: Some(errors),
-                                name,
-                            }
-                            .into_ref(&vm.ctx)
-                            .into()
-                        }
-                        Err(err) => return Err(err),
-                    };
+                let incremental_encoder = codec.get_incremental_encoder(Some(errors), vm)?;
                 let encoding_name = vm.get_attribute_opt(codec.as_tuple().as_object(), "name")?;
                 let encode_func = encoding_name.and_then(|name| {
                     let name = name.downcast_ref::<PyStr>()?;
