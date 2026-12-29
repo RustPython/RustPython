@@ -3708,6 +3708,7 @@ mod _io {
         #[pymember]
         write_through: AtomicBool,
         data: PyThreadMutex<Option<TextIOData>>,
+        #[pymember(name = "_finalizing", writable)]
         finalizing: AtomicBool,
     }
 

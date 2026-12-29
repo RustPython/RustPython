@@ -648,6 +648,43 @@ def test_textio_operations_respect_subclass_closed():
 test_textio_operations_respect_subclass_closed()
 
 
+def test_textio_finalizing_controls_close_warning():
+    class Buffer(BytesIO):
+        def _dealloc_warn(self, source):
+            self.events.append(("warn", source, source._finalizing))
+
+        def flush(self):
+            self.events.append(("flush",))
+            return super().flush()
+
+        def close(self):
+            if not self.closed:
+                self.events.append(("close",))
+            return super().close()
+
+    class Wrapper(TextIOWrapper):
+        pass
+
+    for cls in (TextIOWrapper, Wrapper):
+        for flag in (False, True):
+            buffer = Buffer()
+            buffer.events = []
+            stream = cls(buffer)
+            assert stream._finalizing is False
+            stream._finalizing = flag
+            with assert_raises(TypeError):
+                stream._finalizing = 1
+            with assert_raises(TypeError):
+                del stream._finalizing
+            assert stream._finalizing is flag
+            stream.close()
+            expected = [("warn", stream, True)] if flag else []
+            assert buffer.events == expected + [("flush",), ("close",)]
+
+
+test_textio_finalizing_controls_close_warning()
+
+
 def test_text_isatty_forwards_without_closed_check():
     calls = []
     sentinel = object()
