@@ -2477,6 +2477,47 @@ def test_buffered_iteration_uses_bytes_payload():
 test_buffered_iteration_uses_bytes_payload()
 
 
+def test_memory_io_iteration_dispatch():
+    class Binary(BytesIO):
+        def readline(self):
+            raise AssertionError("BytesIO iteration should not invoke readline")
+
+    with Binary(b"one\ntwo") as stream:
+        assert list(stream) == [b"one\n", b"two"]
+    with assert_raises(ValueError):
+        next(stream)
+
+    class Line(str):
+        def __len__(self):
+            raise AssertionError(
+                "StringIO iterator did not use the stored string length"
+            )
+
+    class Text(StringIO):
+        def readline(self):
+            return self.line
+
+    with Text() as stream:
+        stream.line = Line("text")
+        assert next(stream) is stream.line
+        stream.line = Line("")
+        assert next(stream, None) is None
+        stream.line = b"bytes"
+        with assert_raises(OSError) as caught:
+            next(stream)
+        assert (
+            str(caught.exception)
+            == "readline() should have returned a str object, not 'bytes'"
+        )
+    with assert_raises(ValueError):
+        next(stream)
+    with assert_raises(ValueError):
+        next(Text.__new__(Text))
+
+
+test_memory_io_iteration_dispatch()
+
+
 def test_iobase_iteration_uses_line_length():
     class Line(bytes):
         def __bool__(self):
