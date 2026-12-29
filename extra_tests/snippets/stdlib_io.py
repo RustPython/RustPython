@@ -106,6 +106,49 @@ assert stream.getvalue() == "é\0\0\0Ж"
 assert stream.tell() == 5
 
 
+def test_bytesio_init_and_writelines_use_native_write():
+    class Stream(BytesIO):
+        def write(self, data):
+            raise AssertionError("native BytesIO operations must not dispatch to write")
+
+    class Buffer:
+        def __buffer__(self, flags):
+            seen.append((stream.getvalue(), stream.tell()))
+            return memoryview(b"new")
+
+    stream = Stream(b"old")
+    stream.seek(2)
+    seen = []
+    with stream.getbuffer():
+        with assert_raises(BufferError):
+            stream.__init__(Buffer())
+        assert seen == []
+        assert (stream.getvalue(), stream.tell()) == (b"old", 2)
+
+    stream.__init__(Buffer())
+    assert seen == [(b"", 0)]
+    assert (stream.getvalue(), stream.tell()) == (b"new", 0)
+
+    with assert_raises(TypeError):
+        stream.__init__(123)
+    assert (stream.getvalue(), stream.tell()) == (b"", 0)
+    stream.writelines((b"a", Buffer()))
+    assert seen[-1] == (b"a", 1)
+    assert stream.getvalue() == b"anew"
+
+    stream.close()
+    stream.__init__(None)
+    assert stream.closed
+    with assert_raises(ValueError):
+        stream.__init__(bytearray(b"new"))
+    assert stream.closed
+    stream.__init__(b"new")
+    assert (stream.getvalue(), stream.tell()) == (b"new", 0)
+
+
+test_bytesio_init_and_writelines_use_native_write()
+
+
 def test_memory_stream_state_snapshot():
     for stream in (StringIO(), BytesIO()):
         assert stream.__getstate__()[-1] is None
