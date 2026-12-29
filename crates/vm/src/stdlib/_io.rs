@@ -2357,6 +2357,7 @@ mod _io {
             }
             let flush_res = data.flush(self.raw_cell(), vm);
             let close_res = vm.call_method(raw, "close", ());
+            data.reset_read();
             exception_chain(flush_res, close_res)
         }
 
@@ -2379,6 +2380,17 @@ mod _io {
             zelf.closing().store(true, Ordering::Release);
             let flush_res = vm.call_method(zelf.as_object(), "flush", ()).map(drop);
             let close_res = vm.call_method(&raw, "close", ());
+            // Unlike closing just raw, closing the wrapper discards its
+            // unread data. Do not discard a replacement buffer installed
+            // by one of the callbacks.
+            if let Ok(mut data) = zelf.lock(vm)
+                && zelf
+                    .raw_cell()
+                    .deref()
+                    .is_some_and(|current| current.is(&raw))
+            {
+                data.reset_read();
+            }
             exception_chain(flush_res, close_res)
         }
 
