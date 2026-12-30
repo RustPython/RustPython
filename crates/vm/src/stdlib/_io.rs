@@ -7442,11 +7442,11 @@ mod fileio {
         os::ErrorExt,
     };
     use crate::{
-        AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, TryFromObject, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyUtf8Str, PyUtf8StrRef},
+        AsObject, Py, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
+        builtins::PyBaseExceptionRef,
         convert::{IntoPyException, ToPyException},
         exceptions::ToOSErrorBuilder,
-        function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer},
+        function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer, ArgNulFreeStr, OptionalArg},
         ospath::OsPath,
         types::{Constructor, DefaultConstructor, Destructor},
     };
@@ -7490,8 +7490,8 @@ mod fileio {
         #[pyarg(any)]
         file: PyObjectRef,
         // The input default is r; the mode property normalizes it to rb.
-        #[pyarg(any, default, py_default = "'r'")]
-        mode: Option<PyUtf8StrRef>,
+        #[pyarg(any, optional, py_default = "'r'")]
+        mode: OptionalArg<ArgNulFreeStr>,
         #[pyarg(any, default = ArgIntoBool::TRUE)]
         closefd: ArgIntoBool,
         #[pyarg(any, optional)]
@@ -7674,10 +7674,10 @@ mod fileio {
                 None
             };
 
-            let mode_obj = args
-                .mode
-                .unwrap_or_else(|| PyUtf8Str::from("r").into_ref(&vm.ctx));
-            let mode_str = mode_obj.as_str();
+            let mode_str = match &args.mode {
+                OptionalArg::Present(mode) => mode.as_str(),
+                OptionalArg::Missing => "r",
+            };
             let parsed = host_io::parse_fileio_mode(mode_str, zelf.mode.load())
                 .map_err(|e| vm.new_value_error(e.error_msg(mode_str)))?;
             let mode = parsed.mode;
@@ -8192,11 +8192,10 @@ mod winconsoleio {
     use super::{_io::*, iobase_finalize};
     use crate::{
         AsObject, Py, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyUtf8StrRef},
+        builtins::PyBaseExceptionRef,
         common::{lock::PyMutex, wtf8::Wtf8Buf},
         convert::{IntoPyException, ToPyException},
-        exceptions::nul_char_error,
-        function::{ArgBytesLike, ArgMemoryBuffer, FsPath, OptionalArg},
+        function::{ArgBytesLike, ArgMemoryBuffer, ArgNulFreeStr, FsPath, OptionalArg},
         types::{Constructor, DefaultConstructor, Destructor},
     };
     use crossbeam_utils::atomic::AtomicCell;
@@ -8290,7 +8289,7 @@ mod winconsoleio {
         #[pyarg(any)]
         file: PyObjectRef,
         #[pyarg(any, optional, py_default = "'r'")]
-        mode: OptionalArg<Option<PyUtf8StrRef>>,
+        mode: OptionalArg<ArgNulFreeStr>,
         #[pyarg(any, default = true)]
         closefd: bool,
         #[allow(dead_code)]
@@ -8385,17 +8384,9 @@ mod winconsoleio {
         #[pymethod]
         fn __init__(zelf: &Self, args: WindowsConsoleIOArgs, vm: &VirtualMachine) -> PyResult<()> {
             let mode_str = match &args.mode {
-                OptionalArg::Present(Some(mode)) => mode.as_str(),
-                OptionalArg::Present(None) => {
-                    return Err(vm.new_type_error(
-                        "_WindowsConsoleIO() argument 'mode' must be str, not None",
-                    ));
-                }
+                OptionalArg::Present(mode) => mode.as_str(),
                 OptionalArg::Missing => "r",
             };
-            if mode_str.contains('\0') {
-                return Err(nul_char_error(vm));
-            }
 
             let nameobj = args.file;
 

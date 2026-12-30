@@ -3273,3 +3273,50 @@ def test_abstract_io_size_uses_c_int():
 
 
 test_abstract_io_size_uses_c_int()
+
+
+# Clinic validates the mode before invoking closefd or processing the file.
+def test_raw_io_mode_conversion():
+    import _io
+
+    class FileName:
+        def __fspath__(self):
+            raise AssertionError("mode must be checked before the file name")
+
+    class CloseFD:
+        def __bool__(self):
+            raise AssertionError("mode must be checked before closefd")
+
+    types = [FileIO]
+    if hasattr(_io, "_WindowsConsoleIO"):
+        types.append(_io._WindowsConsoleIO)
+    for raw_type in types:
+        for value in (None, 0, b"r", object()):
+            type_name = "None" if value is None else type(value).__name__
+            with assert_raises(TypeError) as caught:
+                raw_type(FileName(), value, CloseFD())
+            assert str(caught.exception) == (
+                f"{raw_type.__name__}() argument 'mode' must be str, not {type_name}"
+            )
+        for mode in ("r\0", "r\0b"):
+            with assert_raises(ValueError) as caught:
+                raw_type(FileName(), mode, CloseFD())
+            assert str(caught.exception) == "embedded null character"
+        with assert_raises(UnicodeEncodeError):
+            raw_type(FileName(), "\ud800", CloseFD())
+
+    with TemporaryDirectory() as directory:
+        with FileIO(os.path.join(directory, "mode"), "w+b") as stream:
+            prior_mode = stream.mode
+            for mode, exc in (
+                (None, TypeError),
+                (b"r", TypeError),
+                ("r\0", ValueError),
+            ):
+                with assert_raises(exc):
+                    stream.__init__(FileName(), mode, CloseFD())
+                assert not stream.closed
+                assert stream.mode == prior_mode
+
+
+test_raw_io_mode_conversion()
