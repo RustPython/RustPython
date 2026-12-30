@@ -2107,7 +2107,7 @@ pub mod module {
                     .collect::<PyResult<Vec<_>>>()?
             };
 
-            rustpython_host_env::posix::posix_spawn(rustpython_host_env::posix::PosixSpawnConfig {
+            let config = rustpython_host_env::posix::PosixSpawnConfig {
                 path: &path,
                 args: &args,
                 env: &env,
@@ -2123,8 +2123,9 @@ pub mod module {
                     not(target_env = "musl")
                 ))]
                 scheduler,
-            })
-            .map_err(|err| OSErrorBuilder::with_filename(&err, self.path, vm))
+            };
+            vm.allow_threads(|| rustpython_host_env::posix::posix_spawn(config))
+                .map_err(|err| OSErrorBuilder::with_filename(&err, self.path, vm))
         }
     }
 
