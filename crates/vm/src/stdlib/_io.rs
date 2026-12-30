@@ -4146,8 +4146,8 @@ mod _io {
             let errors = errors.to_owned().into_wtf8();
             // Codec lookup and every callback may detach or replace the
             // buffer. Own only the receiver of the current call.
-            let readable = self.call_buffer_noargs("readable", vm)?;
-            if readable.try_to_bool(vm)? {
+            let readable = self.call_buffer_noargs("readable", vm)?.try_to_bool(vm)?;
+            if readable {
                 let _ = {
                     let mut data = self.lock(vm)?;
                     data.decoder.take()
@@ -4165,8 +4165,8 @@ mod _io {
                 };
             }
 
-            let writable = self.call_buffer_noargs("writable", vm)?;
-            if writable.try_to_bool(vm)? {
+            let writable = self.call_buffer_noargs("writable", vm)?.try_to_bool(vm)?;
+            if writable {
                 let _ = {
                     let mut data = self.lock(vm)?;
                     data.encoder.take()
@@ -4201,8 +4201,11 @@ mod _io {
             if !needs_state {
                 return Ok(());
             }
-            let pos = self.call_buffer_noargs("tell", vm)?;
-            if vm.bool_eq(&pos, vm.ctx.new_int(0).as_ref())? {
+            let at_start = {
+                let pos = self.call_buffer_noargs("tell", vm)?;
+                vm.bool_eq(&pos, vm.ctx.new_int(0).as_ref())?
+            };
+            if at_start {
                 return Ok(());
             }
             // tell() and the comparison can call Python. Use the current

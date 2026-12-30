@@ -1060,6 +1060,120 @@ def test_text_reconfigure_partial_codec_state():
 test_text_reconfigure_partial_codec_state()
 
 
+def test_text_reconfigure_callback_temporary_lifetimes():
+    def run(scenario):
+        events = []
+        armed = False
+        error = RuntimeError("callback failure")
+
+        class Truth:
+            def __init__(self, side):
+                self.side = side
+
+            def __bool__(self):
+                events.append((self.side, "bool"))
+                if scenario == self.side + "_error":
+                    raise error
+                return scenario != self.side + "_false"
+
+            def __del__(self):
+                events.append((self.side, "drop"))
+
+        class Position:
+            def __eq__(self, other):
+                events.append(("position", "compare", other))
+                if scenario == "comparison_error":
+                    raise error
+                return scenario != "nonzero"
+
+            def __del__(self):
+                events.append(("position", "drop"))
+
+        class Binary(BytesIO):
+            def readable(self):
+                if armed:
+                    events.append("readable")
+                    return Truth("readable")
+                return True
+
+            def writable(self):
+                if armed:
+                    events.append("writable")
+                    return Truth("writable")
+                return True
+
+            def tell(self):
+                if armed:
+                    events.append("tell")
+                    return Position()
+                return super().tell()
+
+        class Encoder(codecs.IncrementalEncoder):
+            def encode(self, input, final=False):
+                return input.encode("ascii")
+
+            def setstate(self, state):
+                events.append(("setstate", state))
+
+        def decoder(errors):
+            events.append("decoder")
+            return codecs.getincrementaldecoder("ascii")(errors)
+
+        def encoder(errors):
+            events.append("encoder")
+            return Encoder(errors)
+
+        with ascii_codec("rustpython_io_callback_lifetime", decoder, encoder) as name:
+            raw = Binary()
+            text = TextIOWrapper(raw, encoding="ascii", newline="\n")
+            armed = True
+            try:
+                if scenario.endswith("_error"):
+                    with assert_raises(RuntimeError) as caught:
+                        text.reconfigure(encoding=name)
+                    assert caught.exception is error
+                else:
+                    text.reconfigure(encoding=name)
+            finally:
+                armed = False
+                text.close()
+            # On exceptional __bool__/__eq__, the Python traceback can own
+            # its receiver. Only successful conversions promise the drop
+            # before the next operation.
+            for side, factory in (("readable", "decoder"), ("writable", "encoder")):
+                if side in events and scenario != side + "_error":
+                    assert (
+                        events.index((side, "drop")) == events.index((side, "bool")) + 1
+                    )
+                    if factory in events:
+                        assert events.index((side, "drop")) < events.index(factory)
+            if "tell" in events and scenario != "comparison_error":
+                assert (
+                    events.index(("position", "drop"))
+                    == events.index(("position", "compare", 0)) + 1
+                )
+                if scenario == "nonzero":
+                    assert events.index(("position", "drop")) < events.index(
+                        ("setstate", 0)
+                    )
+                else:
+                    assert ("setstate", 0) not in events
+
+    for scenario in (
+        "zero",
+        "nonzero",
+        "comparison_error",
+        "readable_false",
+        "writable_false",
+        "readable_error",
+        "writable_error",
+    ):
+        run(scenario)
+
+
+test_text_reconfigure_callback_temporary_lifetimes()
+
+
 def test_text_init_capability_order():
     events = []
 
