@@ -11,7 +11,7 @@ mod _remote_debugging {
         common::{lock::PyMutex, rc::PyRc},
         convert::{IntoPyException, ToPyObject},
         function::{FsPath, FuncArgs, OptionalArg},
-        types::{Constructor, DefaultConstructor, Initializer, PyStructSequence},
+        types::{Constructor, DefaultConstructor, PyStructSequence},
     };
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -357,50 +357,6 @@ mod _remote_debugging {
 
     impl DefaultConstructor for BinaryWriter {}
 
-    impl Initializer for BinaryWriter {
-        type Args = BinaryWriterArgs;
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            if !(-1..=4).contains(&args.mode) {
-                return Err(vm.new_value_error("invalid profiling mode"));
-            }
-            if !(-1..=31).contains(&args.capture_features) {
-                return Err(vm.new_value_error("invalid capture features"));
-            }
-            let old = {
-                let mut state = zelf.state.lock();
-                state.cached_total_samples = 0;
-                state.status = WriterStatus::Open;
-                state.generation = state.generation.wrapping_add(1);
-                state.writer.take()
-            };
-            drop(old);
-            if args.compression == 1 {
-                return Err(vm.new_runtime_error(
-                    "zstd compression requested but not available (HAVE_ZSTD not defined)",
-                ));
-            }
-            vm.audit("open", || (args.filename.clone(), "wb", 0))?;
-            let path =
-                FsPath::try_from_path_like(args.filename.clone(), true, vm)?.to_path_buf(vm)?;
-            let writer = binary::Writer::create(
-                &path,
-                args.sample_interval_us,
-                args.start_time_us,
-                args.compression,
-                args.mode,
-                args.capture_features,
-                [
-                    crate::vm::version::MAJOR as u8,
-                    crate::vm::version::MINOR as u8,
-                    crate::vm::version::MICRO as u8,
-                ],
-            )
-            .map_err(|error| codec_path_error(error, args.filename, vm))?;
-            zelf.state.lock().writer = Some(writer);
-            Ok(())
-        }
-    }
-
     #[derive(FromArgs)]
     struct BinaryExitArgs {
         #[pyarg(any, optional, name = "exc_type")]
@@ -446,8 +402,50 @@ mod _remote_debugging {
             .transpose()
     }
 
-    #[pyclass(with(Constructor, Initializer))]
+    #[pyclass(with(Constructor))]
     impl BinaryWriter {
+        #[pymethod]
+        fn __init__(zelf: &Py<Self>, args: BinaryWriterArgs, vm: &VirtualMachine) -> PyResult<()> {
+            if !(-1..=4).contains(&args.mode) {
+                return Err(vm.new_value_error("invalid profiling mode"));
+            }
+            if !(-1..=31).contains(&args.capture_features) {
+                return Err(vm.new_value_error("invalid capture features"));
+            }
+            let old = {
+                let mut state = zelf.state.lock();
+                state.cached_total_samples = 0;
+                state.status = WriterStatus::Open;
+                state.generation = state.generation.wrapping_add(1);
+                state.writer.take()
+            };
+            drop(old);
+            if args.compression == 1 {
+                return Err(vm.new_runtime_error(
+                    "zstd compression requested but not available (HAVE_ZSTD not defined)",
+                ));
+            }
+            vm.audit("open", || (args.filename.clone(), "wb", 0))?;
+            let path =
+                FsPath::try_from_path_like(args.filename.clone(), true, vm)?.to_path_buf(vm)?;
+            let writer = binary::Writer::create(
+                &path,
+                args.sample_interval_us,
+                args.start_time_us,
+                args.compression,
+                args.mode,
+                args.capture_features,
+                [
+                    crate::vm::version::MAJOR as u8,
+                    crate::vm::version::MINOR as u8,
+                    crate::vm::version::MICRO as u8,
+                ],
+            )
+            .map_err(|error| codec_path_error(error, args.filename, vm))?;
+            zelf.state.lock().writer = Some(writer);
+            Ok(())
+        }
+
         #[pymethod]
         fn write_sample(zelf: &Py<Self>, args: SampleArgs, vm: &VirtualMachine) -> PyResult<()> {
             let SampleArgs {
@@ -720,25 +718,6 @@ mod _remote_debugging {
         filename: PyObjectRef,
     }
 
-    impl Initializer for BinaryReader {
-        type Args = BinaryReaderArgs;
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            let old = zelf.state.lock().take();
-            drop(old);
-            vm.audit("open", || (args.filename.clone(), "rb", 0))?;
-            let path =
-                FsPath::try_from_path_like(args.filename.clone(), true, vm)?.to_path_buf(vm)?;
-            let reader = binary::Reader::open(&path)
-                .map_err(|error| codec_path_error(error, args.filename, vm))?;
-            *zelf.state.lock() = Some(PyRc::new(ReaderOpen {
-                reader: Arc::new(reader),
-                stats: PyMutex::new(binary::ReaderStats::default()),
-                replaying: AtomicBool::new(false),
-            }));
-            Ok(())
-        }
-    }
-
     fn replay_records(sample: &binary::Sample, vm: &VirtualMachine) -> PyObjectRef {
         let frames = sample
             .frames
@@ -799,8 +778,25 @@ mod _remote_debugging {
         progress_callback: Option<PyObjectRef>,
     }
 
-    #[pyclass(with(Constructor, Initializer))]
+    #[pyclass(with(Constructor))]
     impl BinaryReader {
+        #[pymethod]
+        fn __init__(zelf: &Py<Self>, args: BinaryReaderArgs, vm: &VirtualMachine) -> PyResult<()> {
+            let old = zelf.state.lock().take();
+            drop(old);
+            vm.audit("open", || (args.filename.clone(), "rb", 0))?;
+            let path =
+                FsPath::try_from_path_like(args.filename.clone(), true, vm)?.to_path_buf(vm)?;
+            let reader = binary::Reader::open(&path)
+                .map_err(|error| codec_path_error(error, args.filename, vm))?;
+            *zelf.state.lock() = Some(PyRc::new(ReaderOpen {
+                reader: Arc::new(reader),
+                stats: PyMutex::new(binary::ReaderStats::default()),
+                replaying: AtomicBool::new(false),
+            }));
+            Ok(())
+        }
+
         fn opened(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyRc<ReaderOpen>> {
             let open = zelf.state.lock().clone();
             open.ok_or_else(|| vm.new_value_error("Reader is closed"))

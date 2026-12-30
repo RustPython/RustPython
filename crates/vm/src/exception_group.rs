@@ -51,7 +51,7 @@ pub(super) mod types {
     use super::*;
     use crate::PyPayload;
     use crate::builtins::PyGenericAlias;
-    use crate::types::{Constructor, Initializer};
+    use crate::types::Constructor;
 
     #[pyexception(name, base = PyBaseException, ctx = "base_exception_group", traverse = "manual")]
     #[repr(C)]
@@ -90,7 +90,7 @@ pub(super) mod types {
         }
     }
 
-    #[pyexception(with(Constructor, Initializer))]
+    #[pyexception(with(Constructor))]
     impl PyBaseExceptionGroup {
         #[pyclassmethod]
         fn __class_getitem__(
@@ -196,6 +196,18 @@ pub(super) mod types {
             result.push_str(")");
 
             Ok(vm.ctx.new_str(result))
+        }
+
+        #[pyslot]
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            if !args.kwargs.is_empty() {
+                let name = {
+                    let name = zelf.class().slot_name();
+                    name[..name.floor_char_boundary(200.min(name.len()))].to_owned()
+                };
+                return Err(vm.new_type_error(format!("{name}() takes no keyword arguments")));
+            }
+            PyBaseException::slot_init(zelf, args, vm)
         }
     }
 
@@ -308,25 +320,6 @@ pub(super) mod types {
 
         fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
             unimplemented!("use slot_new")
-        }
-    }
-
-    impl Initializer for PyBaseExceptionGroup {
-        type Args = FuncArgs;
-
-        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            if !args.kwargs.is_empty() {
-                let name = {
-                    let name = zelf.class().slot_name();
-                    name[..name.floor_char_boundary(200.min(name.len()))].to_owned()
-                };
-                return Err(vm.new_type_error(format!("{name}() takes no keyword arguments")));
-            }
-            PyBaseException::slot_init(zelf, args, vm)
-        }
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is overridden")
         }
     }
 

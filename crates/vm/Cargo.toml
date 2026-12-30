@@ -90,7 +90,7 @@ result-like = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 widestring = { workspace = true }
-rustpython-wasi-host = { path = "../wasi_host", version = "0.6.1", optional = true }
+rustpython-wasi-host = { path = "../wasi_host", version = "0.7.0", optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = { workspace = true, optional = true }

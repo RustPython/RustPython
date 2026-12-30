@@ -111,7 +111,7 @@ pub(crate) mod _ctypes {
     use crate::function::PosArgs;
     use crate::function::{ArgStrictInt, Either, OptionalArg};
     #[cfg(windows)]
-    use crate::types::{Constructor, Initializer};
+    use crate::types::Constructor;
     use crate::{AsObject, Py, PyObjectRef, PyPayload, PyResult, VirtualMachine};
     use num_traits::ToPrimitive;
 
@@ -317,16 +317,12 @@ pub(crate) mod _ctypes {
     struct PyComError(crate::builtins::PyException);
 
     #[cfg(windows)]
-    #[pyexception(with(Initializer), flags(HEAPTYPE))]
-    impl PyComError {}
-
-    #[cfg(windows)]
-    impl Initializer for PyComError {
-        type Args = crate::function::FuncArgs;
-
+    #[pyexception(flags(HEAPTYPE))]
+    impl PyComError {
+        #[pyslot]
         fn slot_init(
             zelf: &crate::PyObject,
-            args: Self::Args,
+            args: crate::function::FuncArgs,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             let (hresult, text, details): (PyObjectRef, PyObjectRef, PyObjectRef) =
@@ -346,10 +342,6 @@ pub(crate) mod _ctypes {
                 vm,
             )?;
             Ok(())
-        }
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is defined")
         }
     }
 

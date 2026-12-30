@@ -37,7 +37,7 @@ use crate::{
     },
     types::{
         AsBuffer, AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor,
-        DefaultConstructor, Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
+        DefaultConstructor, IterNext, Iterable, PyComparisonOp, SelfIter,
     },
 };
 use bstr::ByteSlice;
@@ -618,7 +618,6 @@ impl PyByteArray {
         Py,
         PyRef,
         Constructor,
-        Initializer,
         Comparable,
         AsBuffer,
         AsMapping,
@@ -628,6 +627,27 @@ impl PyByteArray {
     )
 )]
 impl PyByteArray {
+    #[pymethod]
+    fn __init__(
+        zelf: &Py<Self>,
+        options: ByteInnerNewOptions,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        // Reject exports and clear existing contents before converting source.
+        zelf.try_resizable(vm)?.elements = Vec::new();
+        // Conversion can call Python, so do not hold the lock across it and
+        // check again for exports acquired by a callback or another thread.
+        let (mut inner, zero_count) =
+            options.get_inner_with_zero_count(bytearray_from_object, vm)?;
+        // A zero integer count performs no further writes, including when its
+        // __index__ callback changed this bytearray or acquired an export.
+        if zero_count {
+            return Ok(());
+        }
+        core::mem::swap(&mut *zelf.try_resizable(vm)?, &mut inner);
+        Ok(())
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
@@ -1329,26 +1349,6 @@ impl PyRef<PyByteArray> {
 }
 
 impl DefaultConstructor for PyByteArray {}
-
-impl Initializer for PyByteArray {
-    type Args = ByteInnerNewOptions;
-
-    fn init(zelf: &Py<Self>, options: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-        // Reject exports and clear existing contents before converting source.
-        zelf.try_resizable(vm)?.elements = Vec::new();
-        // Conversion can call Python, so do not hold the lock across it and
-        // check again for exports acquired by a callback or another thread.
-        let (mut inner, zero_count) =
-            options.get_inner_with_zero_count(bytearray_from_object, vm)?;
-        // A zero integer count performs no further writes, including when its
-        // __index__ callback changed this bytearray or acquired an export.
-        if zero_count {
-            return Ok(());
-        }
-        core::mem::swap(&mut *zelf.try_resizable(vm)?, &mut inner);
-        Ok(())
-    }
-}
 
 impl Comparable for PyByteArray {
     fn cmp(
