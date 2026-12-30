@@ -278,3 +278,43 @@ class C[T]:
         "global",
         {"value": int},
     )
+
+# Synthetic AST constants carry their original WTF-8 value separately from
+# Ruff's UTF-8 representation. Annotation unparsing must use the original,
+# including strings nested inside tuples or frozensets and formatted fields.
+for value in (
+    "\ud800", "\udfff", "A\ud800\ufffdB", "\ufffd", "a'\ud800\"b",
+    ("\ud800",), (("x", "\udfff"),), frozenset({"\ud800"}),
+    (frozenset({"\udfff"}), "\ufffd"), b"abc", 123, Ellipsis,
+):
+    for kind in (None, "u", "tag", b"x"):
+        tree = ast.parse("from __future__ import annotations\nx: placeholder")
+        tree.body[1].annotation = ast.copy_location(
+            ast.Constant(value=value, kind=kind), tree.body[1].annotation
+        )
+        namespace = {}
+        exec(compile(tree, "<test>", "exec"), namespace)
+        expected = (
+            "..." if value is Ellipsis else
+            (str(kind) if kind is not None else "") + repr(value)
+        )
+        assert namespace["__annotations__"]["x"] == expected
+
+for form in ("lambda x=marker: marker", "f'{marker}'", "list[marker, marker]"):
+    class ReplaceSurrogateConstant(ast.NodeTransformer):
+        def visit_Name(self, node):
+            if node.id == "marker":
+                return ast.copy_location(ast.Constant("\ud800"), node)
+            return node
+
+    tree = ast.parse(f"from __future__ import annotations\nx: {form}")
+    tree = ReplaceSurrogateConstant().visit(tree)
+    namespace = {}
+    exec(compile(tree, "<test>", "exec"), namespace)
+    if form.startswith("lambda"):
+        expected = r"lambda x='\ud800': '\ud800'"
+    elif form.startswith("f"):
+        expected = r'''f"{'\\ud800'}"'''
+    else:
+        expected = r"list['\ud800', '\ud800']"
+    assert namespace["__annotations__"]["x"] == expected
