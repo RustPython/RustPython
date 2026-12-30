@@ -3023,6 +3023,34 @@ def test_textio_tell_takes_snapshot_after_position_conversion():
 test_textio_tell_takes_snapshot_after_position_conversion()
 
 
+def test_buffered_rwpair_keyword_init():
+    from _io import BufferedRWPair
+
+    reader, writer = BytesIO(), BytesIO()
+    with assert_raises(TypeError) as err:
+        BufferedRWPair(reader, writer, foo=1)
+    assert str(err.exception) == "BufferedRWPair() takes no keyword arguments"
+
+    class Plain(BufferedRWPair):
+        pass
+
+    with assert_raises(TypeError) as err:
+        Plain(reader, writer, foo=1)
+    assert str(err.exception) == "BufferedRWPair() takes no keyword arguments"
+
+    class N(BufferedRWPair):
+        def __new__(cls, *a, **k):
+            return super().__new__(cls)
+
+    pair = N(reader, writer, foo=1)
+    assert type(pair) is N
+    assert pair.readable() is True
+    pair.close()
+
+
+test_buffered_rwpair_keyword_init()
+
+
 def test_textio_repr_attribute_callbacks():
     class ReentrantName(io.TextIOWrapper):
         @property

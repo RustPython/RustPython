@@ -202,7 +202,6 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                 with_slots,
                 with_string_slot_docs,
                 itemsize,
-                sig_initializer,
                 sig_constructor,
                 sig_structseq,
                 instance_text_signature,
@@ -218,12 +217,6 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
             }
             extract_items_into_context(&mut context, imp.items.iter_mut());
             let init_signatures = &context.init_signatures;
-            if !init_signatures.is_empty() && sig_initializer {
-                bail_span!(
-                    payload_ty,
-                    "direct __init__ signature cannot be combined with with(Initializer)"
-                );
-            }
             if !init_signatures.is_empty() {
                 imp.items.push(parse_quote! {
                     const __INIT_SIGNATURE: (Option<&'static [::rustpython_vm::function::Param]>, Option<&'static str>) = {
@@ -320,7 +313,6 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                 };
                 let internal_doc = class_internal_doc(
                     &payload_ty,
-                    sig_initializer,
                     (!init_signatures.is_empty()).then(|| quote!(#holder::__INIT_SIGNATURE)),
                     sig_constructor,
                     sig_structseq,
@@ -1245,9 +1237,8 @@ pub(crate) fn impl_pyexception_impl(attr: PunctuatedNestedMeta, item: Item) -> T
     };
 
     // SimpleExtendsException: inherits BaseException_init from the base class via MRO.
-    // Only exceptions that explicitly specify `with(Initializer)` will have
-    // their own __init__ in __dict__.
-    let slot_init = quote!();
+    // Exceptions that define #[pyslot] fn slot_init in this impl get their own
+    // __init__ in __dict__.
 
     let extra_attrs_tokens = quote!(#(#extra_attrs),*);
 
@@ -1258,7 +1249,6 @@ pub(crate) fn impl_pyexception_impl(attr: PunctuatedNestedMeta, item: Item) -> T
         }
 
         #slot_new
-        #slot_init
     }
 }
 
@@ -2896,7 +2886,6 @@ struct ExtractedImplAttrs {
     with_slots: TokenStream,
     with_string_slot_docs: Vec<TokenStream>,
     itemsize: Option<syn::Expr>,
-    sig_initializer: bool,
     sig_constructor: bool,
     sig_structseq: bool,
     instance_text_signature: bool,
@@ -2910,7 +2899,6 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
     let mut flag_elems = Vec::new();
     let mut payload = None;
     let mut itemsize = None;
-    let mut has_initializer = false;
     let mut has_constructor = false;
     let mut has_structseq = false;
     let mut has_callable = false;
@@ -2944,6 +2932,12 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
                                     "Try `#[pyclass(with(Constructor, ...))]` instead of `#[pyclass(with(DefaultConstructor, ...))]`. DefaultConstructor implicitly implements Constructor."
                                 )
                             }
+                            if path.is_ident("Initializer") {
+                                bail_span!(
+                                    meta,
+                                    "`with(Initializer)` is no longer supported. Define `#[pymethod] fn __init__(zelf: &Py<Self>, args: Args, vm: &VirtualMachine) -> PyResult<()>` for typed arguments, or `#[pyslot] fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()>` for raw FuncArgs."
+                                )
+                            }
                             (
                                 quote!(<Self as #path>::__extend_py_class),
                                 quote!(<Self as #path>::__OWN_METHOD_DEFS),
@@ -2954,9 +2948,7 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
                         if path.is_ident("Callable") {
                             has_callable = true;
                         }
-                        if path.is_ident("Initializer") {
-                            has_initializer = true;
-                        } else if path.is_ident("Constructor") {
+                        if path.is_ident("Constructor") {
                             has_constructor = true;
                         } else if path.is_ident("PyStructSequence") {
                             has_structseq = true;
@@ -2966,15 +2958,11 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
                             #extend_class(ctx, class);
                         });
                         with_method_defs.push(method_defs);
-                        // For Initializer and Constructor traits, directly set the slot
-                        // instead of calling __extend_slots. This ensures that the trait
-                        // impl's override (e.g., slot_init in impl Initializer) is used,
-                        // not the trait's default implementation.
-                        let slot_code = if path.is_ident("Initializer") {
-                            quote_spanned! { item_span =>
-                                slots.init.store(Some(<Self as ::rustpython_vm::types::Initializer>::slot_init as _));
-                            }
-                        } else if path.is_ident("Constructor") {
+                        // For Constructor, directly set the slot instead of calling
+                        // __extend_slots. This ensures that the trait impl's override
+                        // (e.g., slot_new in impl Constructor) is used, not the trait's
+                        // default implementation.
+                        let slot_code = if path.is_ident("Constructor") {
                             quote_spanned! { item_span =>
                                 slots.new.store(Some(<Self as ::rustpython_vm::types::Constructor>::slot_new as _));
                                 slots.static_c_slots.store(Some(
@@ -2987,7 +2975,7 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
                             }
                         };
                         with_slots.push(slot_code);
-                        if !path.is_ident("Initializer") && !path.is_ident("Constructor") {
+                        if !path.is_ident("Constructor") {
                             with_string_slot_docs.push(string_slot_doc);
                         }
                     }
@@ -3058,7 +3046,6 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
         },
         with_string_slot_docs: with_string_slot_docs.into_iter().rev().collect(),
         itemsize,
-        sig_initializer: has_initializer,
         sig_constructor: has_constructor,
         sig_structseq: has_structseq,
         instance_text_signature,
@@ -3110,7 +3097,6 @@ fn init_signature(ty: &impl ToTokens, cfgs: &[Attribute]) -> TokenStream {
 
 fn class_internal_doc(
     payload: &Ident,
-    has_initializer: bool,
     init_signature: Option<TokenStream>,
     has_constructor: bool,
     has_structseq: bool,
@@ -3127,8 +3113,6 @@ fn class_internal_doc(
     };
     let init = if let Some(signature) = init_signature {
         signature
-    } else if has_initializer {
-        metadata(quote!(<#payload as ::rustpython_vm::types::Initializer>::Args))
     } else {
         quote!((None, None))
     };
@@ -3274,12 +3258,21 @@ fn parse_vec_ident(
 #[cfg(test)]
 mod text_signature_tests {
     use super::*;
+    use quote::quote;
 
     #[test]
     fn class_doc_reuses_argument_overrides_and_central_docs() {
         for (init, ctor) in [(true, false), (false, true), (true, true)] {
+            let init_signature = init.then(|| {
+                quote!((
+                    ::rustpython_vm::function::real_signature(
+                        <ExampleArgs as ::rustpython_vm::function::FromArgs>::PARAMS,
+                    ),
+                    <ExampleArgs as ::rustpython_vm::function::FromArgs>::TEXT_SIGNATURE,
+                ))
+            });
             let tokens =
-                class_internal_doc(&parse_quote!(Example), init, None, ctor, false).to_string();
+                class_internal_doc(&parse_quote!(Example), init_signature, ctor, false).to_string();
             assert!(tokens.contains("FromArgs > :: TEXT_SIGNATURE"));
             assert!(tokens.contains("PyClassDef > :: DOC"));
             assert!(tokens.contains("offset : BASE . offset"));
@@ -3439,21 +3432,15 @@ mod native_slot_tests {
     }
 
     #[test]
-    fn typed_init_cannot_override_initializer_metadata() {
+    fn with_initializer_is_rejected() {
         let items = parse_quote! {
-            impl Py<Example> {
-                #[pymethod]
-                fn __init__(&self, args: ExampleArgs, vm: &VirtualMachine) -> PyResult<()> {
-                    todo!()
-                }
-            }
+            impl Py<Example> {}
         };
         let error = impl_pyclass_impl(parse_quote!(with(Initializer)), items).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("direct __init__ signature cannot be combined")
-        );
+        let message = error.to_string();
+        assert!(message.contains("with(Initializer)"));
+        assert!(message.contains("#[pymethod] fn __init__"));
+        assert!(message.contains("#[pyslot] fn slot_init"));
     }
 
     #[test]

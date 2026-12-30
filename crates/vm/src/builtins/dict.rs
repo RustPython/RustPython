@@ -18,8 +18,8 @@ use crate::{
     protocol::{PyIter, PyIterReturn, PyMappingMethods, PyNumberMethods, PySequenceMethods},
     recursion::ReprGuard,
     types::{
-        AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, Initializer, IterNext,
-        Iterable, PyComparisonOp, SelfIter,
+        AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, IterNext, Iterable,
+        PyComparisonOp, SelfIter,
     },
     vm::VirtualMachine,
 };
@@ -864,7 +864,6 @@ impl PyDict {
         Py,
         PyRef,
         Constructor,
-        Initializer,
         Comparable,
         Iterable,
         AsSequence,
@@ -874,6 +873,15 @@ impl PyDict {
     flags(BASETYPE, MAPPING, _MATCH_SELF, DICT_SUBCLASS)
 )]
 impl PyDict {
+    #[pymethod]
+    fn __init__(
+        zelf: &Py<Self>,
+        (dict_obj, kwargs): (OptionalArg<PyObjectRef>, KwArgs),
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        zelf.update(dict_obj, kwargs, vm)
+    }
+
     #[pyslot]
     fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
         Self::default().into_ref_with_type(vm, cls).map(Into::into)
@@ -1025,14 +1033,6 @@ impl Constructor for PyDict {
 
     fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
         unimplemented!("use slot_new")
-    }
-}
-
-impl Initializer for PyDict {
-    type Args = (OptionalArg<PyObjectRef>, KwArgs);
-
-    fn init(zelf: &Py<Self>, (dict_obj, kwargs): Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-        zelf.update(dict_obj, kwargs, vm)
     }
 }
 
@@ -2693,7 +2693,8 @@ fn vectorcall_dict(
     let zelf: &Py<PyType> = zelf_obj.downcast_ref().unwrap();
     let obj = PyDict::default().into_ref_with_type(vm, zelf.to_owned())?;
     let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
-    PyDict::slot_init(obj.as_object(), func_args, vm)?;
+    let args: (OptionalArg<PyObjectRef>, KwArgs) = func_args.bind_for(vm, "dict")?;
+    PyDict::__init__(&obj, args, vm)?;
     Ok(obj.into())
 }
 

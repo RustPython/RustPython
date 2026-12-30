@@ -20,7 +20,7 @@ mod _lsprof {
             sys::monitoring::MonitoringEvent,
             time::pytime::{self, Round},
         },
-        types::{Constructor, Initializer, PyStructSequence},
+        types::{Constructor, PyStructSequence},
         vm::thread::{self, critical_section, lock::PyMutex as OperationMutex},
     };
     use std::collections::HashMap;
@@ -197,38 +197,6 @@ mod _lsprof {
                 interpreter_id: vm.state.interpreter_id,
                 state: PyMutex::new(State::default()),
             })
-        }
-    }
-
-    impl Initializer for Profiler {
-        type Args = InitArgs;
-
-        fn init(zelf: &Py<Self>, args: InitArgs, vm: &VirtualMachine) -> PyResult<()> {
-            let old_timer = {
-                let mut state = zelf.state.lock();
-                if state.in_timer {
-                    return Err(
-                        vm.new_runtime_error("cannot initialize profiler in external timer")
-                    );
-                }
-                state.unit = args
-                    .timeunit
-                    .into_option()
-                    .map_or(0.0, ArgIntoFloat::into_float);
-                state.subcalls = args.subcalls.into_bool();
-                state.builtins = args.builtins.into_bool();
-                core::mem::replace(&mut state.timer, args.timer.into_option())
-            };
-            drop(old_timer);
-            let monitoring = vm.sys_module.get_attr("monitoring", vm)?;
-            let missing = monitoring.get_attr("MISSING", vm);
-            let old_missing = {
-                let mut state = zelf.state.lock();
-                core::mem::replace(&mut state.missing, missing.as_ref().ok().cloned())
-            };
-            drop(old_missing);
-            drop(monitoring);
-            missing.map(|_| ())
         }
     }
 
@@ -526,8 +494,37 @@ mod _lsprof {
         Some(NativeCall::Function(function))
     }
 
-    #[pyclass(with(Constructor, Initializer), flags(BASETYPE))]
+    #[pyclass(with(Constructor), flags(BASETYPE))]
     impl Profiler {
+        #[pymethod]
+        fn __init__(zelf: &Py<Self>, args: InitArgs, vm: &VirtualMachine) -> PyResult<()> {
+            let old_timer = {
+                let mut state = zelf.state.lock();
+                if state.in_timer {
+                    return Err(
+                        vm.new_runtime_error("cannot initialize profiler in external timer")
+                    );
+                }
+                state.unit = args
+                    .timeunit
+                    .into_option()
+                    .map_or(0.0, ArgIntoFloat::into_float);
+                state.subcalls = args.subcalls.into_bool();
+                state.builtins = args.builtins.into_bool();
+                core::mem::replace(&mut state.timer, args.timer.into_option())
+            };
+            drop(old_timer);
+            let monitoring = vm.sys_module.get_attr("monitoring", vm)?;
+            let missing = monitoring.get_attr("MISSING", vm);
+            let old_missing = {
+                let mut state = zelf.state.lock();
+                core::mem::replace(&mut state.missing, missing.as_ref().ok().cloned())
+            };
+            drop(old_missing);
+            drop(monitoring);
+            missing.map(|_| ())
+        }
+
         #[pymethod]
         fn enable(zelf: &Py<Self>, args: EnableArgs, vm: &VirtualMachine) -> PyResult<()> {
             zelf.with_operation(vm, || {

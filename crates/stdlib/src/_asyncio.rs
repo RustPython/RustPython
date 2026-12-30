@@ -20,7 +20,7 @@ pub(crate) mod _asyncio {
             function::{FuncArgs, KwArgs, OptionalArg, PySetterValue},
             protocol::PyIterReturn,
             recursion::ReprGuard,
-            types::{Callable, Constructor, Destructor, Initializer, IterNext, Iterable, SelfIter},
+            types::{Callable, Constructor, Destructor, IterNext, Iterable, SelfIter},
             warn,
         },
     };
@@ -158,19 +158,16 @@ pub(crate) mod _asyncio {
         r#loop: Option<PyObjectRef>,
     }
 
-    impl Initializer for PyFuture {
-        type Args = FutureInitArgs;
-
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            Self::py_init(zelf, args.r#loop, vm)
-        }
-    }
-
     #[pyclass(
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF),
-        with(Constructor, Initializer, Destructor, Iterable)
+        with(Constructor, Destructor, Iterable)
     )]
     impl PyFuture {
+        #[pymethod]
+        fn __init__(zelf: &Py<Self>, args: FutureInitArgs, vm: &VirtualMachine) -> PyResult<()> {
+            Self::py_init(zelf, args.r#loop, vm)
+        }
+
         #[pymethod]
         #[inline]
         fn __repr__(
@@ -1231,19 +1228,16 @@ pub(crate) mod _asyncio {
         }
     }
 
-    impl Initializer for PyTask {
-        type Args = TaskInitArgs;
-
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            Self::py_init(zelf, args, vm)
-        }
-    }
-
     #[pyclass(
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF),
-        with(Constructor, Initializer, Destructor, Iterable)
+        with(Constructor, Destructor, Iterable)
     )]
     impl PyTask {
+        #[pymethod]
+        fn __init__(zelf: &Py<Self>, args: TaskInitArgs, vm: &VirtualMachine) -> PyResult<()> {
+            Self::py_init(zelf, args, vm)
+        }
+
         #[pymethod]
         #[inline]
         fn __repr__(

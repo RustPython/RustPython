@@ -19,12 +19,12 @@ pub(crate) mod _struct {
         common::{lock::PyRwLock, rc::PyRc},
         function::{
             ArgBytesLike, ArgBytesOrStr, ArgMemoryBuffer, FuncArgs, NameValues, OptionalArg,
-            PosArgs,
+            PosArgs, UnboundArgs,
         },
         match_class,
         protocol::PyIterReturn,
         stdlib::_warnings,
-        types::{Constructor, Initializer, IterNext, Iterable, SelfIter},
+        types::{Constructor, IterNext, Iterable, SelfIter},
     };
     use crossbeam_utils::atomic::AtomicCell;
     use rustpython_common::wtf8::{CodePoint, Wtf8Buf, wtf8_concat};
@@ -473,24 +473,8 @@ pub(crate) mod _struct {
         }
     }
 
-    impl Initializer for PyStruct {
-        type Args = StructArgs;
-
-        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            let zelf = zelf.try_to_ref::<Self>(vm)?;
-            if !zelf.init_called.load()
-                && Self::uses_struct_init(zelf.class(), vm)
-                && zelf.inner.read().is_some()
-            {
-                // The implicit __init__ must not reinterpret a custom __new__'s arguments.
-                zelf.init_called.store(true);
-                return Ok(());
-            }
-            let args = StructArgs::bind(args, vm)?;
-            Self::init(zelf, args, vm)
-        }
-
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+    impl PyStruct {
+        fn init(zelf: &Py<Self>, args: StructArgs, vm: &VirtualMachine) -> PyResult<()> {
             let format = zelf.inner.read().as_ref().map(|inner| inner.format.clone());
             if let Some(format) = format {
                 if Self::same_format(&format, &args.format) {
@@ -516,8 +500,26 @@ pub(crate) mod _struct {
         }
     }
 
-    #[pyclass(with(Constructor, Initializer), flags(BASETYPE))]
+    #[pyclass(with(Constructor), flags(BASETYPE))]
     impl PyStruct {
+        #[pymethod]
+        fn __init__(
+            zelf: &Py<Self>,
+            args: UnboundArgs<StructArgs>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            if !zelf.init_called.load()
+                && Self::uses_struct_init(zelf.class(), vm)
+                && zelf.inner.read().is_some()
+            {
+                // The implicit __init__ must not reinterpret a custom __new__'s arguments.
+                zelf.init_called.store(true);
+                return Ok(());
+            }
+            let args = StructArgs::bind(args.into_inner(), vm)?;
+            Self::init(zelf, args, vm)
+        }
+
         #[pymethod]
         #[inline]
         fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {

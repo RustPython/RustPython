@@ -31,7 +31,7 @@ use crate::{
     lazy_exception::ExceptionMessage,
     scope::Scope,
     set_attrs,
-    types::{Constructor, Initializer},
+    types::Constructor,
     vm::VirtualMachine,
 };
 
@@ -259,7 +259,7 @@ impl VirtualMachine {
     /// Only valid for a built-in `T` whose exact type is known at compile time.
     pub fn new_payload_exception<T>(&self, cls: PyTypeRef, args: FuncArgs) -> PyResult<PyRef<T>>
     where
-        T: Constructor<Args = FuncArgs> + Initializer,
+        T: Constructor<Args = FuncArgs>,
     {
         debug_assert_eq!(
             cls.slots.basicsize,
@@ -275,7 +275,9 @@ impl VirtualMachine {
             args.clone()
         };
         let obj = T::slot_new(cls, new_args, self)?;
-        T::slot_init(&obj, args, self)?;
+        if let Some(slot_init) = obj.class().slots.init.load() {
+            slot_init(&obj, args, self)?;
+        }
         obj.downcast().map_err(|obj| {
             self.new_type_error(format!(
                 "payload constructor returned '{}'",

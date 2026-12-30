@@ -4,7 +4,7 @@ use crate::atomic_func;
 use crate::protocol::{
     BufferDescriptor, PyBuffer, PyMappingMethods, PyNumberMethods, PySequenceMethods,
 };
-use crate::types::{AsBuffer, AsMapping, AsNumber, AsSequence, Constructor, Initializer};
+use crate::types::{AsBuffer, AsMapping, AsNumber, AsSequence, Constructor};
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
     builtins::{PyInt, PyList, PySlice, PyType, PyTypeRef},
@@ -21,10 +21,11 @@ use rustpython_host_env::ctypes::{
 #[repr(transparent)]
 pub(super) struct PyCPointerType(PyType);
 
-impl Initializer for PyCPointerType {
-    type Args = FuncArgs;
-
-    fn init(zelf: &crate::Py<Self>, _args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+#[pyclass(flags(BASETYPE, IMMUTABLETYPE), with(AsSequence))]
+impl PyCPointerType {
+    #[pyslot]
+    fn slot_init(zelf: &PyObject, _args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let zelf: &Py<Self> = zelf.try_to_ref(vm)?;
         // Get the type as PyTypeRef
         let obj: PyObjectRef = zelf.to_owned().into();
         let new_type: PyTypeRef = obj
@@ -86,10 +87,7 @@ impl Initializer for PyCPointerType {
 
         Ok(())
     }
-}
 
-#[pyclass(flags(BASETYPE, IMMUTABLETYPE), with(AsSequence, Initializer))]
-impl PyCPointerType {
     #[pygetset]
     fn __pointer_type__(zelf: PyTypeRef, vm: &VirtualMachine) -> PyResult {
         super::base::pointer_type_get(&zelf, vm)
@@ -242,11 +240,17 @@ impl Constructor for PyCPointer {
     }
 }
 
-impl Initializer for PyCPointer {
-    type Args = (OptionalArg<PyObjectRef>,);
-
-    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-        let (value,) = args;
+#[pyclass(
+    flags(BASETYPE, IMMUTABLETYPE),
+    with(Constructor, AsNumber, AsBuffer, AsMapping)
+)]
+impl PyCPointer {
+    #[pymethod]
+    fn __init__(
+        zelf: &Py<Self>,
+        (value,): (OptionalArg<PyObjectRef>,),
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
         if let OptionalArg::Present(val) = value
             && !vm.is_none(&val)
         {
@@ -254,13 +258,7 @@ impl Initializer for PyCPointer {
         }
         Ok(())
     }
-}
 
-#[pyclass(
-    flags(BASETYPE, IMMUTABLETYPE),
-    with(Constructor, Initializer, AsNumber, AsBuffer, AsMapping)
-)]
-impl PyCPointer {
     /// Get the pointer value stored in buffer as usize
     pub(crate) fn get_ptr_value(&self) -> usize {
         let buffer = self.0.buffer.read();

@@ -14,7 +14,7 @@ mod _socket {
         builtins::{PyType, PyTypeRef, PyUtf8StrRef},
         common::lock::PyMutex,
         function::{ArgBytesLike, ArgIntoFloat, OptionalArg},
-        types::{Constructor, Initializer},
+        types::Constructor,
     };
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -226,8 +226,23 @@ mod _socket {
         }
     }
 
-    #[pyclass(with(Constructor, Initializer), flags(BASETYPE))]
+    #[pyclass(with(Constructor), flags(BASETYPE))]
     impl PySocket {
+        #[pymethod]
+        fn __init__(zelf: &Py<Self>, args: SocketInitArgs, _vm: &VirtualMachine) -> PyResult<()> {
+            let family = args.family.unwrap_or(AF_INET);
+            let kind = args.r#type.unwrap_or(SOCK_STREAM);
+            let proto = args.proto.unwrap_or(0);
+            let _ = args.fileno;
+            zelf.family.store(family, Ordering::Relaxed);
+            zelf.kind.store(kind, Ordering::Relaxed);
+            zelf.proto.store(proto, Ordering::Relaxed);
+            *zelf.closed.lock() = false;
+            let default = f64::from_bits(DEFAULT_TIMEOUT.load(Ordering::Relaxed));
+            *zelf.timeout.lock() = (default >= 0.0).then_some(default);
+            Ok(())
+        }
+
         fn ensure_open(&self, vm: &VirtualMachine) -> PyResult<()> {
             if *self.closed.lock() {
                 return Err(vm.new_os_error("Bad file descriptor"));
@@ -381,24 +396,6 @@ mod _socket {
 
         fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
             Ok(Self::default())
-        }
-    }
-
-    impl Initializer for PySocket {
-        type Args = SocketInitArgs;
-
-        fn init(zelf: &Py<Self>, args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            let family = args.family.unwrap_or(AF_INET);
-            let kind = args.r#type.unwrap_or(SOCK_STREAM);
-            let proto = args.proto.unwrap_or(0);
-            let _ = args.fileno;
-            zelf.family.store(family, Ordering::Relaxed);
-            zelf.kind.store(kind, Ordering::Relaxed);
-            zelf.proto.store(proto, Ordering::Relaxed);
-            *zelf.closed.lock() = false;
-            let default = f64::from_bits(DEFAULT_TIMEOUT.load(Ordering::Relaxed));
-            *zelf.timeout.lock() = (default >= 0.0).then_some(default);
-            Ok(())
         }
     }
 }

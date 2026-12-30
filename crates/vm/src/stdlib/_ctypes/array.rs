@@ -11,7 +11,7 @@ use crate::{
     class::StaticType,
     function::{ArgBytesLike, FuncArgs, PySetterValue},
     protocol::{BufferDescriptor, PyBuffer, PyMappingMethods, PySequenceMethods},
-    types::{AsBuffer, AsMapping, AsSequence, Constructor, Initializer},
+    types::{AsBuffer, AsMapping, AsSequence, Constructor},
 };
 use alloc::borrow::Cow;
 use num_traits::{Signed, ToPrimitive};
@@ -191,11 +191,12 @@ fn create_array_type_with_name(
 #[repr(transparent)]
 pub(super) struct PyCArrayType(PyType);
 
-// PyCArrayType implements Initializer for slots.init (PyCArrayType_init)
-impl Initializer for PyCArrayType {
-    type Args = FuncArgs;
-
-    fn init(zelf: &Py<Self>, _args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+#[pyclass(flags(IMMUTABLETYPE), with(AsSequence))]
+impl PyCArrayType {
+    // PyCArrayType_init
+    #[pyslot]
+    fn slot_init(zelf: &PyObject, _args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let zelf: &Py<Self> = zelf.try_to_ref(vm)?;
         // zelf is the newly created array type (e.g., T in "class T(Array)")
         let new_type: &PyType = &zelf.0;
 
@@ -323,10 +324,7 @@ impl Initializer for PyCArrayType {
 
         Ok(())
     }
-}
 
-#[pyclass(flags(IMMUTABLETYPE), with(Initializer, AsSequence))]
-impl PyCArrayType {
     #[pygetset]
     fn __pointer_type__(zelf: PyTypeRef, vm: &VirtualMachine) -> PyResult {
         super::base::pointer_type_get(&zelf, vm)
@@ -422,18 +420,6 @@ impl Constructor for PyCArray {
     }
 }
 
-impl Initializer for PyCArray {
-    type Args = FuncArgs;
-
-    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-        // Re-initialize array elements when __init__ is called
-        for (i, value) in args.args.iter().enumerate() {
-            Self::setitem_by_index(zelf, i as isize, value, vm)?;
-        }
-        Ok(())
-    }
-}
-
 impl AsSequence for PyCArray {
     fn as_sequence() -> &'static PySequenceMethods {
         static AS_SEQUENCE: LazyLock<PySequenceMethods> = LazyLock::new(|| PySequenceMethods {
@@ -483,9 +469,19 @@ impl AsMapping for PyCArray {
 
 #[pyclass(
     flags(BASETYPE, IMMUTABLETYPE),
-    with(Constructor, Initializer, AsSequence, AsMapping, AsBuffer)
+    with(Constructor, AsSequence, AsMapping, AsBuffer)
 )]
 impl PyCArray {
+    #[pyslot]
+    fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let zelf: &Py<Self> = zelf.try_to_ref(vm)?;
+        // Re-initialize array elements when __init__ is called
+        for (i, value) in args.args.iter().enumerate() {
+            Self::setitem_by_index(zelf, i as isize, value, vm)?;
+        }
+        Ok(())
+    }
+
     #[pyclassmethod]
     fn __class_getitem__(
         cls: PyTypeRef,

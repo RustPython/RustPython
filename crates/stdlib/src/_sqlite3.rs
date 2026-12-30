@@ -78,7 +78,7 @@ mod _sqlite3 {
         sliceable::{SaturatedSliceIter, SliceableSequenceOp},
         types::{
             AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, Destructor,
-            Initializer, IterNext, Iterable, PyComparisonOp, SelfIter,
+            IterNext, Iterable, PyComparisonOp, SelfIter,
         },
         utils::ToCString,
     };
@@ -1293,10 +1293,64 @@ mod _sqlite3 {
         }
     }
 
-    impl Initializer for Connection {
-        type Args = ConnectArgs;
+    impl Destructor for Connection {
+        fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
+            let teardown = vm.state.finalizing.load(Ordering::Acquire);
+            if teardown {
+                let db = zelf.db.lock().clone();
+                if let Some(db) = db {
+                    db.disable_callbacks();
+                }
+            }
+            if !zelf.is_closed() {
+                let warning = zelf.as_object().repr(vm).and_then(|repr| {
+                    rustpython_vm::warn::warn(
+                        vm.ctx
+                            .new_str(format!("unclosed database in {}", repr.as_wtf8()))
+                            .into(),
+                        Some(vm.ctx.exceptions.resource_warning.to_owned()),
+                        1,
+                        Some(zelf.as_object().to_owned()),
+                        vm,
+                    )
+                });
+                if let Err(exc) = warning
+                    && exc.fast_isinstance(vm.ctx.exceptions.warning)
+                {
+                    let message = zelf.as_object().repr(vm).ok().map(|repr| {
+                        format!(
+                            "Exception ignored while finalizing database connection {}",
+                            repr.as_wtf8()
+                        )
+                    });
+                    vm.run_unraisable(exc, message, vm.ctx.none());
+                }
+            }
+            // A warning promoted to an exception must not prevent cleanup.
+            // Unlike close(), finalization is allowed on a different thread.
+            if let Err(exc) = zelf.drop_db(vm)
+                && !teardown
+            {
+                let message = zelf.as_object().repr(vm).ok().map(|repr| {
+                    format!(
+                        "Exception ignored while closing database {}",
+                        repr.as_wtf8()
+                    )
+                });
+                vm.run_unraisable(exc, message, vm.ctx.none());
+            }
+            Ok(())
+        }
+    }
 
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+    #[pyclass(
+        with(Constructor, Callable, Destructor),
+        flags(BASETYPE, HAS_WEAKREF),
+        instance_text_signature
+    )]
+    impl Connection {
+        #[pymethod]
+        fn __init__(zelf: &Py<Self>, args: ConnectArgs, vm: &VirtualMachine) -> PyResult<()> {
             vm.audit("sqlite3.connect", || (args.database.clone(),))?;
             // Finish filesystem conversion before invalidating an existing connection.
             let database = FsPath::try_from_object(vm, args.database.clone())?;
@@ -1391,64 +1445,7 @@ mod _sqlite3 {
             }
             Ok(())
         }
-    }
 
-    impl Destructor for Connection {
-        fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-            let teardown = vm.state.finalizing.load(Ordering::Acquire);
-            if teardown {
-                let db = zelf.db.lock().clone();
-                if let Some(db) = db {
-                    db.disable_callbacks();
-                }
-            }
-            if !zelf.is_closed() {
-                let warning = zelf.as_object().repr(vm).and_then(|repr| {
-                    rustpython_vm::warn::warn(
-                        vm.ctx
-                            .new_str(format!("unclosed database in {}", repr.as_wtf8()))
-                            .into(),
-                        Some(vm.ctx.exceptions.resource_warning.to_owned()),
-                        1,
-                        Some(zelf.as_object().to_owned()),
-                        vm,
-                    )
-                });
-                if let Err(exc) = warning
-                    && exc.fast_isinstance(vm.ctx.exceptions.warning)
-                {
-                    let message = zelf.as_object().repr(vm).ok().map(|repr| {
-                        format!(
-                            "Exception ignored while finalizing database connection {}",
-                            repr.as_wtf8()
-                        )
-                    });
-                    vm.run_unraisable(exc, message, vm.ctx.none());
-                }
-            }
-            // A warning promoted to an exception must not prevent cleanup.
-            // Unlike close(), finalization is allowed on a different thread.
-            if let Err(exc) = zelf.drop_db(vm)
-                && !teardown
-            {
-                let message = zelf.as_object().repr(vm).ok().map(|repr| {
-                    format!(
-                        "Exception ignored while closing database {}",
-                        repr.as_wtf8()
-                    )
-                });
-                vm.run_unraisable(exc, message, vm.ctx.none());
-            }
-            Ok(())
-        }
-    }
-
-    #[pyclass(
-        with(Constructor, Callable, Initializer, Destructor),
-        flags(BASETYPE, HAS_WEAKREF),
-        instance_text_signature
-    )]
-    impl Connection {
         fn cached_statement(
             &self,
             sql: PyUtf8StrRef,
@@ -2542,10 +2539,7 @@ mod _sqlite3 {
         column: Option<PyObjectRef>,
     }
 
-    #[pyclass(
-        with(Constructor, Initializer, IterNext, Iterable),
-        flags(BASETYPE, HAS_WEAKREF)
-    )]
+    #[pyclass(with(Constructor, IterNext, Iterable), flags(BASETYPE, HAS_WEAKREF))]
     impl Cursor {
         fn new(
             connection: PyRef<Connection>,
@@ -2631,6 +2625,29 @@ mod _sqlite3 {
         fn check_cursor_valid(&self, vm: &VirtualMachine) -> PyResult<()> {
             let guard = self.inner.lock();
             Self::check_cursor_state(guard.as_ref(), vm)
+        }
+
+        #[pymethod(drop_kwargs_when_new_overridden)]
+        fn __init__(
+            zelf: &Py<Self>,
+            _connection: PyRef<Connection>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            zelf.check_locked(vm)?;
+            let mut guard = zelf.inner.lock();
+            if guard.is_some() {
+                // Already initialized (e.g., from a call to super().__init__)
+                return Ok(());
+            }
+            *guard = Some(CursorInner {
+                description: None,
+                row_cast_map: vec![],
+                lastrowid: -1,
+                rowcount: -1,
+                statement: None,
+                closed: false,
+            });
+            Ok(())
         }
 
         #[pymethod]
@@ -3053,28 +3070,6 @@ mod _sqlite3 {
             vm: &VirtualMachine,
         ) -> PyResult<Self> {
             Ok(Self::new_uninitialized(connection, vm))
-        }
-    }
-
-    impl Initializer for Cursor {
-        type Args = PyRef<Connection>;
-
-        fn init(zelf: &Py<Self>, _connection: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            zelf.check_locked(vm)?;
-            let mut guard = zelf.inner.lock();
-            if guard.is_some() {
-                // Already initialized (e.g., from a call to super().__init__)
-                return Ok(());
-            }
-            *guard = Some(CursorInner {
-                description: None,
-                row_cast_map: vec![],
-                lastrowid: -1,
-                rowcount: -1,
-                statement: None,
-                closed: false,
-            });
-            Ok(())
         }
     }
 

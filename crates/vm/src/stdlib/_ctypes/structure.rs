@@ -4,7 +4,7 @@ use crate::convert::ToPyObject;
 use crate::function::{ArgStrictInt, FuncArgs, OptionalArg, PySetterValue};
 use crate::protocol::{BufferDescriptor, PyBuffer, PySequenceMethods};
 use crate::stdlib::_warnings;
-use crate::types::{AsBuffer, AsSequence, Constructor, Initializer, SetAttr};
+use crate::types::{AsBuffer, AsSequence, Constructor, SetAttr};
 use crate::{AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine};
 use alloc::borrow::Cow;
 use core::fmt::Debug;
@@ -54,7 +54,7 @@ impl Constructor for PyCStructType {
         let stg_info = StgInfo::default();
         let _ = new_type.init_traced_type_data(stg_info);
 
-        // Note: _fields_ processing moved to Initializer::init()
+        // Note: _fields_ processing moved to slot_init
         Ok(new_class)
     }
 
@@ -63,10 +63,11 @@ impl Constructor for PyCStructType {
     }
 }
 
-impl Initializer for PyCStructType {
-    type Args = FuncArgs;
-
-    fn init(zelf: &crate::Py<Self>, _args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+#[pyclass(flags(BASETYPE), with(AsSequence, Constructor, SetAttr))]
+impl PyCStructType {
+    #[pyslot]
+    fn slot_init(zelf: &PyObject, _args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let zelf: &Py<Self> = zelf.try_to_ref(vm)?;
         // Get the type as PyTypeRef by converting PyRef<Self> -> PyObjectRef -> PyRef<PyType>
         let obj: PyObjectRef = zelf.to_owned().into();
         let new_type: PyTypeRef = obj
@@ -130,10 +131,7 @@ impl Initializer for PyCStructType {
 
         Ok(())
     }
-}
 
-#[pyclass(flags(BASETYPE), with(AsSequence, Constructor, Initializer, SetAttr))]
-impl PyCStructType {
     #[pygetset]
     fn __pointer_type__(zelf: PyTypeRef, vm: &VirtualMachine) -> PyResult {
         super::base::pointer_type_get(&zelf, vm)
@@ -765,16 +763,21 @@ impl PyCStructure {
     }
 }
 
-impl Initializer for PyCStructure {
-    type Args = FuncArgs;
+// Note: GetAttr and SetAttr are not implemented here.
+// Field access is handled by CField descriptors registered on the class.
 
-    fn init(zelf: &crate::Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+#[pyclass(flags(BASETYPE, IMMUTABLETYPE), with(Constructor, AsBuffer))]
+impl Py<PyCStructure> {
+    #[pyslot]
+    fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let zelf: &Self = zelf.try_to_ref(vm)?;
         // Struct_init: handle positional and keyword arguments
         let cls = zelf.class().to_owned();
 
         // 1. Process positional arguments recursively through inheritance chain
         if !args.args.is_empty() {
-            let consumed = Self::init_pos_args(zelf, &cls, &args.args, &args.kwargs, 0, vm)?;
+            let consumed =
+                PyCStructure::init_pos_args(zelf, &cls, &args.args, &args.kwargs, 0, vm)?;
 
             if consumed < args.args.len() {
                 return Err(vm.new_type_error("too many initializers"));
@@ -789,16 +792,7 @@ impl Initializer for PyCStructure {
 
         Ok(())
     }
-}
 
-// Note: GetAttr and SetAttr are not implemented here.
-// Field access is handled by CField descriptors registered on the class.
-
-#[pyclass(
-    flags(BASETYPE, IMMUTABLETYPE),
-    with(Constructor, Initializer, AsBuffer)
-)]
-impl Py<PyCStructure> {
     #[pygetset]
     fn _b0_(&self) -> Option<PyObjectRef> {
         self.0.base.read().clone()

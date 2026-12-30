@@ -549,3 +549,41 @@ def check_oserror_reduce_state():
 
 
 check_oserror_reduce_state()
+
+
+def test_except_star_metadata_distinguishes_raised_and_reraised():
+    for attr in (None, "__cause__", "__context__", "__traceback__", "__notes__"):
+        for explicit in (False, True):
+            try:
+                try:
+                    raise ExceptionGroup("original", [ValueError("v"), TypeError("t")])
+                except* ValueError as group:
+                    if attr in ("__cause__", "__context__"):
+                        setattr(group, attr, RuntimeError("metadata"))
+                    elif attr == "__traceback__":
+                        group.__traceback__ = None
+                    elif attr == "__notes__":
+                        group.add_note("note")
+                    if explicit:
+                        raise group
+                    raise
+            except ExceptionGroup as result:
+                if explicit or attr in ("__cause__", "__context__", "__traceback__"):
+                    assert result.message == ""
+                    first, second = result.exceptions
+                    assert first.message == second.message == "original"
+                    assert [type(first.exceptions[0]), type(second.exceptions[0])] == [
+                        ValueError,
+                        TypeError,
+                    ]
+                else:
+                    assert result.message == "original"
+                    assert [type(exc) for exc in result.exceptions] == [
+                        ValueError,
+                        TypeError,
+                    ]
+            else:
+                assert False, "expected the exception group to propagate"
+
+
+test_except_star_metadata_distinguishes_raised_and_reraised()

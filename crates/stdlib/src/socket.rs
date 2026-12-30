@@ -31,7 +31,7 @@ mod _socket {
             ArgBytesLike, ArgIndex, ArgIntoFloat, ArgMemoryBuffer, ArgSpec, ArgStrOrBytesLike,
             FsPath, FuncArgs, OptionalArg,
         },
-        types::{Constructor, DefaultConstructor, Destructor, Initializer},
+        types::{Constructor, DefaultConstructor, Destructor},
         utils::ToCString,
     };
     use rustpython_common::wtf8::wtf8_concat;
@@ -1906,7 +1906,7 @@ mod _socket {
     impl DefaultConstructor for PySocket {}
 
     #[derive(FromArgs)]
-    pub struct SocketInitArgs {
+    struct SocketInitArgs {
         #[pyarg(any, default = -1)]
         family: i32,
         #[pyarg(any, default = -1)]
@@ -1971,21 +1971,6 @@ mod _socket {
         }
     }
 
-    impl Initializer for PySocket {
-        type Args = SocketInitArgs;
-
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            let result = Self::_init(zelf, args, vm);
-            #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
-            if result.is_err() {
-                // _init can fail before reaching init_inner, leaving an older
-                // raw socket in place but invalidating its SSL initialization.
-                zelf.invalidate_failed_ssl_init();
-            }
-            result.map_err(|e| e.into_pyexception(vm))
-        }
-    }
-
     impl PySocket {
         #[inline]
         fn repr_str(zelf: &Py<Self>, _vm: &VirtualMachine) -> String {
@@ -2018,8 +2003,20 @@ mod _socket {
         }
     }
 
-    #[pyclass(with(Constructor, Initializer, Destructor), flags(BASETYPE, HEAPTYPE))]
+    #[pyclass(with(Constructor, Destructor), flags(BASETYPE, HEAPTYPE))]
     impl PySocket {
+        #[pymethod]
+        fn __init__(zelf: &Py<Self>, args: SocketInitArgs, vm: &VirtualMachine) -> PyResult<()> {
+            let result = Self::_init(zelf, args, vm);
+            #[cfg(all(feature = "ssl-openssl", unix, not(target_os = "aix")))]
+            if result.is_err() {
+                // _init can fail before reaching init_inner, leaving an older
+                // raw socket in place but invalidating its SSL initialization.
+                zelf.invalidate_failed_ssl_init();
+            }
+            result.map_err(|e| e.into_pyexception(vm))
+        }
+
         #[pymethod]
         #[inline]
         fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
@@ -2031,7 +2028,7 @@ mod _socket {
 
         fn _init(
             zelf: &Py<Self>,
-            args: <Self as Initializer>::Args,
+            args: SocketInitArgs,
             vm: &VirtualMachine,
         ) -> Result<(), IoOrPyException> {
             let mut family = args.family;

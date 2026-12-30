@@ -109,11 +109,21 @@ def test_uninitialized_stringio():
     f.close()
     assert f.flush() is None
     assert_raises(ValueError, getattr, f, "closed")
+    with assert_raises(ValueError) as cm:
+        f.write(b"not text")
+    assert str(cm.exception) == "I/O operation on uninitialized object"
     f.__init__("hi")
     assert f.getvalue() == "hi"
     assert f.line_buffering is False
+    with assert_raises(TypeError) as cm:
+        f.write(None)
+    assert str(cm.exception) == "string argument expected, got 'NoneType'"
     f.close()
     assert f.closed
+    with assert_raises(TypeError) as cm:
+        f.write(b"not text")
+    assert str(cm.exception) == "string argument expected, got 'bytes'"
+    assert_raises(ValueError, f.write, "")
     assert f.flush() is None
     assert_raises(ValueError, getattr, f, "line_buffering")
 

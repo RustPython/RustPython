@@ -7,7 +7,10 @@ use crate::{
     object::{Traverse, TraverseFn},
 };
 use alloc::borrow::Cow;
-use core::ops::{Deref, DerefMut, RangeInclusive};
+use core::{
+    marker::PhantomData,
+    ops::{Deref, DerefMut, RangeInclusive},
+};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use std::hash::DefaultHasher;
@@ -1335,6 +1338,32 @@ impl<T: FromArgs> FromArgs for UnpackKeywords<T> {
     }
 }
 
+/// Keeps `T`'s signature but leaves the arguments unbound, for an initializer
+/// that must act before binding can fail.
+pub struct UnboundArgs<T>(FuncArgs, PhantomData<T>);
+
+impl<T> UnboundArgs<T> {
+    #[must_use]
+    pub fn into_inner(self) -> FuncArgs {
+        self.0
+    }
+}
+
+impl<T: FromArgs> FromArgs for UnboundArgs<T> {
+    const PARAMS: Option<&'static [Param]> = T::PARAMS;
+    const TEXT_SIGNATURE: Option<&'static str> = T::TEXT_SIGNATURE;
+    const BINDING_PARAMS: Option<&'static [Param]> = None;
+    const TAKES_NO_KEYWORDS: bool = false;
+
+    fn arity() -> RangeInclusive<usize> {
+        0..=usize::MAX
+    }
+
+    fn from_args(_vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
+        Ok(Self(core::mem::take(args), PhantomData))
+    }
+}
+
 pub trait FromArgOptional {
     type Inner: TryFromObject;
     fn from_inner(x: Self::Inner) -> Self;
@@ -1628,10 +1657,11 @@ where
     const PARAMS: Option<&'static [Param]> = Some(&[Param::var_positional(Name::NAME)]);
 
     fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
-        let mut varargs = Vec::new();
-        while let Some(value) = args.take_positional() {
-            varargs.push(value.try_into_value(vm)?);
-        }
+        // Taking them one at a time would shift the rest down on every step.
+        let varargs = core::mem::take(&mut args.args)
+            .into_iter()
+            .map(|value| value.try_into_value(vm))
+            .collect::<PyResult<_>>()?;
         Ok(Self(varargs, core::marker::PhantomData))
     }
 }

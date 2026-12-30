@@ -8,7 +8,7 @@ mod _random {
     use crate::vm::{
         Py, PyObjectRef, PyPayload, PyResult, VirtualMachine,
         builtins::{PyInt, PyTuple, PyTupleRef},
-        types::{Constructor, Initializer},
+        types::Constructor,
     };
     use itertools::Itertools;
     use mt19937::MT19937;
@@ -32,16 +32,13 @@ mod _random {
 
     impl DefaultConstructor for PyRandom {}
 
-    impl Initializer for PyRandom {
-        type Args = SeedArgs;
-
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+    #[pyclass(flags(BASETYPE), with(Constructor))]
+    impl PyRandom {
+        #[pymethod(drop_kwargs_when_new_overridden)]
+        fn __init__(zelf: &Py<Self>, args: SeedArgs, vm: &VirtualMachine) -> PyResult<()> {
             Self::seed(zelf, args, vm)
         }
-    }
 
-    #[pyclass(flags(BASETYPE), with(Constructor, Initializer))]
-    impl PyRandom {
         #[pymethod]
         fn random(zelf: &Py<Self>) -> f64 {
             let mut rng = zelf.rng.lock();

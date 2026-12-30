@@ -15,7 +15,7 @@ use crate::{
     py_io::{self, Write},
     stdlib::sys,
     suggestion::offer_suggestions,
-    types::{Callable, Constructor, Initializer},
+    types::{Callable, Constructor},
 };
 use core::fmt::{self, Display, Formatter};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -876,7 +876,7 @@ impl PyBaseException {
 }
 
 #[pyclass(
-    with(Py, PyRef, Constructor, Initializer),
+    with(Py, PyRef, Constructor),
     flags(BASETYPE, HAS_DICT, BASE_EXC_SUBCLASS)
 )]
 impl PyBaseException {
@@ -887,6 +887,12 @@ impl PyBaseException {
             .downcast_ref::<Self>()
             .ok_or_else(|| vm.new_type_error("unexpected payload for __repr__"))?;
         Ok(vm.ctx.new_str(Self::repr_wtf8(zelf, vm)?))
+    }
+
+    #[pyslot]
+    pub(crate) fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let zelf: &Py<Self> = zelf.try_to_ref(vm)?;
+        Self::init_args(zelf, args, vm).map(drop)
     }
 }
 
@@ -904,16 +910,6 @@ impl Py<PyBaseException> {
             [] => Ok(vm.ctx.empty_str.to_owned()),
             [arg] => arg.str(vm),
             _ => args.as_object().str(vm),
-        }
-    }
-
-    pub(crate) fn diagnostic_str(&self, vm: &VirtualMachine) -> PyStrRef {
-        // Internal error decoration must still work if a formatter raises.
-        let str_args = vm.exception_args_as_string(&self.args(), true);
-        match str_args.into_iter().exactly_one() {
-            Err(i) if i.len() == 0 => vm.ctx.empty_str.to_owned(),
-            Ok(s) => s,
-            Err(i) => PyStr::from(format!("({})", i.format(", "))).into_ref(&vm.ctx),
         }
     }
 
@@ -1099,14 +1095,6 @@ impl Constructor for PyBaseException {
     /// Creates an unallocated base payload preserving the supplied positional arguments.
     fn py_new(_cls: &Py<PyType>, args: FuncArgs, vm: &VirtualMachine) -> PyResult<Self> {
         Ok(Self::new(args.args, vm))
-    }
-}
-
-impl Initializer for PyBaseException {
-    type Args = FuncArgs;
-
-    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-        Self::init_args(zelf, args, vm).map(drop)
     }
 }
 
@@ -2019,7 +2007,7 @@ pub(super) mod types {
         },
         convert::ToPyResult,
         function::{ArgBytesLike, ArgSpec, FuncArgs, PySetterValue},
-        types::{Constructor, Initializer},
+        types::Constructor,
     };
     use core::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use crossbeam_utils::atomic::AtomicCell;
@@ -2082,11 +2070,9 @@ pub(super) mod types {
         }
     }
 
-    #[pyexception(with(Constructor, Initializer))]
-    impl PySystemExit {}
-
-    impl Initializer for PySystemExit {
-        type Args = FuncArgs;
+    #[pyexception(with(Constructor))]
+    impl PySystemExit {
+        #[pyslot]
         fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
             // Call BaseException_init first (handles args)
             let base: &Py<PyBaseException> =
@@ -2100,10 +2086,6 @@ pub(super) mod types {
             let exc: &Py<Self> = zelf.downcast_ref::<Self>().unwrap();
             exc.code.swap_to_temporary_refs(Some(code), vm);
             Ok(())
-        }
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is defined")
         }
     }
 
@@ -2190,8 +2172,9 @@ pub(super) mod types {
         }
     }
 
-    impl Initializer for PyStopIteration {
-        type Args = FuncArgs;
+    #[pyexception(with(Constructor))]
+    impl PyStopIteration {
+        #[pyslot]
         fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
             let base: &Py<PyBaseException> = zelf
                 .downcast_ref()
@@ -2205,14 +2188,7 @@ pub(super) mod types {
             exc.value.swap_to_temporary_refs(Some(value), vm);
             Ok(())
         }
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is defined")
-        }
     }
-
-    #[pyexception(with(Constructor, Initializer))]
-    impl PyStopIteration {}
 
     #[pyexception(name, base = PyException, ctx = "stop_async_iteration", impl)]
     #[derive(Debug)]
@@ -2292,7 +2268,7 @@ pub(super) mod types {
         }
     }
 
-    #[pyexception(with(Constructor, Initializer))]
+    #[pyexception(with(Constructor))]
     impl PyAttributeError {
         #[pymethod]
         fn __getstate__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyDictRef> {
@@ -2321,30 +2297,8 @@ pub(super) mod types {
                 .expect("AttributeError is a BaseException");
             Ok(base.reduce_with_state(Some(state), vm))
         }
-    }
 
-    impl PyAttributeError {
-        /// `AttributeError(msg)`, without the argument parsing of a call.
-        pub(crate) fn with_message(msg: PyObjectRef, vm: &VirtualMachine) -> Self {
-            Self {
-                base: PyException(PyBaseException::new(vec![msg], vm)),
-                name: None.into(),
-                obj: None.into(),
-            }
-        }
-
-        /// Fills in `name` and `obj`, unless `name` is set already.
-        pub(crate) fn set_context(&self, obj: PyObjectRef, name: PyObjectRef, vm: &VirtualMachine) {
-            if self.name.deref().is_none_or(|name| vm.is_none(name)) {
-                self.name.swap_to_temporary_refs(Some(name), vm);
-                self.obj.swap_to_temporary_refs(Some(obj), vm);
-            }
-        }
-    }
-
-    impl Initializer for PyAttributeError {
-        type Args = FuncArgs;
-
+        #[pyslot]
         fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
             // Only 'name' and 'obj' kwargs are allowed
             let kwargs = FuncArgs::from(args.kwargs);
@@ -2371,9 +2325,24 @@ pub(super) mod types {
             exc.obj.swap_to_temporary_refs(parsed[1].clone(), vm);
             Ok(())
         }
+    }
 
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is defined")
+    impl PyAttributeError {
+        /// `AttributeError(msg)`, without the argument parsing of a call.
+        pub(crate) fn with_message(msg: PyObjectRef, vm: &VirtualMachine) -> Self {
+            Self {
+                base: PyException(PyBaseException::new(vec![msg], vm)),
+                name: None.into(),
+                obj: None.into(),
+            }
+        }
+
+        /// Fills in `name` and `obj`, unless `name` is set already.
+        pub(crate) fn set_context(&self, obj: PyObjectRef, name: PyObjectRef, vm: &VirtualMachine) {
+            if self.name.deref().is_none_or(|name| vm.is_none(name)) {
+                self.name.swap_to_temporary_refs(Some(name), vm);
+                self.obj.swap_to_temporary_refs(Some(obj), vm);
+            }
         }
     }
 
@@ -2475,7 +2444,7 @@ pub(super) mod types {
         }
     }
 
-    #[pyexception(with(Constructor, Initializer))]
+    #[pyexception(with(Constructor))]
     impl PyImportError {
         #[pymethod]
         #[inline]
@@ -2529,11 +2498,8 @@ pub(super) mod types {
             }
             Ok(base.reduce_with_state(state, vm))
         }
-    }
 
-    impl Initializer for PyImportError {
-        type Args = FuncArgs;
-
+        #[pyslot]
         fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
             // Only 'name', 'path', 'name_from' kwargs are allowed
             let kwargs = FuncArgs::from(args.kwargs);
@@ -2563,10 +2529,6 @@ pub(super) mod types {
             exc.name_from.swap_to_temporary_refs(parsed[2].clone(), vm);
             exc.msg.swap_to_temporary_refs(msg, vm);
             Ok(())
-        }
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is defined")
         }
     }
 
@@ -2673,11 +2635,9 @@ pub(super) mod types {
     }
 
     // NameError_init: handles the .name kwarg
-    #[pyexception(with(Constructor, Initializer))]
-    impl PyNameError {}
-
-    impl Initializer for PyNameError {
-        type Args = FuncArgs;
+    #[pyexception(with(Constructor))]
+    impl PyNameError {
+        #[pyslot]
         fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
             // Only 'name' kwarg is allowed
             let kwargs = FuncArgs::from(args.kwargs);
@@ -2701,10 +2661,6 @@ pub(super) mod types {
             // Absent keyword clears the field. Re-init must not keep the old name.
             exc.name.swap_to_temporary_refs(parsed[0].clone(), vm);
             Ok(())
-        }
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is defined")
         }
     }
 
@@ -2930,9 +2886,9 @@ pub(super) mod types {
         PyBaseException::slot_init(zelf, new_args, vm)
     }
 
-    impl Initializer for PyOSError {
-        type Args = FuncArgs;
-
+    #[pyexception(with(Constructor))]
+    impl PyOSError {
+        #[pyslot]
         fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
             if !oserror_use_init(zelf.class()) {
                 return Ok(());
@@ -2946,13 +2902,6 @@ pub(super) mod types {
             oserror_init(zelf, args, vm)
         }
 
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is defined")
-        }
-    }
-
-    #[pyexception(with(Constructor, Initializer))]
-    impl PyOSError {
         #[cfg(windows)]
         pub(super) fn clear_winerror(&self, vm: &VirtualMachine) {
             self.winerror.swap_to_temporary_refs(None, vm);
@@ -3259,7 +3208,7 @@ pub(super) mod types {
         }
     }
 
-    #[pyexception(with(Constructor, Initializer))]
+    #[pyexception(with(Constructor))]
     impl PySyntaxError {
         #[pyslot]
         fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
@@ -3324,11 +3273,8 @@ pub(super) mod types {
 
             Ok(vm.ctx.new_str(msg_with_location_info))
         }
-    }
 
-    impl Initializer for PySyntaxError {
-        type Args = FuncArgs;
-
+        #[pyslot]
         fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
             let len = args.args.len();
             let new_args = args;
@@ -3404,10 +3350,6 @@ pub(super) mod types {
                 exc.metadata.swap_to_temporary_refs(metadata, vm);
             }
             Ok(())
-        }
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is defined")
         }
     }
 
@@ -3587,8 +3529,25 @@ pub(super) mod types {
         PyUnicodeError,
     );
 
-    #[pyexception(with(Initializer))]
+    #[pyexception]
     impl PyUnicodeDecodeError {
+        #[pyslot]
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            parse_tuple_arity(&args, 5, vm)?;
+            type Args = (PyStrRef, ArgBytesLike, isize, isize, PyStrRef);
+            let (encoding, object, start, end, reason): Args = args.bind(vm)?;
+            store_unicode_error(
+                zelf,
+                Some(encoding.into()),
+                Some(vm.ctx.new_bytes(object.borrow_buf().to_vec()).into()),
+                start,
+                end,
+                Some(reason.into()),
+                vm,
+            );
+            Ok(())
+        }
+
         #[pyslot]
         fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let payload = unicode_error_payload(zelf);
@@ -3623,30 +3582,6 @@ pub(super) mod types {
         }
     }
 
-    impl Initializer for PyUnicodeDecodeError {
-        type Args = FuncArgs;
-
-        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            parse_tuple_arity(&args, 5, vm)?;
-            type Args = (PyStrRef, ArgBytesLike, isize, isize, PyStrRef);
-            let (encoding, object, start, end, reason): Args = args.bind(vm)?;
-            store_unicode_error(
-                zelf,
-                Some(encoding.into()),
-                Some(vm.ctx.new_bytes(object.borrow_buf().to_vec()).into()),
-                start,
-                end,
-                Some(reason.into()),
-                vm,
-            );
-            Ok(())
-        }
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is defined")
-        }
-    }
-
     #[pyexception(name, base = PyUnicodeError, ctx = "unicode_encode_error")]
     #[derive(Debug)]
     #[repr(transparent)]
@@ -3659,8 +3594,25 @@ pub(super) mod types {
         PyUnicodeError,
     );
 
-    #[pyexception(with(Initializer))]
+    #[pyexception]
     impl PyUnicodeEncodeError {
+        #[pyslot]
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            parse_tuple_arity(&args, 5, vm)?;
+            type Args = (PyStrRef, PyStrRef, isize, isize, PyStrRef);
+            let (encoding, object, start, end, reason): Args = args.bind(vm)?;
+            store_unicode_error(
+                zelf,
+                Some(encoding.into()),
+                Some(object.into()),
+                start,
+                end,
+                Some(reason.into()),
+                vm,
+            );
+            Ok(())
+        }
+
         #[pyslot]
         fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let payload = unicode_error_payload(zelf);
@@ -3695,30 +3647,6 @@ pub(super) mod types {
         }
     }
 
-    impl Initializer for PyUnicodeEncodeError {
-        type Args = FuncArgs;
-
-        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            parse_tuple_arity(&args, 5, vm)?;
-            type Args = (PyStrRef, PyStrRef, isize, isize, PyStrRef);
-            let (encoding, object, start, end, reason): Args = args.bind(vm)?;
-            store_unicode_error(
-                zelf,
-                Some(encoding.into()),
-                Some(object.into()),
-                start,
-                end,
-                Some(reason.into()),
-                vm,
-            );
-            Ok(())
-        }
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is defined")
-        }
-    }
-
     #[pyexception(name, base = PyUnicodeError, ctx = "unicode_translate_error")]
     #[derive(Debug)]
     #[repr(transparent)]
@@ -3731,8 +3659,25 @@ pub(super) mod types {
         PyUnicodeError,
     );
 
-    #[pyexception(with(Initializer))]
+    #[pyexception]
     impl PyUnicodeTranslateError {
+        #[pyslot]
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            parse_tuple_arity(&args, 4, vm)?;
+            type Args = (PyStrRef, isize, isize, PyStrRef);
+            let (object, start, end, reason): Args = args.bind(vm)?;
+            store_unicode_error(
+                zelf,
+                None,
+                Some(object.into()),
+                start,
+                end,
+                Some(reason.into()),
+                vm,
+            );
+            Ok(())
+        }
+
         #[pyslot]
         fn slot_str(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
             let payload = unicode_error_payload(zelf);
@@ -3763,30 +3708,6 @@ pub(super) mod types {
                     )
                 },
             ))
-        }
-    }
-
-    impl Initializer for PyUnicodeTranslateError {
-        type Args = FuncArgs;
-
-        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            parse_tuple_arity(&args, 4, vm)?;
-            type Args = (PyStrRef, isize, isize, PyStrRef);
-            let (object, start, end, reason): Args = args.bind(vm)?;
-            store_unicode_error(
-                zelf,
-                None,
-                Some(object.into()),
-                start,
-                end,
-                Some(reason.into()),
-                vm,
-            );
-            Ok(())
-        }
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is defined")
         }
     }
 
@@ -3985,8 +3906,7 @@ pub fn prep_reraise_star(orig: &PyObject, excs: &PyObject, vm: &VirtualMachine) 
         if vm.is_none(&exc) {
             continue;
         }
-        // Check if this exception came from the original group
-        if is_exception_from_orig(&exc, orig, vm) {
+        if has_same_exception_metadata(&exc, orig) {
             reraised.push(exc);
         } else {
             raised.push(exc);
@@ -4022,24 +3942,29 @@ pub fn prep_reraise_star(orig: &PyObject, excs: &PyObject, vm: &VirtualMachine) 
     eg_type.call((vm.ctx.new_str(""), excs_tuple), vm)
 }
 
-/// Check if an exception came from the original group (for reraise detection).
-/// Instead of comparing metadata (which can be modified when caught), we compare
-/// leaf exception object IDs. split() preserves leaf exception identity.
-fn is_exception_from_orig(exc: &PyObject, orig: &PyObject, vm: &VirtualMachine) -> bool {
-    // Collect leaf exception IDs from exc
-    let mut exc_leaf_ids = HashSet::new();
-    collect_exception_group_leaf_ids(exc, &mut exc_leaf_ids, vm);
-
-    if exc_leaf_ids.is_empty() {
-        return false;
+/// Match CPython's reraised-group metadata comparison. User-visible
+/// __notes__ live in the instance dictionary, separate from the unused C
+/// notes field; they are not consulted here. Leaf identity is only used
+/// later, to project the genuinely reraised exceptions onto the original.
+fn has_same_exception_metadata(exc: &PyObject, orig: &PyObject) -> bool {
+    fn same<T: PyPayload>(left: Option<PyRef<T>>, right: Option<PyRef<T>>) -> bool {
+        match (&left, &right) {
+            (Some(left), Some(right)) => left.get_id() == right.get_id(),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
-    // Collect leaf exception IDs from orig
-    let mut orig_leaf_ids = HashSet::new();
-    collect_exception_group_leaf_ids(orig, &mut orig_leaf_ids, vm);
-
-    // If ALL of exc's leaves are in orig's leaves, it's a reraise
-    exc_leaf_ids.iter().all(|id| orig_leaf_ids.contains(id))
+    let (Some(exc), Some(orig)) = (
+        exc.downcast_ref::<PyBaseException>(),
+        orig.downcast_ref::<PyBaseException>(),
+    ) else {
+        return false;
+    };
+    let exact = |exc: Option<PyBaseExceptionRef>| exc.map(PyBaseExceptionRef::into_exact);
+    same(exc.__traceback__(), orig.__traceback__())
+        && same(exact(exc.__cause__()), exact(orig.__cause__()))
+        && same(exact(exc.__context__()), exact(orig.__context__()))
 }
 
 /// Collect all leaf exception IDs from an exception (group).

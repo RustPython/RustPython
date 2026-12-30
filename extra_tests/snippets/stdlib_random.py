@@ -36,3 +36,34 @@ assert list(non_zero_buf) == list(b"\xb9\x7fi\xf7")
 #        random.betavariate, random.expovariate, random.gammavariate,
 #        random.gauss, random.lognormvariate, random.normalvariate,
 #        random.vonmisesvariate, random.paretovariate, random.weibullvariate
+
+import _random
+
+
+def _random_rejects_keywords(factory):
+    try:
+        factory(1, foo=1)
+    except TypeError as e:
+        assert str(e) == "Random() takes no keyword arguments"
+    else:
+        raise AssertionError("expected TypeError")
+
+
+_random_rejects_keywords(_random.Random)
+
+
+class _RandomPlain(_random.Random):
+    pass
+
+
+_random_rejects_keywords(_RandomPlain)
+
+
+class N(_random.Random):
+    def __new__(cls, *a, **k):
+        return _random.Random.__new__(cls, *a)
+
+
+n = N(1, foo=1)
+assert type(n) is N
+assert isinstance(n.random(), float)
