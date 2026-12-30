@@ -3465,6 +3465,186 @@ def test_abstract_io_size_uses_c_int():
 test_abstract_io_size_uses_c_int()
 
 
+def test_textio_seek_callback_lifetimes():
+    for start in (False, True):
+        for case in ("replace", "error", "control"):
+            events = []
+            armed = False
+            error = ValueError("comparison error")
+
+            def encoder(tag):
+                class Encoder(codecs.IncrementalEncoder):
+                    def encode(self, input, final=False):
+                        return input.encode("ascii")
+
+                    def reset(self):
+                        events.append((tag, "reset"))
+
+                    def setstate(self, state):
+                        events.append((tag, "setstate", state))
+
+                    def __del__(self):
+                        events.append((tag, "drop"))
+
+                return Encoder
+
+            class Position:
+                def __eq__(self, other):
+                    assert other == 0
+                    events.append("compare")
+                    if case == "error":
+                        raise error
+                    if case == "replace":
+                        text.reconfigure(encoding=new_name)
+                    return start
+
+            class Raw(BytesIO):
+                def seek(self, offset, whence=0):
+                    result = super().seek(offset, whence)
+                    if armed and whence == io.SEEK_END:
+                        events.append("seek")
+                        return Position()
+                    return result
+
+            decoder = codecs.getincrementaldecoder("ascii")
+            with (
+                ascii_codec("rustpython_seek_old", decoder, encoder("old")) as old_name,
+                ascii_codec("rustpython_seek_new", decoder, encoder("new")) as new_name,
+            ):
+                raw = Raw(b"" if start else b"x")
+                text = TextIOWrapper(raw, encoding=old_name, newline="\n")
+                events.clear()
+                armed = True
+                if case == "error":
+                    with assert_raises(ValueError) as caught:
+                        text.seek(0, io.SEEK_END)
+                    assert caught.exception is error
+                    assert events == ["seek", "compare"]
+                else:
+                    assert isinstance(text.seek(0, io.SEEK_END), Position)
+                    if case == "replace":
+                        expected = ["seek", "compare", ("old", "drop")]
+                        expected += (
+                            [("new", "reset")]
+                            if start
+                            else [("new", "setstate", 0), ("new", "setstate", 0)]
+                        )
+                    else:
+                        expected = ["seek", "compare"]
+                        expected += (
+                            [("old", "reset")] if start else [("old", "setstate", 0)]
+                        )
+                    assert events == expected, events
+                armed = False
+                text.close()
+
+    for mode in ("seek_end", "seek_set"):
+        events = []
+        armed = False
+
+        def reinitialize():
+            text.__init__(BytesIO(), encoding="ascii", newline="\n")
+            events.append("reinit returned")
+
+        class Position:
+            def __eq__(self, other):
+                events.append("compare")
+                reinitialize()
+                return True
+
+        class Raw(BytesIO):
+            def seek(self, offset, whence=0):
+                result = super().seek(offset, whence)
+                if armed:
+                    events.append("seek")
+                    if mode == "seek_end" and whence == io.SEEK_END:
+                        return Position()
+                return result
+
+            def __del__(self):
+                events.append("old buffer drop")
+
+        class Decoder(codecs.IncrementalDecoder):
+            def decode(self, input, final=False):
+                return bytes(input).decode("ascii")
+
+            def reset(self):
+                if armed and mode == "seek_set":
+                    events.append("decoder reset")
+                    reinitialize()
+
+        with ascii_codec("rustpython_seek_buffer", Decoder) as name:
+            text = TextIOWrapper(Raw(b"x"), encoding=name, newline="\n")
+            events.clear()
+            armed = True
+            text.seek(0, io.SEEK_END if mode == "seek_end" else io.SEEK_SET)
+            assert events == [
+                "seek",
+                "compare" if mode == "seek_end" else "decoder reset",
+                "old buffer drop",
+                "reinit returned",
+            ]
+            armed = False
+            text.close()
+
+
+test_textio_seek_callback_lifetimes()
+
+
+def test_textio_seek_restore_releases_buffer():
+    events = []
+    armed = False
+
+    class Raw(BytesIO):
+        def read(self, n=-1):
+            if armed:
+                events.append(("read", n))
+            return super().read(n)
+
+        def seek(self, pos, whence=0):
+            if armed:
+                events.append(("seek", pos, whence))
+            return super().seek(pos, whence)
+
+        def __del__(self):
+            events.append("old buffer drop")
+
+    class Decoder(codecs.IncrementalDecoder):
+        def decode(self, input, final=False):
+            result = "".join(chr(x) * 2 for x in input)
+            if armed:
+                events.append(("decode", bytes(input), final))
+                text.__init__(BytesIO(), encoding="ascii", newline="\n")
+                events.append("reinit returned")
+            return result
+
+        def getstate(self):
+            return (b"", 0)
+
+        def setstate(self, state):
+            pass
+
+    with ascii_codec("rustpython_seek_restore_buffer", Decoder) as name:
+        text = TextIOWrapper(Raw(b"abcdef"), encoding=name, newline="\n")
+        assert text.read(1) == "a"
+        cookie = text.tell()
+        events.clear()
+        armed = True
+        assert text.seek(cookie) == cookie
+        assert events == [
+            ("seek", 0, 0),
+            ("read", 1),
+            ("decode", b"a", False),
+            "old buffer drop",
+            "reinit returned",
+        ]
+        armed = False
+        text.close()
+
+
+test_textio_seek_restore_releases_buffer()
+
+
 # Clinic validates the mode before invoking closefd or processing the file.
 def test_raw_io_mode_conversion():
     import _io
