@@ -5905,12 +5905,17 @@ mod _io {
                 .checked_add(count)
                 .filter(|&position| isize::try_from(position).is_ok())
                 .ok_or_else(|| vm.new_overflow_error("new position too large"))?;
+            // CPython's realized buffer has one code point per u32, plus
+            // space for line-ending detection and one extra allocation slot.
+            // Retain its logical overflow limit even though we store WTF-8.
+            let buffer_size_error = || vm.new_overflow_error("new buffer size too large");
+            if position > self.length && position > usize::MAX / size_of::<u32>() - 2 {
+                return Err(buffer_size_error());
+            }
+
             let byte_position = self.bytes.tell() as usize;
             let bytes = self.bytes.cursor.get_mut();
-            if byte_position > bytes.len() {
-                bytes.resize(byte_position, 0);
-            }
-            let tail = StringIO::text(&bytes[byte_position..]);
+            let tail = StringIO::text(bytes.get(byte_position..).unwrap_or_default());
             let replaced = if count >= self.length.saturating_sub(self.position) {
                 tail.len()
             } else if tail.as_bytes()[..count].is_ascii() {
@@ -5918,6 +5923,23 @@ mod _io {
             } else {
                 crate::common::str::codepoint_range_end(tail, count).unwrap()
             };
+            let required = bytes
+                .len()
+                .max(byte_position)
+                .checked_sub(replaced)
+                .and_then(|size| size.checked_add(data.len()))
+                .filter(|&size| isize::try_from(size).is_ok())
+                .ok_or_else(buffer_size_error)?;
+            // Reserve before changing the buffer so allocation failure does
+            // not pad the stream or partially overwrite its contents.
+            if required > bytes.len() {
+                bytes
+                    .try_reserve(required - bytes.len())
+                    .map_err(|_| vm.no_memory_error())?;
+            }
+            if byte_position > bytes.len() {
+                bytes.resize(byte_position, 0);
+            }
             bytes.splice(
                 byte_position..byte_position + replaced,
                 data.as_bytes().iter().copied(),

@@ -107,6 +107,31 @@ assert stream.getvalue() == "é\0\0\0Ж"
 assert stream.tell() == 5
 
 
+def test_stringio_write_buffer_overflow():
+    for position, message in (
+        (sys.maxsize, "new position too large"),
+        (sys.maxsize - 1, "new buffer size too large"),
+        (sys.maxsize // 2, "new buffer size too large"),
+    ):
+        stream = StringIO("é", newline=None)
+        stream.seek(position)
+        # The translated CRLF adds one code point and observes the newline,
+        # but an overflow must not change the buffer or stream position.
+        with assert_raises(OverflowError) as exc:
+            stream.write("\r\n")
+        assert str(exc.exception) == message
+        assert stream.tell() == position
+        assert stream.getvalue() == "é"
+        assert stream.newlines == "\r\n"
+        assert stream.write("") == 0
+        stream.seek(0)
+        assert stream.write("😀") == 1
+        assert stream.getvalue() == "😀"
+
+
+test_stringio_write_buffer_overflow()
+
+
 def test_bytesio_init_and_writelines_use_native_write():
     class Stream(BytesIO):
         def write(self, data):
