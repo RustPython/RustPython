@@ -5,9 +5,7 @@ use crate::{
     class::PyClassImpl,
     common::hash::PyHash,
     convert::{ToPyObject, ToPyResult},
-    function::{
-        Callee, FuncArgs, ItemDoc, PyMethodDef, PyMethodFlags, PySetterValue, PySsize, plain_doc,
-    },
+    function::{Callee, FuncArgs, ItemDoc, PyMethodDef, PyMethodFlags, PySetterValue, plain_doc},
     protocol::{PyNumberBinaryFunc, PyNumberTernaryFunc, PyNumberUnaryFunc},
     types::{
         Callable, Comparable, DelFunc, DescrGetFunc, DescrSetFunc, GenericMethod, GetDescriptor,
@@ -1941,20 +1939,24 @@ impl SlotFunc {
                 func(obj.sequence_unchecked(), &other, vm)
             }
             Self::SeqRepeat(func) => {
-                let (n,): (PySsize,) = args.bind(vm)?;
+                let (n,): (PyObjectRef,) = args.bind(vm)?;
+                let n = sequence_wrapper_index(&n, vm)?;
                 func(obj.sequence_unchecked(), n, vm)
             }
             Self::SeqItem(func) => {
-                let (index,): (isize,) = args.bind(vm)?;
+                let (index,): (PyObjectRef,) = args.bind(vm)?;
+                let index = sequence_wrapper_index(&index, vm)?;
                 func(obj.sequence_unchecked(), index, vm)
             }
             Self::SeqSetItem(func) => {
-                let (index, value): (isize, PyObjectRef) = args.bind(vm)?;
+                let (index, value): (PyObjectRef, PyObjectRef) = args.bind(vm)?;
+                let index = sequence_wrapper_index(&index, vm)?;
                 func(obj.sequence_unchecked(), index, Some(value), vm)?;
                 Ok(vm.ctx.none())
             }
             Self::SeqDelItem(func) => {
-                let (index,): (isize,) = args.bind(vm)?;
+                let (index,): (PyObjectRef,) = args.bind(vm)?;
+                let index = sequence_wrapper_index(&index, vm)?;
                 func(obj.sequence_unchecked(), index, None, vm)?;
                 Ok(vm.ctx.none())
             }
@@ -2026,6 +2028,20 @@ impl SlotFunc {
             }
         }
     }
+}
+
+/// The common size conversion for wrap_indexargfunc and getindex:
+/// PyNumber_AsSsize_t(arg, PyExc_OverflowError). Preserve __index__ errors
+/// and the original argument type in the overflow diagnostic.
+fn sequence_wrapper_index(arg: &PyObject, vm: &VirtualMachine) -> PyResult<isize> {
+    use num_traits::ToPrimitive;
+    let index = arg.try_index(vm)?;
+    index.as_bigint().to_isize().ok_or_else(|| {
+        vm.new_overflow_error(format!(
+            "cannot fit '{}' into an index-sized integer",
+            arg.class().slot_name()
+        ))
+    })
 }
 
 /// wrap_ternaryfunc / check_pow_args
