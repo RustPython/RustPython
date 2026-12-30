@@ -56,7 +56,10 @@ def test_iobase_optional_closed_and_unsupported():
 
     text = io.TextIOBase()
     assert_raises(TypeError, text.write, b"x")
-    assert_raises(ValueError, text.write, "a\0b")
+    with assert_raises(ValueError) as caught:
+        text.write("a\0b")
+    assert type(caught.exception) is ValueError
+    assert str(caught.exception) == "embedded null character"
     assert_raises(UnicodeEncodeError, text.write, "\ud800")
     with assert_raises(io.UnsupportedOperation) as caught:
         text.write("text")
