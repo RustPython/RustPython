@@ -425,7 +425,14 @@ impl FuncArgs {
                 // take_positional has just removed the failed argument, so N is
                 // nargs - remaining. Native receivers never enter FuncArgs.
                 let pos = nargs.saturating_sub(self.args.len());
-                return Err(e.into_exception(&arity, num_given, pos, callee, vm));
+                return Err(e.into_exception_with_parser(
+                    &arity,
+                    num_given,
+                    pos,
+                    callee,
+                    vm,
+                    T::FORCE_UNPACK_KEYWORDS,
+                ));
             }
         };
 
@@ -1131,6 +1138,18 @@ impl ArgumentError {
         callee: Callee,
         vm: &VirtualMachine,
     ) -> PyBaseExceptionRef {
+        self.into_exception_with_parser(arity, num_given, pos, callee, vm, false)
+    }
+
+    fn into_exception_with_parser(
+        self,
+        arity: &RangeInclusive<usize>,
+        num_given: usize,
+        pos: usize,
+        callee: Callee,
+        vm: &VirtualMachine,
+        force_unpack_keywords: bool,
+    ) -> PyBaseExceptionRef {
         match self {
             Self::TooFewArgs => callee.wrong_arity(arity, true, num_given, vm),
             Self::TooManyArgs => callee.wrong_arity(arity, false, num_given, vm),
@@ -1145,7 +1164,9 @@ impl ArgumentError {
                 if callee.name.is_none() || (name.is_none() && pos == 0) {
                     vm.new_downcast_type_error(expected, &found)
                 } else {
-                    let meth_o = *arity.start() == 1 && *arity.end() == 1;
+                    // An explicitly selected UnpackKeywords wrapper is
+                    // not METH_O, even with only one positional argument.
+                    let meth_o = !force_unpack_keywords && *arity.start() == 1 && *arity.end() == 1;
                     let displayname = get_displayname(name, pos, meth_o);
                     callee.bad_argument(&displayname, expected, or_none, &found, vm)
                 }
@@ -2235,6 +2256,17 @@ mod tests {
                     expected,
                 );
             }
+            // Conversion errors also use the parser convention, not arity.
+            type Str = crate::builtins::PyStrRef;
+            type WrappedStr = super::UnpackKeywords<Str>;
+            assert_eq!(
+                binding_error::<Str>(1, &[], true, vm),
+                "example() argument must be str, not None",
+            );
+            assert_eq!(
+                binding_error::<(WrappedStr,)>(1, &[], true, vm),
+                "example() argument 1 must be str, not None",
+            );
             let args = FuncArgs::new(vec![vm.ctx.none()], KwArgs::default());
             assert!(args.bind_for::<Wrapped>(vm, "example").is_ok());
             assert_eq!(

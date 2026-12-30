@@ -188,7 +188,9 @@ mod _io {
             BufferDescriptor, BufferMethods, BufferResizeGuard, PyBuffer, PyIterReturn, VecBuffer,
         },
         recursion::ReprGuard,
-        types::{Callable, Constructor, DefaultConstructor, Destructor, IterNext, Iterable},
+        types::{
+            Callable, Constructor, DefaultConstructor, Destructor, IterNext, Iterable, SelfIter,
+        },
         vm::VirtualMachine,
     };
     use alloc::borrow::Cow;
@@ -304,11 +306,8 @@ mod _io {
             .upcast()
     }
 
-    fn _unsupported<T>(vm: &VirtualMachine, zelf: &PyObject, operation: &str) -> PyResult<T> {
-        Err(new_unsupported_operation(
-            format!("{}.{}() not supported", zelf.class().name(), operation),
-            vm,
-        ))
+    fn _unsupported<T>(vm: &VirtualMachine, operation: &str) -> PyResult<T> {
+        Err(new_unsupported_operation(operation.to_owned(), vm))
     }
 
     #[derive(Clone, Copy, FromArgs)]
@@ -384,8 +383,17 @@ mod _io {
     // IOBase and TextIOWrapper spell the same zero default symbolically.
     #[derive(FromArgs)]
     struct SeekWhenceArg {
-        #[pyarg(positional, default, py_default = "os.SEEK_SET")]
-        whence: i32,
+        #[pyarg(positional, default = ArgCInt::from(0), py_default = "os.SEEK_SET")]
+        whence: ArgCInt,
+    }
+
+    #[derive(FromArgs)]
+    #[allow(dead_code)]
+    struct AbstractSeekArgs {
+        #[pyarg(positional)]
+        offset: ArgCInt,
+        #[pyarg(flatten)]
+        whence: SeekWhenceArg,
     }
 
     #[derive(FromArgs)]
@@ -541,8 +549,18 @@ mod _io {
     }
 
     fn check_closed(file: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-        if file_closed(file, vm)? {
-            Err(io_closed_error(vm))
+        // IOBase consults an optional derived closed attribute. Unlike the
+        // native buffered/raw checks, an absent attribute is not an error.
+        let closed = if let Some(closed) = native_file_closed(file, vm) {
+            closed
+        } else {
+            vm.get_attribute_opt(file, "closed")?
+                .map(|closed| closed.try_to_bool(vm))
+                .transpose()?
+                .unwrap_or(false)
+        };
+        if closed {
+            Err(vm.new_value_error("I/O operation on closed file."))
         } else {
             Ok(())
         }
@@ -586,12 +604,11 @@ mod _io {
     impl _IOBase {
         #[pymethod]
         fn seek(
-            zelf: PyObjectRef,
-            _offset: PyObjectRef,
-            _whence: SeekWhenceArg,
+            _zelf: PyObjectRef,
+            _args: UnpackKeywords<AbstractSeekArgs>,
             vm: &VirtualMachine,
         ) -> PyResult {
-            _unsupported(vm, &zelf, "seek")
+            _unsupported(vm, "seek")
         }
 
         #[pymethod]
@@ -600,13 +617,17 @@ mod _io {
         }
 
         #[pymethod]
-        fn truncate(zelf: PyObjectRef, _pos: IgnoredPos, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "truncate")
+        fn truncate(
+            _zelf: PyObjectRef,
+            _pos: UnpackKeywords<IgnoredPos>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "truncate")
         }
 
         #[pymethod]
-        fn fileno(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "fileno")
+        fn fileno(_zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            _unsupported(vm, "fileno")
         }
 
         #[pymethod]
@@ -1005,13 +1026,21 @@ mod _io {
     #[pyclass(flags(BASETYPE, HAS_WEAKREF))]
     impl _BufferedIOBase {
         #[pymethod]
-        fn read(zelf: PyObjectRef, _size: IgnoredSize, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "read")
+        fn read(
+            _zelf: PyObjectRef,
+            _size: UnpackKeywords<IgnoredSize>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "read")
         }
 
         #[pymethod]
-        fn read1(zelf: PyObjectRef, _size: IgnoredSize, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "read1")
+        fn read1(
+            _zelf: PyObjectRef,
+            _size: UnpackKeywords<IgnoredSize>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "read1")
         }
 
         fn _readinto(
@@ -1052,13 +1081,17 @@ mod _io {
         }
 
         #[pymethod]
-        fn write(zelf: PyObjectRef, _b: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "write")
+        fn write(
+            _zelf: PyObjectRef,
+            _b: UnpackKeywords<PyObjectRef>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "write")
         }
 
         #[pymethod]
-        fn detach(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "detach")
+        fn detach(_zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            _unsupported(vm, "detach")
         }
     }
 
@@ -1072,28 +1105,44 @@ mod _io {
     #[pyclass(flags(BASETYPE, HAS_WEAKREF))]
     impl _TextIOBase {
         #[pymethod]
-        fn read(zelf: PyObjectRef, _size: IgnoredSize, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "read")
+        fn read(
+            _zelf: PyObjectRef,
+            _size: UnpackKeywords<IgnoredSize>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "read")
         }
 
         #[pymethod]
-        fn write(zelf: PyObjectRef, _s: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "write")
+        fn write(
+            _zelf: PyObjectRef,
+            _s: UnpackKeywords<ArgNulFreeStr>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "write")
         }
 
         #[pymethod]
-        fn truncate(zelf: PyObjectRef, _pos: IgnoredPos, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "truncate")
+        fn truncate(
+            _zelf: PyObjectRef,
+            _pos: UnpackKeywords<IgnoredPos>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "truncate")
         }
 
         #[pymethod]
-        fn readline(zelf: PyObjectRef, _size: IgnoredSize, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "readline")
+        fn readline(
+            _zelf: PyObjectRef,
+            _size: UnpackKeywords<IgnoredSize>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "readline")
         }
 
         #[pymethod]
-        fn detach(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "detach")
+        fn detach(_zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            _unsupported(vm, "detach")
         }
 
         #[pygetset]
@@ -4509,7 +4558,7 @@ mod _io {
             whence: SeekWhenceArg,
             vm: &VirtualMachine,
         ) -> PyResult {
-            let how = whence.whence;
+            let how = whence.whence.into_primitive();
 
             let reset_encoder = |encoder, start_of_stream| {
                 if start_of_stream {
@@ -6608,7 +6657,12 @@ mod _io {
         }
     }
 
-    #[pyclass(flags(BASETYPE, HAS_DICT, HAS_WEAKREF), with(PyRef, Constructor))]
+    impl SelfIter for BytesIO {}
+
+    #[pyclass(
+        flags(BASETYPE, HAS_DICT, HAS_WEAKREF),
+        with(PyRef, Constructor, Iterable)
+    )]
     impl Py<BytesIO> {
         #[pymethod]
         fn __init__(zelf: &Self, args: BytesIOArgs, vm: &VirtualMachine) -> PyResult<()> {
