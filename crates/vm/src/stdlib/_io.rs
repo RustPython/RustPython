@@ -180,6 +180,7 @@ mod _io {
             ArgBytesLike, ArgCInt, ArgContiguousBytesLike, ArgIndex, ArgIntoBool, ArgIterable,
             ArgMemoryBuffer, ArgNulFreeStr, ArgumentError, Either, FromArgs, FsPath, FuncArgs,
             IntoFuncArgs, OptionalArg, OptionalOption, Param, PosArgs, PySetterValue, PySsize,
+            UnpackKeywords,
         },
         object::{Traverse, TraverseFn},
         protocol::{
@@ -381,8 +382,17 @@ mod _io {
     // IOBase and TextIOWrapper spell the same zero default symbolically.
     #[derive(FromArgs)]
     struct SeekWhenceArg {
-        #[pyarg(positional, default, py_default = "os.SEEK_SET")]
-        whence: i32,
+        #[pyarg(positional, default = ArgCInt::from(0), py_default = "os.SEEK_SET")]
+        whence: ArgCInt,
+    }
+
+    #[derive(FromArgs)]
+    #[allow(dead_code)]
+    struct AbstractSeekArgs {
+        #[pyarg(positional)]
+        offset: ArgCInt,
+        #[pyarg(flatten)]
+        whence: SeekWhenceArg,
     }
 
     #[derive(FromArgs)]
@@ -594,8 +604,7 @@ mod _io {
         #[pymethod]
         fn seek(
             _zelf: PyObjectRef,
-            _offset: PyObjectRef,
-            _whence: SeekWhenceArg,
+            _args: UnpackKeywords<AbstractSeekArgs>,
             vm: &VirtualMachine,
         ) -> PyResult {
             _unsupported(vm, "seek")
@@ -607,7 +616,11 @@ mod _io {
         }
 
         #[pymethod]
-        fn truncate(_zelf: PyObjectRef, _pos: IgnoredPos, vm: &VirtualMachine) -> PyResult {
+        fn truncate(
+            _zelf: PyObjectRef,
+            _pos: UnpackKeywords<IgnoredPos>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             _unsupported(vm, "truncate")
         }
 
@@ -1012,12 +1025,20 @@ mod _io {
     #[pyclass(flags(BASETYPE, HAS_WEAKREF))]
     impl _BufferedIOBase {
         #[pymethod]
-        fn read(_zelf: PyObjectRef, _size: IgnoredSize, vm: &VirtualMachine) -> PyResult {
+        fn read(
+            _zelf: PyObjectRef,
+            _size: UnpackKeywords<IgnoredSize>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             _unsupported(vm, "read")
         }
 
         #[pymethod]
-        fn read1(_zelf: PyObjectRef, _size: IgnoredSize, vm: &VirtualMachine) -> PyResult {
+        fn read1(
+            _zelf: PyObjectRef,
+            _size: UnpackKeywords<IgnoredSize>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             _unsupported(vm, "read1")
         }
 
@@ -1059,7 +1080,11 @@ mod _io {
         }
 
         #[pymethod]
-        fn write(_zelf: PyObjectRef, _b: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        fn write(
+            _zelf: PyObjectRef,
+            _b: UnpackKeywords<PyObjectRef>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             _unsupported(vm, "write")
         }
 
@@ -1079,22 +1104,38 @@ mod _io {
     #[pyclass(flags(BASETYPE, HAS_WEAKREF))]
     impl _TextIOBase {
         #[pymethod]
-        fn read(_zelf: PyObjectRef, _size: IgnoredSize, vm: &VirtualMachine) -> PyResult {
+        fn read(
+            _zelf: PyObjectRef,
+            _size: UnpackKeywords<IgnoredSize>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             _unsupported(vm, "read")
         }
 
         #[pymethod]
-        fn write(_zelf: PyObjectRef, _s: ArgNulFreeStr, vm: &VirtualMachine) -> PyResult {
+        fn write(
+            _zelf: PyObjectRef,
+            _s: UnpackKeywords<ArgNulFreeStr>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             _unsupported(vm, "write")
         }
 
         #[pymethod]
-        fn truncate(_zelf: PyObjectRef, _pos: IgnoredPos, vm: &VirtualMachine) -> PyResult {
+        fn truncate(
+            _zelf: PyObjectRef,
+            _pos: UnpackKeywords<IgnoredPos>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             _unsupported(vm, "truncate")
         }
 
         #[pymethod]
-        fn readline(_zelf: PyObjectRef, _size: IgnoredSize, vm: &VirtualMachine) -> PyResult {
+        fn readline(
+            _zelf: PyObjectRef,
+            _size: UnpackKeywords<IgnoredSize>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             _unsupported(vm, "readline")
         }
 
@@ -4397,7 +4438,7 @@ mod _io {
             whence: SeekWhenceArg,
             vm: &VirtualMachine,
         ) -> PyResult {
-            let how = whence.whence;
+            let how = whence.whence.into_primitive();
 
             let reset_encoder = |encoder, start_of_stream| {
                 if start_of_stream {

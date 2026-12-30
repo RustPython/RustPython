@@ -3316,3 +3316,71 @@ def test_abstract_io_size_uses_c_int():
 
 
 test_abstract_io_size_uses_c_int()
+
+
+def test_abstract_io_clinic_parser():
+    events = []
+
+    class Index:
+        def __init__(self, name, value):
+            self.name = name
+            self.value = value
+
+        def __index__(self):
+            events.append(self.name)
+            return self.value
+
+    for cls in (io.IOBase, io.RawIOBase, io.BufferedIOBase, io.TextIOBase):
+        stream = cls()
+        offset, whence = Index("offset", 0), Index("whence", 1)
+        events.clear()
+        assert_raises(io.UnsupportedOperation, stream.seek, offset, whence)
+        assert events == ["offset", "whence"]
+        events.clear()
+        assert_raises(OverflowError, stream.seek, Index("offset", 2**31), whence)
+        assert events == ["offset"]
+        events.clear()
+        assert_raises(OverflowError, stream.seek, offset, Index("whence", 2**31))
+        assert events == ["offset", "whence"]
+        assert_raises(TypeError, stream.seek, None)
+        events.clear()
+        with assert_raises(TypeError) as caught:
+            stream.seek(offset, whence=1)
+        assert (
+            str(caught.exception)
+            == "seek() got an unexpected keyword argument 'whence'"
+        )
+        assert not events
+        with assert_raises(TypeError) as caught:
+            stream.truncate(None, size=1)
+        assert str(caught.exception) == "truncate() takes at most 1 argument (2 given)"
+
+    for method in (
+        BufferedIOBase().read,
+        BufferedIOBase().read1,
+        BufferedIOBase().write,
+        io.TextIOBase().read,
+        io.TextIOBase().readline,
+        io.TextIOBase().write,
+    ):
+        events.clear()
+        with assert_raises(TypeError) as caught:
+            method(Index("argument", 0), unexpected=True)
+        assert (
+            str(caught.exception)
+            == f"{method.__name__}() takes at most 1 argument (2 given)"
+        )
+        assert not events
+
+    # The abstract wrapper is METH_METHOD with an explicit Clinic parser;
+    # the concrete text wrapper is genuine METH_O despite the same arity.
+    for stream, expected in (
+        (io.TextIOBase(), "argument 1"),
+        (TextIOWrapper(BytesIO(), encoding="utf-8"), "argument"),
+    ):
+        with assert_raises(TypeError) as caught:
+            stream.write(b"x")
+        assert str(caught.exception) == f"write() {expected} must be str, not bytes"
+
+
+test_abstract_io_clinic_parser()
