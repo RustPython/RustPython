@@ -10,6 +10,7 @@ from io import (
     BufferedIOBase,
     BufferedRandom,
     BufferedReader,
+    BufferedRWPair,
     BufferedWriter,
     BytesIO,
     FileIO,
@@ -3273,3 +3274,79 @@ def test_abstract_io_size_uses_c_int():
 
 
 test_abstract_io_size_uses_c_int()
+
+
+# CPython's native call convention is determined by method flags, not just
+# the number of parameters in its displayed signature.
+def test_concrete_io_clinic_argument_counts():
+    for method in (
+        BytesIO().write,
+        BytesIO().readinto,
+        BytesIO().writelines,
+        StringIO().write,
+        StringIO().__setstate__,
+        BufferedReader(BytesIO()).readinto,
+        BufferedReader(BytesIO()).readinto1,
+        BufferedWriter(BytesIO()).write,
+        TextIOWrapper(BytesIO(), encoding="utf-8").write,
+        IncrementalNewlineDecoder(None, False).setstate,
+    ):
+        receiver = method.__self__
+        descriptor = getattr(type(receiver), method.__name__)
+        for args in ((), (None, None)):
+            expected = f"{method.__qualname__}() takes exactly one argument ({len(args)} given)"
+            with assert_raises(TypeError) as caught:
+                method(*args)
+            assert str(caught.exception) == expected
+            with assert_raises(TypeError) as caught:
+                descriptor(receiver, *args)
+            assert str(caught.exception) == expected
+
+    pair = BufferedRWPair(BytesIO(), BytesIO())
+    for method, owner in (
+        (pair.readinto, "BufferedReader"),
+        (pair.readinto1, "BufferedReader"),
+        (pair.write, "BufferedWriter"),
+    ):
+        with assert_raises(TypeError) as caught:
+            method()
+        assert (
+            str(caught.exception)
+            == f"{owner}.{method.__name__}() takes exactly one argument (0 given)"
+        )
+
+    # METH_METHOD has an explicit zero-argument or UnpackKeywords wrapper.
+    with assert_raises(TypeError) as caught:
+        BytesIO().getbuffer(unexpected=True)
+    assert str(caught.exception) == "getbuffer() takes no arguments"
+
+    with TemporaryDirectory() as directory:
+        with FileIO(os.path.join(directory, "clinic"), "w+b") as stream:
+            for method in (stream.readinto, stream.write):
+                with assert_raises(TypeError) as caught:
+                    method()
+                assert (
+                    str(caught.exception)
+                    == f"{method.__name__}() takes exactly 1 positional argument (0 given)"
+                )
+            for method in (
+                stream.read,
+                stream.truncate,
+                BufferedWriter(BytesIO()).truncate,
+            ):
+                with assert_raises(TypeError) as caught:
+                    method(unexpected=True)
+                assert (
+                    str(caught.exception)
+                    == f"{method.__name__}() got an unexpected keyword argument 'unexpected'"
+                )
+            for method in (stream.readall, stream.close):
+                with assert_raises(TypeError) as caught:
+                    method(unexpected=True)
+                assert (
+                    str(caught.exception) == f"{method.__name__}() takes no arguments"
+                )
+            assert not stream.closed
+
+
+test_concrete_io_clinic_argument_counts()

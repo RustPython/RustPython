@@ -179,7 +179,8 @@ mod _io {
         function::{
             ArgBytesLike, ArgCInt, ArgContiguousBytesLike, ArgIndex, ArgIntoBool, ArgIterable,
             ArgMemoryBuffer, ArgNulFreeStr, ArgumentError, Either, FromArgs, FsPath, FuncArgs,
-            IntoFuncArgs, OptionalArg, OptionalOption, Param, PosArgs, PySetterValue, PySsize,
+            IntoFuncArgs, OptionalArg, OptionalOption, Param, PosArgs, PyMethodFlags,
+            PySetterValue, PySsize, UnpackKeywords,
         },
         object::{Traverse, TraverseFn},
         protocol::{
@@ -2187,7 +2188,11 @@ mod _io {
         }
 
         #[pymethod]
-        fn truncate(zelf: PyRef<Self>, pos: ObjPos, vm: &VirtualMachine) -> PyResult {
+        fn truncate(
+            zelf: PyRef<Self>,
+            UnpackKeywords(pos): UnpackKeywords<ObjPos>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             let pos = pos.pos.unwrap_or_else(|| vm.ctx.none());
             // Like seek, check closed before locking: raw.closed may query
             // this buffer while it is preparing the operation.
@@ -2986,6 +2991,24 @@ mod _io {
         fn bind(self, method: &'static str, vm: &VirtualMachine) -> PyResult<T> {
             self.0.bind_for(vm, method)
         }
+
+        // These forwarders call an inner METH_O method in CPython. The
+        // initialized child must be retained before checking its arguments.
+        fn bind_one(
+            self,
+            child: &PyObject,
+            method: &'static str,
+            vm: &VirtualMachine,
+        ) -> PyResult<T> {
+            let nargs = self.0.args.len();
+            if let Some(expected) = PyMethodFlags::O.fixed_arity_mismatch(nargs) {
+                return Err(vm.new_type_error(format!(
+                    "{}.{method}() takes {expected} ({nargs} given)",
+                    child.class().name()
+                )));
+            }
+            self.bind(method, vm)
+        }
     }
 
     #[pyattr]
@@ -3090,7 +3113,11 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
             let reader = self.reader(vm)?;
-            BufferedReadable::readinto(&*reader, buffer.bind("readinto", vm)?, vm)
+            BufferedReadable::readinto(
+                &*reader,
+                buffer.bind_one(reader.as_object(), "readinto", vm)?,
+                vm,
+            )
         }
 
         #[pymethod]
@@ -3100,7 +3127,11 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
             let reader = self.reader(vm)?;
-            BufferedReadable::readinto1(&*reader, buffer.bind("readinto1", vm)?, vm)
+            BufferedReadable::readinto1(
+                &*reader,
+                buffer.bind_one(reader.as_object(), "readinto1", vm)?,
+                vm,
+            )
         }
 
         #[pymethod]
@@ -3110,7 +3141,11 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<usize> {
             let writer = self.writer(vm)?;
-            BufferedWritable::write(&*writer, buffer.bind("write", vm)?, vm)
+            BufferedWritable::write(
+                &*writer,
+                buffer.bind_one(writer.as_object(), "write", vm)?,
+                vm,
+            )
         }
 
         #[pymethod]
@@ -6807,7 +6842,11 @@ mod _io {
     #[pyclass]
     impl PyRef<BytesIO> {
         #[pymethod]
-        fn getbuffer(self, vm: &VirtualMachine) -> PyResult<PyMemoryView> {
+        fn getbuffer(
+            self,
+            _args: UnpackKeywords<()>,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyMemoryView> {
             let mut storage = self.buffer.write();
             if self.closed.load() {
                 drop(storage);
@@ -7446,7 +7485,7 @@ mod fileio {
         builtins::{PyBaseExceptionRef, PyUtf8Str, PyUtf8StrRef},
         convert::{IntoPyException, ToPyException},
         exceptions::ToOSErrorBuilder,
-        function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer},
+        function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer, UnpackKeywords},
         ospath::OsPath,
         types::{Constructor, DefaultConstructor, Destructor},
     };
@@ -7922,21 +7961,25 @@ mod fileio {
         #[pymethod]
         fn read(
             zelf: &Self,
-            read_byte: OptionalSize,
+            UnpackKeywords(read_byte): UnpackKeywords<OptionalSize>,
             vm: &VirtualMachine,
         ) -> PyResult<Option<Vec<u8>>> {
             zelf.read_impl(read_byte.to_usize(), vm)
         }
 
         #[pymethod]
-        fn readall(zelf: &Self, vm: &VirtualMachine) -> PyResult<Option<Vec<u8>>> {
+        fn readall(
+            zelf: &Self,
+            _args: UnpackKeywords<()>,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<Vec<u8>>> {
             zelf.read_impl(None, vm)
         }
 
         #[pymethod]
         fn readinto(
             zelf: &Self,
-            buffer: ArgMemoryBuffer,
+            UnpackKeywords(buffer): UnpackKeywords<ArgMemoryBuffer>,
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
             let handle = zelf.get_fd(vm)?;
@@ -7969,7 +8012,11 @@ mod fileio {
         }
 
         #[pymethod]
-        fn write(zelf: &Self, b: ArgBytesLike, vm: &VirtualMachine) -> PyResult<Option<usize>> {
+        fn write(
+            zelf: &Self,
+            UnpackKeywords(b): UnpackKeywords<ArgBytesLike>,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<usize>> {
             let handle = zelf.get_fd(vm)?;
             zelf.check_mode(host_io::FileMode::WRITABLE, vm)?;
             #[cfg(native_host_io)]
@@ -8002,7 +8049,7 @@ mod fileio {
         }
 
         #[pymethod]
-        fn close(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
+        fn close(zelf: &Self, _args: UnpackKeywords<()>, vm: &VirtualMachine) -> PyResult<()> {
             let res = iobase_close(zelf.as_object(), vm);
             #[cfg(not(native_host_io))]
             if !zelf.closefd_value() {
@@ -8080,7 +8127,11 @@ mod fileio {
         }
 
         #[pymethod]
-        fn truncate(&self, len: ObjLen, vm: &VirtualMachine) -> PyResult {
+        fn truncate(
+            &self,
+            UnpackKeywords(len): UnpackKeywords<ObjLen>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             let fd = self.get_fd(vm)?;
             #[cfg(native_host_io)]
             let fd = &fd;
