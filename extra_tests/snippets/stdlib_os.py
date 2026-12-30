@@ -850,6 +850,62 @@ if os.name in ("posix", "nt"):
         assert_raises(TypeError, os.system, arg)
 
 
+def test_system_allows_gc():
+    import gc
+    import shlex
+    import textwrap
+    import threading
+
+    # The child succeeds only if GC finishes while os.system() is waiting.
+    # Its deadline lets os.system() return even if GC gets stuck waiting.
+    child = textwrap.dedent("""
+        import os
+        import sys
+        import time
+
+        started, collected = sys.argv[1:]
+        deadline = time.monotonic() + 10
+        with open(started, "w"):
+            pass
+        while time.monotonic() < deadline:
+            if os.path.exists(collected):
+                sys.exit(7)
+            time.sleep(0.01)
+        sys.exit(1)
+    """)
+    with tempfile.TemporaryDirectory() as directory:
+        started = os.path.join(directory, "started")
+        collected = os.path.join(directory, "collected")
+        command = "exec " + shlex.join(
+            [sys.executable, "-S", "-c", child, started, collected]
+        )
+        statuses = []
+        worker = threading.Thread(
+            target=lambda: statuses.append(os.system(command)), daemon=True
+        )
+        worker.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not os.path.exists(started):
+                assert time.monotonic() < deadline, "os.system() child did not start"
+                time.sleep(0.01)
+
+            collections = gc.get_stats()[2]["collections"]
+            gc.collect()
+            assert gc.get_stats()[2]["collections"] > collections
+            with open(collected, "w"):
+                pass
+        finally:
+            worker.join(timeout=15)
+
+        assert not worker.is_alive(), "os.system() did not return"
+        assert statuses == [7 << 8], ("child did not observe GC completion", statuses)
+
+
+if sys.platform.startswith("linux") and "_thread" in sys.builtin_module_names:
+    test_system_allows_gc()
+
+
 def test_link_argument_conversion():
     class Truth:
         def __init__(self, value):

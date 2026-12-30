@@ -64,6 +64,15 @@ assert -1 * "x" == ""
 
 assert_raises(OverflowError, lambda: "xy" * 234234234234234234234234234234)
 
+# A repeat count within ssize_t can still overflow the logical length.
+# A representable length with an unallocatable backing store is MemoryError.
+for seed in ("aa", "éé", "€€", "😀😀", "\ud800\ud800"):
+    with assert_raises(OverflowError) as caught:
+        seed * sys.maxsize
+    assert str(caught.exception) == "repeated string is too long"
+for seed in ("a", "é", "€", "😀", "\ud800"):
+    assert_raises(MemoryError, lambda: seed * sys.maxsize)
+
 a = "Hallo"
 assert a.lower() == "hallo"
 assert a.upper() == "HALLO"
