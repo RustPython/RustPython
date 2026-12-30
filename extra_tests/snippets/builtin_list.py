@@ -1428,3 +1428,20 @@ def test_subscript_typeerror_message():
 
 
 test_subscript_typeerror_message()
+
+# The native NOARGS/O call convention applies to both method descriptors
+# and bound builtin methods, before converting any argument.
+for name, args, expected in (
+    ("clear", (None,), "no arguments"),
+    ("append", (), "exactly one argument"),
+    ("append", (None, None), "exactly one argument"),
+):
+    receiver = [1, 2, 3]
+    message = f"list.{name}() takes {expected} ({len(args)} given)"
+    with assert_raises(TypeError) as caught:
+        getattr(receiver, name)(*args)
+    assert str(caught.exception) == message
+    with assert_raises(TypeError) as caught:
+        getattr(list, name)(receiver, *args)
+    assert str(caught.exception) == message
+    assert receiver == [1, 2, 3]

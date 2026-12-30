@@ -76,9 +76,7 @@ impl Callable for PyNativeFunction {
     type Args = FuncArgs;
     #[inline]
     fn call(zelf: &Py<Self>, args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-        if !args.kwargs.is_empty() && !zelf.value.flags.contains(PyMethodFlags::KEYWORDS) {
-            return Err(native_no_keywords_error(zelf, vm)?);
-        }
+        check_native_call_args(zelf, args.args.len(), !args.kwargs.is_empty(), vm)?;
         (zelf.value.func)(
             vm,
             zelf.zelf.as_deref(),
@@ -258,11 +256,12 @@ fn vectorcall_native_function(
 ) -> PyResult {
     let zelf: &Py<PyNativeFunction> = zelf_obj.downcast_ref().unwrap();
 
-    if kwnames.is_some_and(|names| !names.is_empty())
-        && !zelf.value.flags.contains(PyMethodFlags::KEYWORDS)
-    {
-        return Err(native_no_keywords_error(zelf, vm)?);
-    }
+    check_native_call_args(
+        zelf,
+        nargs,
+        kwnames.is_some_and(|names| !names.is_empty()),
+        vm,
+    )?;
 
     let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
     (zelf.value.func)(
@@ -273,6 +272,33 @@ fn vectorcall_native_function(
     )
 }
 
+#[inline]
+fn check_native_call_args(
+    zelf: &Py<PyNativeFunction>,
+    nargs: usize,
+    has_keywords: bool,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    if has_keywords && !zelf.value.flags.contains(PyMethodFlags::KEYWORDS) {
+        return Err(native_no_keywords_error(zelf, vm)?);
+    }
+    if let Some(expected) = zelf.value.flags.fixed_arity_mismatch(nargs) {
+        return Err(native_arity_error(zelf, expected, nargs, vm)?);
+    }
+    Ok(())
+}
+
+#[cold]
+fn native_arity_error(
+    zelf: &Py<PyNativeFunction>,
+    expected: &str,
+    nargs: usize,
+    vm: &VirtualMachine,
+) -> PyResult<crate::exceptions::types::PyBaseExceptionRef> {
+    let name = native_function_display_name(zelf, vm)?;
+    Ok(vm.new_type_error(format!("{name}() takes {expected} ({nargs} given)")))
+}
+
 #[cold]
 fn native_no_keywords_error(
     zelf: &Py<PyNativeFunction>,
@@ -281,6 +307,15 @@ fn native_no_keywords_error(
     if zelf.value.flags.contains(PyMethodFlags::VARARGS) {
         return Ok(vm.new_type_error(format!("{}() takes no keyword arguments", zelf.value.name)));
     }
+    let name = native_function_display_name(zelf, vm)?;
+    Ok(vm.new_type_error(format!("{name}() takes no keyword arguments")))
+}
+
+#[cold]
+fn native_function_display_name(
+    zelf: &Py<PyNativeFunction>,
+    vm: &VirtualMachine,
+) -> PyResult<String> {
     let qualname = PyNativeFunction::__qualname__(NativeFunctionOrMethod(zelf.to_owned()), vm)?;
     let module = zelf
         .module
@@ -294,7 +329,7 @@ fn native_no_keywords_error(
     } else {
         qualname.to_string()
     };
-    Ok(vm.new_type_error(format!("{name}() takes no keyword arguments")))
+    Ok(name)
 }
 
 pub(crate) fn init(context: &'static Context) {

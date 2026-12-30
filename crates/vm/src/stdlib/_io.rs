@@ -169,6 +169,7 @@ mod _io {
             PyUtf8StrRef,
         },
         class::StaticType,
+        codecs::PyCodec,
         common::lock::{
             PyMappedThreadMutexGuard, PyRwLock, PyRwLockReadGuard, PyRwLockWriteGuard,
             PyThreadMutex, PyThreadMutexGuard,
@@ -179,7 +180,8 @@ mod _io {
         function::{
             ArgBytesLike, ArgCInt, ArgContiguousBytesLike, ArgIndex, ArgIntoBool, ArgIterable,
             ArgMemoryBuffer, ArgNulFreeStr, ArgumentError, Either, FromArgs, FsPath, FuncArgs,
-            IntoFuncArgs, OptionalArg, OptionalOption, Param, PosArgs, PySetterValue, PySsize,
+            IntoFuncArgs, OptionalArg, OptionalOption, Param, PosArgs, PyMethodFlags,
+            PySetterValue, PySsize, UnpackKeywords,
         },
         object::{Traverse, TraverseFn},
         protocol::{
@@ -2187,7 +2189,11 @@ mod _io {
         }
 
         #[pymethod]
-        fn truncate(zelf: PyRef<Self>, pos: ObjPos, vm: &VirtualMachine) -> PyResult {
+        fn truncate(
+            zelf: PyRef<Self>,
+            UnpackKeywords(pos): UnpackKeywords<ObjPos>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             let pos = pos.pos.unwrap_or_else(|| vm.ctx.none());
             // Like seek, check closed before locking: raw.closed may query
             // this buffer while it is preparing the operation.
@@ -2986,6 +2992,24 @@ mod _io {
         fn bind(self, method: &'static str, vm: &VirtualMachine) -> PyResult<T> {
             self.0.bind_for(vm, method)
         }
+
+        // These forwarders call an inner METH_O method in CPython. The
+        // initialized child must be retained before checking its arguments.
+        fn bind_one(
+            self,
+            child: &PyObject,
+            method: &'static str,
+            vm: &VirtualMachine,
+        ) -> PyResult<T> {
+            let nargs = self.0.args.len();
+            if let Some(expected) = PyMethodFlags::O.fixed_arity_mismatch(nargs) {
+                return Err(vm.new_type_error(format!(
+                    "{}.{method}() takes {expected} ({nargs} given)",
+                    child.class().name()
+                )));
+            }
+            self.bind(method, vm)
+        }
     }
 
     #[pyattr]
@@ -3090,7 +3114,11 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
             let reader = self.reader(vm)?;
-            BufferedReadable::readinto(&*reader, buffer.bind("readinto", vm)?, vm)
+            BufferedReadable::readinto(
+                &*reader,
+                buffer.bind_one(reader.as_object(), "readinto", vm)?,
+                vm,
+            )
         }
 
         #[pymethod]
@@ -3100,7 +3128,11 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
             let reader = self.reader(vm)?;
-            BufferedReadable::readinto1(&*reader, buffer.bind("readinto1", vm)?, vm)
+            BufferedReadable::readinto1(
+                &*reader,
+                buffer.bind_one(reader.as_object(), "readinto1", vm)?,
+                vm,
+            )
         }
 
         #[pymethod]
@@ -3110,7 +3142,11 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<usize> {
             let writer = self.writer(vm)?;
-            BufferedWritable::write(&*writer, buffer.bind("write", vm)?, vm)
+            BufferedWritable::write(
+                &*writer,
+                buffer.bind_one(writer.as_object(), "write", vm)?,
+                vm,
+            )
         }
 
         #[pymethod]
@@ -4051,12 +4087,52 @@ mod _io {
             if vm.bool_eq(&pos, vm.ctx.new_int(0).as_ref())? {
                 return Ok(());
             }
-            if let Err(err) = vm.call_method(encoder, "setstate", (0,))
-                && !err.fast_isinstance(vm.ctx.exceptions.attribute_error)
-            {
-                return Err(err);
-            }
+            vm.call_method(encoder, "setstate", (0,))?;
             Ok(())
+        }
+
+        fn lookup_text_codec(encoding: &str, vm: &VirtualMachine) -> PyResult<PyCodec> {
+            let codec = vm.state.codec_registry.lookup(encoding, vm)?;
+            if !codec.is_text_codec(vm)? {
+                return Err(vm.new_lookup_error(format!(
+                    "'{encoding}' is not a text encoding; use codecs.open() to handle arbitrary codecs"
+                )));
+            }
+            Ok(codec)
+        }
+
+        fn wrap_newline_decoder(
+            decoder: PyObjectRef,
+            newline: Newlines,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyObjectRef> {
+            if let Newlines::Universal | Newlines::Passthrough = newline {
+                let args = IncrementalNewlineDecoderArgs {
+                    decoder,
+                    translate: if matches!(newline, Newlines::Universal) {
+                        ArgIntoBool::TRUE
+                    } else {
+                        ArgIntoBool::FALSE
+                    },
+                    errors: None,
+                };
+                let decoder = IncrementalNewlineDecoder::default().into_ref(&vm.ctx);
+                Py::<IncrementalNewlineDecoder>::__init__(&decoder, args, vm)?;
+                Ok(decoder.into())
+            } else {
+                Ok(decoder)
+            }
+        }
+
+        fn codec_encode_func(codec: &PyCodec, vm: &VirtualMachine) -> PyResult<Option<EncodeFunc>> {
+            let encoding_name = vm.get_attribute_opt(codec.as_tuple().as_object(), "name")?;
+            Ok(encoding_name.and_then(|name| {
+                let name = name.downcast_ref::<PyStr>()?;
+                match name.to_str()? {
+                    "utf-8" => Some(textio_encode_utf8 as EncodeFunc),
+                    _ => None,
+                }
+            }))
         }
 
         #[expect(clippy::type_complexity, reason = "ignore warning for now")]
@@ -4070,53 +4146,113 @@ mod _io {
             Option<(PyObjectRef, Option<EncodeFunc>)>,
             Option<PyObjectRef>,
         )> {
-            let codec = vm.state.codec_registry.lookup(encoding, vm)?;
-            if !codec.is_text_codec(vm)? {
-                return Err(vm.new_lookup_error(format!(
-                    "'{encoding}' is not a text encoding; use codecs.open() to handle arbitrary codecs"
-                )));
-            }
+            let codec = Self::lookup_text_codec(encoding, vm)?;
             let errors = errors.to_owned().into_wtf8();
 
             // CPython builds the decoder first: both capability checks and
             // codec factories can call Python code.
             let decoder = if vm.call_method(buffer, "readable", ())?.try_to_bool(vm)? {
                 let decoder = codec.get_incremental_decoder(Some(errors.clone()), vm)?;
-                if let Newlines::Universal | Newlines::Passthrough = newline {
-                    let args = IncrementalNewlineDecoderArgs {
-                        decoder,
-                        translate: if matches!(newline, Newlines::Universal) {
-                            ArgIntoBool::TRUE
-                        } else {
-                            ArgIntoBool::FALSE
-                        },
-                        errors: None,
-                    };
-                    let decoder = IncrementalNewlineDecoder::default().into_ref(&vm.ctx);
-                    Py::<IncrementalNewlineDecoder>::__init__(&decoder, args, vm)?;
-                    Some(decoder.into())
-                } else {
-                    Some(decoder)
-                }
+                Some(Self::wrap_newline_decoder(decoder, newline, vm)?)
             } else {
                 None
             };
 
             let encoder = if vm.call_method(buffer, "writable", ())?.try_to_bool(vm)? {
                 let incremental_encoder = codec.get_incremental_encoder(Some(errors), vm)?;
-                let encoding_name = vm.get_attribute_opt(codec.as_tuple().as_object(), "name")?;
-                let encode_func = encoding_name.and_then(|name| {
-                    let name = name.downcast_ref::<PyStr>()?;
-                    match name.to_str()? {
-                        "utf-8" => Some(textio_encode_utf8 as EncodeFunc),
-                        _ => None,
-                    }
-                });
+                let encode_func = Self::codec_encode_func(&codec, vm)?;
                 Some((incremental_encoder, encode_func))
             } else {
                 None
             };
             Ok((encoder, decoder))
+        }
+
+        // Reconfiguration has observable partial state on failure. Unlike
+        // initialization, it changes each installed codec in place. Do not
+        // hold the stream lock while calling Python or dropping old codecs.
+        fn reconfigure_coders(
+            &self,
+            encoding: &str,
+            errors: &Py<PyUtf8Str>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let codec = Self::lookup_text_codec(encoding, vm)?;
+            let errors = errors.to_owned().into_wtf8();
+            // Codec lookup and every callback may detach or replace the
+            // buffer. Own only the receiver of the current call.
+            let readable = self.call_buffer_noargs("readable", vm)?.try_to_bool(vm)?;
+            if readable {
+                let _ = {
+                    let mut data = self.lock(vm)?;
+                    data.decoder.take()
+                };
+                let decoder = codec.get_incremental_decoder(Some(errors.clone()), vm)?;
+                let (previous, newline) = {
+                    let mut data = self.lock(vm)?;
+                    (data.decoder.replace(decoder.clone()), data.newline)
+                };
+                drop(previous);
+                let decoder = Self::wrap_newline_decoder(decoder, newline, vm)?;
+                let _ = {
+                    let mut data = self.lock(vm)?;
+                    data.decoder.replace(decoder)
+                };
+            }
+
+            let writable = self.call_buffer_noargs("writable", vm)?.try_to_bool(vm)?;
+            if writable {
+                let _ = {
+                    let mut data = self.lock(vm)?;
+                    data.encoder.take()
+                };
+                let encoder = codec.get_incremental_encoder(Some(errors), vm)?;
+                let _ = {
+                    let mut data = self.lock(vm)?;
+                    data.encoder.replace((encoder, None))
+                };
+                let encode_func = Self::codec_encode_func(&codec, vm)?;
+                if let Some((_, func)) = self.lock(vm)?.encoder.as_mut() {
+                    *func = encode_func;
+                }
+            }
+            Ok(())
+        }
+
+        fn call_buffer_noargs(&self, method: &str, vm: &VirtualMachine) -> PyResult {
+            let buffer = self.initialized_buffer(vm)?;
+            vm.call_method(&buffer, method, ())
+        }
+
+        fn fix_reconfigured_encoder_state(&self, vm: &VirtualMachine) -> PyResult<()> {
+            let needs_state = {
+                let data = self.lock(vm)?;
+                data.seekable
+                    && data
+                        .encoder
+                        .as_ref()
+                        .is_some_and(|(_, func)| func.is_none())
+            };
+            if !needs_state {
+                return Ok(());
+            }
+            let at_start = {
+                let pos = self.call_buffer_noargs("tell", vm)?;
+                vm.bool_eq(&pos, vm.ctx.new_int(0).as_ref())?
+            };
+            if at_start {
+                return Ok(());
+            }
+            // tell() and the comparison can call Python. Use the current
+            // encoder, not a reference captured before these callbacks.
+            let encoder = self
+                .lock(vm)?
+                .encoder
+                .as_ref()
+                .map(|(encoder, _)| encoder.clone())
+                .ok_or_else(|| new_unsupported_operation("not writable", vm))?;
+            vm.call_method(&encoder, "setstate", (0,))?;
+            Ok(())
         }
     }
 
@@ -4207,13 +4343,16 @@ mod _io {
                 .unwrap_or_else(|| self.write_through.load(Ordering::Relaxed));
 
             vm.call_method(self.as_object(), "flush", ())?;
-            self.lock(vm)?.b2cratio = 0.0;
+            {
+                let mut data = self.lock(vm)?;
+                data.b2cratio = 0.0;
+                if let Some(newline) = newline {
+                    data.newline = newline;
+                }
+            }
 
             if change_codec {
-                let (current_errors, current_newline) = {
-                    let data = self.lock(vm)?;
-                    (data.errors.clone(), data.newline)
-                };
+                let current_errors = self.lock(vm)?.errors.clone();
                 // CPython validates Unicode types before checking the read buffer, but
                 // does not convert either name to UTF-8 until after flushing.
                 let encoding: Option<PyUtf8StrRef> = args
@@ -4239,8 +4378,6 @@ mod _io {
                         current_errors
                     }
                 });
-                let newline = newline.unwrap_or(current_newline);
-                let buffer = text_buffer(&self.buffer, vm)?;
                 // CPython retains the full Python strings for the public
                 // properties, but passes their UTF-8 C strings to codecs.
                 // The codec, not reconfigure(), resolves the error handler.
@@ -4252,11 +4389,9 @@ mod _io {
                     .as_str()
                     .split_once('\0')
                     .map(|(name, _)| vm.ctx.new_utf8_str(name));
-                let (encoder, decoder) = TextIOWrapper::find_coder(
-                    &buffer,
+                self.reconfigure_coders(
                     encoding_name,
                     codec_errors.as_deref().unwrap_or(&errors),
-                    newline,
                     vm,
                 )?;
                 self.encoding.store(Some(encoding.clone().into()));
@@ -4264,23 +4399,9 @@ mod _io {
                     let mut data = self.lock(vm)?;
                     core::mem::replace(&mut data.errors, errors)
                 };
-                self.lock(vm)?.newline = newline;
-                let _ = {
-                    let mut data = self.lock(vm)?;
-                    core::mem::replace(&mut data.encoder, encoder)
-                };
-                let _ = {
-                    let mut data = self.lock(vm)?;
-                    core::mem::replace(&mut data.decoder, decoder)
-                };
                 self.set_decoded_chars(None, vm)?;
                 self.set_snapshot(None, vm)?;
-                let encoder = self.lock(vm)?.encoder.clone();
-                if let Some((encoder, None)) = encoder
-                    && vm.call_method(&buffer, "seekable", ())?.try_to_bool(vm)?
-                {
-                    TextIOWrapper::adjust_encoder_state_for_bom(&encoder, &buffer, vm)?;
-                }
+                self.fix_reconfigured_encoder_state(vm)?;
             }
 
             self.line_buffering.store(line_buffering, Ordering::Relaxed);
@@ -6820,7 +6941,11 @@ mod _io {
     #[pyclass]
     impl PyRef<BytesIO> {
         #[pymethod]
-        fn getbuffer(self, vm: &VirtualMachine) -> PyResult<PyMemoryView> {
+        fn getbuffer(
+            self,
+            _args: UnpackKeywords<()>,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyMemoryView> {
             let mut storage = self.buffer.write();
             if self.closed.load() {
                 drop(storage);
@@ -7455,11 +7580,11 @@ mod fileio {
         os::ErrorExt,
     };
     use crate::{
-        AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, TryFromObject, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyUtf8Str, PyUtf8StrRef},
+        AsObject, Py, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
+        builtins::PyBaseExceptionRef,
         convert::{IntoPyException, ToPyException},
         exceptions::ToOSErrorBuilder,
-        function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer},
+        function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer, ArgNulFreeStr, OptionalArg, UnpackKeywords},
         ospath::OsPath,
         types::{Constructor, DefaultConstructor, Destructor},
     };
@@ -7503,8 +7628,8 @@ mod fileio {
         #[pyarg(any)]
         file: PyObjectRef,
         // The input default is r; the mode property normalizes it to rb.
-        #[pyarg(any, default, py_default = "'r'")]
-        mode: Option<PyUtf8StrRef>,
+        #[pyarg(any, optional, py_default = "'r'")]
+        mode: OptionalArg<ArgNulFreeStr>,
         #[pyarg(any, default = ArgIntoBool::TRUE)]
         closefd: ArgIntoBool,
         #[pyarg(any, optional)]
@@ -7687,10 +7812,10 @@ mod fileio {
                 None
             };
 
-            let mode_obj = args
-                .mode
-                .unwrap_or_else(|| PyUtf8Str::from("r").into_ref(&vm.ctx));
-            let mode_str = mode_obj.as_str();
+            let mode_str = match &args.mode {
+                OptionalArg::Present(mode) => mode.as_str(),
+                OptionalArg::Missing => "r",
+            };
             let parsed = host_io::parse_fileio_mode(mode_str, zelf.mode.load())
                 .map_err(|e| vm.new_value_error(e.error_msg(mode_str)))?;
             let mode = parsed.mode;
@@ -7935,21 +8060,25 @@ mod fileio {
         #[pymethod]
         fn read(
             zelf: &Self,
-            read_byte: OptionalSize,
+            UnpackKeywords(read_byte): UnpackKeywords<OptionalSize>,
             vm: &VirtualMachine,
         ) -> PyResult<Option<Vec<u8>>> {
             zelf.read_impl(read_byte.to_usize(), vm)
         }
 
         #[pymethod]
-        fn readall(zelf: &Self, vm: &VirtualMachine) -> PyResult<Option<Vec<u8>>> {
+        fn readall(
+            zelf: &Self,
+            _args: UnpackKeywords<()>,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<Vec<u8>>> {
             zelf.read_impl(None, vm)
         }
 
         #[pymethod]
         fn readinto(
             zelf: &Self,
-            buffer: ArgMemoryBuffer,
+            UnpackKeywords(buffer): UnpackKeywords<ArgMemoryBuffer>,
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
             let handle = zelf.get_fd(vm)?;
@@ -7982,7 +8111,11 @@ mod fileio {
         }
 
         #[pymethod]
-        fn write(zelf: &Self, b: ArgBytesLike, vm: &VirtualMachine) -> PyResult<Option<usize>> {
+        fn write(
+            zelf: &Self,
+            UnpackKeywords(b): UnpackKeywords<ArgBytesLike>,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<usize>> {
             let handle = zelf.get_fd(vm)?;
             zelf.check_mode(host_io::FileMode::WRITABLE, vm)?;
             #[cfg(native_host_io)]
@@ -8015,7 +8148,7 @@ mod fileio {
         }
 
         #[pymethod]
-        fn close(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
+        fn close(zelf: &Self, _args: UnpackKeywords<()>, vm: &VirtualMachine) -> PyResult<()> {
             let res = iobase_close(zelf.as_object(), vm);
             #[cfg(not(native_host_io))]
             if !zelf.closefd_value() {
@@ -8093,7 +8226,11 @@ mod fileio {
         }
 
         #[pymethod]
-        fn truncate(&self, len: ObjLen, vm: &VirtualMachine) -> PyResult {
+        fn truncate(
+            &self,
+            UnpackKeywords(len): UnpackKeywords<ObjLen>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             let fd = self.get_fd(vm)?;
             #[cfg(native_host_io)]
             let fd = &fd;
@@ -8205,11 +8342,10 @@ mod winconsoleio {
     use super::{_io::*, iobase_finalize};
     use crate::{
         AsObject, Py, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyUtf8StrRef},
+        builtins::PyBaseExceptionRef,
         common::{lock::PyMutex, wtf8::Wtf8Buf},
         convert::{IntoPyException, ToPyException},
-        exceptions::nul_char_error,
-        function::{ArgBytesLike, ArgMemoryBuffer, FsPath, OptionalArg},
+        function::{ArgBytesLike, ArgMemoryBuffer, ArgNulFreeStr, FsPath, OptionalArg},
         types::{Constructor, DefaultConstructor, Destructor},
     };
     use crossbeam_utils::atomic::AtomicCell;
@@ -8303,7 +8439,7 @@ mod winconsoleio {
         #[pyarg(any)]
         file: PyObjectRef,
         #[pyarg(any, optional, py_default = "'r'")]
-        mode: OptionalArg<Option<PyUtf8StrRef>>,
+        mode: OptionalArg<ArgNulFreeStr>,
         #[pyarg(any, default = true)]
         closefd: bool,
         #[allow(dead_code)]
@@ -8398,17 +8534,9 @@ mod winconsoleio {
         #[pymethod]
         fn __init__(zelf: &Self, args: WindowsConsoleIOArgs, vm: &VirtualMachine) -> PyResult<()> {
             let mode_str = match &args.mode {
-                OptionalArg::Present(Some(mode)) => mode.as_str(),
-                OptionalArg::Present(None) => {
-                    return Err(vm.new_type_error(
-                        "_WindowsConsoleIO() argument 'mode' must be str, not None",
-                    ));
-                }
+                OptionalArg::Present(mode) => mode.as_str(),
                 OptionalArg::Missing => "r",
             };
-            if mode_str.contains('\0') {
-                return Err(nul_char_error(vm));
-            }
 
             let nameobj = args.file;
 
