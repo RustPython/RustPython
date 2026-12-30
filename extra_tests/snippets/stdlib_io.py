@@ -985,6 +985,195 @@ def test_text_codec_factory_order():
 test_text_codec_factory_order()
 
 
+def test_text_reconfigure_partial_codec_state():
+    raw = BytesIO()
+    text = TextIOWrapper(raw, encoding="ascii", newline="\n")
+    with assert_raises(LookupError):
+        text.reconfigure(encoding="rustpython_missing_io_probe", newline="\r\n")
+    assert text.encoding == "ascii"
+    text.write("\n")
+    text.flush()
+    assert raw.getvalue() == b"\r\n"
+
+    class Decoder(codecs.IncrementalDecoder):
+        def decode(self, input, final=False):
+            return "NEW" if input else ""
+
+        def getstate(self):
+            return b"", 0
+
+    class Binary(BytesIO):
+        allow_read = True
+        allow_write = True
+
+        def readable(self):
+            return self.allow_read
+
+        def writable(self):
+            return self.allow_write
+
+    for error_side in ("decoder", "encoder", None):
+        error = ValueError("factory failed")
+
+        def decoder(errors):
+            if error_side == "decoder":
+                raise error
+            return Decoder(errors)
+
+        def encoder(errors):
+            if error_side == "encoder":
+                raise error
+            return codecs.getincrementalencoder("ascii")(errors)
+
+        with ascii_codec("rustpython_io_partial_codec", decoder, encoder) as name:
+            for readable, writable in ((True, True), (False, True), (True, False)):
+                raw = Binary(b"x")
+                text = TextIOWrapper(raw, encoding="ascii")
+                raw.allow_read, raw.allow_write = readable, writable
+                failed_decoder = readable and error_side == "decoder"
+                failed_encoder = (
+                    not failed_decoder and writable and error_side == "encoder"
+                )
+                if failed_decoder or failed_encoder:
+                    with assert_raises(ValueError) as caught:
+                        text.reconfigure(encoding=name)
+                    assert caught.exception is error
+                    assert text.encoding == "ascii"
+                else:
+                    text.reconfigure(encoding=name)
+                    assert text.encoding == name
+
+                if failed_decoder:
+                    with assert_raises(io.UnsupportedOperation):
+                        text.read()
+                else:
+                    assert text.read() == ("NEW" if readable else "x")
+
+                if failed_encoder:
+                    with assert_raises(io.UnsupportedOperation):
+                        text.write("z")
+                else:
+                    assert text.write("z") == 1
+                text.flush()
+
+
+test_text_reconfigure_partial_codec_state()
+
+
+def test_text_reconfigure_callback_temporary_lifetimes():
+    def run(scenario):
+        events = []
+        armed = False
+        error = RuntimeError("callback failure")
+
+        class Truth:
+            def __init__(self, side):
+                self.side = side
+
+            def __bool__(self):
+                events.append((self.side, "bool"))
+                if scenario == self.side + "_error":
+                    raise error
+                return scenario != self.side + "_false"
+
+            def __del__(self):
+                events.append((self.side, "drop"))
+
+        class Position:
+            def __eq__(self, other):
+                events.append(("position", "compare", other))
+                if scenario == "comparison_error":
+                    raise error
+                return scenario != "nonzero"
+
+            def __del__(self):
+                events.append(("position", "drop"))
+
+        class Binary(BytesIO):
+            def readable(self):
+                if armed:
+                    events.append("readable")
+                    return Truth("readable")
+                return True
+
+            def writable(self):
+                if armed:
+                    events.append("writable")
+                    return Truth("writable")
+                return True
+
+            def tell(self):
+                if armed:
+                    events.append("tell")
+                    return Position()
+                return super().tell()
+
+        class Encoder(codecs.IncrementalEncoder):
+            def encode(self, input, final=False):
+                return input.encode("ascii")
+
+            def setstate(self, state):
+                events.append(("setstate", state))
+
+        def decoder(errors):
+            events.append("decoder")
+            return codecs.getincrementaldecoder("ascii")(errors)
+
+        def encoder(errors):
+            events.append("encoder")
+            return Encoder(errors)
+
+        with ascii_codec("rustpython_io_callback_lifetime", decoder, encoder) as name:
+            raw = Binary()
+            text = TextIOWrapper(raw, encoding="ascii", newline="\n")
+            armed = True
+            try:
+                if scenario.endswith("_error"):
+                    with assert_raises(RuntimeError) as caught:
+                        text.reconfigure(encoding=name)
+                    assert caught.exception is error
+                else:
+                    text.reconfigure(encoding=name)
+            finally:
+                armed = False
+                text.close()
+            # On exceptional __bool__/__eq__, the Python traceback can own
+            # its receiver. Only successful conversions promise the drop
+            # before the next operation.
+            for side, factory in (("readable", "decoder"), ("writable", "encoder")):
+                if side in events and scenario != side + "_error":
+                    assert (
+                        events.index((side, "drop")) == events.index((side, "bool")) + 1
+                    )
+                    if factory in events:
+                        assert events.index((side, "drop")) < events.index(factory)
+            if "tell" in events and scenario != "comparison_error":
+                assert (
+                    events.index(("position", "drop"))
+                    == events.index(("position", "compare", 0)) + 1
+                )
+                if scenario == "nonzero":
+                    assert events.index(("position", "drop")) < events.index(
+                        ("setstate", 0)
+                    )
+                else:
+                    assert ("setstate", 0) not in events
+
+    for scenario in (
+        "zero",
+        "nonzero",
+        "comparison_error",
+        "readable_false",
+        "writable_false",
+        "readable_error",
+        "writable_error",
+    ):
+        run(scenario)
+
+
+test_text_reconfigure_callback_temporary_lifetimes()
+
+
 def test_text_init_capability_order():
     events = []
 
@@ -3273,3 +3462,143 @@ def test_abstract_io_size_uses_c_int():
 
 
 test_abstract_io_size_uses_c_int()
+
+
+def test_textio_reconfigure_reacquires_buffer():
+    for stage in ("lookup", "readable", "decoder", "writable", "encoder"):
+        wrapper = None
+        armed = False
+        calls = []
+
+        def callback(name):
+            calls.append(name)
+            if armed and stage == name:
+                wrapper.detach()
+
+        class Raw(BytesIO):
+            def readable(self):
+                callback("readable")
+                return True
+
+            def writable(self):
+                callback("writable")
+                return True
+
+            def tell(self):
+                callback("tell")
+                return super().tell()
+
+        def decoder(errors="strict"):
+            callback("decoder")
+            return codecs.getincrementaldecoder("ascii")(errors)
+
+        def encoder(errors="strict"):
+            callback("encoder")
+            return codecs.getincrementalencoder("ascii")(errors)
+
+        def search(name):
+            if name == "test_reconfigure_buffer":
+                callback("lookup")
+                return codecs.CodecInfo(
+                    name=name,
+                    encode=codecs.ascii_encode,
+                    decode=codecs.ascii_decode,
+                    incrementalencoder=encoder,
+                    incrementaldecoder=decoder,
+                )
+
+        codecs.register(search)
+        try:
+            raw = Raw(b"abc")
+            raw.seek(1)
+            wrapper = TextIOWrapper(raw, encoding="latin-1")
+            calls.clear()
+            armed = True
+            with assert_raises(ValueError) as caught:
+                wrapper.reconfigure(
+                    encoding="test_reconfigure_buffer", line_buffering=True
+                )
+            armed = False
+            assert str(caught.exception) == "underlying buffer has been detached"
+            order = ["lookup", "readable", "decoder", "writable", "encoder"]
+            expected_count = (
+                1 if stage == "lookup" else 3 if stage in ("readable", "decoder") else 5
+            )
+            assert calls == order[:expected_count]
+            assert wrapper.encoding == (
+                "latin-1" if expected_count < 5 else "test_reconfigure_buffer"
+            )
+            assert not wrapper.line_buffering
+        finally:
+            codecs.unregister(search)
+
+
+def test_textio_encoder_initial_state_errors():
+    for position in (0, 1):
+        for error_type in (AttributeError, ValueError):
+            error = error_type("encoder setstate failure")
+            calls = []
+
+            class Encoder(codecs.IncrementalEncoder):
+                def encode(self, text, final=False):
+                    return text.encode("ascii")
+
+                def setstate(self, state):
+                    calls.append(state)
+                    raise error
+
+            def search(name):
+                if name == "test_encoder_initial_state":
+                    return codecs.CodecInfo(
+                        name=name,
+                        encode=codecs.ascii_encode,
+                        decode=codecs.ascii_decode,
+                        incrementalencoder=Encoder,
+                        incrementaldecoder=codecs.getincrementaldecoder("ascii"),
+                    )
+
+            codecs.register(search)
+            try:
+                raw = BytesIO(b"x")
+                raw.seek(position)
+                if position:
+                    with assert_raises(error_type) as caught:
+                        TextIOWrapper(raw, encoding="test_encoder_initial_state")
+                    assert caught.exception is error
+                    assert calls == [0]
+                else:
+                    stream = TextIOWrapper(raw, encoding="test_encoder_initial_state")
+                    assert not calls
+                    stream.detach()
+
+                raw = BytesIO(b"x")
+                raw.seek(position)
+                calls.clear()
+                stream = TextIOWrapper(raw, encoding="ascii")
+
+                def change():
+                    stream.reconfigure(
+                        encoding="test_encoder_initial_state",
+                        errors="ignore",
+                        line_buffering=True,
+                        write_through=True,
+                    )
+
+                if position:
+                    with assert_raises(error_type) as caught:
+                        change()
+                    assert caught.exception is error
+                    assert calls == [0]
+                else:
+                    change()
+                    assert not calls
+                assert stream.encoding == "test_encoder_initial_state"
+                assert stream.errors == "ignore"
+                assert stream.line_buffering == (position == 0)
+                assert stream.write_through == (position == 0)
+            finally:
+                codecs.unregister(search)
+
+
+test_textio_reconfigure_reacquires_buffer()
+test_textio_encoder_initial_state_errors()
