@@ -3348,3 +3348,143 @@ def test_abstract_io_size_uses_c_int():
 
 
 test_abstract_io_size_uses_c_int()
+
+
+def test_textio_reconfigure_reacquires_buffer():
+    for stage in ("lookup", "readable", "decoder", "writable", "encoder"):
+        wrapper = None
+        armed = False
+        calls = []
+
+        def callback(name):
+            calls.append(name)
+            if armed and stage == name:
+                wrapper.detach()
+
+        class Raw(BytesIO):
+            def readable(self):
+                callback("readable")
+                return True
+
+            def writable(self):
+                callback("writable")
+                return True
+
+            def tell(self):
+                callback("tell")
+                return super().tell()
+
+        def decoder(errors="strict"):
+            callback("decoder")
+            return codecs.getincrementaldecoder("ascii")(errors)
+
+        def encoder(errors="strict"):
+            callback("encoder")
+            return codecs.getincrementalencoder("ascii")(errors)
+
+        def search(name):
+            if name == "test_reconfigure_buffer":
+                callback("lookup")
+                return codecs.CodecInfo(
+                    name=name,
+                    encode=codecs.ascii_encode,
+                    decode=codecs.ascii_decode,
+                    incrementalencoder=encoder,
+                    incrementaldecoder=decoder,
+                )
+
+        codecs.register(search)
+        try:
+            raw = Raw(b"abc")
+            raw.seek(1)
+            wrapper = TextIOWrapper(raw, encoding="latin-1")
+            calls.clear()
+            armed = True
+            with assert_raises(ValueError) as caught:
+                wrapper.reconfigure(
+                    encoding="test_reconfigure_buffer", line_buffering=True
+                )
+            armed = False
+            assert str(caught.exception) == "underlying buffer has been detached"
+            order = ["lookup", "readable", "decoder", "writable", "encoder"]
+            expected_count = (
+                1 if stage == "lookup" else 3 if stage in ("readable", "decoder") else 5
+            )
+            assert calls == order[:expected_count]
+            assert wrapper.encoding == (
+                "latin-1" if expected_count < 5 else "test_reconfigure_buffer"
+            )
+            assert not wrapper.line_buffering
+        finally:
+            codecs.unregister(search)
+
+
+def test_textio_encoder_initial_state_errors():
+    for position in (0, 1):
+        for error_type in (AttributeError, ValueError):
+            error = error_type("encoder setstate failure")
+            calls = []
+
+            class Encoder(codecs.IncrementalEncoder):
+                def encode(self, text, final=False):
+                    return text.encode("ascii")
+
+                def setstate(self, state):
+                    calls.append(state)
+                    raise error
+
+            def search(name):
+                if name == "test_encoder_initial_state":
+                    return codecs.CodecInfo(
+                        name=name,
+                        encode=codecs.ascii_encode,
+                        decode=codecs.ascii_decode,
+                        incrementalencoder=Encoder,
+                        incrementaldecoder=codecs.getincrementaldecoder("ascii"),
+                    )
+
+            codecs.register(search)
+            try:
+                raw = BytesIO(b"x")
+                raw.seek(position)
+                if position:
+                    with assert_raises(error_type) as caught:
+                        TextIOWrapper(raw, encoding="test_encoder_initial_state")
+                    assert caught.exception is error
+                    assert calls == [0]
+                else:
+                    stream = TextIOWrapper(raw, encoding="test_encoder_initial_state")
+                    assert not calls
+                    stream.detach()
+
+                raw = BytesIO(b"x")
+                raw.seek(position)
+                calls.clear()
+                stream = TextIOWrapper(raw, encoding="ascii")
+
+                def change():
+                    stream.reconfigure(
+                        encoding="test_encoder_initial_state",
+                        errors="ignore",
+                        line_buffering=True,
+                        write_through=True,
+                    )
+
+                if position:
+                    with assert_raises(error_type) as caught:
+                        change()
+                    assert caught.exception is error
+                    assert calls == [0]
+                else:
+                    change()
+                    assert not calls
+                assert stream.encoding == "test_encoder_initial_state"
+                assert stream.errors == "ignore"
+                assert stream.line_buffering == (position == 0)
+                assert stream.write_through == (position == 0)
+            finally:
+                codecs.unregister(search)
+
+
+test_textio_reconfigure_reacquires_buffer()
+test_textio_encoder_initial_state_errors()

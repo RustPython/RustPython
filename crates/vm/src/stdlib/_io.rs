@@ -4052,11 +4052,7 @@ mod _io {
             if vm.bool_eq(&pos, vm.ctx.new_int(0).as_ref())? {
                 return Ok(());
             }
-            if let Err(err) = vm.call_method(encoder, "setstate", (0,))
-                && !err.fast_isinstance(vm.ctx.exceptions.attribute_error)
-            {
-                return Err(err);
-            }
+            vm.call_method(encoder, "setstate", (0,))?;
             Ok(())
         }
 
@@ -4142,14 +4138,16 @@ mod _io {
         // hold the stream lock while calling Python or dropping old codecs.
         fn reconfigure_coders(
             &self,
-            buffer: &PyObject,
             encoding: &str,
             errors: &Py<PyUtf8Str>,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             let codec = Self::lookup_text_codec(encoding, vm)?;
             let errors = errors.to_owned().into_wtf8();
-            if vm.call_method(buffer, "readable", ())?.try_to_bool(vm)? {
+            // Codec lookup and every callback may detach or replace the
+            // buffer. Own only the receiver of the current call.
+            let readable = self.call_buffer_noargs("readable", vm)?;
+            if readable.try_to_bool(vm)? {
                 let _ = {
                     let mut data = self.lock(vm)?;
                     data.decoder.take()
@@ -4167,7 +4165,8 @@ mod _io {
                 };
             }
 
-            if vm.call_method(buffer, "writable", ())?.try_to_bool(vm)? {
+            let writable = self.call_buffer_noargs("writable", vm)?;
+            if writable.try_to_bool(vm)? {
                 let _ = {
                     let mut data = self.lock(vm)?;
                     data.encoder.take()
@@ -4182,6 +4181,39 @@ mod _io {
                     *func = encode_func;
                 }
             }
+            Ok(())
+        }
+
+        fn call_buffer_noargs(&self, method: &str, vm: &VirtualMachine) -> PyResult {
+            let buffer = self.initialized_buffer(vm)?;
+            vm.call_method(&buffer, method, ())
+        }
+
+        fn fix_reconfigured_encoder_state(&self, vm: &VirtualMachine) -> PyResult<()> {
+            let needs_state = {
+                let data = self.lock(vm)?;
+                data.seekable
+                    && data
+                        .encoder
+                        .as_ref()
+                        .is_some_and(|(_, func)| func.is_none())
+            };
+            if !needs_state {
+                return Ok(());
+            }
+            let pos = self.call_buffer_noargs("tell", vm)?;
+            if vm.bool_eq(&pos, vm.ctx.new_int(0).as_ref())? {
+                return Ok(());
+            }
+            // tell() and the comparison can call Python. Use the current
+            // encoder, not a reference captured before these callbacks.
+            let encoder = self
+                .lock(vm)?
+                .encoder
+                .as_ref()
+                .map(|(encoder, _)| encoder.clone())
+                .ok_or_else(|| new_unsupported_operation("not writable", vm))?;
+            vm.call_method(&encoder, "setstate", (0,))?;
             Ok(())
         }
     }
@@ -4308,7 +4340,6 @@ mod _io {
                         current_errors
                     }
                 });
-                let buffer = text_buffer(&self.buffer, vm)?;
                 // CPython retains the full Python strings for the public
                 // properties, but passes their UTF-8 C strings to codecs.
                 // The codec, not reconfigure(), resolves the error handler.
@@ -4321,7 +4352,6 @@ mod _io {
                     .split_once('\0')
                     .map(|(name, _)| vm.ctx.new_utf8_str(name));
                 self.reconfigure_coders(
-                    &buffer,
                     encoding_name,
                     codec_errors.as_deref().unwrap_or(&errors),
                     vm,
@@ -4333,15 +4363,7 @@ mod _io {
                 };
                 self.set_decoded_chars(None, vm)?;
                 self.set_snapshot(None, vm)?;
-                let (encoder, seekable) = {
-                    let data = self.lock(vm)?;
-                    (data.encoder.clone(), data.seekable)
-                };
-                if let Some((encoder, None)) = encoder
-                    && seekable
-                {
-                    TextIOWrapper::adjust_encoder_state_for_bom(&encoder, &buffer, vm)?;
-                }
+                self.fix_reconfigured_encoder_state(vm)?;
             }
 
             self.line_buffering.store(line_buffering, Ordering::Relaxed);
