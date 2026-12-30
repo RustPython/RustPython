@@ -4432,11 +4432,20 @@ mod _io {
                         if let Some(decoder) = decoder {
                             vm.call_method(&decoder, "reset", ())?;
                         }
-                        let buffer = text_buffer(&zelf.buffer, vm)?;
-                        let res = vm.call_method(&buffer, "seek", (0, 2))?;
-                        let encoder = zelf.lock(vm)?.encoder.clone();
-                        if let Some((encoder, _)) = encoder {
+                        let res = {
+                            let buffer = text_buffer(&zelf.buffer, vm)?;
+                            vm.call_method(&buffer, "seek", (0, 2))?
+                        };
+                        if zelf.lock(vm)?.encoder.is_some() {
                             let start_of_stream = vm.bool_eq(&res, vm.ctx.new_int(0).as_ref())?;
+                            // The comparison can replace the encoder. As in CPython,
+                            // resolve it after the comparison, not before it.
+                            let encoder = zelf
+                                .lock(vm)?
+                                .encoder
+                                .as_ref()
+                                .map(|(encoder, _)| encoder.clone())
+                                .ok_or_else(|| new_unsupported_operation("not writable", vm))?;
                             reset_encoder(&encoder, start_of_stream)?;
                         }
                         return Ok(res);
@@ -4468,8 +4477,10 @@ mod _io {
                 TextIOCookie::parse(value.as_bigint())
                     .ok_or_else(|| vm.new_overflow_error("int too big to convert"))?
             };
-            let buffer = text_buffer(&zelf.buffer, vm)?;
-            vm.call_method(&buffer, "seek", (cookie.start_pos,))?;
+            {
+                let buffer = text_buffer(&zelf.buffer, vm)?;
+                vm.call_method(&buffer, "seek", (cookie.start_pos,))?;
+            }
             let decoder = {
                 zelf.set_decoded_chars(None, vm)?;
                 zelf.set_snapshot(None, vm)?;
@@ -4479,8 +4490,10 @@ mod _io {
                 cookie.set_decoder_state(&decoder, vm)?;
             }
             if cookie.chars_to_skip != 0 {
-                let buffer = text_buffer(&zelf.buffer, vm)?;
-                let input_chunk = vm.call_method(&buffer, "read", (cookie.bytes_to_feed,))?;
+                let input_chunk = {
+                    let buffer = text_buffer(&zelf.buffer, vm)?;
+                    vm.call_method(&buffer, "read", (cookie.bytes_to_feed,))?
+                };
                 let input_chunk: PyBytesRef = input_chunk.downcast().map_err(|obj| {
                     vm.new_type_error(format!(
                         "underlying read() should have returned a bytes object, not '{}'",
