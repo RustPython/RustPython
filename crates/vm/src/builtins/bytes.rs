@@ -199,8 +199,10 @@ impl PyRef<PyBytes> {
             // This only works for `bytes` itself, not its subclasses.
             return Ok(self);
         }
-        crate::sequence::repeat_byte_slice(self.as_bytes(), count, vm)
-            .map(|x| PyBytes::from(x).into_ref(&vm.ctx))
+        crate::sequence::repeat_byte_slice(self.as_bytes(), count, vm, || {
+            vm.new_overflow_error("repeated bytes are too long")
+        })
+        .map(|x| PyBytes::from(x).into_ref(&vm.ctx))
     }
 }
 
