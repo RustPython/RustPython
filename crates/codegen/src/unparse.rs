@@ -6,7 +6,7 @@ use alloc::fmt;
 use core::fmt::Write as _;
 use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
-use rustpython_compiler_core::{AstConstantKind, AstLocations, SourceFile};
+use rustpython_compiler_core::{AstConstantKind, AstLocations, SourceFile, bytecode::ConstantData};
 use rustpython_literal::escape::{AsciiEscape, UnicodeEscape};
 use rustpython_wtf8::{Wtf8, Wtf8Buf};
 
@@ -99,14 +99,27 @@ impl<'a, 'b> Unparser<'a, 'b> {
     fn unparse_constant_value(
         &mut self,
         value: &ast::ConstantValue,
+        original: Option<&ConstantData>,
         literal_inf: bool,
     ) -> fmt::Result {
+        // The VM saves a parallel constant tree when an AST value contains
+        // lone surrogates that Ruff's UTF-8 strings cannot represent.
+        let originals = match original {
+            Some(ConstantData::Tuple { elements } | ConstantData::Frozenset { elements }) => {
+                elements.as_slice()
+            }
+            _ => &[],
+        };
         match value {
             ast::ConstantValue::None => self.p("None"),
             ast::ConstantValue::Boolean(value) => self.p(if *value { "True" } else { "False" }),
-            ast::ConstantValue::Str(value) => UnicodeEscape::new_repr(value.as_ref().into())
-                .str_repr()
-                .write(self.out),
+            ast::ConstantValue::Str(value) => {
+                let text: &Wtf8 = match original {
+                    Some(ConstantData::Str { value }) => value.as_ref(),
+                    _ => value.as_ref().into(),
+                };
+                UnicodeEscape::new_repr(text).str_repr().write(self.out)
+            }
             ast::ConstantValue::Bytes(value) => AsciiEscape::new_repr(value.as_ref())
                 .bytes_repr()
                 .write(self.out),
@@ -114,9 +127,9 @@ impl<'a, 'b> Unparser<'a, 'b> {
             ast::ConstantValue::Tuple(elements) => {
                 self.p("(")?;
                 let mut first = true;
-                for element in elements {
+                for (index, element) in elements.iter().enumerate() {
                     self.p_delim(&mut first, ", ")?;
-                    self.unparse_constant_value(element, literal_inf)?;
+                    self.unparse_constant_value(element, originals.get(index), literal_inf)?;
                 }
                 self.p_if(elements.len() == 1, ",")?;
                 self.p(")")
@@ -127,9 +140,9 @@ impl<'a, 'b> Unparser<'a, 'b> {
                 } else {
                     self.p("frozenset({")?;
                     let mut first = true;
-                    for element in elements {
+                    for (index, element) in elements.iter().enumerate() {
                         self.p_delim(&mut first, ", ")?;
-                        self.unparse_constant_value(element, false)?;
+                        self.unparse_constant_value(element, originals.get(index), false)?;
                     }
                     self.p("})")
                 }
@@ -516,7 +529,10 @@ impl<'a, 'b> Unparser<'a, 'b> {
                             }
                         }
                     }
-                    self.unparse_constant_value(value, true)?;
+                    let original = self
+                        .locations
+                        .and_then(|locations| locations.wtf8_constant(node_index.load().as_u32()?));
+                    self.unparse_constant_value(value, original, true)?;
                 }
             }
             ast::Expr::BooleanLiteral(ast::ExprBooleanLiteral { value, .. }) => {
@@ -768,8 +784,6 @@ impl<'a> InterpolationBody<'a> {
                 node_index,
                 ..
             }) => {
-                use rustpython_compiler_core::bytecode::ConstantData;
-
                 let text: &Wtf8 = match self
                     .locations
                     .and_then(|locations| locations.wtf8_constant(node_index.load().as_u32()?))
@@ -845,8 +859,6 @@ impl<'a> InterpolationBody<'a> {
         template: bool,
     ) {
         use alloc::borrow::Cow;
-        use rustpython_compiler_core::bytecode::ConstantData;
-
         let mut conversion = interpolation.conversion;
         let spec = interpolation.format_spec.as_deref();
         if let Some(debug_text) = &interpolation.debug_text {
@@ -944,6 +956,53 @@ impl fmt::Display for UnparseExpr<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn annotation_ast_constant_preserves_surrogates() {
+        use rustpython_compiler_core::SourceFileBuilder;
+        use rustpython_wtf8::CodePoint;
+
+        let mut surrogate = Wtf8Buf::new();
+        surrogate.push(CodePoint::from_u32(0xd800).unwrap());
+        let string = ConstantData::Str { value: surrogate };
+        let original = ConstantData::Tuple {
+            elements: vec![
+                string.clone(),
+                ConstantData::Frozenset {
+                    elements: vec![ConstantData::Tuple {
+                        elements: vec![
+                            string,
+                            ConstantData::Float {
+                                value: f64::INFINITY,
+                            },
+                        ],
+                    }],
+                },
+                ConstantData::Float {
+                    value: f64::NEG_INFINITY,
+                },
+            ],
+        };
+        let source = SourceFileBuilder::new("annotation.py", "").finish();
+        let mut locations = AstLocations::default();
+        let id = locations.allocate(None).unwrap();
+        locations.set_wtf8_constant(id, original.clone());
+        let node_index = ast::AtomicNodeIndex::NONE;
+        node_index.set(ast::NodeIndex::from(id));
+        let expr = ast::Expr::Constant(ast::ExprConstant {
+            node_index,
+            range: Default::default(),
+            value: crate::constant_data_to_ast_constant_value(original),
+            kind: None,
+            invalid_type: None,
+        });
+        assert_eq!(
+            UnparseExpr::new(&expr, &source)
+                .to_wtf8(Some(&locations))
+                .as_bytes(),
+            br"('\ud800', frozenset({('\ud800', inf)}), -1e309)"
+        );
+    }
 
     #[test]
     fn annotation_ast_constants_follow_cpython_repr_boundaries() {
