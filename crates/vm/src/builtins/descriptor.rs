@@ -113,9 +113,7 @@ impl Callable for PyMethodDescriptor {
     #[inline]
     fn call(zelf: &Py<Self>, mut args: FuncArgs, vm: &VirtualMachine) -> PyResult {
         method_descr_check_self(zelf, args.args.first().map(|obj| &**obj), vm)?;
-        if !args.kwargs.is_empty() && !zelf.method.flags.contains(PyMethodFlags::KEYWORDS) {
-            return Err(method_descr_no_keywords_error(zelf, vm));
-        }
+        method_descr_check_arguments(zelf, args.args.len() - 1, !args.kwargs.is_empty(), vm)?;
         let receiver = args
             .take_positional()
             .expect("descriptor receiver was checked");
@@ -1636,6 +1634,36 @@ fn method_descr_missing_self_error(
     ))
 }
 
+#[inline]
+fn method_descr_check_arguments(
+    descr: &PyMethodDescriptor,
+    nargs: usize,
+    has_keywords: bool,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
+    if has_keywords && !descr.method.flags.contains(PyMethodFlags::KEYWORDS) {
+        return Err(method_descr_no_keywords_error(descr, vm));
+    }
+    if let Some(expected) = descr.method.flags.fixed_arity_mismatch(nargs) {
+        return Err(method_descr_arity_error(descr, expected, nargs, vm));
+    }
+    Ok(())
+}
+
+#[cold]
+fn method_descr_arity_error(
+    descr: &PyMethodDescriptor,
+    expected: &str,
+    nargs: usize,
+    vm: &VirtualMachine,
+) -> crate::exceptions::types::PyBaseExceptionRef {
+    vm.new_type_error(format!(
+        "{}.{}() takes {expected} ({nargs} given)",
+        descr.common.typ.name(),
+        descr.common.name
+    ))
+}
+
 #[cold]
 fn method_descr_no_keywords_error(
     descr: &PyMethodDescriptor,
@@ -1666,11 +1694,12 @@ fn vectorcall_method_descriptor(
         },
         vm,
     )?;
-    if kwnames.is_some_and(|names| !names.is_empty())
-        && !zelf.method.flags.contains(PyMethodFlags::KEYWORDS)
-    {
-        return Err(method_descr_no_keywords_error(zelf, vm));
-    }
+    method_descr_check_arguments(
+        zelf,
+        nargs - 1,
+        kwnames.is_some_and(|names| !names.is_empty()),
+        vm,
+    )?;
     let receiver = args.remove(0);
     let func_args = FuncArgs::from_vectorcall_owned(args, nargs - 1, kwnames, vm)?;
     (zelf.method.func)(

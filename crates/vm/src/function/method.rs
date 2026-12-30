@@ -57,6 +57,18 @@ impl PyMethodFlags {
         .union(Self::O)
         .union(Self::FASTCALL);
 
+    /// CPython's METH_NOARGS and METH_O count check, before argument binding.
+    #[inline]
+    pub(crate) fn fixed_arity_mismatch(self, nargs: usize) -> Option<&'static str> {
+        if self.contains(Self::NOARGS) && nargs != 0 {
+            Some("no arguments")
+        } else if self.contains(Self::O) && nargs != 1 {
+            Some("exactly one argument")
+        } else {
+            None
+        }
+    }
+
     /// Adds the calling convention inferred from `args` unless one is set.
     pub(crate) const fn with_call_convention(self, args: &[SigArg]) -> Self {
         if self.intersects(Self::CALL_CONVENTION) {

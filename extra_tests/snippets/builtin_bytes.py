@@ -55,6 +55,13 @@ assert (
 assert b"omkmok\Xaa" == bytes([111, 109, 107, 109, 111, 107, 92, 88, 97, 97])
 
 
+# Distinguish logical length overflow from an impossible allocation.
+with assert_raises(OverflowError) as caught:
+    b"aa" * sys.maxsize
+assert str(caught.exception) == "repeated bytes are too long"
+if sys.maxsize > 2**32:
+    assert_raises(MemoryError, lambda: b"a" * sys.maxsize)
+
 a = b"abcd"
 b = b"ab"
 c = b"abcd"
