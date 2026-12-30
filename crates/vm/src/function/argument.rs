@@ -842,6 +842,15 @@ impl BindingShape {
             ));
         }
         let (name, parens) = call_form(callee.name, "function");
+        // Argument Clinic's zero-argument METH_METHOD wrapper checks both
+        // positional and keyword counts without entering UnpackKeywords.
+        if self.fixed == 0
+            && !self.var_positional
+            && !self.var_keyword
+            && (nargs != 0 || nkwargs != 0)
+        {
+            return Some(vm.new_type_error(format!("{name}{parens} takes no arguments")));
+        }
         if !self.anonymous_positional
             && !self.var_positional
             && !self.var_keyword
