@@ -708,7 +708,9 @@ impl PyBytesInner {
     }
 
     pub fn swapcase(&self) -> Vec<u8> {
-        swapcase_ascii(self.as_bytes())
+        let mut bytes = self.as_bytes().to_vec();
+        make_ascii_swapcase(&mut bytes);
+        bytes
     }
 
     pub fn hex(&self, sep: Option<u8>, bytes_per_sep: isize) -> String {
@@ -1275,7 +1277,9 @@ impl PyBytesInner {
 
     #[inline]
     pub fn title(&self) -> Vec<u8> {
-        title_ascii(self.as_bytes())
+        let mut bytes = self.as_bytes().to_vec();
+        make_ascii_titlecase(&mut bytes);
+        bytes
     }
 
     pub fn cformat(&self, values: PyObjectRef, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
@@ -1415,6 +1419,10 @@ impl AnyStrContainer<[u8]> for Vec<u8> {
 
     fn push_str(&mut self, other: &[u8]) {
         self.extend(other)
+    }
+
+    fn push_n(&mut self, ch: u8, n: usize) {
+        self.resize(self.len() + n, ch);
     }
 }
 
@@ -1631,29 +1639,26 @@ pub(crate) fn bytes_to_hex(bytes: &[u8], sep: Option<u8>, bytes_per_sep: isize) 
 /// ASCII-only title casing.
 ///
 /// This is purposely naive as is CPython's implementation.
-pub(crate) fn title_ascii(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn make_ascii_titlecase(bytes: &mut [u8]) {
     let mut next_upper = true;
-    let mut out = Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        let b = if !b.is_ascii_alphabetic() {
+    for b in bytes {
+        if !b.is_ascii_alphabetic() {
             next_upper = true;
-            b
         } else if next_upper {
             next_upper = false;
-            b.to_ascii_uppercase()
+            b.make_ascii_uppercase();
         } else {
-            b.to_ascii_lowercase()
-        };
-        out.push(b);
+            b.make_ascii_lowercase();
+        }
     }
-    out
 }
 
-pub(crate) fn swapcase_ascii(bytes: &[u8]) -> Vec<u8> {
-    bytes
-        .iter()
-        .map(|&b| if b.is_ascii_alphabetic() { b ^ 0x20 } else { b })
-        .collect()
+pub(crate) fn make_ascii_swapcase(bytes: &mut [u8]) {
+    for b in bytes {
+        if b.is_ascii_alphabetic() {
+            *b ^= 0x20;
+        }
+    }
 }
 
 fn trim_start_bytes(bytes: &[u8], strip: impl Fn(u8) -> bool) -> &[u8] {

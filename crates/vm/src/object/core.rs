@@ -1376,6 +1376,17 @@ impl<T: PyPayload> Py<T> {
         }
     }
 
+    /// The layout of an object without a prefix that has `size` bytes behind it,
+    /// or `None` if that is more than an allocation can have.
+    #[inline(always)]
+    fn trailing_layout(size: usize) -> Option<core::alloc::Layout> {
+        core::alloc::Layout::from_size_align(
+            core::mem::size_of::<Self>().checked_add(size)?,
+            core::mem::align_of::<Self>(),
+        )
+        .ok()
+    }
+
     /// Deallocate a Py, handling optional prefix(es).
     /// Layout: `[WeakRefList?][PyAtomicRef<Option<PyObject>>; N][ObjExt?][Py<T>]`
     ///
@@ -1441,6 +1452,15 @@ impl<T: PyPayload> Py<T> {
                 } else {
                     alloc::alloc::dealloc(alloc_ptr, combined);
                 }
+            } else if T::HAS_TRAILING_DATA && (*ptr).payload.trailing_size() != 0 {
+                let layout =
+                    Self::trailing_layout((*ptr).payload.trailing_size()).unwrap_unchecked();
+                Self::drop_fields(ptr);
+                if published {
+                    crate::object::qsbr::free_delayed(ptr as *mut u8, layout);
+                } else {
+                    alloc::alloc::dealloc(ptr as *mut u8, layout);
+                }
             } else if published {
                 let layout = core::alloc::Layout::new::<Self>();
                 Self::drop_fields(ptr);
@@ -1455,7 +1475,299 @@ impl<T: PyPayload> Py<T> {
     }
 }
 
+/// An object that is not complete yet: the memory for it and for the data
+/// behind it, which grows as the data is written.
+///
+/// CPython writes a new string into the object that `PyUnicode_New()` made, and
+/// `_PyUnicode_ResizeCompact()` changes its size. A Rust reference must not
+/// point at an incomplete object, so the header and the payload are only
+/// written by [`Self::finish`].
+pub(crate) struct ObjectBuilder<T> {
+    ptr: NonNull<u8>,
+    /// How many bytes fit behind the object, and how many of them are written.
+    /// There is no allocation yet if none fit.
+    capacity: usize,
+    len: usize,
+    marker: PhantomData<T>,
+}
+
+impl<T: PyPayload + fmt::Debug> ObjectBuilder<T> {
+    const HEAD: usize = core::mem::size_of::<Py<T>>();
+
+    /// Nothing is allocated before there is data, or before the object is
+    /// finished.
+    pub(crate) const fn new() -> Self {
+        Self {
+            ptr: NonNull::dangling(),
+            capacity: 0,
+            len: 0,
+            marker: PhantomData,
+        }
+    }
+
+    /// # Panics
+    /// If `capacity` is more than an allocation can have. Aborts when there is
+    /// no memory.
+    #[inline]
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self::try_with_capacity(capacity).unwrap_or_else(|| Self::handle_error(capacity))
+    }
+
+    #[inline]
+    pub(crate) fn try_with_capacity(capacity: usize) -> Option<Self> {
+        let mut object = Self::new();
+        if capacity != 0 {
+            object.resize(capacity)?;
+        }
+        Some(object)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_error(capacity: usize) -> ! {
+        let layout = Py::<T>::trailing_layout(capacity).expect("capacity overflow");
+        alloc::alloc::handle_alloc_error(layout)
+    }
+
+    /// The place of the data, which is dangling as long as none fits.
+    #[inline(always)]
+    fn data(&self) -> NonNull<u8> {
+        let data = self.ptr.as_ptr().wrapping_add(Self::HEAD);
+        // SAFETY: this is in the allocation, or a small number of bytes from
+        // the address that `NonNull::dangling` has.
+        unsafe { NonNull::new_unchecked(data) }
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        // SAFETY: `len` bytes are written.
+        unsafe { core::slice::from_raw_parts(self.data().as_ptr(), self.len) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `len` bytes are written.
+        unsafe { core::slice::from_raw_parts_mut(self.data().as_ptr(), self.len) }
+    }
+
+    /// Change the capacity, which must not be less than the length.
+    fn resize(&mut self, capacity: usize) -> Option<()> {
+        debug_assert!(self.len <= capacity);
+        let new = Py::<T>::trailing_layout(capacity)?;
+        // SAFETY: a layout has the size of `Py<T>` at least, and `old` is the
+        // one that `ptr` was allocated with.
+        let ptr = unsafe {
+            if self.capacity == 0 {
+                alloc::alloc::alloc(new)
+            } else {
+                let old = Py::<T>::trailing_layout(self.capacity)?;
+                alloc::alloc::realloc(self.ptr.as_ptr(), old, new.size())
+            }
+        };
+        self.ptr = NonNull::new(ptr)?;
+        self.capacity = capacity;
+        Some(())
+    }
+
+    /// Make room for `additional` more bytes and, like `_PyUnicodeWriter`, for
+    /// a quarter more than that, so that writing piece by piece is linear. The
+    /// first few small pieces share an allocation.
+    #[inline]
+    pub(crate) fn try_reserve(&mut self, additional: usize) -> Option<()> {
+        if additional > self.capacity - self.len {
+            self.try_grow(additional)
+        } else {
+            Some(())
+        }
+    }
+
+    #[inline(never)]
+    fn try_grow(&mut self, additional: usize) -> Option<()> {
+        let needed = self.len.checked_add(additional)?;
+        let capacity = needed.saturating_add((needed / 4).max(16));
+        self.resize(capacity).or_else(|| self.resize(needed))
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, data: &[u8]) {
+        if self.try_reserve(data.len()).is_none() {
+            Self::handle_error(self.len.saturating_add(data.len()));
+        }
+        // SAFETY: there is room for `data`, which cannot overlap memory that
+        // `self` borrows mutably.
+        unsafe {
+            let end = self.data().add(self.len);
+            core::ptr::copy_nonoverlapping(data.as_ptr(), end.as_ptr(), data.len());
+        }
+        self.len += data.len();
+    }
+
+    #[inline]
+    pub(crate) fn push_byte(&mut self, byte: u8) {
+        if self.len == self.capacity && self.try_grow(1).is_none() {
+            Self::handle_error(self.len.saturating_add(1));
+        }
+        // SAFETY: there is room for a byte.
+        unsafe { self.data().add(self.len).write(byte) };
+        self.len += 1;
+    }
+
+    /// Append `data` `n` times, as `_PyBytes_Repeat()` does.
+    pub(crate) fn push_repeated(&mut self, data: &[u8], n: usize) {
+        let size = data.len().saturating_mul(n);
+        if self.try_reserve(size).is_none() {
+            Self::handle_error(self.len.saturating_add(size));
+        }
+        if size == 0 {
+            return;
+        }
+        let start = self.len;
+        self.push(data);
+        // SAFETY: there is room for `size` bytes from `start`. What is copied is
+        // written, and lies before the place that it is copied to.
+        unsafe {
+            let first = self.data().add(start).as_ptr();
+            if let [byte] = *data {
+                first.write_bytes(byte, size);
+            } else {
+                let mut done = data.len();
+                while done < size {
+                    let copied = done.min(size - done);
+                    core::ptr::copy_nonoverlapping(first, first.add(done), copied);
+                    done += copied;
+                }
+            }
+        }
+        self.len = start + size;
+    }
+
+    /// Complete the object. `payload` makes the payload from the place of the
+    /// data, which stays there.
+    #[inline]
+    fn finish_raw(mut self, typ: PyTypeRef, payload: impl FnOnce(NonNull<u8>) -> T) -> *mut Py<T> {
+        if (self.capacity != self.len || self.len == 0) && self.resize(self.len).is_none() {
+            Self::handle_error(self.len);
+        }
+        let ptr = self.ptr.cast::<Py<T>>().as_ptr();
+        let payload = payload(self.data());
+        core::mem::forget(self);
+        // SAFETY: the memory is for a `Py<T>`, with the data behind it.
+        unsafe { ptr.write(Py::from_parts(payload, typ)) };
+        ptr
+    }
+
+    /// Complete the object, as [`PyRef::new_ref`] does.
+    ///
+    /// # Safety
+    /// `typ` must be a static type that promises a payload of type `T`, without
+    /// a dict, weak references or slots. `payload` must return a payload whose
+    /// `trailing_size` is the length of the data.
+    #[inline]
+    pub(crate) unsafe fn finish(
+        self,
+        typ: PyTypeRef,
+        payload: impl FnOnce(NonNull<u8>) -> T,
+    ) -> PyRef<T> {
+        debug_assert!(typ.heaptype_ext.is_none());
+        let len = self.len;
+        let ptr = self.finish_raw(typ, payload);
+        // SAFETY: the object is complete, and this is its first reference.
+        let object = unsafe { PyRef::<T>::from_non_null(NonNull::new_unchecked(ptr)) };
+        debug_assert_eq!(object.trailing_size(), len);
+        object
+    }
+}
+
+impl<T> Drop for ObjectBuilder<T> {
+    fn drop(&mut self) {
+        if self.capacity == 0 {
+            return;
+        }
+        let size = core::mem::size_of::<Py<T>>() + self.capacity;
+        // SAFETY: this is the layout that `ptr` was allocated with.
+        unsafe {
+            let layout = core::alloc::Layout::from_size_align_unchecked(
+                size,
+                core::mem::align_of::<Py<T>>(),
+            );
+            alloc::alloc::dealloc(self.ptr.as_ptr(), layout);
+        }
+    }
+}
+
+impl<T: PyPayload + fmt::Debug> PyRef<T> {
+    /// Append `more` to the trailing data in the memory of the object, which the
+    /// allocator may be able to extend, as `_PyUnicode_ResizeCompact()` does.
+    /// `payload` makes the new payload from the place of the data.
+    ///
+    /// This is only possible if nothing else can see the object, which is the
+    /// part of `_PyUnicode_IsModifiable()` that is true of any object. Otherwise
+    /// nothing is done, and the result is `false`.
+    ///
+    /// # Safety
+    /// `payload` must return a payload whose `trailing_size` is the new length
+    /// of the data.
+    #[inline]
+    pub(crate) unsafe fn try_extend_trailing_data(
+        &mut self,
+        more: &[u8],
+        payload: impl FnOnce(NonNull<u8>) -> T,
+    ) -> bool {
+        let head = &self.as_object().0;
+        let len = self.trailing_size();
+        if len == 0
+            || head.ref_count.get() != 1
+            || head.ref_count.is_published()
+            || self.as_object().is_gc_tracked()
+        {
+            return false;
+        }
+        let new_len = len.saturating_add(more.len());
+        let (Some(old), Some(new)) = (
+            Py::<T>::trailing_layout(len),
+            Py::<T>::trailing_layout(new_len),
+        ) else {
+            ObjectBuilder::<T>::handle_error(new_len);
+        };
+        // SAFETY: an object with trailing data has no prefix, so it starts its
+        // allocation, whose layout is `old`. As the only reference, `self` can
+        // move the object, and there is room for `more` behind the data.
+        unsafe {
+            let ptr = alloc::alloc::realloc(self.ptr.as_ptr().cast(), old, new.size());
+            let Some(ptr) = NonNull::new(ptr) else {
+                alloc::alloc::handle_alloc_error(new);
+            };
+            self.ptr = ptr.cast();
+            let data = ptr.add(ObjectBuilder::<T>::HEAD);
+            core::ptr::copy_nonoverlapping(more.as_ptr(), data.add(len).as_ptr(), more.len());
+            (*ptr.cast::<Py<T>>().as_ptr()).payload = payload(data);
+        }
+        debug_assert_eq!(self.trailing_size(), new_len);
+        true
+    }
+}
+
 impl<T: PyPayload + core::fmt::Debug> Py<T> {
+    /// A new object as it is written into its memory.
+    #[inline(always)]
+    fn from_parts(payload: T, typ: PyTypeRef) -> Self {
+        Self {
+            ref_count: RefCount::new(),
+            vtable: PyObjVTable::of::<T>(),
+            gc_bits: Radium::new(0),
+            gc_generation: Radium::new(GC_UNTRACKED),
+            gc_owner: Radium::new(GC_NO_OWNER),
+            gc_refs: Radium::new(0),
+            gc_pointers: Pointers::new(),
+            typ: PyAtomicRef::from(typ),
+            payload,
+        }
+    }
+
     /// Allocate a new Py, optionally with prefix(es).
     /// Returns a raw pointer to the Py (NOT the allocation start).
     /// Layout: `[WeakRefList?][PyAtomicRef<Option<PyObject>>; N][ObjExt?][Py<T>]`
@@ -1550,31 +1862,21 @@ impl<T: PyPayload + core::fmt::Debug> Py<T> {
                 }
 
                 let inner_ptr = alloc_ptr.add(inner_offset) as *mut Self;
-                inner_ptr.write(Self {
-                    ref_count: RefCount::new(),
-                    vtable: PyObjVTable::of::<T>(),
-                    gc_bits: Radium::new(0),
-                    gc_generation: Radium::new(GC_UNTRACKED),
-                    gc_owner: Radium::new(GC_NO_OWNER),
-                    gc_refs: Radium::new(0),
-                    gc_pointers: Pointers::new(),
-                    typ: PyAtomicRef::from(typ),
-                    payload,
-                });
+                inner_ptr.write(Self::from_parts(payload, typ));
                 inner_ptr
             }
+        } else if T::HAS_TRAILING_DATA && typ.heaptype_ext.is_none() {
+            let data = payload.trailing_data();
+            let mut object = ObjectBuilder::with_capacity(data.len());
+            object.push(data);
+            object.finish_raw(typ, |data| {
+                let mut payload = payload;
+                // SAFETY: `data` is the copy that was just pushed.
+                unsafe { payload.set_trailing_data(data) };
+                payload
+            })
         } else {
-            Box::into_raw(Box::new(Self {
-                ref_count: RefCount::new(),
-                vtable: PyObjVTable::of::<T>(),
-                gc_bits: Radium::new(0),
-                gc_generation: Radium::new(GC_UNTRACKED),
-                gc_owner: Radium::new(GC_NO_OWNER),
-                gc_refs: Radium::new(0),
-                gc_pointers: Pointers::new(),
-                typ: PyAtomicRef::from(typ),
-                payload,
-            }))
+            Box::into_raw(Box::new(Self::from_parts(payload, typ)))
         }
     }
 }

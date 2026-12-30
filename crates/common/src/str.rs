@@ -6,7 +6,8 @@ use crate::wtf8_index::Wtf8Index;
 use alloc::borrow::Cow;
 use ascii::{AsciiChar, AsciiStr, AsciiString};
 use core::fmt;
-use core::ops::{Bound, RangeBounds};
+use core::ops::{Bound, Deref, RangeBounds};
+use core::ptr::NonNull;
 use core::sync::atomic::Ordering::Relaxed;
 
 #[allow(non_camel_case_types)]
@@ -26,12 +27,11 @@ pub enum StrKind {
 impl core::ops::BitOr for StrKind {
     type Output = Self;
 
+    /// The kind of a text that has parts of both kinds: each kind includes the
+    /// ones before it.
+    #[inline]
     fn bitor(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Wtf8, _) | (_, Self::Wtf8) => Self::Wtf8,
-            (Self::Utf8, _) | (_, Self::Utf8) => Self::Utf8,
-            (Self::Ascii, Self::Ascii) => Self::Ascii,
-        }
+        self.max(other)
     }
 }
 
@@ -124,12 +124,76 @@ pub enum PyKindStr<'a> {
 /// keeps `s[0]` and `s[1:-1]` on a long string from paying for a table.
 const MAX_WALK_TO_INDEX: usize = 4;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct StrData {
-    data: Box<Wtf8>,
+    data: StrBuffer,
     kind: StrKind,
+    /// Whether `data` lies behind the object that has this payload, instead of
+    /// in a `Box`. It is CPython's `compact` flag, in the padding of `kind`.
+    compact: bool,
     len: StrLen,
     index: Wtf8IndexSlot,
+}
+
+/// The text of a [`StrData`]. It is not a `Box<Wtf8>`, because a compact text is
+/// a part of the allocation of its object.
+struct StrBuffer(NonNull<Wtf8>);
+
+// SAFETY: a shared text is never written to.
+unsafe impl Send for StrBuffer {}
+unsafe impl Sync for StrBuffer {}
+
+impl StrBuffer {
+    #[inline(always)]
+    const fn as_wtf8(&self) -> &Wtf8 {
+        // SAFETY: the text lives as long as the `StrData` that `self` is in.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl From<Box<Wtf8>> for StrBuffer {
+    #[inline]
+    fn from(data: Box<Wtf8>) -> Self {
+        Self(NonNull::from(Box::leak(data)))
+    }
+}
+
+impl Deref for StrBuffer {
+    type Target = Wtf8;
+
+    #[inline(always)]
+    fn deref(&self) -> &Wtf8 {
+        self.as_wtf8()
+    }
+}
+
+impl fmt::Debug for StrBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_wtf8().fmt(f)
+    }
+}
+
+impl Clone for StrData {
+    /// The clone is not part of an object, so it has a `Box`.
+    fn clone(&self) -> Self {
+        Self {
+            data: Box::<Wtf8>::from(self.as_wtf8()).into(),
+            kind: self.kind,
+            compact: false,
+            len: self.len.clone(),
+            index: self.index.clone(),
+        }
+    }
+}
+
+impl Drop for StrData {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.compact {
+            // SAFETY: a text that is not compact came from a `Box`.
+            drop(unsafe { Box::from_raw(self.data.0.as_ptr()) });
+        }
+    }
 }
 
 /// A [`Wtf8Index`] built on first use.
@@ -221,8 +285,9 @@ impl Clone for StrLen {
 impl Default for StrData {
     fn default() -> Self {
         Self {
-            data: <Box<Wtf8>>::default(),
+            data: <Box<Wtf8>>::default().into(),
             kind: StrKind::Ascii,
+            compact: false,
             len: StrLen::zero(),
             index: Wtf8IndexSlot::new(),
         }
@@ -253,8 +318,9 @@ impl From<Box<AsciiStr>> for StrData {
     fn from(value: Box<AsciiStr>) -> Self {
         Self {
             len: value.len().into(),
-            data: value.into(),
+            data: Box::<Wtf8>::from(value).into(),
             kind: StrKind::Ascii,
+            compact: false,
             index: Wtf8IndexSlot::new(),
         }
     }
@@ -272,8 +338,9 @@ impl From<char> for StrData {
             ch.into()
         } else {
             Self {
-                data: ch.to_string().into(),
+                data: Box::<Wtf8>::from(ch.to_string()).into(),
                 kind: StrKind::Utf8,
+                compact: false,
                 len: 1.into(),
                 index: Wtf8IndexSlot::new(),
             }
@@ -287,8 +354,9 @@ impl From<CodePoint> for StrData {
             ch.into()
         } else {
             Self {
-                data: Wtf8Buf::from(ch).into(),
+                data: Wtf8Buf::from(ch).into_box().into(),
                 kind: StrKind::Wtf8,
+                compact: false,
                 len: 1.into(),
                 index: Wtf8IndexSlot::new(),
             }
@@ -307,52 +375,72 @@ impl StrData {
             _ => StrLen::uncomputed(),
         };
         Self {
-            data,
+            data: data.into(),
             kind,
+            compact: false,
             len,
-            index: Wtf8IndexSlot::new(),
-        }
-    }
-
-    /// # Safety
-    ///
-    /// `char_len` must be accurate.
-    #[must_use]
-    pub unsafe fn new_with_char_len(data: Box<Wtf8>, kind: StrKind, char_len: usize) -> Self {
-        Self {
-            data,
-            kind,
-            len: char_len.into(),
             index: Wtf8IndexSlot::new(),
         }
     }
 
     #[inline]
     pub const fn as_wtf8(&self) -> &Wtf8 {
-        &self.data
+        self.data.as_wtf8()
     }
 
-    /// Append `other`, growing the buffer in place where the allocator can.
+    /// A string over a text that lies behind its object. `char_len` is given if
+    /// it is known.
     ///
-    /// Only `other` is scanned: what is known about the existing contents
-    /// still holds for them.
-    pub fn push_wtf8(&mut self, other: &Wtf8) {
-        let other_kind = other.str_kind();
-        let char_len = match self.len.0.load(Relaxed) {
-            usize::MAX => StrLen::uncomputed(),
-            len if other_kind.is_ascii() => (len + other.len()).into(),
-            len => (len + other.code_points().count()).into(),
+    /// # Safety
+    ///
+    /// `text` must be valid data for `kind`, and must not move or change for as
+    /// long as the result lives. `char_len` must be accurate.
+    #[inline(always)]
+    #[must_use]
+    pub unsafe fn new_compact(text: NonNull<Wtf8>, kind: StrKind, char_len: Option<usize>) -> Self {
+        let len = match kind {
+            // SAFETY: forwarded from the caller.
+            StrKind::Ascii => unsafe { text.as_ref() }.len().into(),
+            _ => char_len.map_or_else(StrLen::uncomputed, Into::into),
         };
-        let mut data = Wtf8Buf::from_box(core::mem::take(&mut self.data));
-        // Exact, so that boxing the result does not reallocate it again.
-        data.reserve_exact(other.len());
-        data.push_wtf8(other);
-        *self = Self {
-            data: data.into_box(),
-            kind: self.kind | other_kind,
-            len: char_len,
+        Self {
+            data: StrBuffer(text),
+            kind,
+            compact: true,
+            len,
             index: Wtf8IndexSlot::new(),
-        };
+        }
+    }
+
+    /// The length in code points, if it is known already.
+    #[inline]
+    pub fn known_char_len(&self) -> Option<usize> {
+        match self.len.0.load(Relaxed) {
+            usize::MAX => None,
+            len => Some(len),
+        }
+    }
+
+    /// Whether the text lies behind the object that has this payload.
+    #[inline(always)]
+    pub const fn is_compact(&self) -> bool {
+        self.compact
+    }
+
+    /// Point at `text`, a copy of the text behind the object, and free the
+    /// buffer the text was in.
+    ///
+    /// # Safety
+    ///
+    /// `text` must hold the bytes of [`Self::as_wtf8`], and must not move or
+    /// change for as long as `self` lives.
+    #[inline]
+    pub unsafe fn make_compact(&mut self, text: NonNull<Wtf8>) {
+        debug_assert!(!self.compact);
+        // SAFETY: a text that is not compact came from a `Box`.
+        drop(unsafe { Box::from_raw(self.data.0.as_ptr()) });
+        self.data = StrBuffer(text);
+        self.compact = true;
     }
 
     // TODO: rename to to_str
@@ -773,7 +861,7 @@ pub fn expandtabs(input: &Wtf8, tab_size: usize) -> Wtf8Buf {
 }
 
 /// Append tab-expanded input to a buffer whose capacity the caller may reserve.
-pub fn expandtabs_into(input: &Wtf8, tab_stop: usize, expanded_str: &mut Wtf8Buf) {
+pub fn expandtabs_into(input: &Wtf8, tab_stop: usize, expanded_str: &mut impl Extend<CodePoint>) {
     // A tab size of zero, which is also where a negative one lands, leaves no
     // column for a tab to advance to: the tabs come out and nothing else moves.
     // Going through the arithmetic anyway subtracts the current column from a
@@ -792,7 +880,7 @@ pub fn expandtabs_into(input: &Wtf8, tab_stop: usize, expanded_str: &mut Wtf8Buf
             col_count += num_spaces;
             expanded_str.extend(core::iter::repeat_n(CodePoint::from(' '), num_spaces));
         } else {
-            expanded_str.push(ch);
+            expanded_str.extend([ch]);
             if ch == '\r' || ch == '\n' {
                 col_count = 0;
                 tab_size = 0;
@@ -872,24 +960,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn push_wtf8_keeps_kind_length_and_index() {
-        let surrogate = Wtf8Buf::from(CodePoint::from_u32(0xd800).unwrap());
-        let parts = ["ab".as_ref(), "é".as_ref(), &*surrogate, "z".as_ref()];
-        for ask_length in [false, true] {
-            let mut data = StrData::default();
-            let mut expected = Wtf8Buf::new();
-            for part in parts {
-                if ask_length {
-                    data.char_index_to_byte(1);
-                }
-                data.push_wtf8(part);
-                expected.push_wtf8(part);
-                let fresh = StrData::from(expected.clone().into_box());
-                assert_eq!(data.as_wtf8(), fresh.as_wtf8());
-                assert_eq!(data.kind(), fresh.kind());
-                assert_eq!(data.char_len(), fresh.char_len());
-                assert_eq!(data.char_index_to_byte(2), fresh.char_index_to_byte(2));
+    fn compact_data_borrows_the_text() {
+        for (text, kind) in [
+            ("ascii", StrKind::Ascii),
+            ("h\u{e9}llo \u{ac00}", StrKind::Utf8),
+        ] {
+            // Stands in for the memory behind an object.
+            let memory: Box<Wtf8> = Wtf8::new(text).into();
+            for char_len in [None, Some(text.chars().count())] {
+                let data = unsafe { StrData::new_compact((&*memory).into(), kind, char_len) };
+                assert!(core::ptr::eq(data.as_wtf8(), &*memory));
+                assert_eq!(data.char_len(), text.chars().count());
+                assert_eq!(data.known_char_len(), Some(text.chars().count()));
+
+                // A clone is not behind an object, so it has a copy.
+                let clone = data.clone();
+                assert!(data.is_compact() && !clone.is_compact());
+                drop(data);
+                assert_eq!(clone.as_str(), Some(text));
             }
+
+            let mut data = StrData::from(memory.clone());
+            unsafe { data.make_compact((&*memory).into()) };
+            assert!(data.is_compact());
+            assert!(core::ptr::eq(data.as_wtf8(), &*memory));
+            assert_eq!(data.kind(), kind);
         }
     }
 

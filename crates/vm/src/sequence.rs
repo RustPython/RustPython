@@ -121,7 +121,7 @@ where
 
 impl<T: Clone> SequenceExt<T> for [T] {}
 
-/// Repeat immutable bytes, including the encoded representation of str.
+/// Repeat immutable bytes.
 #[inline]
 pub(crate) fn repeat_byte_slice(seed: &[u8], n: isize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
     if n >= 16 && (1..=64).contains(&seed.len()) {

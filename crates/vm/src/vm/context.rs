@@ -10,7 +10,8 @@ use crate::{
             PyMemberFlags,
         },
         getset::PyGetSet,
-        object, pystr,
+        object,
+        str_writer::{IntoStrObject, IntoUtf8StrObject},
         type_::PyAttributes,
     },
     class::StaticType,
@@ -499,35 +500,20 @@ impl Context {
     }
 
     #[inline]
-    pub(crate) fn latin1_singleton_index(s: &PyStr) -> Option<u8> {
-        let mut cps = s.as_wtf8().code_points();
-        let cp = cps.next()?;
-
-        cps.next()
-            .is_none()
-            .then(|| u8::try_from(cp.to_u32()).ok())?
+    pub fn new_str(&self, s: impl IntoStrObject) -> PyRef<PyStr> {
+        s.into_str_object(self)
     }
 
     #[inline]
-    pub fn new_str(&self, s: impl Into<pystr::PyStr>) -> PyRef<PyStr> {
-        let s = s.into();
-        if s.is_empty() {
-            self.empty_str.to_owned()
-        } else if let Some(ch) = Self::latin1_singleton_index(&s) {
-            self.latin1_char(ch)
-        } else {
-            s.into_ref(self)
-        }
-    }
-
-    #[inline]
-    pub fn new_utf8_str(&self, s: impl Into<PyUtf8Str>) -> PyRef<PyUtf8Str> {
-        s.into().into_ref(self)
+    pub fn new_utf8_str(&self, s: impl IntoUtf8StrObject) -> PyRef<PyUtf8Str> {
+        let s = s.into_str_object(self);
+        // SAFETY: `IntoUtf8StrObject` promises valid UTF-8.
+        unsafe { s.into_utf8_unchecked() }
     }
 
     pub fn interned_or_new_str<S, M>(&self, s: S) -> PyRef<PyStr>
     where
-        S: Into<PyStr> + AsRef<M>,
+        S: IntoStrObject + AsRef<M>,
         M: MaybeInternedString,
     {
         if let Some(s) = self.interned_str(s.as_ref()) {

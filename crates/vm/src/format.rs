@@ -1,10 +1,12 @@
 use crate::{
-    PyObject, PyResult, VirtualMachine, builtins::PyBaseExceptionRef, convert::ToPyException,
-    function::FuncArgs, stdlib::builtins,
+    PyObject, PyResult, VirtualMachine,
+    builtins::{PyBaseExceptionRef, PyStrRef, str_writer::StrWriter},
+    convert::ToPyException,
+    function::FuncArgs,
+    stdlib::builtins,
 };
 
 use crate::common::format::*;
-use crate::common::wtf8::{Wtf8, Wtf8Buf};
 
 /// Get locale information from C `localeconv()` for the 'n' format specifier.
 #[cfg(any(unix, windows))]
@@ -176,11 +178,10 @@ fn format_internal(
     format: &FormatString,
     recursion_depth: usize,
     field_func: &mut impl FnMut(FieldType) -> PyResult,
-) -> PyResult<Wtf8Buf> {
-    let mut final_string = Wtf8Buf::new();
+) -> PyResult<PyStrRef> {
+    let mut final_string = StrWriter::new();
     for part in &format.format_parts {
-        let pystr;
-        let result_string: &Wtf8 = match part {
+        match part {
             FormatPart::Field {
                 field_name,
                 conversion_spec,
@@ -219,7 +220,6 @@ fn format_internal(
                     },
                 };
 
-                let expanded_spec;
                 let format_spec = if format_spec.contains("{".as_ref()) {
                     // Only replacement-bearing specs consume the expansion budget.
                     if recursion_depth == 1 {
@@ -227,29 +227,26 @@ fn format_internal(
                     }
                     let nested_format =
                         FormatString::from_str(format_spec).map_err(|e| e.to_pyexception(vm))?;
-                    expanded_spec =
-                        format_internal(vm, &nested_format, recursion_depth - 1, field_func)?;
-                    &expanded_spec
+                    format_internal(vm, &nested_format, recursion_depth - 1, field_func)?
                 } else {
-                    format_spec
+                    vm.ctx.new_str(format_spec)
                 };
 
                 // FIXME: compiler can intern specs using parser tree. Then this call can be interned_str
-                pystr = vm.format(&argument, vm.ctx.new_str(format_spec.clone()))?;
-                pystr.as_wtf8()
+                let formatted = vm.format(&argument, format_spec)?;
+                final_string.push_pystr(&formatted);
             }
-            FormatPart::Literal(literal) => literal,
-        };
-        final_string.push_wtf8(result_string);
+            FormatPart::Literal(literal) => final_string.push_wtf8(literal),
+        }
     }
-    Ok(final_string)
+    Ok(final_string.finish(&vm.ctx))
 }
 
 pub(crate) fn format(
     format: &FormatString,
     arguments: &FuncArgs,
     vm: &VirtualMachine,
-) -> PyResult<Wtf8Buf> {
+) -> PyResult<PyStrRef> {
     let mut auto_argument_index: usize = 0;
     let mut seen_index = false;
     format_internal(vm, format, 2, &mut |field_type| match field_type {
@@ -292,7 +289,7 @@ pub(crate) fn format_map(
     format: &FormatString,
     dict: &PyObject,
     vm: &VirtualMachine,
-) -> PyResult<Wtf8Buf> {
+) -> PyResult<PyStrRef> {
     format_internal(vm, format, 2, &mut |field_type| match field_type {
         FieldType::Auto | FieldType::Index(_) => {
             Err(vm.new_value_error("Format string contains positional fields"))

@@ -9,8 +9,8 @@ use num_traits::cast::ToPrimitive;
 use crate::{
     AsObject, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
     builtins::{
-        PyBaseExceptionRef, PyByteArray, PyBytes, PyFloat, PyInt, PyStr,
-        int::check_int_to_str_digits, try_f64_to_bigint, tuple,
+        PyBaseExceptionRef, PyByteArray, PyBytes, PyFloat, PyInt, PyStr, PyStrRef,
+        int::check_int_to_str_digits, str_writer::StrWriter, try_f64_to_bigint, tuple,
     },
     common::{
         cformat::{
@@ -19,6 +19,7 @@ use crate::{
             FormatChar, consume_length, parse_flags, parse_format_type, parse_precision,
             parse_quantity, parse_spec_mapping_key,
         },
+        str::{DeduceStrKind, StrKind},
         wtf8::{CodePoint, Wtf8, Wtf8Buf, wtf8_concat},
     },
     function::ArgIntoFloat,
@@ -290,18 +291,21 @@ fn spec_format_string(
     spec: &CFormatSpec,
     obj: PyObjectRef,
     arg: FormatArg<'_>,
-) -> PyResult<Wtf8Buf> {
-    match &spec.format_type {
+) -> PyResult<FormattedStr> {
+    let text = match &spec.format_type {
         CFormatType::Unsupported { .. } => {
             unreachable!("unsupported format was rejected before conversion")
         }
         CFormatType::String(conversion) => {
             let result = match conversion {
-                CFormatConversion::Ascii => builtins::ascii(obj, vm)?.as_wtf8().to_owned(),
-                CFormatConversion::Str => obj.str(vm)?.as_wtf8().to_owned(),
-                CFormatConversion::Repr => obj.repr(vm)?.as_wtf8().to_owned(),
+                CFormatConversion::Ascii => builtins::ascii(obj, vm)?,
+                CFormatConversion::Str => obj.str(vm)?,
+                CFormatConversion::Repr => obj.repr(vm)?,
             };
-            Ok(spec.format_string(result))
+            if spec.precision.is_none() && spec.min_field_width.is_none() {
+                return Ok(FormattedStr::Object(result));
+            }
+            Ok(spec.format_string(result.as_wtf8().to_owned()))
         }
         CFormatType::Bytes => {
             // 'b' is rejected at parse time in Str context, see `CFormatContext`.
@@ -336,7 +340,7 @@ fn spec_format_string(
             // `__index__` (the latter via PyNumber_Index dispatch).
             if let Some(s) = obj.downcast_ref::<PyStr>() {
                 if let Ok(ch) = s.as_wtf8().code_points().exactly_one() {
-                    return Ok(spec.format_char(ch));
+                    return Ok(spec.format_char::<Wtf8Buf>(ch).into());
                 }
                 return Err(format_character_error(vm, &obj, arg, CFormatContext::Str));
             }
@@ -362,7 +366,8 @@ fn spec_format_string(
                 })?;
             Ok(spec.format_char(ch))
         }
-    }
+    };
+    text.map(FormattedStr::from)
 }
 
 struct FormatValues<'a> {
@@ -487,54 +492,122 @@ fn unsupported_format_error(
     ))
 }
 
-trait FormatOutput: FormatBuf {
-    fn reserve_output(&mut self, additional: usize, vm: &VirtualMachine) -> PyResult<()>;
-    fn push_output(&mut self, character: Self::Char, vm: &VirtualMachine) -> PyResult<()>;
+/// What a formatted string is written to. `K` is the type of a mapping key, and
+/// `V` that of a converted argument.
+trait FormatOutput<K: FormatBuf, V: AsRef<[u8]>>: Sized {
+    fn try_reserve(&mut self, additional: usize) -> Option<()>;
+    fn push_char(&mut self, character: K::Char) -> Option<()>;
+    /// Append `bytes`, a part of `value`.
+    fn push_part(&mut self, value: &V, bytes: &[u8]);
+    fn push_ascii(&mut self, character: u8, n: usize);
+    fn char_count(value: &V) -> usize;
 }
 
-impl FormatOutput for Vec<u8> {
-    fn reserve_output(&mut self, additional: usize, vm: &VirtualMachine) -> PyResult<()> {
-        self.try_reserve_exact(additional)
-            .map_err(|_| vm.new_memory_error(""))
+impl FormatOutput<Self, Self> for Vec<u8> {
+    fn try_reserve(&mut self, additional: usize) -> Option<()> {
+        Self::try_reserve(self, additional).ok()
     }
 
-    fn push_output(&mut self, character: u8, vm: &VirtualMachine) -> PyResult<()> {
-        self.try_reserve(1).map_err(|_| vm.new_memory_error(""))?;
+    fn push_char(&mut self, character: u8) -> Option<()> {
+        self.try_reserve(1).ok()?;
         self.push(character);
-        Ok(())
+        Some(())
+    }
+
+    fn push_part(&mut self, _value: &Self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    fn push_ascii(&mut self, character: u8, n: usize) {
+        self.resize(self.len() + n, character);
+    }
+
+    fn char_count(value: &Self) -> usize {
+        value.len()
     }
 }
 
-impl FormatOutput for Wtf8Buf {
-    fn reserve_output(&mut self, additional: usize, vm: &VirtualMachine) -> PyResult<()> {
-        self.try_reserve_exact(additional)
-            .map_err(|_| vm.new_memory_error(""))
+/// A converted argument of a `str` format. `%s` has no reason to copy a string
+/// before it goes into the output.
+enum FormattedStr {
+    Object(PyStrRef),
+    Text(Wtf8Buf, StrKind),
+}
+
+impl From<Wtf8Buf> for FormattedStr {
+    fn from(text: Wtf8Buf) -> Self {
+        let kind = text.str_kind();
+        Self::Text(text, kind)
+    }
+}
+
+impl AsRef<[u8]> for FormattedStr {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Object(s) => s.as_bytes(),
+            Self::Text(s, _) => s.as_bytes(),
+        }
+    }
+}
+
+impl FormatOutput<Wtf8Buf, FormattedStr> for StrWriter {
+    fn try_reserve(&mut self, additional: usize) -> Option<()> {
+        self.try_reserve(additional)
     }
 
-    fn push_output(&mut self, character: CodePoint, vm: &VirtualMachine) -> PyResult<()> {
-        self.try_reserve(character.len_wtf8())
-            .map_err(|_| vm.new_memory_error(""))?;
+    fn push_char(&mut self, character: CodePoint) -> Option<()> {
+        self.try_reserve(character.len_wtf8())?;
         self.push(character);
-        Ok(())
+        Some(())
+    }
+
+    fn push_part(&mut self, value: &FormattedStr, bytes: &[u8]) {
+        let kind = match value {
+            FormattedStr::Object(s) => s.kind(),
+            FormattedStr::Text(_, kind) => *kind,
+        };
+        // SAFETY: every part of `value` is appended, so the kind of the output
+        // is right once the last one is.
+        unsafe { self.push_bytes_unchecked(bytes, kind) };
+    }
+
+    fn push_ascii(&mut self, character: u8, n: usize) {
+        self.push_n(CodePoint::from(character), n);
+    }
+
+    fn char_count(value: &FormattedStr) -> usize {
+        match value {
+            FormattedStr::Object(s) => s.char_len(),
+            FormattedStr::Text(s, _) => s.code_points().count(),
+        }
     }
 }
 
-fn pad_output<S: FormatOutput>(
+/// Append `value`, padded to the width that `spec` asks for.
+fn push_padded<K: FormatBuf, V: AsRef<[u8]>, W: FormatOutput<K, V>>(
     vm: &VirtualMachine,
     spec: &CFormatSpec,
-    mut value: S,
-) -> PyResult<S> {
-    let Some(CFormatQuantity::Amount(width)) = spec.min_field_width else {
-        return Ok(value);
+    value: &V,
+    output: &mut W,
+) -> PyResult<()> {
+    let bytes = value.as_ref();
+    let fill = match spec.min_field_width {
+        Some(CFormatQuantity::Amount(width)) => width.saturating_sub(W::char_count(value)),
+        _ => 0,
     };
-    let fill = width.saturating_sub(value.chars().count());
+    bytes
+        .len()
+        .checked_add(fill)
+        .and_then(|size| output.try_reserve(size))
+        .ok_or_else(|| vm.new_memory_error(""))?;
     if fill == 0 {
-        return Ok(value);
+        output.push_part(value, bytes);
+        return Ok(());
     }
     if spec.flags.contains(CConversionFlags::LEFT_ADJUST) {
-        value.reserve_output(fill, vm)?;
-        value.extend(core::iter::repeat_n(S::Char::from(b' '), fill));
-        return Ok(value);
+        output.push_part(value, bytes);
+        output.push_ascii(b' ', fill);
+        return Ok(());
     }
     let zero_pad = spec.flags.contains(CConversionFlags::ZERO_PAD)
         && matches!(
@@ -542,12 +615,7 @@ fn pad_output<S: FormatOutput>(
             CFormatType::Number(_) | CFormatType::Float(_)
         );
     let prefix = if zero_pad {
-        let sign = usize::from(
-            value
-                .chars()
-                .next()
-                .is_some_and(|c| c.eq_char('-') || c.eq_char('+') || c.eq_char(' ')),
-        );
+        let sign = usize::from(matches!(bytes, [b'-' | b'+' | b' ', ..]));
         let alternate = spec.flags.contains(CConversionFlags::ALTERNATE_FORM)
             && matches!(
                 spec.format_type,
@@ -559,29 +627,21 @@ fn pad_output<S: FormatOutput>(
     } else {
         0
     };
-    let size = value
-        .len()
-        .checked_add(fill)
-        .ok_or_else(|| vm.new_memory_error(""))?;
-    let mut output = S::default();
-    output.reserve_output(size, vm)?;
-    output.extend(value.chars().take(prefix));
-    output.extend(core::iter::repeat_n(
-        S::Char::from(if zero_pad { b'0' } else { b' ' }),
-        fill,
-    ));
-    output.extend(value.chars().skip(prefix));
-    Ok(output)
+    output.push_part(value, &bytes[..prefix]);
+    output.push_ascii(if zero_pad { b'0' } else { b' ' }, fill);
+    output.push_part(value, &bytes[prefix..]);
+    Ok(())
 }
 
-fn cformat<S: FormatOutput>(
+fn cformat<K: FormatBuf, V: AsRef<[u8]>, W: FormatOutput<K, V>>(
     vm: &VirtualMachine,
-    characters: impl Iterator<Item = S::Char>,
+    mut result: W,
+    characters: impl Iterator<Item = K::Char>,
     values_obj: &PyObject,
     context: CFormatContext,
-    make_key: impl Fn(S) -> PyObjectRef,
-    format_value: impl Fn(&VirtualMachine, &CFormatSpec, PyObjectRef, FormatArg<'_>) -> PyResult<S>,
-) -> PyResult<S> {
+    make_key: impl Fn(K) -> PyObjectRef,
+    format_value: impl Fn(&VirtualMachine, &CFormatSpec, PyObjectRef, FormatArg<'_>) -> PyResult<V>,
+) -> PyResult<W> {
     let mut characters = characters.enumerate().peekable();
     let mut values = FormatValues::new(values_obj);
     let is_mapping = values_obj.class().slots().as_mapping.has_subscript()
@@ -592,18 +652,20 @@ fn cformat<S: FormatOutput>(
                 && !values_obj.fast_isinstance(vm.ctx.types.bytearray_type)));
     let mut mapping_used = false;
     let mut mapped_value = None;
-    let mut result = S::default();
+    let no_memory = || vm.new_memory_error("");
 
     while let Some((start, character)) = characters.next() {
         if !character.eq_char('%') {
-            result.push_output(character, vm)?;
+            result.push_char(character).ok_or_else(no_memory)?;
             continue;
         }
         if characters
             .next_if(|(_, character)| character.eq_char('%'))
             .is_some()
         {
-            result.push_output(S::Char::from(b'%'), vm)?;
+            result
+                .push_char(K::Char::from(b'%'))
+                .ok_or_else(no_memory)?;
             continue;
         }
 
@@ -623,7 +685,7 @@ fn cformat<S: FormatOutput>(
                 "format requires a parenthesised mapping key at position {start}"
             )));
         }
-        let mapping_key = parse_spec_mapping_key::<S, _>(&mut characters)
+        let mapping_key = parse_spec_mapping_key::<K, _>(&mut characters)
             .map_err(|(error, _)| parse_error(vm, error, start))?
             .map(&make_key);
         if let Some(key) = &mapping_key {
@@ -691,9 +753,7 @@ fn cformat<S: FormatOutput>(
         let mut unpadded_spec = spec;
         unpadded_spec.min_field_width = None;
         let value = format_value(vm, &unpadded_spec, value, arg)?;
-        let value = pad_output(vm, &spec, value)?;
-        result.reserve_output(value.len(), vm)?;
-        result = result.concat(value);
+        push_padded(vm, &spec, &value, &mut result)?;
     }
 
     if !is_mapping && values.consumed < values.count() {
@@ -717,10 +777,11 @@ pub(crate) fn cformat_bytes(
 ) -> PyResult<Vec<u8>> {
     cformat(
         vm,
+        Vec::new(),
         format_string.iter().copied(),
         values_obj,
         CFormatContext::Bytes,
-        |key| vm.ctx.new_bytes(key).into(),
+        |key: Vec<u8>| vm.ctx.new_bytes(key).into(),
         spec_format_bytes,
     )
 }
@@ -729,13 +790,15 @@ pub(crate) fn cformat_string(
     vm: &VirtualMachine,
     format_string: &Wtf8,
     values_obj: &PyObject,
-) -> PyResult<Wtf8Buf> {
+) -> PyResult<PyStrRef> {
     cformat(
         vm,
+        StrWriter::with_capacity(format_string.len()),
         format_string.code_points(),
         values_obj,
         CFormatContext::Str,
-        |key| vm.ctx.new_str(key).into(),
+        |key: Wtf8Buf| vm.ctx.new_str(key).into(),
         spec_format_string,
     )
+    .map(|result| result.finish(&vm.ctx))
 }

@@ -210,6 +210,10 @@ where
     where
         Self: Sized;
     fn push_str(&mut self, s: &S);
+    /// Append `ch` `n` times.
+    fn push_n(&mut self, ch: S::Char, n: usize)
+    where
+        S: AnyStr;
 }
 
 pub(crate) trait AnyChar: Copy {
@@ -340,9 +344,9 @@ pub(crate) trait AnyStr {
             .checked_mul(fillchar.bytes_len())?
             .checked_add(self.bytes_len())?;
         let mut u = Self::Container::try_with_capacity(capacity)?;
-        u.extend(core::iter::repeat_n(fillchar, left));
+        u.push_n(fillchar, left);
         u.push_str(self);
-        u.extend(core::iter::repeat_n(fillchar, right));
+        u.push_n(fillchar, right);
         Some(u)
     }
 
