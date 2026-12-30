@@ -3938,8 +3938,7 @@ pub fn prep_reraise_star(orig: &PyObject, excs: &PyObject, vm: &VirtualMachine) 
         if vm.is_none(&exc) {
             continue;
         }
-        // Check if this exception came from the original group
-        if is_exception_from_orig(&exc, orig, vm) {
+        if has_same_exception_metadata(&exc, orig) {
             reraised.push(exc);
         } else {
             raised.push(exc);
@@ -3975,24 +3974,28 @@ pub fn prep_reraise_star(orig: &PyObject, excs: &PyObject, vm: &VirtualMachine) 
     eg_type.call((vm.ctx.new_str(""), excs_tuple), vm)
 }
 
-/// Check if an exception came from the original group (for reraise detection).
-/// Instead of comparing metadata (which can be modified when caught), we compare
-/// leaf exception object IDs. split() preserves leaf exception identity.
-fn is_exception_from_orig(exc: &PyObject, orig: &PyObject, vm: &VirtualMachine) -> bool {
-    // Collect leaf exception IDs from exc
-    let mut exc_leaf_ids = HashSet::new();
-    collect_exception_group_leaf_ids(exc, &mut exc_leaf_ids, vm);
-
-    if exc_leaf_ids.is_empty() {
-        return false;
+/// Match CPython's reraised-group metadata comparison. User-visible
+/// __notes__ live in the instance dictionary, separate from the unused C
+/// notes field; they are not consulted here. Leaf identity is only used
+/// later, to project the genuinely reraised exceptions onto the original.
+fn has_same_exception_metadata(exc: &PyObject, orig: &PyObject) -> bool {
+    fn same<T: PyPayload>(left: Option<PyRef<T>>, right: Option<PyRef<T>>) -> bool {
+        match (&left, &right) {
+            (Some(left), Some(right)) => left.get_id() == right.get_id(),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
-    // Collect leaf exception IDs from orig
-    let mut orig_leaf_ids = HashSet::new();
-    collect_exception_group_leaf_ids(orig, &mut orig_leaf_ids, vm);
-
-    // If ALL of exc's leaves are in orig's leaves, it's a reraise
-    exc_leaf_ids.iter().all(|id| orig_leaf_ids.contains(id))
+    let (Some(exc), Some(orig)) = (
+        exc.downcast_ref::<PyBaseException>(),
+        orig.downcast_ref::<PyBaseException>(),
+    ) else {
+        return false;
+    };
+    same(exc.__traceback__(), orig.__traceback__())
+        && same(exc.__cause__(), orig.__cause__())
+        && same(exc.__context__(), orig.__context__())
 }
 
 /// Collect all leaf exception IDs from an exception (group).
