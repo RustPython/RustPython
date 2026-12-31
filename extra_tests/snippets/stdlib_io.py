@@ -1547,6 +1547,59 @@ def test_fileio_arguments():
 test_fileio_arguments()
 
 
+def test_fileio_append_initial_seekability():
+    # FileIO eagerly probes seekability in append mode. The first result
+    # stays cached even when a later __init__ replaces the descriptor.
+    if sys.platform in ("linux", "darwin") and hasattr(os, "pipe"):
+        with TemporaryDirectory() as directory:
+            path = os.path.join(directory, "file")
+            with open(path, "wb") as stream:
+                stream.write(b"ab")
+            reader, writer = os.pipe()
+            try:
+                with FileIO(writer, "a", closefd=False) as stream:
+                    stream.__init__(path, "a")
+                    assert not stream.seekable()
+                    assert stream.tell() == 2
+                with FileIO(path, "a") as stream:
+                    stream.__init__(writer, "a", closefd=False)
+                    assert stream.seekable()
+            finally:
+                os.close(reader)
+                os.close(writer)
+
+    # On Linux, procfs can reject SEEK_END with EINVAL rather than ESPIPE.
+    # Check the actual descriptor behavior rather than assuming procfs exists.
+    path = "/proc/version"
+    if sys.platform == "linux" and os.path.isfile(path):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            try:
+                os.lseek(fd, 0, os.SEEK_END)
+            except OSError as error:
+                if error.errno != errno.ESPIPE:
+                    raw = FileIO.__new__(FileIO)
+                    with assert_raises(OSError) as caught:
+                        raw.__init__(fd, "a", closefd=False)
+                    assert caught.exception.errno == error.errno
+                    assert raw.closed
+                    os.fstat(fd)  # caller still owns the descriptor
+                    owned_fd = os.dup(fd)
+                    raw = FileIO.__new__(FileIO)
+                    with assert_raises(OSError) as caught:
+                        raw.__init__(path, "a", opener=lambda *args: owned_fd)
+                    assert caught.exception.errno == error.errno
+                    assert raw.closed
+                    with assert_raises(OSError) as closed:
+                        os.fstat(owned_fd)
+                    assert closed.exception.errno == errno.EBADF
+        finally:
+            os.close(fd)
+
+
+test_fileio_append_initial_seekability()
+
+
 def test_iobase_line_callbacks():
     import errno
     from io import IOBase

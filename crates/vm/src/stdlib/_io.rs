@@ -7712,7 +7712,7 @@ mod fileio {
     #[cfg(not(native_host_io))]
     use crate::host_env::crt_fd;
     use crate::host_env::{
-        errno::errors::{EBADF, EINTR, EISDIR},
+        errno::errors::{EBADF, EINTR, EISDIR, ESPIPE},
         os::ErrorExt,
     };
     use crate::{
@@ -8073,7 +8073,15 @@ mod fileio {
             }
 
             if mode.is_superset(&host_io::FileMode::APPENDING) {
-                let _ = host_io::seek_to_end(fd);
+                // CPython's portable_lseek establishes seekability during append
+                // initialization and suppresses only the non-seekable pipe error.
+                let result = host_io::seek_to_end(fd);
+                let _ = zelf.seekable.compare_exchange(None, Some(result.is_ok()));
+                if let Err(err) = result
+                    && err.posix_errno() != ESPIPE
+                {
+                    return Err(zelf.cleanup_init_error(err.to_pyexception(vm), fd_is_own, vm));
+                }
             }
 
             Ok(())
