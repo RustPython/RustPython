@@ -444,7 +444,7 @@ mod _sre {
 
         fn new_subject_type_error(string: &PyObject, vm: &VirtualMachine) -> PyBaseExceptionRef {
             vm.new_type_error(format!(
-                "expected string or bytes-like object, got '{}'",
+                "expected string or bytes-like object, got '{:.200}'",
                 string.class().slot_name()
             ))
         }

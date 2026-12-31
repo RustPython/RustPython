@@ -186,6 +186,9 @@ def test_subject_type_errors():
             (pattern, NoBuffer(), neither.format("NoBuffer")),
             (pattern, FailingBuffer(), neither.format("FailingBuffer")),
             (pattern, stepped, neither.format("memoryview")),
+            # Long type names are cut off after 200 characters.
+            (pattern, type("A" * 200, (), {})(), neither.format("A" * 200)),
+            (pattern, type("A" * 201, (), {})(), neither.format("A" * 200)),
         ]
 
     for pattern, subject, message in cases:
