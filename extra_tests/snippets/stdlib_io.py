@@ -2208,8 +2208,11 @@ test_buffered_initialization_stages()
 
 
 def test_buffered_overlapping_initialization():
+    # XXX: RustPython checks that a failed, newer initialization cannot
+    # be made ready by a stale callback. CPython does not make this guarantee.
+    sizes = (4, 0) if sys.implementation.name == "rustpython" else (4,)
     for cls in (BufferedReader, BufferedWriter, BufferedRandom):
-        for size in (4, 0):
+        for size in sizes:
             stream = cls(BytesIO(b"old"), 8)
             entered, resume = threading.Event(), threading.Event()
             errors = []
