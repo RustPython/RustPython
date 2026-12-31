@@ -938,6 +938,48 @@ def check_ast_product_position_validation():
 check_ast_product_position_validation()
 
 
+# symtable_visit_stmt checks every alias of a lazy ImportFrom AST.
+# The grammar only permits a standalone star, but compile() also accepts ASTs.
+def check_lazy_import_star_aliases():
+    for source, diagnostic in (
+        ("from a import x, y, z", "lazy from ... import * is not allowed"),
+        (
+            "def f():\n    from a import x, y, z",
+            "lazy from ... import not allowed inside functions",
+        ),
+        (
+            "class C:\n    from a import x, y, z",
+            "lazy from ... import not allowed inside classes",
+        ),
+        (
+            "try:\n    from a import x, y, z\nexcept: pass",
+            "lazy from ... import not allowed inside try/except blocks",
+        ),
+    ):
+        for index in range(3):
+            for asname in (None, "renamed"):
+                tree = ast.parse(source)
+                node = next(n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom))
+                node.is_lazy = 1
+                node.names[index].name = "*"
+                node.names[index].asname = asname
+                try:
+                    compile(tree, "<lazy import>", "exec")
+                except SyntaxError as exc:
+                    assert exc.msg == diagnostic, (source, index, asname, exc)
+                    assert (exc.lineno, exc.offset, exc.end_lineno, exc.end_offset) == (
+                        node.lineno,
+                        node.col_offset + 1,
+                        node.end_lineno,
+                        node.end_col_offset + 1,
+                    )
+                else:
+                    raise AssertionError("lazy star alias must raise SyntaxError")
+
+
+check_lazy_import_star_aliases()
+
+
 def check_finally_scope_identity():
     # Python AST locations need not reflect the order of nested scopes.
     # Early returns re-emit the finally suite using its own symbol tables.
