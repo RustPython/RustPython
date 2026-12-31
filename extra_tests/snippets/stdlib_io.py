@@ -3828,6 +3828,94 @@ def test_rawio_readall_releases_chunk_before_next_read():
 test_rawio_readall_releases_chunk_before_next_read()
 
 
+def test_buffered_readall_protocol():
+    class Chunk(bytes):
+        pass
+
+    class Raw(BytesIO):
+        def __init__(self, mode, result):
+            super().__init__(b"abcdef")
+            self.mode = mode
+            self.result = result
+            self.calls = []
+
+        def __getattribute__(self, name):
+            if name == "readall":
+                self.calls.append("lookup")
+                if self.mode == "missing":
+                    raise AttributeError(name)
+                if self.mode == "raises":
+                    raise RuntimeError("lookup failed")
+                if self.mode == "custom":
+                    return self.read
+            return super().__getattribute__(name)
+
+        def readall(self):
+            self.calls.append("readall")
+            return self.result
+
+        def read(self, size=-1):
+            self.calls.append("read")
+            if self.calls.count("read") > 1:
+                return b""
+            if isinstance(self.result, Exception):
+                raise self.result
+            return self.result
+
+    for cls in (BufferedReader, BufferedRandom):
+        raw = BytesIO()
+        result = Chunk(b"instance")
+        raw.readall = lambda: result
+        assert cls(raw, 4).read() is result
+
+        for prefill in (False, True):
+            prefix = b"bcd" if prefill else b""
+            for mode in ("inherited", "missing", "custom"):
+                for result in (b"XYZ", Chunk(b"XYZ"), b"", None):
+                    raw = Raw(mode, result)
+                    stream = cls(raw, 4)
+                    if prefill:
+                        assert stream.read(1) == b"a"
+                    value = stream.read()
+                    if not prefix and (mode != "missing" or not result):
+                        assert value is result
+                    else:
+                        assert value == prefix + (result or b"")
+                        assert type(value) is bytes
+                    calls = ["lookup", "readall" if mode == "inherited" else "read"]
+                    if mode == "missing" and result:
+                        calls.append("read")
+                    assert raw.calls == calls, (mode, result, raw.calls)
+
+                for invalid in (bytearray(b"x"), memoryview(b"x"), 1):
+                    raw = Raw(mode, invalid)
+                    stream = cls(raw, 4)
+                    if prefill:
+                        assert stream.read(1) == b"a"
+                    with assert_raises(TypeError) as exc:
+                        stream.read()
+                    method = "read" if mode == "missing" else "readall"
+                    assert str(exc.exception) == f"{method}() should return bytes"
+
+            for mode, error in (
+                ("raises", RuntimeError("lookup failed")),
+                ("missing", InterruptedError("raw interrupted")),
+            ):
+                raw = Raw(mode, error)
+                stream = cls(raw, 4)
+                if prefill:
+                    assert stream.read(1) == b"a"
+                with assert_raises(type(error)) as exc:
+                    stream.read()
+                assert str(exc.exception) == str(error)
+                assert raw.calls == (
+                    ["lookup"] if mode == "raises" else ["lookup", "read"]
+                )
+
+
+test_buffered_readall_protocol()
+
+
 def test_textio_seek_converts_and_returns_original_cookie():
     events = []
     flush_error = OSError("flush failed")

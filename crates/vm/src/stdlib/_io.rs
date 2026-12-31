@@ -1808,12 +1808,24 @@ mod _io {
                 self.flush_rewind(raw, vm)?;
             }
 
-            let readall = vm
-                .get_str_method(self.raw_owned(raw, vm)?, "readall")
-                .transpose()?;
+            self.reset_read();
+
+            // _bufferedreader_read_all uses PyObject_GetOptionalAttr, not
+            // special-method lookup: honor instance attributes and __getattribute__.
+            let readall = vm.get_attribute_opt(&*self.raw_owned(raw, vm)?, "readall")?;
             if let Some(readall) = readall {
-                let res = readall.call((), vm)?;
-                let res = <Option<PyBytesRef>>::try_from_object(vm, res)?;
+                let result = readall.call((), vm);
+                // CPython releases the bound callable before checking its result.
+                drop(readall);
+                let res = result?;
+                let res = if vm.is_none(&res) {
+                    None
+                } else {
+                    Some(
+                        res.downcast::<PyBytes>()
+                            .map_err(|_| vm.new_type_error("readall() should return bytes"))?,
+                    )
+                };
                 let ret = if let Some(mut data) = data {
                     if let Some(bytes) = res {
                         data.extend_from_slice(bytes.as_bytes());
@@ -1829,15 +1841,14 @@ mod _io {
 
             let mut read_size = 0;
             loop {
-                // Loop with EINTR handling (PEP 475)
-                let read_data = loop {
-                    let res = vm.call_method(self.check_init(raw, vm)?, "read", ());
-                    match trap_eintr(res, vm)? {
-                        Some(val) => break val,
-                        None => continue,
-                    }
+                // Unlike raw readinto(), the read-all fallback calls the
+                // Python read() method directly and propagates its exceptions.
+                let read_data = vm.call_method(self.check_init(raw, vm)?, "read", ())?;
+                let read_data = if vm.is_none(&read_data) {
+                    None
+                } else {
+                    Some(read_result_as_bytes(read_data, vm)?)
                 };
-                let read_data = <Option<PyBytesRef>>::try_from_object(vm, read_data)?;
 
                 match read_data {
                     Some(b) if !b.as_bytes().is_empty() => {
