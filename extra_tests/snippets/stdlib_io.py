@@ -270,6 +270,16 @@ def test_bytesio_buffer_exporter():
     gc.collect()
     assert ref() is None
 
+    # Both in-memory stream types can have cycles in their instance dict.
+    for cls in (BytesIO, StringIO):
+        stream = cls()
+        assert gc.is_tracked(stream)
+        stream.cycle = stream
+        ref = weakref.ref(stream)
+        del stream
+        gc.collect()
+        assert ref() is None
+
     # The exporter also participates in GC after all views are released.
     stream = BytesIO(b"cycle")
     with stream.getbuffer() as view:

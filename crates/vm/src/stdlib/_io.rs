@@ -5866,7 +5866,7 @@ mod _io {
     }
 
     #[pyattr]
-    #[pyclass(name = "StringIO", base = _TextIOBase)]
+    #[pyclass(name = "StringIO", base = _TextIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct StringIO {
         _base: _TextIOBase,
@@ -5874,6 +5874,12 @@ mod _io {
         newline: AtomicCell<Newlines>,
         seennl: AtomicCell<SeenNewline>,
         state: AtomicCell<StringIOState>,
+    }
+
+    // SAFETY: The payload stores only native data. Tracking lets the GC
+    // traverse and clear the instance dictionary, which may contain cycles.
+    unsafe impl Traverse for StringIO {
+        fn traverse(&self, _tracer: &mut TraverseFn<'_>) {}
     }
 
     #[derive(Clone, Copy, Debug)]
