@@ -3750,6 +3750,10 @@ mod _io {
             // completed before invalidating and releasing the previous state.
             zelf.clear_for_init(vm)?;
 
+            if args.encoding.is_none() && vm.state.config.settings.warn_default_encoding {
+                warn_missing_encoding(1, vm)?;
+            }
+
             let errors = match args.errors {
                 Some(errors) => {
                     let errors = errors.downcast::<PyStr>().map_err(|errors| {
@@ -4081,41 +4085,23 @@ mod _io {
             encoding: Option<PyUtf8StrRef>,
             vm: &VirtualMachine,
         ) -> PyResult<PyUtf8StrRef> {
-            // Note: Do not issue EncodingWarning here. The warning should only
-            // be issued by io.text_encoding(), the public API. This function
-            // is used internally (e.g., for stdin/stdout/stderr initialization)
-            // where no warning should be emitted.
+            // Callers decide whether to warn; stdio initialization does not.
+            // CPython obtains the locale encoding in native code, without
+            // importing or calling the mutable Python locale module.
+            let locale_encoding = || {
+                #[cfg(all(feature = "host_env", any(unix, windows, target_os = "wasi")))]
+                let name = rustpython_host_env::locale::encoding_name();
+                #[cfg(not(all(feature = "host_env", any(unix, windows, target_os = "wasi"))))]
+                let name = "utf-8";
+                vm.ctx.new_utf8_str(name)
+            };
             let encoding = match encoding {
                 None if vm.state.config.settings.utf8_mode > 0 => {
                     identifier_utf8!(vm, utf_8).to_owned()
                 }
-                Some(enc) if enc.as_str() == "locale" => match vm.import("locale", 0) {
-                    Ok(locale) => locale
-                        .get_attr("getencoding", vm)?
-                        .call((), vm)?
-                        .try_into_value(vm)?,
-                    Err(err)
-                        if err.fast_isinstance(vm.ctx.exceptions.import_error)
-                            || err.fast_isinstance(vm.ctx.exceptions.module_not_found_error) =>
-                    {
-                        identifier_utf8!(vm, utf_8).to_owned()
-                    }
-                    Err(err) => return Err(err),
-                },
+                Some(enc) if enc.as_str() == "locale" => locale_encoding(),
                 Some(enc) => enc,
-                _ => match vm.import("locale", 0) {
-                    Ok(locale) => locale
-                        .get_attr("getencoding", vm)?
-                        .call((), vm)?
-                        .try_into_value(vm)?,
-                    Err(err)
-                        if err.fast_isinstance(vm.ctx.exceptions.import_error)
-                            || err.fast_isinstance(vm.ctx.exceptions.module_not_found_error) =>
-                    {
-                        identifier_utf8!(vm, utf_8).to_owned()
-                    }
-                    Err(err) => return Err(err),
-                },
+                None => locale_encoding(),
             };
             if encoding.as_pystr().contains_nuls() {
                 cold_path();
@@ -7503,6 +7489,15 @@ mod _io {
         TextIOWrapper::resolve_encoding(None, vm)
     }
 
+    fn warn_missing_encoding(stacklevel: usize, vm: &VirtualMachine) -> PyResult<()> {
+        crate::stdlib::_warnings::warn(
+            vm.ctx.exceptions.encoding_warning,
+            "'encoding' argument not specified".to_owned(),
+            stacklevel,
+            vm,
+        )
+    }
+
     #[pyfunction]
     fn text_encoding(
         encoding: PyObjectRef,
@@ -7527,12 +7522,7 @@ mod _io {
                     }
                 }
                 let stacklevel = usize::try_from(stacklevel).unwrap_or(0);
-                crate::stdlib::_warnings::warn(
-                    vm.ctx.exceptions.encoding_warning,
-                    "'encoding' argument not specified".to_owned(),
-                    stacklevel,
-                    vm,
-                )?;
+                warn_missing_encoding(stacklevel, vm)?;
             }
             return Ok(vm.ctx.new_str(encoding));
         }
@@ -7660,7 +7650,9 @@ mod fileio {
         builtins::PyBaseExceptionRef,
         convert::{IntoPyException, ToPyException},
         exceptions::ToOSErrorBuilder,
-        function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer, ArgNulFreeStr, OptionalArg, UnpackKeywords},
+        function::{
+            ArgBytesLike, ArgIntoBool, ArgMemoryBuffer, ArgNulFreeStr, OptionalArg, UnpackKeywords,
+        },
         ospath::OsPath,
         types::{Constructor, DefaultConstructor, Destructor},
     };
