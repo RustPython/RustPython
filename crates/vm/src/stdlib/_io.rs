@@ -7837,6 +7837,7 @@ mod fileio {
             } else {
                 // Forget a descriptor supplied by the caller without closing it.
                 self.forget_fd();
+                self.clear_stat_at_open();
             }
             error
         }
@@ -7857,17 +7858,28 @@ mod fileio {
             #[cfg(not(native_host_io))]
             self.fd.store(-1);
         }
+        fn clear_stat_at_open(&self) {
+            self.blksize.store(super::DEFAULT_BUFFER_SIZE as _);
+            self.known_non_character_device_at_open
+                .store(false, Ordering::Relaxed);
+        }
+
         #[cfg(native_host_io)]
         fn internal_close(&self) -> std::io::Result<()> {
-            self.fd.close()
+            let result = self.fd.close();
+            self.clear_stat_at_open();
+            result
         }
         #[cfg(not(native_host_io))]
         fn internal_close(&self) -> std::io::Result<()> {
             let fd = self.fd.swap(-1);
-            if fd >= 0 {
-                rustpython_host_env::io::close_owned_fd(unsafe { crt_fd::Owned::from_raw(fd) })?;
-            }
-            Ok(())
+            let result = if fd >= 0 {
+                rustpython_host_env::io::close_owned_fd(unsafe { crt_fd::Owned::from_raw(fd) })
+            } else {
+                Ok(())
+            };
+            self.clear_stat_at_open();
+            result
         }
 
         fn fileno(&self, vm: &VirtualMachine) -> PyResult<i32> {
@@ -7936,8 +7948,6 @@ mod fileio {
             } else {
                 zelf.forget_fd();
             }
-            zelf.known_non_character_device_at_open
-                .store(false, Ordering::Relaxed);
             // TODO: let atomic_flag_works
             #[cfg(native_host_io)]
             let owner = vm.state.host_io.clone();
@@ -7949,6 +7959,11 @@ mod fileio {
             } else {
                 None
             };
+
+            // CPython retains the old stat until a new stat has been obtained
+            // or initialization reaches its error exit. Path-conversion
+            // failures above return before that exit.
+            let stat_on_error = scopeguard::guard((), |()| zelf.clear_stat_at_open());
 
             let mode_str = match &args.mode {
                 OptionalArg::Present(mode) => mode.as_str(),
@@ -8068,6 +8083,7 @@ mod fileio {
             // Keep it alive through descriptor cleanup, as the Clinic args do.
             if let Err(name_error) = zelf.as_object().set_attr("name", name.clone(), vm) {
                 let error = zelf.cleanup_init_error(name_error, fd_is_own, vm);
+                scopeguard::ScopeGuard::into_inner(stat_on_error);
                 drop(name);
                 return Err(error);
             }
@@ -8076,6 +8092,7 @@ mod fileio {
                 let _ = host_io::seek_to_end(fd);
             }
 
+            scopeguard::ScopeGuard::into_inner(stat_on_error);
             Ok(())
         }
 
@@ -8396,6 +8413,8 @@ mod fileio {
                 }
             };
             host_io::truncate(fd, offset).map_err(|e| e.into_pyexception(vm))?;
+            // The stat taken at open no longer describes this file.
+            self.clear_stat_at_open();
             Ok(result)
         }
 

@@ -2443,6 +2443,75 @@ def test_fileio_truncate_size_identity_and_mode():
 test_fileio_truncate_size_identity_and_mode()
 
 
+def test_fileio_stat_cache_lifetime():
+    class RejectName(FileIO):
+        reject = False
+
+        def __setattr__(self, key, value):
+            if self.reject and key == "name":
+                raise RuntimeError("reject name")
+            super().__setattr__(key, value)
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "stat-cache")
+        raw = FileIO(path, "w+")
+        raw.write(b"abcdef")
+        initial = raw._blksize
+        assert_raises(OSError, raw.truncate, -1)
+        assert raw._blksize == initial
+        assert raw.truncate(3) == 3
+        assert raw._blksize == io.DEFAULT_BUFFER_SIZE
+
+        raw.__init__(path, "r+")
+        assert raw._blksize == initial
+        raw.close()
+        assert raw._blksize == io.DEFAULT_BUFFER_SIZE
+        raw.close()
+        assert raw._blksize == io.DEFAULT_BUFFER_SIZE
+
+        # On a borrowed descriptor, close merely detaches it. Failed
+        # initialization, on the other hand, discards the cached stat.
+        fd = os.open(path, os.O_RDWR)
+        try:
+            raw = FileIO(fd, "r+", closefd=False)
+            initial = raw._blksize
+            raw.close()
+            assert raw._blksize == initial
+            raw.__init__(fd, "r+", closefd=False)
+            # Path conversion returns before CPython's initialization error
+            # cleanup label, so the previous stat remains available.
+            assert_raises(TypeError, raw.__init__, object(), "r+")
+            assert raw.closed
+            assert raw._blksize == initial
+            raw.__init__(fd, "r+", closefd=False)
+            assert_raises(ValueError, raw.__init__, fd, "rr", closefd=False)
+            assert raw.closed
+            assert raw._blksize == io.DEFAULT_BUFFER_SIZE
+            raw.__init__(fd, "r+", closefd=False)
+            assert raw._blksize == initial
+            assert raw.truncate(2) == 2
+            assert raw._blksize == io.DEFAULT_BUFFER_SIZE
+            raw.close()
+
+            raw = RejectName(fd, "r+", closefd=False)
+            raw.reject = True
+            assert_raises(RuntimeError, raw.__init__, fd, "r+", closefd=False)
+            assert raw.closed
+            assert raw._blksize == io.DEFAULT_BUFFER_SIZE
+            assert os.fstat(fd).st_size == 2
+        finally:
+            os.close(fd)
+
+        raw = RejectName(path, "r+")
+        raw.reject = True
+        assert_raises(RuntimeError, raw.__init__, path, "r+")
+        assert raw.closed
+        assert raw._blksize == io.DEFAULT_BUFFER_SIZE
+
+
+test_fileio_stat_cache_lifetime()
+
+
 # Native read callbacks must return bytes, not just a readable buffer.
 class BufferedResult(BufferedIOBase):
     def __init__(self, result):
