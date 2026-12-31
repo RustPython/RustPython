@@ -8007,6 +8007,7 @@ mod fileio {
         mode: AtomicCell<host_io::FileMode>,
         seekable: AtomicCell<Option<bool>>,
         blksize: AtomicCell<i64>,
+        size_at_open: AtomicCell<usize>,
         known_non_character_device_at_open: AtomicBool,
         #[pymember(name = "_finalizing", writable)]
         finalizing: AtomicBool,
@@ -8038,6 +8039,7 @@ mod fileio {
                 mode: AtomicCell::new(host_io::FileMode::empty()),
                 seekable: AtomicCell::new(None),
                 blksize: AtomicCell::new(super::DEFAULT_BUFFER_SIZE as _),
+                size_at_open: AtomicCell::new(0),
                 known_non_character_device_at_open: AtomicBool::new(false),
                 finalizing: AtomicBool::new(false),
             }
@@ -8124,6 +8126,7 @@ mod fileio {
         }
         fn clear_stat_at_open(&self) {
             self.blksize.store(super::DEFAULT_BUFFER_SIZE as _);
+            self.size_at_open.store(0);
             self.known_non_character_device_at_open
                 .store(false, Ordering::Relaxed);
         }
@@ -8320,6 +8323,7 @@ mod fileio {
                         .store(info.known_non_character_device, Ordering::Relaxed);
                     zelf.blksize
                         .store(info.blksize.unwrap_or(super::DEFAULT_BUFFER_SIZE as _));
+                    zelf.size_at_open.store(info.size);
                 }
                 Err(err) => {
                     if host_io::should_forget_fd_after_inspect_error(&err, fd_is_own) {
@@ -8421,6 +8425,37 @@ mod fileio {
             self.mode.load().raw_mode()
         }
 
+        /// CPython's FileIO.readall starts with the size sampled at open,
+        /// plus one byte to detect EOF without another allocation. For large
+        /// files, account for reads or seeks since the descriptor was opened.
+        fn readall_initial_size(
+            &self,
+            handle: BorrowedFileHandle<'_>,
+            vm: &VirtualMachine,
+        ) -> usize {
+            const LARGE_BUFFER_CUTOFF_SIZE: usize = 65_536;
+            const SMALLCHUNK: usize = 8192;
+            let read_max = if cfg!(any(windows, target_vendor = "apple")) {
+                i32::MAX as usize
+            } else {
+                isize::MAX as usize
+            };
+            let end = self.size_at_open.load();
+            if end == 0 || end >= read_max {
+                return SMALLCHUNK;
+            }
+            let size = end + 1;
+            if size > LARGE_BUFFER_CUTOFF_SIZE
+                && let Ok(pos) = vm.allow_threads(|| host_io::tell(handle))
+                && let Ok(pos) = usize::try_from(pos)
+                && pos <= end
+                && end - pos < read_max - 1
+            {
+                return end - pos + 1;
+            }
+            size
+        }
+
         fn read_impl(
             &self,
             read_byte: Option<usize>,
@@ -8451,7 +8486,7 @@ mod fileio {
                 bytes.shrink_to_fit();
                 bytes
             } else {
-                let mut bytes = Vec::new();
+                let mut bytes = vm.new_zeroed_bytes(self.readall_initial_size(handle, vm))?;
                 let mut used = 0;
                 // Read one syscall at a time so EINTR reaches the Python
                 // signal handler instead of being retried inside read_to_end.

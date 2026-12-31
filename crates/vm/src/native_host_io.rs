@@ -217,6 +217,7 @@ pub(crate) mod file_ops {
         }
         Ok(rustpython_host_env::io::FileTargetInfo {
             blksize: None,
+            size: 0,
             known_non_character_device: false,
         })
     }

@@ -10,6 +10,8 @@ use crate::{crt_fd, wasi_p1};
 #[derive(Clone, Copy, Debug)]
 pub struct FileTargetInfo {
     pub blksize: Option<i64>,
+    /// Size at open, or zero when unavailable.
+    pub size: usize,
     /// True only for a target known not to be a character device.
     pub known_non_character_device: bool,
 }
@@ -21,6 +23,7 @@ pub fn inspect_file_target(fd: crt_fd::Borrowed<'_>) -> io::Result<FileTargetInf
     }
     Ok(FileTargetInfo {
         blksize: None,
+        size: 0,
         known_non_character_device: false,
     })
 }
