@@ -7372,7 +7372,7 @@ mod _io {
 
     #[derive(Debug)]
     struct Mode {
-        file: FileMode,
+        file: Option<FileMode>,
         encode: EncodeMode,
         plus: bool,
     }
@@ -7381,39 +7381,50 @@ mod _io {
         type Err = ParseModeError;
 
         fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let mut file = None;
-            let mut encode = None;
+            let mut creating = false;
+            let mut reading = false;
+            let mut writing = false;
+            let mut appending = false;
             let mut plus = false;
-            macro_rules! set_mode {
-                ($var:ident, $mode:path, $err:ident) => {{
-                    match $var {
-                        Some($mode) => return Err(ParseModeError::InvalidMode),
-                        Some(_) => return Err(ParseModeError::$err),
-                        None => $var = Some($mode),
-                    }
-                }};
-            }
+            let mut text = false;
+            let mut binary = false;
 
-            for ch in s.chars() {
-                match ch {
-                    '+' => {
-                        if plus {
-                            return Err(ParseModeError::InvalidMode);
-                        }
-                        plus = true
-                    }
-                    't' => set_mode!(encode, EncodeMode::Text, MultipleEncode),
-                    'b' => set_mode!(encode, EncodeMode::Bytes, MultipleEncode),
-                    'r' => set_mode!(file, FileMode::Read, MultipleFile),
-                    'a' => set_mode!(file, FileMode::Append, MultipleFile),
-                    'w' => set_mode!(file, FileMode::Write, MultipleFile),
-                    'x' => set_mode!(file, FileMode::Exclusive, MultipleFile),
+            // _io_open_impl first scans the complete mode for unknown or
+            // duplicate characters, then validates combinations.
+            for ch in s.bytes() {
+                let flag = match ch {
+                    b'x' => &mut creating,
+                    b'r' => &mut reading,
+                    b'w' => &mut writing,
+                    b'a' => &mut appending,
+                    b'+' => &mut plus,
+                    b't' => &mut text,
+                    b'b' => &mut binary,
                     _ => return Err(ParseModeError::InvalidMode),
+                };
+                if core::mem::replace(flag, true) {
+                    return Err(ParseModeError::InvalidMode);
                 }
             }
 
-            let file = file.ok_or(ParseModeError::NoFile)?;
-            let encode = encode.unwrap_or(EncodeMode::Text);
+            if text && binary {
+                return Err(ParseModeError::MultipleEncode);
+            }
+            let file = match (creating, reading, writing, appending) {
+                (true, false, false, false) => Some(FileMode::Exclusive),
+                (false, true, false, false) => Some(FileMode::Read),
+                (false, false, true, false) => Some(FileMode::Write),
+                (false, false, false, true) => Some(FileMode::Append),
+                // The raw FileIO constructor rejects a missing access mode,
+                // after open() has checked binary arguments and warnings.
+                (false, false, false, false) => None,
+                _ => return Err(ParseModeError::MultipleFile),
+            };
+            let encode = if binary {
+                EncodeMode::Bytes
+            } else {
+                EncodeMode::Text
+            };
 
             Ok(Self { file, encode, plus })
         }
@@ -7422,14 +7433,16 @@ mod _io {
     impl Mode {
         const fn rawmode(&self) -> &'static str {
             match (&self.file, self.plus) {
-                (FileMode::Read, true) => "r+",
-                (FileMode::Read, false) => "r",
-                (FileMode::Write, true) => "w+",
-                (FileMode::Write, false) => "w",
-                (FileMode::Exclusive, true) => "x+",
-                (FileMode::Exclusive, false) => "x",
-                (FileMode::Append, true) => "a+",
-                (FileMode::Append, false) => "a",
+                (Some(FileMode::Read), true) => "r+",
+                (Some(FileMode::Read), false) => "r",
+                (Some(FileMode::Write), true) => "w+",
+                (Some(FileMode::Write), false) => "w",
+                (Some(FileMode::Exclusive), true) => "x+",
+                (Some(FileMode::Exclusive), false) => "x",
+                (Some(FileMode::Append), true) => "a+",
+                (Some(FileMode::Append), false) => "a",
+                (None, true) => "+",
+                (None, false) => "",
             }
         }
     }
@@ -7438,7 +7451,6 @@ mod _io {
         InvalidMode,
         MultipleFile,
         MultipleEncode,
-        NoFile,
     }
 
     impl ParseModeError {
@@ -7449,10 +7461,6 @@ mod _io {
                     "must have exactly one of create/read/write/append mode".to_owned()
                 }
                 Self::MultipleEncode => "can't have text and binary mode at once".to_owned(),
-                Self::NoFile => {
-                    "Must have exactly one of create/read/write/append mode and at most one plus"
-                        .to_owned()
-                }
             }
         }
     }
@@ -7668,10 +7676,16 @@ mod _io {
             _ => None,
         }
         .ok_or_else(|| {
-            new_unsupported_operation(
-                "Couldn't get FileIO, io.open likely isn't supported on your platform",
-                vm,
-            )
+            if mode.file.is_none() {
+                vm.new_value_error(
+                    "Must have exactly one of create/read/write/append mode and at most one plus",
+                )
+            } else {
+                new_unsupported_operation(
+                    "Couldn't get FileIO, io.open likely isn't supported on your platform",
+                    vm,
+                )
+            }
         })?;
         let raw = PyType::call(
             file_io_class,
@@ -7715,10 +7729,14 @@ mod _io {
 
         let cls = if mode.plus {
             BufferedRandom::static_type()
-        } else if let FileMode::Read = mode.file {
-            BufferedReader::static_type()
         } else {
-            BufferedWriter::static_type()
+            match mode.file {
+                Some(FileMode::Read) => BufferedReader::static_type(),
+                Some(_) => BufferedWriter::static_type(),
+                None => {
+                    return Err(vm.new_value_error(format!("unknown mode: '{mode_string}'")));
+                }
+            }
         };
         let buffered = PyType::call(cls, (raw, buffering).into_args(vm), vm)?;
 

@@ -3322,6 +3322,52 @@ def test_open_clinic_conversion_order():
         warnings.simplefilter("error", RuntimeWarning)
         with assert_raises(RuntimeWarning):
             io.open("unused", "rb", buffering=1, opener=opener)
+        # A missing access mode is rejected by FileIO only after the
+        # binary buffering warning and option validation in open().
+        for mode in ("b", "b+", "+b"):
+            with assert_raises(RuntimeWarning):
+                io.open("unused", mode, buffering=1, opener=opener)
+
+    for mode in ("rw?", "rwr", "tbb", "rbt?", "rw++", "tbw?"):
+        with assert_raises(ValueError) as caught:
+            io.open("unused", mode, opener=opener)
+        assert str(caught.exception) == f"invalid mode: '{mode}'"
+
+    for mode in ("rwbt", "wtrb", "tb"):
+        with assert_raises(ValueError) as caught:
+            io.open("unused", mode, opener=opener)
+        assert str(caught.exception) == "can't have text and binary mode at once"
+
+    for mode in ("rw", "xa", "ar+", "rwb"):
+        with assert_raises(ValueError) as caught:
+            io.open("unused", mode, opener=opener)
+        assert (
+            str(caught.exception)
+            == "must have exactly one of create/read/write/append mode"
+        )
+
+    for mode in ("b", "b+", "+b"):
+        for name, value in (
+            ("encoding", "utf-8"),
+            ("errors", "ignore"),
+            ("newline", ""),
+        ):
+            with assert_raises(ValueError) as caught:
+                io.open("unused", mode, opener=opener, **{name: value})
+            article = "a" if name == "newline" else "an"
+            assert (
+                str(caught.exception)
+                == f"binary mode doesn't take {article} {name} argument"
+            )
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always", RuntimeWarning)
+            with assert_raises(ValueError) as caught:
+                io.open("unused", mode, buffering=1, opener=opener)
+            assert str(caught.exception) == (
+                "Must have exactly one of create/read/write/append mode and at most one plus"
+            )
+        assert len(recorded) == 1
+        assert recorded[0].category is RuntimeWarning
 
 
 test_open_clinic_conversion_order()
