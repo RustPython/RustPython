@@ -2023,31 +2023,14 @@ mod _io {
 
     pub(super) fn repr_file_obj_name(
         obj: &PyObject,
+        name: &PyObject,
+        type_name: &str,
         vm: &VirtualMachine,
-    ) -> PyResult<Option<PyStrRef>> {
-        let name = match obj.get_attr("name", vm) {
-            Ok(name) => Some(name),
-            Err(e)
-                if e.fast_isinstance(vm.ctx.exceptions.attribute_error)
-                    || e.fast_isinstance(vm.ctx.exceptions.value_error) =>
-            {
-                None
-            }
-            Err(e) => return Err(e),
+    ) -> PyResult<PyStrRef> {
+        let Some(_guard) = ReprGuard::enter(vm, obj) else {
+            return Err(vm.new_runtime_error(format!("reentrant call inside {type_name}.__repr__")));
         };
-        match name {
-            Some(name) => {
-                if let Some(_guard) = ReprGuard::enter(vm, obj) {
-                    name.repr(vm).map(Some)
-                } else {
-                    Err(vm.new_runtime_error(format!(
-                        "reentrant call inside {}.__repr__",
-                        obj.class().slot_name()
-                    )))
-                }
-            }
-            None => Ok(None),
-        }
+        name.repr(vm)
     }
 
     #[cfg(feature = "threading")]
@@ -2417,14 +2400,20 @@ mod _io {
 
         #[pyslot]
         fn slot_repr(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
-            let name_repr = repr_file_obj_name(zelf, vm)?;
-            let cls = zelf.class();
-            let slot_name = cls.slot_name();
-            let repr = if let Some(name_repr) = name_repr {
-                format!("<{slot_name} name={name_repr}>")
-            } else {
-                format!("<{slot_name}>")
+            let name = match vm.get_attribute_opt(zelf, "name") {
+                Ok(name) => name,
+                // CPython ignores ValueError from a detached raw stream.
+                Err(err) if err.fast_isinstance(vm.ctx.exceptions.value_error) => None,
+                Err(err) => return Err(err),
             };
+            let slot_name = zelf.class().slot_name().to_owned();
+            let mut repr = Wtf8Buf::from(format!("<{slot_name}"));
+            if let Some(name) = name {
+                let name_repr = repr_file_obj_name(zelf, &name, &slot_name, vm)?;
+                repr.push_wtf8(" name=".as_ref());
+                repr.push_wtf8(name_repr.as_wtf8());
+            }
+            repr.push_wtf8(">".as_ref());
             Ok(vm.ctx.new_str(repr))
         }
 
@@ -7733,6 +7722,7 @@ mod fileio {
     use crate::{
         AsObject, Py, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
         builtins::PyBaseExceptionRef,
+        common::wtf8::Wtf8Buf,
         convert::{IntoPyException, ToPyException},
         exceptions::ToOSErrorBuilder,
         function::{
@@ -7812,24 +7802,37 @@ mod fileio {
 
     impl FileIO {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-            let type_name = zelf.class().slot_name();
-            let fd = zelf.fd.load();
-            if fd < 0 {
-                return Ok(format!("<{type_name} [closed]>"));
+        fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+            // CPython uses %.100s for the native type name, without splitting
+            // a UTF-8 character. Own it before the attribute or repr callback.
+            let type_name = {
+                let name = zelf.class().slot_name();
+                name[..name.floor_char_boundary(name.len().min(100))].to_owned()
+            };
+            if zelf.fd.load() < 0 {
+                return Ok(Wtf8Buf::from(format!("<{type_name} [closed]>")));
             }
-            let name_repr = repr_file_obj_name(zelf.as_object(), vm)?;
+            let name = vm.get_attribute_opt(zelf.as_object(), "name")?;
             let mode = zelf.mode();
             let closefd = if zelf.closefd_value() {
                 "True"
             } else {
                 "False"
             };
-            let repr = if let Some(name_repr) = name_repr {
-                format!("<{type_name} name={name_repr} mode='{mode}' closefd={closefd}>")
+            let mut repr = Wtf8Buf::from(format!("<{type_name}"));
+            if let Some(name) = name {
+                let name_repr = repr_file_obj_name(zelf.as_object(), &name, &type_name, vm)?;
+                repr.push_wtf8(" name=".as_ref());
+                repr.push_wtf8(name_repr.as_wtf8());
             } else {
-                format!("<{type_name} fd={fd} mode='{mode}' closefd={closefd}>")
-            };
+                let fd = zelf.fd.load();
+                repr.push_wtf8(format!(" fd={fd}").as_str().as_ref());
+            }
+            repr.push_wtf8(
+                format!(" mode='{mode}' closefd={closefd}>")
+                    .as_str()
+                    .as_ref(),
+            );
             Ok(repr)
         }
     }

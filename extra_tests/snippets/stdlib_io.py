@@ -1507,6 +1507,59 @@ def test_fileio_arguments():
 test_fileio_arguments()
 
 
+def test_binary_stream_repr():
+    # Native repr must preserve Python Unicode, including lone surrogates.
+    class Name:
+        def __repr__(self):
+            return "n\ud800\udc01\udc00\udfff"
+
+    class Raw(BytesIO):
+        name = Name()
+
+    class MissingName(BytesIO):
+        @property
+        def name(self):
+            raise ValueError("name unavailable")
+
+    for cls in (BufferedReader, BufferedWriter, BufferedRandom):
+        with cls(Raw()) as stream:
+            assert repr(stream) == f"<_io.{cls.__name__} name={Name()!r}>"
+        with cls(MissingName()) as stream:
+            assert repr(stream) == f"<_io.{cls.__name__}>"
+        assert repr(cls.__new__(cls)) == f"<_io.{cls.__name__}>"
+
+    class FileMissing(FileIO):
+        @property
+        def name(self):
+            raise ValueError("name unavailable")
+
+        @name.setter
+        def name(self, value):
+            pass
+
+    with FileIO(__file__, "r") as stream:
+        stream.name = Name()
+        assert repr(stream) == f"<_io.FileIO name={Name()!r} mode='rb' closefd=True>"
+    with FileMissing(__file__, "r") as stream:
+        with assert_raises(ValueError) as error:
+            repr(stream)
+        assert str(error.exception) == "name unavailable"
+
+    for name, prefix in (
+        ("X" * 120, "X" * 100),
+        ("é" * 120, "é" * 50),
+        ("X" * 99 + "é" + "Z" * 30, "X" * 99),
+    ):
+        cls = type(name, (FileIO,), {})
+        with cls(__file__, "r") as stream:
+            stream.name = "file"
+            assert repr(stream) == f"<{prefix} name='file' mode='rb' closefd=True>"
+        assert repr(stream) == f"<{prefix} [closed]>"
+
+
+test_binary_stream_repr()
+
+
 def test_iobase_line_callbacks():
     import errno
     from io import IOBase
