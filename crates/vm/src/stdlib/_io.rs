@@ -5946,7 +5946,7 @@ mod _io {
         ) -> PyResult<()> {
             let errors = args
                 .errors
-                .unwrap_or_else(|| vm.ctx.intern_str("strict").to_owned().into());
+                .unwrap_or_else(|| identifier!(vm, strict).to_owned().into());
             let translate = args.translate.into_bool();
             // First initialization has no previous references to release.
             // On reinitialization CPython replaces errors, then decoder, then
