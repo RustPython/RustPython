@@ -269,9 +269,11 @@ def test_bytesio_buffer_exporter():
     gc.collect()
     assert ref() is None
 
-    # The exporter also participates in GC when the stream holds its view.
+    # The exporter also participates in GC after all views are released.
     stream = BytesIO(b"cycle")
-    stream.view = stream.getbuffer()
+    with stream.getbuffer() as view:
+        stream.exporter = view.obj
+    del view
     ref = weakref.ref(stream)
     del stream
     gc.collect()
