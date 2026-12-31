@@ -1,9 +1,9 @@
 /*
  * I/O core tools.
  */
-pub(crate) use _io::module_def;
 #[cfg(all(not(feature = "host_env"), feature = "stdio", not(native_host_io)))]
 pub(crate) use _io::new_sandbox_stdin_raw;
+pub(crate) use _io::{bytesio_buffer_owner, module_def};
 
 #[cfg(all(unix, feature = "threading", feature = "host_env"))]
 pub(crate) use _io::reinit_std_streams_after_fork;
@@ -189,7 +189,8 @@ mod _io {
         },
         recursion::ReprGuard,
         types::{
-            Callable, Constructor, DefaultConstructor, Destructor, IterNext, Iterable, SelfIter,
+            AsBuffer, Callable, Constructor, DefaultConstructor, Destructor, IterNext, Iterable,
+            SelfIter,
         },
         vm::VirtualMachine,
     };
@@ -5891,7 +5892,7 @@ mod _io {
     }
 
     #[pyattr]
-    #[pyclass(name = "StringIO", base = _TextIOBase)]
+    #[pyclass(name = "StringIO", base = _TextIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct StringIO {
         _base: _TextIOBase,
@@ -5899,6 +5900,12 @@ mod _io {
         newline: AtomicCell<Newlines>,
         seennl: AtomicCell<SeenNewline>,
         state: AtomicCell<StringIOState>,
+    }
+
+    // SAFETY: The payload stores only native data. Tracking lets the GC
+    // traverse and clear the instance dictionary, which may contain cycles.
+    unsafe impl Traverse for StringIO {
+        fn traverse(&self, _tracer: &mut TraverseFn<'_>) {}
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -6635,13 +6642,25 @@ mod _io {
     }
 
     #[pyattr]
-    #[pyclass(name = "BytesIO", base = _BufferedIOBase)]
+    #[pyclass(name = "BytesIO", base = _BufferedIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct BytesIO {
         _base: _BufferedIOBase,
         buffer: PyRwLock<BytesIOBuffer>,
         closed: AtomicCell<bool>,
         exports: AtomicCell<usize>,
+    }
+
+    // SAFETY: Shared storage owns exactly one reference to exact bytes.
+    // Use a nonblocking borrow during GC, as for other PyRwLock payloads.
+    unsafe impl Traverse for BytesIO {
+        fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+            if let Some(buffer) = self.buffer.try_read_recursive()
+                && let BytesIOStorage::Shared(bytes) = buffer.cursor.get_ref()
+            {
+                bytes.traverse(tracer);
+            }
+        }
     }
 
     impl Constructor for BytesIO {
@@ -7048,30 +7067,52 @@ mod _io {
             _args: UnpackKeywords<()>,
             vm: &VirtualMachine,
         ) -> PyResult<PyMemoryView> {
-            let mut storage = self.buffer.write();
-            if self.closed.load() {
-                drop(storage);
-                return Err(vm.new_value_error("I/O operation on closed file."));
-            }
+            // CPython exposes a distinct buffer exporter for each call.
+            let exporter = BytesIOExport { source: self }.into_ref(&vm.ctx);
+            let buffer = BytesIOExport::as_buffer(&exporter, vm)?;
+            PyMemoryView::from_buffer(buffer, vm)
+        }
+    }
+
+    #[pyattr]
+    #[pyclass(name = "_BytesIOBuffer", traverse)]
+    #[derive(Debug, PyPayload)]
+    struct BytesIOExport {
+        source: PyRef<BytesIO>,
+    }
+
+    #[pyclass(with(AsBuffer), flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION))]
+    impl BytesIOExport {}
+
+    impl AsBuffer for BytesIOExport {
+        const RELEASE_BUFFER: bool = true;
+
+        // bytesiobuf_getbuffer: acquire a new export from the source each
+        // time, as the exporter itself may outlive earlier views.
+        fn as_buffer(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyBuffer> {
+            let mut storage = zelf.source.buffer(vm)?;
             let len = storage.cursor.get_mut().make_owned(0, vm)?.len();
-            let buffer = PyBuffer::new(
-                self.clone().into(),
+            Ok(PyBuffer::new(
+                zelf.to_owned().into(),
                 BufferDescriptor::simple(len, false),
                 &BYTES_IO_BUFFER_METHODS,
-            );
-            drop(storage);
-            let view = PyMemoryView::from_buffer(buffer, vm)?;
-            Ok(view)
+            ))
         }
+    }
+
+    // Resolve the storage owner without another export or Python callback.
+    pub(crate) fn bytesio_buffer_owner(obj: &PyObject) -> Option<&PyObject> {
+        obj.downcast_ref::<BytesIOExport>()
+            .map(|exporter| exporter.source.as_object())
     }
 
     static BYTES_IO_BUFFER_METHODS: BufferMethods = BufferMethods {
         obj_bytes: |buffer| {
-            let zelf = buffer.obj_as::<BytesIO>();
+            let zelf = &buffer.obj_as::<BytesIOExport>().source;
             PyRwLockReadGuard::map(zelf.buffer.read(), |x| x.cursor.get_ref().as_ref()).into()
         },
         obj_bytes_mut: |buffer| {
-            let zelf = buffer.obj_as::<BytesIO>();
+            let zelf = &buffer.obj_as::<BytesIOExport>().source;
             PyRwLockWriteGuard::map(zelf.buffer.write(), |x| {
                 x.cursor.get_mut().exported_bytes_mut()
             })
@@ -7079,11 +7120,11 @@ mod _io {
         },
 
         release: |buffer| {
-            buffer.obj_as::<BytesIO>().exports.fetch_sub(1);
+            buffer.obj_as::<BytesIOExport>().source.exports.fetch_sub(1);
         },
 
         retain: |buffer| {
-            buffer.obj_as::<BytesIO>().exports.fetch_add(1);
+            buffer.obj_as::<BytesIOExport>().source.exports.fetch_add(1);
         },
     };
 
