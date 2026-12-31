@@ -15,7 +15,7 @@ use crate::{
     interpolated_string_literal_value, interpolation_debug_text,
     ir::{self, Block, BlockIdx, Blocks},
     preprocess,
-    source_location::{CompilerSourceSpan, node_location},
+    source_location::{AstNodeKey, CompilerSourceSpan, node_location},
     string_literal_part_value, string_literal_value,
     symboltable::{self, CompilerScope, Symbol, SymbolFlags, SymbolScope, SymbolTable},
     unparse::UnparseExpr,
@@ -270,23 +270,6 @@ impl FromStr for FutureFeature {
 enum ComprehensionSymbolSource {
     Child,
     Inlined,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct DeferredAnnotationKey {
-    range: TextRange,
-    node_index: Option<u32>,
-}
-
-impl From<&ast::StmtAnnAssign> for DeferredAnnotationKey {
-    fn from(stmt: &ast::StmtAnnAssign) -> Self {
-        // Parsed statements have distinct ranges. Python AST input may put
-        // different statements at the same location, but has distinct IDs.
-        Self {
-            range: stmt.range,
-            node_index: stmt.node_index.load().as_u32(),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -2618,22 +2601,12 @@ impl<'warnings> Compiler<'warnings> {
                 }
 
                 if let FBlockDatum::FinallyBody(ref body) = info.fb_datum {
-                    // This is an extra copy of the finally body, emitted for the
-                    // path that leaves the try block early. Nested scopes are
-                    // handed out by position, and the cursors are still inside
-                    // the try block's own run of scopes here, so seek them to the
-                    // ones this body opened before compiling it. The try
-                    // statement emits its own copies from the same place
-                    // afterwards, so put the cursors back when the copy is done.
+                    // Reuse the scopes registered for this finally body,
+                    // rather than assuming distinct source lines identify
+                    // preceding clauses (which is false for synthetic ASTs).
                     let symbol_table_cursors = self.current_symbol_table_cursors();
                     if let Some(first) = body.first() {
-                        let line = self
-                            .source_file
-                            .to_source_code()
-                            .line_index(first.range().start())
-                            .get()
-                            .to_u32();
-                        self.seek_symbol_table_cursors_to_line(line);
+                        self.seek_symbol_table_cursors_to_finally(AstNodeKey::new(first));
                     }
                     self.compile_statements(body)?;
                     self.set_symbol_table_cursors(symbol_table_cursors);
@@ -5348,7 +5321,7 @@ impl<'warnings> Compiler<'warnings> {
                 && let ast::Expr::Name(ast::ExprName { id, .. }) = stmt.target.as_ref()
             {
                 lexical_annotations.insert(
-                    DeferredAnnotationKey::from(stmt),
+                    AstNodeKey::new(stmt),
                     (stmt, id, self.current_symbol_table_cursors()),
                 );
             }
@@ -8092,7 +8065,7 @@ impl<'warnings> Compiler<'warnings> {
                     index
                 });
                 code.deferred_annotations
-                    .push((DeferredAnnotationKey::from(stmt), conditional_index));
+                    .push((AstNodeKey::new(stmt), conditional_index));
 
                 if let Some(index) = conditional_index {
                     self.restore_source_span(loc);
@@ -10239,21 +10212,14 @@ impl<'warnings> Compiler<'warnings> {
         table.next_inlined_comprehension_block = cursors.inlined_comprehension_block;
     }
 
-    /// Advance the nested-scope cursors to the first scope that begins on or
-    /// after `line_number`.
-    ///
-    /// A statement list can be compiled more than once — `finally` bodies are
-    /// re-emitted on every path that leaves the try block early — and each copy
-    /// has to be handed the same scopes as the last. Positioning by line works
-    /// because `finally` is the last clause of its statement: every scope the
-    /// preceding clauses opened begins on an earlier line than the body being
-    /// re-compiled, and every scope that body opens begins on its own line or
-    /// later.
-    fn seek_symbol_table_cursors_to_line(&mut self, line_number: u32) {
-        fn seek(tables: &[SymbolTable], cursor: &mut usize, line_number: u32) {
+    /// CPython looks up each scope by AST identity. For the cursor-based
+    /// representation, use the symbol scan's creation-order boundary for
+    /// this finally body, including scopes moved by comprehension inlining.
+    fn seek_symbol_table_cursors_to_finally(&mut self, key: AstNodeKey) {
+        fn seek(tables: &[SymbolTable], cursor: &mut usize, first_block: usize) {
             while tables
                 .get(*cursor)
-                .is_some_and(|table| table.line_number < line_number)
+                .is_some_and(|table| table.block_index < first_block)
             {
                 *cursor += 1;
             }
@@ -10263,16 +10229,24 @@ impl<'warnings> Compiler<'warnings> {
             .symbol_table_stack
             .last_mut()
             .expect("no current symbol table");
-        seek(&table.sub_tables, &mut table.next_sub_table, line_number);
+        let Some(first_block) = table
+            .finally_scope_starts
+            .as_ref()
+            .and_then(|starts| starts.get(&key))
+            .copied()
+        else {
+            return;
+        };
+        seek(&table.sub_tables, &mut table.next_sub_table, first_block);
         seek(
             &table.hidden_annotation_blocks,
             &mut table.next_hidden_annotation_block,
-            line_number,
+            first_block,
         );
         seek(
             &table.inlined_comprehension_blocks,
             &mut table.next_inlined_comprehension_block,
-            line_number,
+            first_block,
         );
     }
 

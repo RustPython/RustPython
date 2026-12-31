@@ -295,31 +295,8 @@ mod _locale {
         Ok(pystr_from_bytes(vm, &bytes))
     }
 
-    #[cfg(windows)]
     #[pyfunction]
     fn getencoding() -> String {
-        let acp = host_locale::acp();
-        format!("cp{acp}")
-    }
-
-    #[cfg(not(windows))]
-    #[pyfunction]
-    fn getencoding() -> String {
-        #[cfg(any(
-            target_os = "wasi",
-            all(
-                unix,
-                not(any(target_os = "ios", target_os = "android", target_os = "redox"))
-            )
-        ))]
-        {
-            if let Some(codeset) = host_locale::nl_langinfo_codeset()
-                && let Ok(s) = core::str::from_utf8(&codeset)
-                && !s.is_empty()
-            {
-                return s.to_string();
-            }
-        }
-        "UTF-8".to_string()
+        host_locale::encoding_name()
     }
 }
