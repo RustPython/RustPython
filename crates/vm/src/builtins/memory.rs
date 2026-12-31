@@ -1638,6 +1638,8 @@ pub(crate) fn buffer_owner(mut obj: &PyObject) -> &PyObject {
             &wrapper.view.obj
         } else if let Some(window) = obj.downcast_ref::<PyBufferWindow>() {
             &window.source.obj
+        } else if let Some(source) = crate::stdlib::_io::bytesio_buffer_owner(obj) {
+            source
         } else {
             return obj;
         };

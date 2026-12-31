@@ -221,6 +221,66 @@ def test_bytesio_init_and_writelines_use_native_write():
 test_bytesio_init_and_writelines_use_native_write()
 
 
+def test_bytesio_buffer_exporter():
+    import _io
+    import weakref
+
+    stream = BytesIO(b"abcd")
+    first = stream.getbuffer()
+    second = stream.getbuffer()
+    exporter = first.obj
+    assert type(exporter) is _io._BytesIOBuffer
+    assert exporter is not stream
+    assert second.obj is not exporter
+    with first[1:] as sliced:
+        assert sliced.obj is exporter
+    assert bytes(exporter) == b"abcd"
+
+    # An independently acquired view retains the source's export count.
+    with memoryview(exporter) as another:
+        assert another.obj is exporter
+        first.release()
+        second.release()
+        another[0] = ord("z")
+        with assert_raises(BufferError):
+            stream.close()
+
+    # A retained exporter can acquire the owner's current storage after the
+    # previous views are released, including after the stream has resized.
+    stream.seek(0)
+    assert stream.write(b"longer") == 6
+    with memoryview(exporter) as another, stream.getbuffer() as other:
+        assert bytes(another) == b"longer"
+        stream.seek(0)
+        # Distinct exporters can reference the same underlying buffer.
+        assert stream.readinto(other[1:]) == 5
+        assert bytes(another) == b"llonge"
+        another[1:] = other[:-1]
+        assert bytes(another) == b"lllong"
+        assert another == other
+
+    ref = weakref.ref(stream)
+    del stream
+    gc.collect()
+    assert ref() is not None
+    with memoryview(exporter) as another:
+        assert bytes(another) == b"lllong"
+    del another, other, first, second, exporter
+    gc.collect()
+    assert ref() is None
+
+    # The exporter also participates in GC when the stream holds its view.
+    stream = BytesIO(b"cycle")
+    stream.view = stream.getbuffer()
+    ref = weakref.ref(stream)
+    del stream
+    gc.collect()
+    assert ref() is None
+
+
+test_bytesio_buffer_exporter()
+
+
 def test_memory_stream_state_snapshot():
     for stream in (StringIO(), BytesIO()):
         assert stream.__getstate__()[-1] is None

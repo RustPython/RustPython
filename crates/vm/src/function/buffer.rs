@@ -201,10 +201,7 @@ impl ArgMemoryBuffer {
     /// view borrows the object it looks at, not itself.
     #[must_use]
     pub fn source_object(&self) -> &PyObject {
-        self.0
-            .obj
-            .downcast_ref::<crate::builtins::PyMemoryView>()
-            .map_or(&self.0.obj, |view| view.viewed_object())
+        crate::builtins::memory::buffer_owner(&self.0.obj)
     }
 }
 
