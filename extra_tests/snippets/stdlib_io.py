@@ -294,6 +294,38 @@ def test_bytesio_buffer_exporter():
 test_bytesio_buffer_exporter()
 
 
+def test_buffered_stream_raw_cycles():
+    import weakref
+
+    class Raw(BytesIO):
+        pass
+
+    for cls in (BufferedReader, BufferedWriter, BufferedRandom, BufferedRWPair):
+        # A buffered stream can be reachable from either of its raw streams.
+        for kind in (
+            ("reader", "writer", "shared") if cls is BufferedRWPair else ("reader",)
+        ):
+            reader = Raw(b"abc")
+            writer = reader if kind == "shared" else Raw()
+            stream = cls(reader, writer) if cls is BufferedRWPair else cls(reader)
+            assert gc.is_tracked(stream)
+            owner = writer if kind == "writer" else reader
+            owner.cycle = stream
+            ref = weakref.ref(stream)
+            owner_ref = weakref.ref(owner)
+            # An externally reachable stream keeps its raw owner alive.
+            del owner, reader, writer
+            gc.collect()
+            assert owner_ref() is not None
+            del stream
+            gc.collect()
+            assert ref() is None
+            assert owner_ref() is None
+
+
+test_buffered_stream_raw_cycles()
+
+
 def test_memory_stream_state_snapshot():
     for stream in (StringIO(), BytesIO()):
         assert stream.__getstate__()[-1] is None

@@ -2688,8 +2688,28 @@ mod _io {
         }
     }
 
+    // buffered_traverse / buffered_clear: each buffered stream owns exactly
+    // one raw reference. The byte buffer and cursor state contain no objects.
+    macro_rules! buffered_traverse {
+        ($($ty:ty),+ $(,)?) => {$(
+            // SAFETY: Visit only this payload's owned raw reference. The
+            // collector handles the instance dictionary and type separately.
+            unsafe impl Traverse for $ty {
+                fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+                    self.raw.traverse(tracer);
+                }
+
+                fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+                    out.extend(self.raw.store(None));
+                }
+            }
+        )+};
+    }
+
+    buffered_traverse!(BufferedReader, BufferedWriter, BufferedRandom);
+
     #[pyattr]
-    #[pyclass(name = "BufferedReader", base = _BufferedIOBase)]
+    #[pyclass(name = "BufferedReader", base = _BufferedIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct BufferedReader {
         _base: _BufferedIOBase,
@@ -2821,7 +2841,7 @@ mod _io {
     }
 
     #[pyattr]
-    #[pyclass(name = "BufferedWriter", base = _BufferedIOBase)]
+    #[pyclass(name = "BufferedWriter", base = _BufferedIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct BufferedWriter {
         _base: _BufferedIOBase,
@@ -2910,7 +2930,7 @@ mod _io {
     impl DefaultConstructor for BufferedWriter {}
 
     #[pyattr]
-    #[pyclass(name = "BufferedRandom", base = _BufferedIOBase)]
+    #[pyclass(name = "BufferedRandom", base = _BufferedIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct BufferedRandom {
         _base: _BufferedIOBase,
@@ -3063,12 +3083,26 @@ mod _io {
     }
 
     #[pyattr]
-    #[pyclass(name = "BufferedRWPair", base = _BufferedIOBase)]
+    #[pyclass(name = "BufferedRWPair", base = _BufferedIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct BufferedRWPair {
         _base: _BufferedIOBase,
         read: PyAtomicRef<Option<BufferedReader>>,
         write: PyAtomicRef<Option<BufferedWriter>>,
+    }
+
+    // SAFETY: The pair owns a separate reference to each buffered child.
+    // Their own traversal accounts for the raw streams.
+    unsafe impl Traverse for BufferedRWPair {
+        fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+            self.read.traverse(tracer);
+            self.write.traverse(tracer);
+        }
+
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            out.extend(self.read.store(None).map(PyRef::into_object));
+            out.extend(self.write.store(None).map(PyRef::into_object));
+        }
     }
 
     impl Default for BufferedRWPair {
