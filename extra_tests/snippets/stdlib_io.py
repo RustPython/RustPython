@@ -1997,6 +1997,8 @@ def test_buffered_pair_close_forwarding():
         (False, True, False),
         (False, False, True),
         (False, True, True),
+        (True, True, False),
+        (True, False, True),
         (True, True, True),
     ):
         events = []
