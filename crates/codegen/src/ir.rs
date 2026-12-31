@@ -296,7 +296,7 @@ pub struct CodeUnitMetadata {
     pub argcount: u32,                       // u_argcount
     pub posonlyargcount: u32,                // u_posonlyargcount
     pub kwonlyargcount: u32,                 // u_kwonlyargcount
-    pub firstlineno: OneIndexed,             // u_firstlineno
+    pub firstlineno: i32,                    // u_firstlineno
 }
 // use rustpython_parser_core::source_code::{LineNumber, SourceLocation};
 
@@ -862,10 +862,10 @@ fn instruction_info_from_python(
     loc: [i32; 4],
 ) -> InstructionInfo {
     let [lineno, col_offset, end_lineno, end_col_offset] = loc;
-    let lineno_override = match lineno.cmp(&0) {
-        core::cmp::Ordering::Less => Some(NO_LOCATION_OVERRIDE),
-        core::cmp::Ordering::Equal => Some(0),
-        core::cmp::Ordering::Greater => None,
+    let lineno_override = match lineno {
+        -1 => Some(NO_LOCATION_OVERRIDE),
+        0 => Some(0),
+        _ => None,
     };
     let line = if lineno > 0 {
         OneIndexed::new(lineno as usize).unwrap_or(OneIndexed::MIN)
@@ -2009,7 +2009,7 @@ impl Blocks {
         Ok(())
     }
 
-    fn resolve_line_numbers(&mut self, _firstlineno: OneIndexed) -> crate::InternalResult<()> {
+    fn resolve_line_numbers(&mut self, _firstlineno: i32) -> crate::InternalResult<()> {
         self.duplicate_exits_without_lineno()?;
         self.propagate_line_numbers();
         Ok(())
@@ -4089,7 +4089,7 @@ fn optimize_code_unit(
 fn optimize_cfg(
     metadata: &mut CodeUnitMetadata,
     blocks: &mut Blocks,
-    firstlineno: OneIndexed,
+    firstlineno: i32,
 ) -> crate::InternalResult<()> {
     // flowgraph.c optimize_cfg
     // optimize_cfg() starts with check_cfg() and raises
@@ -4168,7 +4168,7 @@ pub fn optimize_cfg_for_tests(
         argcount: 0,
         posonlyargcount: 0,
         kwonlyargcount: 0,
-        firstlineno: OneIndexed::MIN,
+        firstlineno: 1,
     };
     let mut blocks = Blocks::from([Block::default()]);
     optimize_code_unit(&mut metadata, &mut blocks, seq, None, nlocals, 0)?;
@@ -4237,12 +4237,12 @@ fn assemble_code_object(
     let assembled = assemble_emit(
         &mut instr_sequence,
         instruction_units,
-        first_line_number.get() as i32,
+        first_line_number,
         debug_ranges,
     )?;
     let locations = rustpython_compiler_core::marshal::try_linetable_to_locations(
         &assembled.linetable,
-        first_line_number.get() as i32,
+        first_line_number,
         assembled.instructions.len(),
     )
     .map_err(|_| InternalError::AllocationFailed)?;
@@ -4269,7 +4269,7 @@ fn assemble_code_object(
             arg_count: code_arg_count,
             kwonlyarg_count,
             source_path,
-            first_line_number: Some(first_line_number),
+            first_line_number,
             // Room for one value is always reserved, even where nothing is pushed.
             max_stackdepth: max_stackdepth.max(1),
             obj_name,
@@ -4333,8 +4333,6 @@ fn insert_prefix_instructions(
     debug_assert!(!blocks.is_empty());
     let entry = &mut blocks[0];
     let ncellvars = metadata.cellvars.len();
-    let firstlineno = metadata.firstlineno;
-    debug_assert!(firstlineno.get() > 0);
 
     if ncellvars > 0 {
         let nvars = metadata.varnames.len() + ncellvars;
@@ -7645,7 +7643,7 @@ mod tests {
                 argcount: 0,
                 posonlyargcount: 0,
                 kwonlyargcount: 0,
-                firstlineno: OneIndexed::MIN,
+                firstlineno: 1,
             },
             static_attributes: None,
             in_inlined_comp: false,
@@ -8734,7 +8732,7 @@ mod tests {
             .remove_unreachable()
             .expect("remove_unreachable succeeds");
         blocks
-            .resolve_line_numbers(OneIndexed::MIN)
+            .resolve_line_numbers(1)
             .expect("resolve_line_numbers succeeds");
 
         // CPython `duplicate_exits_without_lineno()` copies a shared exit block

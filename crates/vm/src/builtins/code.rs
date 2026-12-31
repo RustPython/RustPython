@@ -32,7 +32,7 @@ use core::{
 use num_traits::Zero;
 use rustpython_bigint::BigInt;
 use rustpython_common::wtf8::Wtf8Buf;
-use rustpython_compiler_core::{OneIndexed, bytecode::CodeUnits, bytecode::PyCodeLocationInfoKind};
+use rustpython_compiler_core::{bytecode::CodeUnits, bytecode::PyCodeLocationInfoKind};
 
 /// State for iterating through code address ranges
 struct PyCodeAddressRange<'a> {
@@ -947,13 +947,13 @@ impl PyCode {
     /// Line number for a byte offset, or -1 when the linetable has no line.
     pub fn addr2line(&self, lasti_bytes: i32) -> i32 {
         if lasti_bytes < 0 {
-            return self.code.first_line_number.map_or(-1, |n| n.get() as i32);
+            return self.code.first_line_number;
         }
         let linetable = self.code.linetable.as_ref();
         if linetable.is_empty() {
-            return self.code.first_line_number.map_or(-1, |n| n.get() as i32);
+            return self.code.first_line_number;
         }
-        let first_line = self.code.first_line_number.map_or(0, |n| n.get() as i32);
+        let first_line = self.code.first_line_number;
         let mut range = PyCodeAddressRange::new(linetable, first_line);
         while range.ar_end <= lasti_bytes {
             if !range.advance() {
@@ -983,7 +983,11 @@ impl PyCode {
         repr.push_wtf8(zelf.source_path().as_wtf8());
         repr.push_str(&format!(
             "\", line {}>",
-            code.first_line_number.map_or(-1, |n| n.get() as i32)
+            if code.first_line_number == 0 {
+                -1
+            } else {
+                code.first_line_number
+            }
         ));
         repr
     }
@@ -1284,11 +1288,7 @@ impl CodeConstructor {
                 "code: LOAD_FAST_AND_CLEAR oparg {index} out of range"
             ))
         })?;
-        let first_line_number = if self.firstlineno > 0 {
-            OneIndexed::new(self.firstlineno as usize)
-        } else {
-            None
-        };
+        let first_line_number = self.firstlineno;
         // `locations` duplicates `linetable`. It can be removed once every reader
         // uses the linetable only.
         let linetable = self.linetable.as_bytes();
@@ -1302,7 +1302,7 @@ impl CodeConstructor {
             }
             _ => rustpython_compiler_core::marshal::linetable_to_locations(
                 linetable,
-                first_line_number.map_or(0, |line| line.get() as i32),
+                first_line_number,
                 instructions.len(),
             ),
         };
@@ -1449,7 +1449,7 @@ impl Py<PyCode> {
             code.posonlyarg_count as PyUHash,
             code.kwonlyarg_count as PyUHash,
             code.flags.bits() as PyUHash,
-            code.first_line_number.map_or(0, |n| n.get()) as PyUHash,
+            code.first_line_number as PyUHash,
             code.instructions.len() as PyUHash,
         ] {
             scramble(value);
@@ -1491,8 +1491,8 @@ impl Py<PyCode> {
     }
 
     #[pygetset]
-    fn co_firstlineno(&self) -> u32 {
-        self.code.first_line_number.map_or(0, |n| n.get() as _)
+    fn co_firstlineno(&self) -> i32 {
+        self.code.first_line_number
     }
 
     #[pygetset]
@@ -1584,7 +1584,7 @@ impl Py<PyCode> {
         let mut lines = Vec::new();
 
         if !linetable.is_empty() {
-            let first_line = self.code.first_line_number.map_or(0, |n| n.get() as i32);
+            let first_line = self.code.first_line_number;
             let mut range = PyCodeAddressRange::new(linetable, first_line);
 
             // Process all address ranges and merge consecutive entries with same line
@@ -1654,7 +1654,7 @@ impl Py<PyCode> {
 
         if !linetable.is_empty() {
             let mut reader = LineTableReader::new(linetable);
-            let mut line = self.code.first_line_number.map_or(0, |n| n.get() as i32);
+            let mut line = self.code.first_line_number;
 
             while !reader.at_end() {
                 let first_byte = match reader.read_byte() {
@@ -1887,11 +1887,10 @@ impl Py<PyCode> {
             .co_flags
             .map(|value| value.0)
             .unwrap_or(self.code.flags.bits() as i32);
-        let firstlineno = args.co_firstlineno.map(|value| value.0).unwrap_or_else(|| {
-            self.code
-                .first_line_number
-                .map_or(0, |line| line.get() as i32)
-        });
+        let firstlineno = args
+            .co_firstlineno
+            .map(|value| value.0)
+            .unwrap_or(self.code.first_line_number);
         for (name, value) in [
             ("co_argcount", argcount),
             ("co_posonlyargcount", posonlyargcount),

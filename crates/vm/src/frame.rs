@@ -1144,7 +1144,7 @@ impl InterpreterFrame {
                 | bytecode::CodeFlags::COROUTINE
                 | bytecode::CodeFlags::ASYNC_GENERATOR,
         ) {
-            code.first_line_number.map_or(0, |line| line.get() as u32)
+            code.first_line_number.max(0) as u32
         } else {
             0
         };
@@ -2146,10 +2146,9 @@ impl FrameObject {
         let lasti = self.lasti() as usize;
         if lasti == 0 {
             return SourceLocation {
-                line: self
-                    .iframe()
-                    .code()
-                    .first_line_number
+                line: usize::try_from(self.iframe().code().first_line_number)
+                    .ok()
+                    .and_then(OneIndexed::new)
                     .unwrap_or(OneIndexed::MIN),
                 character_offset: OneIndexed::from_zero_indexed(0),
             };

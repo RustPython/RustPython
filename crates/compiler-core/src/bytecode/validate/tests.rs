@@ -53,7 +53,7 @@ fn code_object(
         arg_count: 0,
         kwonlyarg_count: 0,
         source_path: String::new(),
-        first_line_number: None,
+        first_line_number: 0,
         max_stackdepth: stacksize,
         obj_name: String::new(),
         qualname: String::new(),

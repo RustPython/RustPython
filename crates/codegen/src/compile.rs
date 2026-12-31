@@ -1189,7 +1189,7 @@ impl<'warnings> Compiler<'warnings> {
                 argcount: 0,
                 posonlyargcount: 0,
                 kwonlyargcount: 0,
-                firstlineno: OneIndexed::MIN,
+                firstlineno: 1,
             },
             static_attributes: None,
             in_inlined_comp: false,
@@ -1967,7 +1967,7 @@ impl<'warnings> Compiler<'warnings> {
         name: &str,
         scope_type: CompilerScope,
         key: usize, // Symbol table stack index used like CPython's scope key.
-        lineno: u32,
+        lineno: i32,
     ) -> CompileResult<()> {
         // Allocate a new compiler unit
 
@@ -2142,7 +2142,7 @@ impl<'warnings> Compiler<'warnings> {
                 argcount: arg_count,
                 posonlyargcount: posonlyarg_count,
                 kwonlyargcount: kwonlyarg_count,
-                firstlineno: OneIndexed::new(lineno as usize).unwrap_or(OneIndexed::MIN),
+                firstlineno: lineno,
             },
             static_attributes: if scope_type == CompilerScope::Class {
                 Some(IndexSet::default())
@@ -2177,18 +2177,30 @@ impl<'warnings> Compiler<'warnings> {
     fn emit_scope_prefix(
         &mut self,
         scope_type: CompilerScope,
-        lineno: u32,
+        lineno: i32,
         is_generator: bool,
     ) -> CompileResult<ir::InstructionInfo> {
         Ok({
+            let location = SourceLocation {
+                line: usize::try_from(lineno)
+                    .ok()
+                    .and_then(OneIndexed::new)
+                    .unwrap_or(OneIndexed::MIN),
+                character_offset: OneIndexed::MIN,
+            };
+            // The navigation location is one-indexed; retain explicit
+            // nonpositive AST coordinates in the emitted line table.
+            let semantic_location = (lineno <= 0).then_some(SourceLocationRange {
+                line: lineno,
+                end_line: lineno,
+                col: 0,
+                end_col: 0,
+            });
+
             // Add the generator prefix instructions.
             if is_generator {
                 // RETURN_GENERATOR + POP_TOP have a net stack effect of 0, because
                 // RETURN_GENERATOR pushes the generator before returning.
-                let location = SourceLocation {
-                    line: OneIndexed::new(lineno as usize).unwrap_or(OneIndexed::MIN),
-                    character_offset: OneIndexed::MIN,
-                };
                 for instr in [Instruction::ReturnGenerator, Instruction::PopTop] {
                     self.cpython_cfg_builder_addop(ir::InstructionInfo {
                         instr: instr.into(),
@@ -2197,7 +2209,7 @@ impl<'warnings> Compiler<'warnings> {
                         location,
                         end_location: location,
                         except_handler: None,
-                        semantic_location: None,
+                        semantic_location,
                         lineno_override: Some(ir::LINE_ONLY_LOCATION_OVERRIDE),
                     })?;
                 }
@@ -2205,18 +2217,8 @@ impl<'warnings> Compiler<'warnings> {
 
             // CPython: LOCATION(lineno, lineno, 0, 0)
             // Module scope: loc.lineno = 0 (before the first line)
-            let lineno_override = if scope_type == CompilerScope::Module {
-                Some(0)
-            } else {
-                None
-            };
-
-            // Use lineno for location (col = 0 as in CPython)
-            let location = SourceLocation {
-                line: OneIndexed::new(lineno as usize).unwrap_or(OneIndexed::MIN),
-                character_offset: OneIndexed::MIN, // col = 0
-            };
-            let end_location = location; // end_lineno = lineno, end_col = 0
+            let lineno_override = (scope_type == CompilerScope::Module).then_some(0);
+            let end_location = location;
             let except_handler = None;
 
             let resume = ir::InstructionInfo {
@@ -2229,7 +2231,7 @@ impl<'warnings> Compiler<'warnings> {
                 location,
                 end_location,
                 except_handler,
-                semantic_location: None,
+                semantic_location,
                 lineno_override,
             };
             self.cpython_cfg_builder_addop(resume)?;
@@ -2269,10 +2271,10 @@ impl<'warnings> Compiler<'warnings> {
         let key = self.symbol_table_stack.len() - 1;
 
         // Get the line number
-        let lineno = self.get_source_line_number().get();
+        let lineno = self.get_source_line_number();
 
         // Call enter_scope which does most of the work
-        self.enter_scope(obj_name, scope_type, key, lineno.to_u32())?;
+        self.enter_scope(obj_name, scope_type, key, lineno)?;
 
         // Override the values that push_output sets explicitly
         // enter_scope sets default values based on scope_type, but push_output
@@ -2379,13 +2381,8 @@ impl<'warnings> Compiler<'warnings> {
 
         self.restore_source_span(loc);
         let key = self.symbol_table_stack.len() - 1;
-        let lineno = self.get_source_line_number().get();
-        self.enter_scope(
-            "__annotate__",
-            CompilerScope::Annotation,
-            key,
-            lineno.to_u32(),
-        )?;
+        let lineno = self.get_source_line_number();
+        self.enter_scope("__annotate__", CompilerScope::Annotation, key, lineno)?;
 
         // enter_scope() qualified the scope by the enclosing scope only; redo it
         // now that the annotated function is known. Only signature annotations
@@ -3948,7 +3945,7 @@ impl<'warnings> Compiler<'warnings> {
                 if let Some(type_params) = type_params {
                     self.push_symbol_table()?;
                     let key = self.symbol_table_stack.len() - 1;
-                    let lineno = self.get_source_line_number().get().to_u32();
+                    let lineno = self.get_source_line_number();
                     let scope_name = format!("<generic parameters of {name_string}>");
                     self.enter_scope(&scope_name, CompilerScope::TypeParams, key, lineno)?;
 
@@ -4117,7 +4114,7 @@ impl<'warnings> Compiler<'warnings> {
 
         // Get the current symbol table
         let key = self.symbol_table_stack.len() - 1;
-        let lineno = self.get_source_line_number().get().to_u32();
+        let lineno = self.get_source_line_number();
 
         // Enter scope with the type parameter name
         self.enter_scope(name, CompilerScope::TypeVariable, key, lineno)?;
@@ -4177,7 +4174,7 @@ impl<'warnings> Compiler<'warnings> {
 
         self.push_symbol_table()?;
         let key = self.symbol_table_stack.len() - 1;
-        let lineno = self.get_source_line_number().get().to_u32();
+        let lineno = self.get_source_line_number();
         self.enter_scope(alias_name, CompilerScope::TypeAlias, key, lineno)?;
         self.configure_annotation_format_parameter()?;
         self.emit_format_validation()?;
@@ -5294,13 +5291,8 @@ impl<'warnings> Compiler<'warnings> {
         // Enter annotation scope for code generation
         self.restore_source_span(loc);
         let key = self.symbol_table_stack.len() - 1;
-        let lineno = self.get_source_line_number().get();
-        self.enter_scope(
-            "__annotate__",
-            CompilerScope::Annotation,
-            key,
-            lineno.to_u32(),
-        )?;
+        let lineno = self.get_source_line_number();
+        self.enter_scope("__annotate__", CompilerScope::Annotation, key, lineno)?;
 
         // Keep the internal ".format" name; the final code object
         // exposes this parameter as "format".
@@ -5807,7 +5799,7 @@ impl<'warnings> Compiler<'warnings> {
         name: &str,
         body: &[ast::Stmt],
         type_params: Option<&ast::TypeParams>,
-        firstlineno: u32,
+        firstlineno: i32,
         firstlineno_source_line: u32,
         class_span: CompilerSourceSpan,
     ) -> CompileResult<CodeObject> {
@@ -5830,8 +5822,8 @@ impl<'warnings> Compiler<'warnings> {
         let class_body_prefix_span = CompilerSourceSpan {
             range: class_body_prefix_range,
             location: class_span.location.map(|_| SourceLocationRange {
-                line: firstlineno.to_i32().expect("validated first line"),
-                end_line: firstlineno.to_i32().expect("validated first line"),
+                line: firstlineno,
+                end_line: firstlineno,
                 col: 0,
                 end_col: 0,
             }),
@@ -5994,16 +5986,17 @@ impl<'warnings> Compiler<'warnings> {
         let firstlineno_span = decorator_list.first().map_or(statement_span, |decorator| {
             self.node_span(&decorator.expression)
         });
-        let firstlineno = firstlineno_span
-            .location
-            .and_then(|loc| u32::try_from(loc.line).ok())
-            .unwrap_or_else(|| {
+        let firstlineno = firstlineno_span.location.map_or_else(
+            || {
                 self.source_file
                     .to_source_code()
                     .line_index(firstlineno_span.range.start())
                     .get()
-                    .to_u32()
-            });
+                    .to_i32()
+                    .unwrap_or(i32::MAX)
+            },
+            |loc| loc.line,
+        );
         let firstlineno_source_line = self
             .source_file
             .to_source_code()
@@ -10315,8 +10308,8 @@ impl<'warnings> Compiler<'warnings> {
         self.symbol_table_stack.push(table);
 
         let key = self.symbol_table_stack.len() - 1;
-        let lineno = self.get_source_line_number().get();
-        self.enter_scope(obj_name, scope_type, key, lineno.to_u32())?;
+        let lineno = self.get_source_line_number();
+        self.enter_scope(obj_name, scope_type, key, lineno)?;
 
         if let Some(info) = self.code_stack.last_mut() {
             info.flags = flags
@@ -12081,16 +12074,20 @@ impl<'warnings> Compiler<'warnings> {
         Some(self.node_span(statement.value.as_ref()))
     }
 
-    fn get_source_line_number(&mut self) -> OneIndexed {
-        if let Some(location) = self.current_source_span.location
-            && let Ok(line) = usize::try_from(location.line)
-            && let Some(line) = OneIndexed::new(line)
-        {
-            return line;
-        }
-        self.source_file
-            .to_source_code()
-            .line_index(self.current_source_span.range.start())
+    /// CPython's scope first line is a signed AST coordinate, not a
+    /// one-indexed navigation offset into the input source file.
+    fn get_source_line_number(&self) -> i32 {
+        self.current_source_span.location.map_or_else(
+            || {
+                self.source_file
+                    .to_source_code()
+                    .line_index(self.current_source_span.range.start())
+                    .get()
+                    .to_i32()
+                    .unwrap_or(i32::MAX)
+            },
+            |location| location.line,
+        )
     }
 
     fn mark_generator(&mut self) {
@@ -16841,7 +16838,7 @@ def continues(xs):
         )
         .expect("class body with table lines past the source text should compile");
         let class_code = find_code(&code, "C").expect("missing class code");
-        assert_eq!(class_code.first_line_number.unwrap().get(), 1000);
+        assert_eq!(class_code.first_line_number, 1000);
     }
 
     #[test]
@@ -16858,7 +16855,7 @@ def f[T](): pass
 
         // codegen_function() passes firstlineno, not LOC(s).lineno, to
         // the generic-parameters scope.
-        assert_eq!(type_params.first_line_number.unwrap().get(), 2);
+        assert_eq!(type_params.first_line_number, 2);
     }
 
     #[test]
@@ -17082,7 +17079,7 @@ class C[T]: pass
 
         // codegen_class() also enters the generic-parameters scope with
         // firstlineno, which is the first decorator line when decorators exist.
-        assert_eq!(type_params.first_line_number.unwrap().get(), 2);
+        assert_eq!(type_params.first_line_number, 2);
     }
 
     #[test]

@@ -601,7 +601,8 @@ pub struct UnverifiedCodeObject<C: Constant = ConstantData> {
     pub arg_count: u32,
     pub kwonlyarg_count: u32,
     pub source_path: C::Name,
-    pub first_line_number: Option<OneIndexed>,
+    /// Signed CPython co_firstlineno (synthetic AST locations may be zero or negative).
+    pub first_line_number: i32,
     pub max_stackdepth: u32,
     /// Name of the object that created this code object
     pub obj_name: C::Name,
@@ -1704,7 +1705,11 @@ impl<C: Constant> fmt::Debug for CodeObject<C> {
             "<code object {} at ??? file {:?}, line {}>",
             self.obj_name.as_ref(),
             self.source_path.as_ref(),
-            self.first_line_number.map_or(-1, |x| x.get() as i32)
+            if self.first_line_number == 0 {
+                -1
+            } else {
+                self.first_line_number
+            }
         )
     }
 }
@@ -1796,7 +1801,7 @@ mod tests {
             arg_count: 0,
             kwonlyarg_count: 0,
             source_path: String::from("<test>"),
-            first_line_number: Some(OneIndexed::MIN),
+            first_line_number: 1,
             max_stackdepth: 1,
             obj_name: String::from("<test>"),
             qualname: String::from("<test>"),
