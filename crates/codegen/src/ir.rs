@@ -6275,7 +6275,10 @@ fn write_location_info_long_form(
     write_location_first_byte(linetable, PyCodeLocationInfoKind::Long as u8, length);
     write_location_signed_varint(linetable, line_delta);
     debug_assert!(loc.end_line >= loc.line);
-    write_location_varint(linetable, (loc.end_line - loc.line) as u32);
+    write_location_varint(
+        linetable,
+        (i64::from(loc.end_line) - i64::from(loc.line)) as u32,
+    );
     write_location_varint(
         linetable,
         if loc.col < 0 { 0 } else { (loc.col as u32) + 1 },
@@ -6324,7 +6327,13 @@ fn write_location_info_entry(
         return Ok(());
     }
 
-    let line_delta = loc.line - *prev_line;
+    // The linetable stores sign and magnitude in a u32 varint. Its
+    // signed range excludes i32::MIN as well as wider deltas.
+    let line_delta = loc
+        .line
+        .checked_sub(*prev_line)
+        .filter(|delta| *delta != i32::MIN)
+        .ok_or(InternalError::LocationDeltaOutOfRange)?;
     let column = loc.col;
     let end_column = loc.end_col;
     if !debug_ranges
@@ -7238,6 +7247,60 @@ pub(crate) fn fix_cell_offsets(
 mod tests {
     use super::*;
     use rustpython_compiler_core::bytecode::Arg;
+
+    #[test]
+    fn location_encoder_rejects_unrepresentable_signed_deltas() {
+        for debug_ranges in [false, true] {
+            for (previous, next) in [(-i32::MAX, 2), (0, i32::MIN), (i32::MAX, -2)] {
+                let mut table = Vec::with_capacity(64);
+                let mut line = previous;
+                let location = LineTableLocation {
+                    line: next,
+                    end_line: next,
+                    col: 0,
+                    end_col: 0,
+                };
+                assert!(matches!(
+                    write_location_info_entry(&mut table, location, 1, &mut line, debug_ranges),
+                    Err(InternalError::LocationDeltaOutOfRange)
+                ));
+                assert!(table.is_empty());
+                assert_eq!(line, previous);
+            }
+            for (previous, next) in [(-i32::MAX, 0), (i32::MAX, 0)] {
+                let mut table = Vec::with_capacity(64);
+                let mut line = previous;
+                let location = LineTableLocation {
+                    line: next,
+                    end_line: next,
+                    col: 0,
+                    end_col: 0,
+                };
+                write_location_info_entry(&mut table, location, 1, &mut line, debug_ranges)
+                    .unwrap();
+                assert_eq!(line, next);
+                assert_eq!(table.len(), if debug_ranges { 10 } else { 7 });
+            }
+        }
+    }
+
+    #[test]
+    fn location_encoder_preserves_unsigned_end_line_delta() {
+        let mut table = Vec::with_capacity(64);
+        let mut line = -i32::MAX;
+        let location = LineTableLocation {
+            line,
+            end_line: i32::MAX,
+            col: 0,
+            end_col: 0,
+        };
+        write_location_info_entry(&mut table, location, 1, &mut line, true).unwrap();
+        let mut expected = vec![(PyCodeLocationInfoKind::Long as u8) << 3 | 0x80, 0];
+        write_varint(&mut expected, u32::MAX - 1);
+        expected.extend([1, 1]);
+        assert_eq!(table, expected);
+        assert_eq!(line, location.line);
+    }
 
     #[test]
     fn assembler_counts_jump_widening_extended_args_and_inline_caches() {

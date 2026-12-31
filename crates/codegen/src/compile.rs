@@ -733,6 +733,14 @@ fn compiler_name_index(cache: &mut IndexSet<String>, name: &str) -> CompileResul
 fn propagate_internal<T>(zelf: &Compiler<'_>, result: InternalResult<T>) -> CompileResult<T> {
     match result {
         Err(InternalError::AllocationFailed) => Err(memory_error()),
+        Err(InternalError::LocationDeltaOutOfRange) => Err(CodegenError {
+            error: CodegenErrorType::AstLocation(
+                rustpython_compiler_core::AstLocationError::CoordinateOverflow,
+            ),
+            location: None,
+            end_location: None,
+            source_path: zelf.source_file.name().to_owned(),
+        }),
         result => Ok(unwrap_internal(zelf, result)),
     }
 }
@@ -16764,6 +16772,55 @@ def continues(xs):
                 }
             }
         }
+    }
+
+    #[test]
+    fn mixed_signed_scope_line_overflow_reports_ast_location_error() {
+        let source = "class C:\n    pass\n";
+        let source_file = SourceFileBuilder::new("source_path", source).finish();
+        let ast = ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
+            .unwrap()
+            .into_syntax();
+        let ast::Mod::Module(module) = &ast else {
+            unreachable!();
+        };
+        let ast::Stmt::ClassDef(class) = &module.body[0] else {
+            unreachable!();
+        };
+        let mut locations = AstLocations::default();
+        for (node, line, col, end_col) in [
+            (module.node_index(), 1, 0, 8),
+            (class.node_index(), -i32::MAX, 0, 8),
+            (class.name.node_index(), -i32::MAX, 6, 7),
+            (class.body[0].node_index(), 2, 4, 8),
+        ] {
+            let id = locations
+                .allocate(Some(SourceLocationRange {
+                    line,
+                    end_line: line,
+                    col,
+                    end_col,
+                }))
+                .unwrap();
+            node.set(ast::NodeIndex::from(id));
+        }
+        let error = compile_ast_with_syntax_warning_handler(
+            AstInput {
+                ast,
+                source_file,
+                locations: Some(locations),
+            },
+            Mode::Exec,
+            CompileOpts::default(),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.error,
+            CodegenErrorType::AstLocation(
+                rustpython_compiler_core::AstLocationError::CoordinateOverflow
+            )
+        ));
     }
 
     #[test]
