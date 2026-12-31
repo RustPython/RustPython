@@ -17,7 +17,7 @@ use crate::{
     class::StaticType,
     function::{FuncArgs, PySetterValue},
     protocol::{BufferDescriptor, PyBuffer, PyNumberMethods, PySequenceMethods},
-    types::{AsBuffer, AsNumber, AsSequence, Callable, Constructor, Initializer},
+    types::{AsBuffer, AsNumber, AsSequence, Callable, Constructor},
     vm::thread::{PyOperation, with_current_vm},
 };
 #[cfg(windows)]
@@ -219,10 +219,11 @@ fn convert_arg_for_call(
 #[repr(transparent)]
 pub(super) struct PyCFuncPtrType(PyType);
 
-impl Initializer for PyCFuncPtrType {
-    type Args = FuncArgs;
-
-    fn init(zelf: &Py<Self>, _args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+#[pyclass(flags(IMMUTABLETYPE), with(AsSequence))]
+impl PyCFuncPtrType {
+    #[pyslot]
+    fn slot_init(zelf: &PyObject, _args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let zelf: &Py<Self> = zelf.try_to_ref(vm)?;
         let obj: PyObjectRef = zelf.to_owned().into();
         let new_type: PyTypeRef = obj
             .downcast()
@@ -250,10 +251,7 @@ impl Initializer for PyCFuncPtrType {
         let _ = new_type.init_traced_type_data(stg_info);
         Ok(())
     }
-}
 
-#[pyclass(flags(IMMUTABLETYPE), with(AsSequence, Initializer))]
-impl PyCFuncPtrType {
     #[pymethod]
     fn from_param(zelf: PyTypeRef, value: PyObjectRef, vm: &VirtualMachine) -> PyResult {
         if value.is_instance(zelf.as_object(), vm)? {

@@ -2183,16 +2183,7 @@ pub(crate) fn drop_kwargs_if_init_overridden(
     args
 }
 
-pub trait DefaultConstructor: PyPayload + Default + core::fmt::Debug {
-    fn construct_and_init(args: Self::Args, vm: &VirtualMachine) -> PyResult<PyRef<Self>>
-    where
-        Self: Initializer,
-    {
-        let this = Self::default().into_ref(&vm.ctx);
-        Self::init(&this, args, vm)?;
-        Ok(this)
-    }
-}
+pub trait DefaultConstructor: PyPayload + Default + core::fmt::Debug {}
 
 impl<T> Constructor for T
 where
@@ -2209,20 +2200,40 @@ where
     }
 }
 
-#[pyclass]
-pub trait Initializer: PyPayload {
-    type Args: FromArgs;
+/// Legacy adapter for the Python `__init__` slot.
+///
+/// This trait does nothing any more. Remove `Initializer` from `with(...)`.
+/// For typed arguments, define
+/// `#[pymethod] fn __init__(zelf: &Py<Self>, args: Args, vm: &VirtualMachine) -> PyResult<()>`
+/// in the class's `#[pyclass]` impl. For raw `FuncArgs`, define
+/// `#[pyslot] fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()>`.
+///
+/// ```ignore
+/// #[pyclass]
+/// impl MyType {
+///     #[pymethod]
+///     fn __init__(zelf: &Py<Self>, args: MyArgs, vm: &VirtualMachine) -> PyResult<()> {
+///         todo!()
+///     }
+/// }
+/// ```
+///
+/// ```ignore
+/// #[pyclass]
+/// impl MyType {
+///     #[pyslot]
+///     fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+///         let zelf: &Py<Self> = zelf.try_to_ref(vm)?;
+///         todo!()
+///     }
+/// }
+/// ```
+#[deprecated(
+    note = "Define #[pymethod] fn __init__(zelf: &Py<Self>, args: Args, vm: &VirtualMachine) -> PyResult<()> for typed arguments, or #[pyslot] fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> for raw FuncArgs"
+)]
+pub trait Initializer {}
 
-    #[inline]
-    #[pyslot]
-    fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-        invoke_typed_initializer::<Self, Self::Args, false>(zelf, args, vm, Self::init)
-    }
-
-    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()>;
-}
-
-// Shared by the trait and by the typed #[pymethod] slot wrapper.
+// Used by the typed #[pymethod] slot wrapper.
 // Extra keywords are ignored when DROP_KWARGS_WHEN_NEW_OVERRIDDEN is set and a
 // subclass replaced tp_new. Removed kwargs stay alive until init returns.
 #[doc(hidden)]

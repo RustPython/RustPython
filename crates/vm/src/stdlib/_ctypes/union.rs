@@ -5,7 +5,7 @@ use crate::convert::ToPyObject;
 use crate::function::{ArgBytesLike, ArgStrictInt, FuncArgs, OptionalArg, PySetterValue};
 use crate::protocol::{BufferDescriptor, PyBuffer, PySequenceMethods};
 use crate::stdlib::_warnings;
-use crate::types::{AsBuffer, AsSequence, Constructor, Initializer, SetAttr};
+use crate::types::{AsBuffer, AsSequence, Constructor, SetAttr};
 use crate::{AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine};
 use alloc::borrow::Cow;
 
@@ -54,7 +54,7 @@ impl Constructor for PyCUnionType {
         let stg_info = StgInfo::default();
         let _ = new_type.init_traced_type_data(stg_info);
 
-        // Note: _fields_ processing moved to Initializer::init()
+        // Note: _fields_ processing moved to slot_init
         Ok(new_class)
     }
 
@@ -63,10 +63,11 @@ impl Constructor for PyCUnionType {
     }
 }
 
-impl Initializer for PyCUnionType {
-    type Args = FuncArgs;
-
-    fn init(zelf: &crate::Py<Self>, _args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+#[pyclass(flags(BASETYPE), with(AsSequence, Constructor, SetAttr))]
+impl PyCUnionType {
+    #[pyslot]
+    fn slot_init(zelf: &PyObject, _args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let zelf: &Py<Self> = zelf.try_to_ref(vm)?;
         // Get the type as PyTypeRef by converting PyRef<Self> -> PyObjectRef -> PyRef<PyType>
         let obj: PyObjectRef = zelf.to_owned().into();
         let new_type: PyTypeRef = obj
@@ -132,9 +133,7 @@ impl Initializer for PyCUnionType {
 
         Ok(())
     }
-}
 
-impl PyCUnionType {
     /// Process _fields_ and create CField descriptors
     /// For Union, all fields start at offset 0
     fn process_fields(
@@ -350,10 +349,7 @@ impl PyCUnionType {
 
         Ok(())
     }
-}
 
-#[pyclass(flags(BASETYPE), with(AsSequence, Constructor, Initializer, SetAttr))]
-impl PyCUnionType {
     #[pygetset]
     fn __pointer_type__(zelf: PyTypeRef, vm: &VirtualMachine) -> PyResult {
         super::base::pointer_type_get(&zelf, vm)
@@ -614,10 +610,11 @@ impl PyCUnion {
     }
 }
 
-impl Initializer for PyCUnion {
-    type Args = FuncArgs;
-
-    fn init(zelf: &crate::Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+#[pyclass(flags(BASETYPE, IMMUTABLETYPE), with(Constructor, AsBuffer))]
+impl PyCUnion {
+    #[pyslot]
+    fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let zelf: &Py<Self> = zelf.try_to_ref(vm)?;
         // Struct_init: handle positional and keyword arguments
         let cls = zelf.class().to_owned();
 
@@ -639,12 +636,6 @@ impl Initializer for PyCUnion {
         Ok(())
     }
 }
-
-#[pyclass(
-    flags(BASETYPE, IMMUTABLETYPE),
-    with(Constructor, Initializer, AsBuffer)
-)]
-impl PyCUnion {}
 
 impl AsBuffer for PyCUnion {
     fn as_buffer(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<PyBuffer> {

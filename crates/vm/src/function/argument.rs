@@ -7,7 +7,10 @@ use crate::{
     object::{Traverse, TraverseFn},
 };
 use alloc::borrow::Cow;
-use core::ops::{Deref, DerefMut, RangeInclusive};
+use core::{
+    marker::PhantomData,
+    ops::{Deref, DerefMut, RangeInclusive},
+};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use std::hash::DefaultHasher;
@@ -422,7 +425,14 @@ impl FuncArgs {
                 // take_positional has just removed the failed argument, so N is
                 // nargs - remaining. Native receivers never enter FuncArgs.
                 let pos = nargs.saturating_sub(self.args.len());
-                return Err(e.into_exception(&arity, num_given, pos, callee, vm));
+                return Err(e.into_exception_with_parser(
+                    &arity,
+                    num_given,
+                    pos,
+                    callee,
+                    vm,
+                    T::FORCE_UNPACK_KEYWORDS,
+                ));
             }
         };
 
@@ -839,6 +849,15 @@ impl BindingShape {
             ));
         }
         let (name, parens) = call_form(callee.name, "function");
+        // Argument Clinic's zero-argument METH_METHOD wrapper checks both
+        // positional and keyword counts without entering UnpackKeywords.
+        if self.fixed == 0
+            && !self.var_positional
+            && !self.var_keyword
+            && (nargs != 0 || nkwargs != 0)
+        {
+            return Some(vm.new_type_error(format!("{name}{parens} takes no arguments")));
+        }
         if !self.anonymous_positional
             && !self.var_positional
             && !self.var_keyword
@@ -1119,6 +1138,18 @@ impl ArgumentError {
         callee: Callee,
         vm: &VirtualMachine,
     ) -> PyBaseExceptionRef {
+        self.into_exception_with_parser(arity, num_given, pos, callee, vm, false)
+    }
+
+    fn into_exception_with_parser(
+        self,
+        arity: &RangeInclusive<usize>,
+        num_given: usize,
+        pos: usize,
+        callee: Callee,
+        vm: &VirtualMachine,
+        force_unpack_keywords: bool,
+    ) -> PyBaseExceptionRef {
         match self {
             Self::TooFewArgs => callee.wrong_arity(arity, true, num_given, vm),
             Self::TooManyArgs => callee.wrong_arity(arity, false, num_given, vm),
@@ -1133,7 +1164,9 @@ impl ArgumentError {
                 if callee.name.is_none() || (name.is_none() && pos == 0) {
                     vm.new_downcast_type_error(expected, &found)
                 } else {
-                    let meth_o = *arity.start() == 1 && *arity.end() == 1;
+                    // An explicitly selected UnpackKeywords wrapper is
+                    // not METH_O, even with only one positional argument.
+                    let meth_o = !force_unpack_keywords && *arity.start() == 1 && *arity.end() == 1;
                     let displayname = get_displayname(name, pos, meth_o);
                     callee.bad_argument(&displayname, expected, or_none, &found, vm)
                 }
@@ -1332,6 +1365,32 @@ impl<T: FromArgs> FromArgs for UnpackKeywords<T> {
 
     fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
         T::from_args(vm, args).map(Self)
+    }
+}
+
+/// Keeps `T`'s signature but leaves the arguments unbound, for an initializer
+/// that must act before binding can fail.
+pub struct UnboundArgs<T>(FuncArgs, PhantomData<T>);
+
+impl<T> UnboundArgs<T> {
+    #[must_use]
+    pub fn into_inner(self) -> FuncArgs {
+        self.0
+    }
+}
+
+impl<T: FromArgs> FromArgs for UnboundArgs<T> {
+    const PARAMS: Option<&'static [Param]> = T::PARAMS;
+    const TEXT_SIGNATURE: Option<&'static str> = T::TEXT_SIGNATURE;
+    const BINDING_PARAMS: Option<&'static [Param]> = None;
+    const TAKES_NO_KEYWORDS: bool = false;
+
+    fn arity() -> RangeInclusive<usize> {
+        0..=usize::MAX
+    }
+
+    fn from_args(_vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
+        Ok(Self(core::mem::take(args), PhantomData))
     }
 }
 
@@ -1628,10 +1687,11 @@ where
     const PARAMS: Option<&'static [Param]> = Some(&[Param::var_positional(Name::NAME)]);
 
     fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
-        let mut varargs = Vec::new();
-        while let Some(value) = args.take_positional() {
-            varargs.push(value.try_into_value(vm)?);
-        }
+        // Taking them one at a time would shift the rest down on every step.
+        let varargs = core::mem::take(&mut args.args)
+            .into_iter()
+            .map(|value| value.try_into_value(vm))
+            .collect::<PyResult<_>>()?;
         Ok(Self(varargs, core::marker::PhantomData))
     }
 }
@@ -2196,6 +2256,17 @@ mod tests {
                     expected,
                 );
             }
+            // Conversion errors also use the parser convention, not arity.
+            type Str = crate::builtins::PyStrRef;
+            type WrappedStr = super::UnpackKeywords<Str>;
+            assert_eq!(
+                binding_error::<Str>(1, &[], true, vm),
+                "example() argument must be str, not None",
+            );
+            assert_eq!(
+                binding_error::<(WrappedStr,)>(1, &[], true, vm),
+                "example() argument 1 must be str, not None",
+            );
             let args = FuncArgs::new(vec![vm.ctx.none()], KwArgs::default());
             assert!(args.bind_for::<Wrapped>(vm, "example").is_ok());
             assert_eq!(

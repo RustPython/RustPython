@@ -1522,3 +1522,36 @@ def check_connection_iterdump_boundaries():
 
 
 check_connection_iterdump_boundaries()
+
+
+def check_cursor_keyword_init():
+    test = unittest.TestCase()
+    connection = sqlite.connect(":memory:")
+    try:
+        with test.assertRaises(TypeError) as raised:
+            sqlite.Cursor(connection, foo=1)
+        assert str(raised.exception) == "Cursor() takes no keyword arguments"
+
+        class Plain(sqlite.Cursor):
+            pass
+
+        with test.assertRaises(TypeError) as raised:
+            Plain(connection, foo=1)
+        assert str(raised.exception) == "Cursor() takes no keyword arguments"
+
+        class N(sqlite.Cursor):
+            def __new__(cls, *a, **k):
+                if sqlite.Cursor.__new__ is object.__new__:
+                    return super().__new__(cls)
+                # TODO: RUSTPYTHON; Cursor defines its own __new__
+                return super().__new__(cls, *a)
+
+        cursor = N(connection, foo=1)
+        assert type(cursor) is N
+        assert cursor.execute("select 1").fetchone() == (1,)
+        cursor.close()
+    finally:
+        connection.close()
+
+
+check_cursor_keyword_init()

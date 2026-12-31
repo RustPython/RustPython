@@ -122,23 +122,44 @@ where
 impl<T: Clone> SequenceExt<T> for [T] {}
 
 /// Repeat immutable bytes, including the encoded representation of str.
+/// The logical length overflow and an encoded length that cannot be allocated are
+/// different Python errors. Ask the caller only on the exceptional path.
 #[inline]
-pub(crate) fn repeat_byte_slice(seed: &[u8], n: isize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-    if n >= 16 && (1..=64).contains(&seed.len()) {
-        repeat_short_seed(seed, n, vm)
+pub(crate) fn repeat_byte_slice(
+    seed: &[u8],
+    n: isize,
+    vm: &VirtualMachine,
+    length_overflow: impl FnOnce() -> crate::exceptions::types::PyBaseExceptionRef,
+) -> PyResult<Vec<u8>> {
+    let n = n.max(0) as usize;
+    let len = seed.len();
+    if n == 0 || len == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = MAX_MEMORY_SIZE / n;
+    if len > limit {
+        return Err(length_overflow());
+    }
+    if n > 1 && len >= limit {
+        return Err(vm.no_memory_error());
+    }
+    let total = len * n;
+    if n >= 16 && len <= 64 {
+        repeat_short_seed(seed, total, vm)
     } else {
-        seed.mul(vm, n)
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(total)
+            .map_err(|_| vm.no_memory_error())?;
+        for _ in 0..n {
+            bytes.extend_from_slice(seed);
+        }
+        Ok(bytes)
     }
 }
 
 #[inline(never)]
-fn repeat_short_seed(seed: &[u8], n: isize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-    let len = seed.len();
-    let n = vm.check_repeat_or_overflow_error(len, n)?;
-    if len >= MAX_MEMORY_SIZE / n {
-        return Err(vm.no_memory_error());
-    }
-    let total = len * n;
+fn repeat_short_seed(seed: &[u8], total: usize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(total)

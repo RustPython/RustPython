@@ -9,7 +9,7 @@ use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
     class::PyClassImpl,
     function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue},
-    types::{Callable, Comparable, Constructor, Initializer, PyComparisonOp},
+    types::{Callable, Comparable, Constructor, PyComparisonOp},
 };
 use rustpython_common::wtf8::{Wtf8Buf, wtf8_concat};
 
@@ -67,15 +67,6 @@ impl Constructor for PyWeak {
     }
 }
 
-impl Initializer for PyWeak {
-    type Args = WeakNewArgs;
-
-    // weakref_tp_init: accepts args but does nothing (all init done in slot_new)
-    fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-        Ok(())
-    }
-}
-
 impl Comparable for PyWeak {
     fn slot_richcompare(
         zelf: &PyObject,
@@ -122,8 +113,15 @@ impl Comparable for PyWeak {
     }
 }
 
-#[pyclass(with(Callable, Comparable, Constructor, Initializer), flags(BASETYPE))]
+#[pyclass(with(Callable, Comparable, Constructor), flags(BASETYPE))]
 impl Py<PyWeak> {
+    // weakref_tp_init: accepts args but does nothing (all init done in slot_new)
+    #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+    #[pymethod]
+    fn __init__(_zelf: &Self, _args: WeakNewArgs, _vm: &VirtualMachine) -> PyResult<()> {
+        Ok(())
+    }
+
     #[pymethod]
     fn __hash__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyHash> {
         let zelf = zelf

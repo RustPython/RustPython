@@ -12,7 +12,7 @@ use crate::{
         ArgumentError, Either, FromArgs, FuncArgs, Param, PyArithmeticValue, PyComparisonValue,
         PySetterValue,
     },
-    types::{Constructor, Initializer, PyComparisonOp},
+    types::{Constructor, PyComparisonOp},
     vm::PyMethod,
 };
 use itertools::Itertools;
@@ -140,53 +140,6 @@ pub(crate) fn generic_alloc(cls: PyTypeRef, nitems: usize, vm: &VirtualMachine) 
     unsafe { alloc_default::<PyBaseObject>(cls, nitems, vm) }
 }
 
-impl Initializer for PyBaseObject {
-    type Args = ObjectArgs;
-
-    // object_init: excess_args validation
-    fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-        if args.is_empty() {
-            return Ok(());
-        }
-
-        let typ = zelf.class();
-        let object_type = &vm.ctx.types.object_type;
-
-        let typ_init = typ.slots.init.load().map(|f| crate::types::fn_addr(f));
-        let object_init = object_type
-            .slots
-            .init
-            .load()
-            .map(|f| crate::types::fn_addr(f));
-
-        // if (type->tp_init != object_init) → first error
-        if typ_init != object_init {
-            return Err(vm.new_type_error(
-                "object.__init__() takes exactly one argument (the instance to initialize)",
-            ));
-        }
-
-        // if (type->tp_new == object_new) → second error
-        if let (Some(typ_new), Some(object_new)) = (
-            typ.get_attr(identifier!(vm, __new__)),
-            object_type.get_attr(identifier!(vm, __new__)),
-        ) && typ_new.is(&object_new)
-        {
-            return Err(vm.new_type_error(format!(
-                "{}.__init__() takes exactly one argument (the instance to initialize)",
-                typ.slot_name()
-            )));
-        }
-
-        // Both conditions false → OK (e.g., tuple, dict with custom __new__)
-        Ok(())
-    }
-
-    fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-        unreachable!("slot_init is defined")
-    }
-}
-
 // _PyType_GetSlotNames
 fn type_slot_names(typ: &Py<PyType>, vm: &VirtualMachine) -> PyResult<Option<super::PyListRef>> {
     // The class caches its slot names in `__slotnames__`.
@@ -296,8 +249,48 @@ fn object_getstate_default(obj: &PyObject, required: bool, vm: &VirtualMachine) 
     Ok(state)
 }
 
-#[pyclass(with(Constructor, Initializer), flags(BASETYPE))]
+#[pyclass(with(Constructor), flags(BASETYPE))]
 impl PyBaseObject {
+    // object_init: excess_args validation
+    #[pyslot]
+    fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        if args.is_empty() {
+            return Ok(());
+        }
+
+        let typ = zelf.class();
+        let object_type = &vm.ctx.types.object_type;
+
+        let typ_init = typ.slots.init.load().map(|f| crate::types::fn_addr(f));
+        let object_init = object_type
+            .slots
+            .init
+            .load()
+            .map(|f| crate::types::fn_addr(f));
+
+        // if (type->tp_init != object_init) → first error
+        if typ_init != object_init {
+            return Err(vm.new_type_error(
+                "object.__init__() takes exactly one argument (the instance to initialize)",
+            ));
+        }
+
+        // if (type->tp_new == object_new) → second error
+        if let (Some(typ_new), Some(object_new)) = (
+            typ.get_attr(identifier!(vm, __new__)),
+            object_type.get_attr(identifier!(vm, __new__)),
+        ) && typ_new.is(&object_new)
+        {
+            return Err(vm.new_type_error(format!(
+                "{}.__init__() takes exactly one argument (the instance to initialize)",
+                typ.slot_name()
+            )));
+        }
+
+        // Both conditions false → OK (e.g., tuple, dict with custom __new__)
+        Ok(())
+    }
+
     #[pymethod]
     fn __getstate__(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
         object_getstate_default(&zelf, false, vm)
@@ -620,7 +613,7 @@ pub(crate) fn init(ctx: &'static Context) {
         .object_type
         .slots
         .init
-        .store(Some(<PyBaseObject as Initializer>::slot_init));
+        .store(Some(PyBaseObject::slot_init));
     PyBaseObject::extend_class(ctx, ctx.types.object_type);
 }
 

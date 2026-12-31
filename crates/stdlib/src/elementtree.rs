@@ -31,8 +31,8 @@ pub(crate) mod _elementtree {
         protocol::{PyMappingMethods, PyNumberMethods, PySequenceMethods},
         sliceable::{NameElement, SequenceIndex, SliceableSequenceOp},
         types::{
-            AsMapping, AsNumber, AsSequence, Constructor, DefaultConstructor, Initializer,
-            IterNext, Iterable, SelfIter,
+            AsMapping, AsNumber, AsSequence, Constructor, DefaultConstructor, IterNext, Iterable,
+            SelfIter,
         },
     };
     use rustpython_common::{lock::PyRwLock, wtf8::Wtf8Buf};
@@ -461,10 +461,14 @@ pub(crate) mod _elementtree {
         }
     }
 
-    impl Initializer for PyElement {
-        type Args = FuncArgs;
-
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+    #[pyclass(
+        with(Constructor, AsMapping, AsSequence, AsNumber),
+        flags(BASETYPE, HAS_WEAKREF)
+    )]
+    impl PyElement {
+        #[pyslot]
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            let zelf: &Py<Self> = zelf.try_to_ref(vm)?;
             let (tag, attrib) = parse_attrib_args(args, "Element", 0, vm)?;
             let attrib = attrib.filter(|d| !d.is_empty()).map(Into::into);
             let _recycle = {
@@ -487,13 +491,7 @@ pub(crate) mod _elementtree {
             };
             Ok(())
         }
-    }
 
-    #[pyclass(
-        with(Constructor, Initializer, AsMapping, AsSequence, AsNumber),
-        flags(BASETYPE, HAS_WEAKREF)
-    )]
-    impl PyElement {
         #[pymethod]
         #[inline]
         fn __repr__(
@@ -1461,36 +1459,6 @@ pub(crate) mod _elementtree {
         }
     }
 
-    impl Initializer for PyTreeBuilder {
-        type Args = TreeBuilderArgs;
-
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            let module = module_state(vm)?;
-            let element_factory = args.element_factory.filter(|f| !vm.is_none(f));
-            let comment_factory = match args.comment_factory {
-                Some(f) if !vm.is_none(&f) => Some(f),
-                // A `None` comment_factory means "use whatever
-                // `_set_factories` installed", not "no factory".
-                _ => module.comment_factory.read().clone(),
-            };
-            let pi_factory = match args.pi_factory {
-                Some(f) if !vm.is_none(&f) => Some(f),
-                _ => module.pi_factory.read().clone(),
-            };
-            let _recycle = {
-                let mut st = zelf.state.write();
-                st.insert_comments = comment_factory.is_some() && args.insert_comments;
-                st.insert_pis = pi_factory.is_some() && args.insert_pis;
-                (
-                    core::mem::replace(&mut st.element_factory, element_factory),
-                    core::mem::replace(&mut st.comment_factory, comment_factory),
-                    core::mem::replace(&mut st.pi_factory, pi_factory),
-                )
-            };
-            Ok(())
-        }
-    }
-
     /// Append `child` to `element`, taking the direct route when the parent
     /// really is one of our elements and falling back to `.append()` for
     /// subclasses and foreign targets.
@@ -1833,8 +1801,35 @@ pub(crate) mod _elementtree {
         }
     }
 
-    #[pyclass(with(Constructor, Initializer), flags(BASETYPE, HAS_WEAKREF))]
+    #[pyclass(with(Constructor), flags(BASETYPE, HAS_WEAKREF))]
     impl PyTreeBuilder {
+        #[pymethod]
+        fn __init__(zelf: &Py<Self>, args: TreeBuilderArgs, vm: &VirtualMachine) -> PyResult<()> {
+            let module = module_state(vm)?;
+            let element_factory = args.element_factory.filter(|f| !vm.is_none(f));
+            let comment_factory = match args.comment_factory {
+                Some(f) if !vm.is_none(&f) => Some(f),
+                // A `None` comment_factory means "use whatever
+                // `_set_factories` installed", not "no factory".
+                _ => module.comment_factory.read().clone(),
+            };
+            let pi_factory = match args.pi_factory {
+                Some(f) if !vm.is_none(&f) => Some(f),
+                _ => module.pi_factory.read().clone(),
+            };
+            let _recycle = {
+                let mut st = zelf.state.write();
+                st.insert_comments = comment_factory.is_some() && args.insert_comments;
+                st.insert_pis = pi_factory.is_some() && args.insert_pis;
+                (
+                    core::mem::replace(&mut st.element_factory, element_factory),
+                    core::mem::replace(&mut st.comment_factory, comment_factory),
+                    core::mem::replace(&mut st.pi_factory, pi_factory),
+                )
+            };
+            Ok(())
+        }
+
         #[pymethod]
         fn start(
             zelf: &Py<Self>,
@@ -2019,102 +2014,6 @@ pub(crate) mod _elementtree {
         vm.get_attribute_opt(target, name)
     }
 
-    impl Initializer for PyXMLParser {
-        type Args = XMLParserArgs;
-
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-            let encoding = match args.encoding {
-                Some(e) if !vm.is_none(&e) => {
-                    if !e.downcastable::<PyStr>() {
-                        return Err(vm.new_type_error(format!(
-                            "XMLParser() argument 'encoding' must be str or None, not {}",
-                            e.class().name()
-                        )));
-                    }
-                    e
-                }
-                _ => vm.ctx.none(),
-            };
-            let expat = vm.import("pyexpat", 0)?;
-            // The "}" namespace separator makes expat report names as
-            // "uri}local", which `makeuniversal` turns into "{uri}local".
-            let parser = vm.call_method(&expat, "ParserCreate", (encoding, "}"))?;
-            parser.set_attr("buffer_text", vm.ctx.new_int(1), vm)?;
-            parser.set_attr("ordered_attributes", vm.ctx.new_int(1), vm)?;
-
-            let target = match args.target {
-                Some(t) if !vm.is_none(&t) => t,
-                _ => PyTreeBuilder::default().into_ref(&vm.ctx).into(),
-            };
-
-            let entity = vm.ctx.new_dict();
-            // Lookups can fail. Build the whole state before publishing it, so a
-            // failed re-init leaves the previous parser, entity, and target in place.
-            let handlers = XMLParserState {
-                parser: Some(parser.clone()),
-                names: Some(vm.ctx.new_dict()),
-                handle_start_ns: optional_handler(&target, "start_ns", vm)?,
-                handle_end_ns: optional_handler(&target, "end_ns", vm)?,
-                handle_start: optional_handler(&target, "start", vm)?,
-                handle_data: optional_handler(&target, "data", vm)?,
-                handle_end: optional_handler(&target, "end", vm)?,
-                handle_comment: optional_handler(&target, "comment", vm)?,
-                handle_pi: optional_handler(&target, "pi", vm)?,
-                handle_close: optional_handler(&target, "close", vm)?,
-                handle_doctype: optional_handler(&target, "doctype", vm)?,
-                native_target: target
-                    .class()
-                    .is(PyTreeBuilder::class(&vm.ctx))
-                    .then(|| target.clone().downcast::<PyTreeBuilder>().ok())
-                    .flatten(),
-            };
-            let has_comment = handlers.handle_comment.is_some();
-            let has_pi = handlers.handle_pi.is_some();
-            let has_ns = handlers.handle_start_ns.is_some() || handlers.handle_end_ns.is_some();
-            *zelf.state.write() = handlers;
-            // SAFETY: `swap` returns the previous object. `_previous` holds it
-            // until `init` returns, so a `deref` of the old pointer stays valid
-            // for the rest of this call.
-            let _previous = unsafe { zelf.entity.swap(Some(entity.into())) };
-            let _previous = unsafe { zelf.target.swap(Some(target)) };
-
-            // Expat calls back into these; they dispatch straight to the
-            // target (and, when it is our own TreeBuilder, straight into
-            // Rust) without a Python frame in between.
-            let this = zelf.as_object();
-            parser.set_attr(
-                "StartElementHandler",
-                this.get_attr("_expat_start", vm)?,
-                vm,
-            )?;
-            parser.set_attr("EndElementHandler", this.get_attr("_expat_end", vm)?, vm)?;
-            parser.set_attr(
-                "StartDoctypeDeclHandler",
-                this.get_attr("_expat_doctype", vm)?,
-                vm,
-            )?;
-            parser.set_attr(
-                "CharacterDataHandler",
-                this.get_attr("_expat_data", vm)?,
-                vm,
-            )?;
-            if has_comment {
-                parser.set_attr("CommentHandler", this.get_attr("_expat_comment", vm)?, vm)?;
-            }
-            if has_pi {
-                parser.set_attr(
-                    "ProcessingInstructionHandler",
-                    this.get_attr("_expat_pi", vm)?,
-                    vm,
-                )?;
-            }
-            if has_ns {
-                install_ns_handlers(zelf.as_object(), &parser, vm)?;
-            }
-            Ok(())
-        }
-    }
-
     /// Namespace declarations are only reported when someone asked for
     /// them, either by giving the target `start_ns`/`end_ns` methods or by
     /// requesting the `start-ns`/`end-ns` pull-parser events.
@@ -2218,8 +2117,101 @@ pub(crate) mod _elementtree {
         }
     }
 
-    #[pyclass(with(Constructor, Initializer), flags(BASETYPE, HAS_WEAKREF))]
+    #[pyclass(with(Constructor), flags(BASETYPE, HAS_WEAKREF))]
     impl PyXMLParser {
+        #[pymethod]
+        fn __init__(zelf: &Py<Self>, args: XMLParserArgs, vm: &VirtualMachine) -> PyResult<()> {
+            let encoding = match args.encoding {
+                Some(e) if !vm.is_none(&e) => {
+                    if !e.downcastable::<PyStr>() {
+                        return Err(vm.new_type_error(format!(
+                            "XMLParser() argument 'encoding' must be str or None, not {}",
+                            e.class().name()
+                        )));
+                    }
+                    e
+                }
+                _ => vm.ctx.none(),
+            };
+            let expat = vm.import("pyexpat", 0)?;
+            // The "}" namespace separator makes expat report names as
+            // "uri}local", which `makeuniversal` turns into "{uri}local".
+            let parser = vm.call_method(&expat, "ParserCreate", (encoding, "}"))?;
+            parser.set_attr("buffer_text", vm.ctx.new_int(1), vm)?;
+            parser.set_attr("ordered_attributes", vm.ctx.new_int(1), vm)?;
+
+            let target = match args.target {
+                Some(t) if !vm.is_none(&t) => t,
+                _ => PyTreeBuilder::default().into_ref(&vm.ctx).into(),
+            };
+
+            let entity = vm.ctx.new_dict();
+            // Lookups can fail. Build the whole state before publishing it, so a
+            // failed re-init leaves the previous parser, entity, and target in place.
+            let handlers = XMLParserState {
+                parser: Some(parser.clone()),
+                names: Some(vm.ctx.new_dict()),
+                handle_start_ns: optional_handler(&target, "start_ns", vm)?,
+                handle_end_ns: optional_handler(&target, "end_ns", vm)?,
+                handle_start: optional_handler(&target, "start", vm)?,
+                handle_data: optional_handler(&target, "data", vm)?,
+                handle_end: optional_handler(&target, "end", vm)?,
+                handle_comment: optional_handler(&target, "comment", vm)?,
+                handle_pi: optional_handler(&target, "pi", vm)?,
+                handle_close: optional_handler(&target, "close", vm)?,
+                handle_doctype: optional_handler(&target, "doctype", vm)?,
+                native_target: target
+                    .class()
+                    .is(PyTreeBuilder::class(&vm.ctx))
+                    .then(|| target.clone().downcast::<PyTreeBuilder>().ok())
+                    .flatten(),
+            };
+            let has_comment = handlers.handle_comment.is_some();
+            let has_pi = handlers.handle_pi.is_some();
+            let has_ns = handlers.handle_start_ns.is_some() || handlers.handle_end_ns.is_some();
+            *zelf.state.write() = handlers;
+            // SAFETY: `swap` returns the previous object. `_previous` holds it
+            // until `init` returns, so a `deref` of the old pointer stays valid
+            // for the rest of this call.
+            let _previous = unsafe { zelf.entity.swap(Some(entity.into())) };
+            let _previous = unsafe { zelf.target.swap(Some(target)) };
+
+            // Expat calls back into these; they dispatch straight to the
+            // target (and, when it is our own TreeBuilder, straight into
+            // Rust) without a Python frame in between.
+            let this = zelf.as_object();
+            parser.set_attr(
+                "StartElementHandler",
+                this.get_attr("_expat_start", vm)?,
+                vm,
+            )?;
+            parser.set_attr("EndElementHandler", this.get_attr("_expat_end", vm)?, vm)?;
+            parser.set_attr(
+                "StartDoctypeDeclHandler",
+                this.get_attr("_expat_doctype", vm)?,
+                vm,
+            )?;
+            parser.set_attr(
+                "CharacterDataHandler",
+                this.get_attr("_expat_data", vm)?,
+                vm,
+            )?;
+            if has_comment {
+                parser.set_attr("CommentHandler", this.get_attr("_expat_comment", vm)?, vm)?;
+            }
+            if has_pi {
+                parser.set_attr(
+                    "ProcessingInstructionHandler",
+                    this.get_attr("_expat_pi", vm)?,
+                    vm,
+                )?;
+            }
+            if has_ns {
+                install_ns_handlers(zelf.as_object(), &parser, vm)?;
+            }
+            Ok(())
+        }
+
         #[pygetset]
         fn version(_zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let expat = vm.import("pyexpat", 0)?;

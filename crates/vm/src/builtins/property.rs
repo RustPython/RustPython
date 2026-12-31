@@ -8,7 +8,7 @@ use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     class::PyClassImpl,
     function::{ArgumentError, FromArgs, FuncArgs, Param, PySetterValue},
-    types::{Constructor, GetDescriptor, Initializer},
+    types::{Constructor, GetDescriptor},
 };
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -72,7 +72,7 @@ impl PyPayload for PyProperty {
 }
 
 #[derive(FromArgs)]
-pub struct PropertyArgs {
+struct PropertyArgs {
     #[pyarg(any, optional)]
     fget: Option<PyObjectRef>,
     #[pyarg(any, optional)]
@@ -210,8 +210,61 @@ impl PyProperty {
     }
 }
 
-#[pyclass(with(Constructor, Initializer, GetDescriptor), flags(BASETYPE))]
+#[pyclass(with(Constructor, GetDescriptor), flags(BASETYPE))]
 impl Py<PyProperty> {
+    #[pymethod]
+    fn __init__(zelf: &Self, args: PropertyArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let getter = args.fget.as_ref().filter(|value| !vm.is_none(value));
+        let setter = args.fset.as_ref().filter(|value| !vm.is_none(value));
+        let deleter = args.fdel.as_ref().filter(|value| !vm.is_none(value));
+
+        // Publish each field before releasing its old owner. Finalizers can
+        // reenter and observe the same partially initialized state as CPython.
+        drop(zelf.getter.store(getter.cloned()));
+        drop(zelf.setter.store(setter.cloned()));
+        drop(zelf.deleter.store(deleter.cloned()));
+        drop(zelf.doc.store(None));
+        zelf.set_property_name(None);
+        zelf.getter_doc.store(false, Ordering::Relaxed);
+
+        let doc = match args
+            .doc
+            .as_ref()
+            .filter(|value| !vm.is_none(value))
+            .cloned()
+        {
+            Some(doc) => Some(doc),
+            None => match getter {
+                Some(getter) => {
+                    let doc = vm
+                        .get_attribute_opt(getter, "__doc__")?
+                        .filter(|value| !vm.is_none(value));
+                    if doc.is_some() {
+                        zelf.getter_doc.store(true, Ordering::Relaxed);
+                    }
+                    doc
+                }
+                None => None,
+            },
+        };
+
+        if zelf.class().is(vm.ctx.types.property_type) {
+            drop(zelf.doc.store(doc));
+        } else {
+            // Subclasses may route this through an arbitrary descriptor.
+            let doc = doc.unwrap_or_else(|| vm.ctx.none());
+            match zelf.as_object().set_attr("__doc__", doc, vm) {
+                Ok(()) => {}
+                Err(e)
+                    if !zelf.getter_doc.load(Ordering::Relaxed)
+                        && e.fast_isinstance(vm.ctx.exceptions.attribute_error) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        Ok(())
+    }
+
     // Descriptor methods
 
     #[pyslot]
@@ -334,62 +387,6 @@ impl Constructor for PyProperty {
             name: PyRwLock::new(None),
             getter_doc: AtomicBool::new(false),
         })
-    }
-}
-
-impl Initializer for PyProperty {
-    type Args = PropertyArgs;
-
-    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-        let getter = args.fget.as_ref().filter(|value| !vm.is_none(value));
-        let setter = args.fset.as_ref().filter(|value| !vm.is_none(value));
-        let deleter = args.fdel.as_ref().filter(|value| !vm.is_none(value));
-
-        // Publish each field before releasing its old owner. Finalizers can
-        // reenter and observe the same partially initialized state as CPython.
-        drop(zelf.getter.store(getter.cloned()));
-        drop(zelf.setter.store(setter.cloned()));
-        drop(zelf.deleter.store(deleter.cloned()));
-        drop(zelf.doc.store(None));
-        zelf.set_property_name(None);
-        zelf.getter_doc.store(false, Ordering::Relaxed);
-
-        let doc = match args
-            .doc
-            .as_ref()
-            .filter(|value| !vm.is_none(value))
-            .cloned()
-        {
-            Some(doc) => Some(doc),
-            None => match getter {
-                Some(getter) => {
-                    let doc = vm
-                        .get_attribute_opt(getter, "__doc__")?
-                        .filter(|value| !vm.is_none(value));
-                    if doc.is_some() {
-                        zelf.getter_doc.store(true, Ordering::Relaxed);
-                    }
-                    doc
-                }
-                None => None,
-            },
-        };
-
-        if zelf.class().is(vm.ctx.types.property_type) {
-            drop(zelf.doc.store(doc));
-        } else {
-            // Subclasses may route this through an arbitrary descriptor.
-            let doc = doc.unwrap_or_else(|| vm.ctx.none());
-            match zelf.as_object().set_attr("__doc__", doc, vm) {
-                Ok(()) => {}
-                Err(e)
-                    if !zelf.getter_doc.load(Ordering::Relaxed)
-                        && e.fast_isinstance(vm.ctx.exceptions.attribute_error) => {}
-                Err(e) => return Err(e),
-            }
-        }
-
-        Ok(())
     }
 }
 

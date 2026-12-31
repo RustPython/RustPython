@@ -6,7 +6,7 @@ use crate::{Py, PyPayload, PyResult, VirtualMachine, builtins::PyModule, convert
 pub(crate) use sys::SandboxStdio;
 pub(crate) use sys::clear_tracing;
 pub use sys::{COPYRIGHT, PLATFORM};
-pub(crate) use sys::{DOC, MAXSIZE, RUST_MULTIARCH, UnraisableHookArgsData, module_def, multiarch};
+pub(crate) use sys::{DOC, MAXSIZE, MULTIARCH, RUST_MULTIARCH, UnraisableHookArgsData, module_def};
 
 #[pymodule(name = "_jit")]
 mod sys_jit {
@@ -64,9 +64,7 @@ pub mod sys {
 
     /// Convert Rust target triple to CPython-style multiarch
     /// e.g., "x86_64-unknown-linux-gnu" -> "x86_64-linux-gnu"
-    pub(crate) fn multiarch() -> String {
-        RUST_MULTIARCH.replace("-unknown", "")
-    }
+    pub(crate) const MULTIARCH: &str = env!("RUSTPYTHON_CPYTHON_MULTIARCH");
 
     #[pymodule(name = "monitoring", with(super::monitoring::sys_monitoring))]
     pub(super) mod monitoring {}
@@ -236,7 +234,7 @@ pub mod sys {
     #[pyattr(name = "maxsize")]
     pub(crate) const MAXSIZE: isize = isize::MAX;
     #[pyattr(name = "maxunicode")]
-    const MAXUNICODE: u32 = core::char::MAX as u32;
+    const MAXUNICODE: u32 = char::MAX as u32;
 
     #[pyattr(name = "platform")]
     pub const PLATFORM: &CStr = cfg_select! {
@@ -682,7 +680,7 @@ pub mod sys {
         py_namespace!(vm, {
             "name" => ctx.new_str(NAME),
             "cache_tag" => ctx.new_str(cache_tag),
-            "_multiarch" => ctx.new_str(multiarch()),
+            "_multiarch" => ctx.new_str(MULTIARCH),
             "version" => PyVersionInfo::from_data(VersionInfoData::IMPLEMENTATION, vm),
             "hexversion" => ctx.new_int(version::VERSION_HEX_IMPL),
             "supports_isolated_interpreters" =>
@@ -2311,6 +2309,6 @@ pub(crate) fn sysconfigdata_name() -> String {
         "_sysconfigdata_{}_{}_{}",
         sys::ABIFLAGS,
         sys::PLATFORM.to_string_lossy(),
-        sys::multiarch()
+        sys::MULTIARCH
     )
 }

@@ -6,7 +6,7 @@ use crate::{
     class::{PyClassDef, PyClassImpl},
     function::{FuncArgs, PySetterValue},
     object::PyAtomicRef,
-    types::{Constructor, GetDescriptor, Initializer},
+    types::{Constructor, GetDescriptor},
 };
 
 #[pyclass(module = false, name = "classmethod", traverse)]
@@ -73,14 +73,6 @@ impl Constructor for PyClassMethod {
     }
 }
 
-impl Initializer for PyClassMethod {
-    type Args = ClassMethodArgs;
-
-    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-        descriptor_set_callable(zelf.as_object(), &zelf.callable, args.function, vm)
-    }
-}
-
 impl PyClassMethod {
     #[deprecated(note = "use PyClassMethod::from(...).into_ref() instead")]
     pub fn new_ref(callable: PyObjectRef, ctx: &Context) -> PyRef<Self> {
@@ -88,11 +80,13 @@ impl PyClassMethod {
     }
 }
 
-#[pyclass(
-    with(GetDescriptor, Constructor, Initializer),
-    flags(BASETYPE, HAS_DICT)
-)]
+#[pyclass(with(GetDescriptor, Constructor), flags(BASETYPE, HAS_DICT))]
 impl Py<PyClassMethod> {
+    #[pymethod]
+    fn __init__(zelf: &Self, args: ClassMethodArgs, vm: &VirtualMachine) -> PyResult<()> {
+        descriptor_set_callable(zelf.as_object(), &zelf.callable, args.function, vm)
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(

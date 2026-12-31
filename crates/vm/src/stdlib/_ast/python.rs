@@ -12,7 +12,7 @@ pub(crate) mod _ast {
         class::{PyClassImpl, StaticType},
         function::{ArgIterable, FuncArgs, KwArgs, PyMethodDef, PyMethodFlags},
         stdlib::_ast::repr,
-        types::{Constructor, Initializer},
+        types::Constructor,
         warn,
     };
     use rustpython_common::wtf8::wtf8_concat;
@@ -22,7 +22,7 @@ pub(crate) mod _ast {
     #[derive(Debug, PyPayload)]
     pub(crate) struct NodeAst;
 
-    #[pyclass(with(Constructor, Initializer), flags(BASETYPE, HAS_DICT))]
+    #[pyclass(with(Constructor), flags(BASETYPE, HAS_DICT))]
     impl NodeAst {
         fn extend_slots(slots: &mut crate::types::PyTypeSlots) {
             slots.flags.remove(crate::types::PyTypeFlags::IMMUTABLETYPE);
@@ -70,6 +70,180 @@ pub(crate) mod _ast {
         #[pymethod]
         fn __deepcopy__(zelf: PyObjectRef, memo: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             ast_deepcopy(&zelf, &memo, vm)
+        }
+
+        #[pyslot]
+        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+            if is_abstract(zelf.class().as_object(), vm)? {
+                let message = vm.ctx.new_str(wtf8_concat!(
+                    "Instantiating abstract AST node class ",
+                    zelf.class().fully_qualified_name(vm)?,
+                    " is deprecated. This will become an error in Python 3.20"
+                ));
+                warn::warn(
+                    message.into(),
+                    Some(vm.ctx.exceptions.deprecation_warning.to_owned()),
+                    1,
+                    None,
+                    vm,
+                )?;
+            }
+
+            let fields = zelf
+                .class()
+                .get_attr(vm.ctx.intern_str("_fields"))
+                .ok_or_else(|| {
+                    let module = zelf
+                        .class()
+                        .get_attr(vm.ctx.intern_str("__module__"))
+                        .and_then(|obj| obj.try_to_value::<String>(vm).ok())
+                        .unwrap_or_else(|| "ast".to_owned());
+                    vm.new_attribute_error(format!(
+                        "type object '{}.{}' has no attribute '_fields'",
+                        module,
+                        zelf.class().name()
+                    ))
+                })?;
+            let fields_seq = fields.sequence_unchecked();
+            let numfields = fields_seq.length(vm)?;
+            let remaining_fields = PySet::default().into_ref(&vm.ctx);
+            ast_replace_set_update(&remaining_fields, Some(&fields), vm)?;
+            let n_args = args.args.len();
+            if n_args > numfields {
+                return Err(vm.new_type_error(format!(
+                    "{} constructor takes at most {} positional argument{}",
+                    zelf.class().name(),
+                    numfields,
+                    if numfields == 1 { "" } else { "s" },
+                )));
+            }
+
+            let mut attributes: Option<PyObjectRef> = None;
+
+            for (i, arg) in args.args.into_iter().enumerate() {
+                let name = fields_seq.get_item(i as isize, vm)?;
+                ast_set_attr(zelf, &name, arg, vm)?;
+                ast_replace_set_discard(&remaining_fields, &name, vm)?;
+            }
+            for (key, value) in args.kwargs {
+                let key_obj: PyObjectRef = vm.ctx.new_str(key.as_ref()).into();
+                let contains = fields_seq.contains(&key_obj, vm)?;
+                if contains {
+                    if !ast_replace_set_discard(&remaining_fields, &key_obj, vm)? {
+                        return Err(vm.new_type_error(wtf8_concat!(
+                            zelf.class().fully_qualified_name(vm)?,
+                            " got multiple values for argument ",
+                            key_obj.repr(vm)?.as_wtf8()
+                        )));
+                    }
+                } else {
+                    let attrs = if let Some(attributes) = &attributes {
+                        attributes
+                    } else {
+                        let attrs = zelf
+                            .class()
+                            .get_attr(vm.ctx.intern_str("_attributes"))
+                            .ok_or_else(|| {
+                                vm.new_attribute_error(format!(
+                                    "type object '{}' has no attribute '_attributes'",
+                                    zelf.class().name()
+                                ))
+                            })?;
+                        attributes = Some(attrs);
+                        attributes.as_deref().unwrap()
+                    };
+                    if !attrs.sequence_unchecked().contains(&key_obj, vm)? {
+                        return Err(vm.new_type_error(wtf8_concat!(
+                            zelf.class().fully_qualified_name(vm)?,
+                            ".__init__ got an unexpected keyword argument ",
+                            key_obj.repr(vm)?.as_wtf8()
+                        )));
+                    }
+                }
+
+                zelf.set_attr(vm.ctx.intern_str(key), value, vm)?;
+            }
+
+            // Custom AST subclasses without _field_types retain their permissive
+            // treatment of fields omitted from the constructor.
+            if !remaining_fields.elements().is_empty()
+                && let Some(field_types) = zelf.class().get_attr(vm.ctx.intern_str("_field_types"))
+            {
+                let ft_dict = field_types
+                    .downcast::<PyDict>()
+                    .map_err(|_| vm.new_system_error("bad argument to internal function"))?;
+                let expr_ctx_type: PyObjectRef =
+                    super::super::pyast::NodeExprContext::make_static_type().into();
+                let missing_names = PySet::default().into_ref(&vm.ctx);
+
+                for field in remaining_fields.elements() {
+                    let Some(ftype) = ft_dict.get_item_opt(&*field, vm)? else {
+                        return Err(vm.new_type_error(wtf8_concat!(
+                            "Field ",
+                            field.repr(vm)?.as_wtf8(),
+                            " is missing from ",
+                            zelf.class().fully_qualified_name(vm)?,
+                            "._field_types"
+                        )));
+                    };
+                    if ftype.fast_isinstance(vm.ctx.types.union_type) {
+                        // Optional fields already have a None default on the class.
+                    } else if ftype.class().is(vm.ctx.types.generic_alias_type) {
+                        let empty_list: PyObjectRef = vm.ctx.new_list(vec![]).into();
+                        ast_set_attr(zelf, &field, empty_list, vm)?;
+                    } else if ftype.is(&expr_ctx_type) {
+                        let load_type =
+                            super::super::pyast::NodeExprContextLoad::make_static_type();
+                        let load_instance = load_type
+                            .get_attr(vm.ctx.intern_str("_instance"))
+                            .unwrap_or_else(|| {
+                                vm.ctx.new_base_object(load_type, Some(vm.ctx.new_dict()))
+                            });
+                        ast_set_attr(zelf, &field, load_instance, vm)?;
+                    } else {
+                        missing_names.add(field, vm)?;
+                    }
+                }
+
+                let count = missing_names.elements().len();
+                if count > 0 {
+                    // Match constructor order and preserve non-UTF-8 field names.
+                    let mut message = wtf8_concat!(
+                        zelf.class().fully_qualified_name(vm)?,
+                        ".__init__ missing ",
+                        count,
+                        " required positional argument",
+                        if count == 1 { "" } else { "s" },
+                        ": "
+                    );
+                    let mut num_left = count as isize;
+                    for i in 0..numfields {
+                        let field = fields_seq.get_item(i as isize, vm)?;
+                        if missing_names.contains(&field, vm)? {
+                            let field = field
+                                .downcast::<PyStr>()
+                                .map_err(|_| vm.new_system_error("non-string AST field name"))?;
+                            message.push_wtf8("'".as_ref());
+                            message.push_wtf8(field.as_wtf8());
+                            message.push_wtf8("'".as_ref());
+                            let separator = if num_left == 1 {
+                                ""
+                            } else if count == 2 {
+                                " and "
+                            } else if num_left == 2 {
+                                ", and "
+                            } else {
+                                ", "
+                            };
+                            message.push_wtf8(separator.as_ref());
+                            num_left -= 1;
+                        }
+                    }
+                    return Err(vm.new_type_error(message));
+                }
+            }
+
+            Ok(())
         }
     }
 
@@ -311,187 +485,6 @@ pub(crate) mod _ast {
 
         fn py_new(_cls: &Py<PyType>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
             unreachable!("NodeAst construction is handled by slot_new")
-        }
-    }
-
-    impl Initializer for NodeAst {
-        type Args = FuncArgs;
-
-        fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-            if is_abstract(zelf.class().as_object(), vm)? {
-                let message = vm.ctx.new_str(wtf8_concat!(
-                    "Instantiating abstract AST node class ",
-                    zelf.class().fully_qualified_name(vm)?,
-                    " is deprecated. This will become an error in Python 3.20"
-                ));
-                warn::warn(
-                    message.into(),
-                    Some(vm.ctx.exceptions.deprecation_warning.to_owned()),
-                    1,
-                    None,
-                    vm,
-                )?;
-            }
-
-            let fields = zelf
-                .class()
-                .get_attr(vm.ctx.intern_str("_fields"))
-                .ok_or_else(|| {
-                    let module = zelf
-                        .class()
-                        .get_attr(vm.ctx.intern_str("__module__"))
-                        .and_then(|obj| obj.try_to_value::<String>(vm).ok())
-                        .unwrap_or_else(|| "ast".to_owned());
-                    vm.new_attribute_error(format!(
-                        "type object '{}.{}' has no attribute '_fields'",
-                        module,
-                        zelf.class().name()
-                    ))
-                })?;
-            let fields_seq = fields.sequence_unchecked();
-            let numfields = fields_seq.length(vm)?;
-            let remaining_fields = PySet::default().into_ref(&vm.ctx);
-            ast_replace_set_update(&remaining_fields, Some(&fields), vm)?;
-            let n_args = args.args.len();
-            if n_args > numfields {
-                return Err(vm.new_type_error(format!(
-                    "{} constructor takes at most {} positional argument{}",
-                    zelf.class().name(),
-                    numfields,
-                    if numfields == 1 { "" } else { "s" },
-                )));
-            }
-
-            let mut attributes: Option<PyObjectRef> = None;
-
-            for (i, arg) in args.args.into_iter().enumerate() {
-                let name = fields_seq.get_item(i as isize, vm)?;
-                ast_set_attr(zelf, &name, arg, vm)?;
-                ast_replace_set_discard(&remaining_fields, &name, vm)?;
-            }
-            for (key, value) in args.kwargs {
-                let key_obj: PyObjectRef = vm.ctx.new_str(key.as_ref()).into();
-                let contains = fields_seq.contains(&key_obj, vm)?;
-                if contains {
-                    if !ast_replace_set_discard(&remaining_fields, &key_obj, vm)? {
-                        return Err(vm.new_type_error(wtf8_concat!(
-                            zelf.class().fully_qualified_name(vm)?,
-                            " got multiple values for argument ",
-                            key_obj.repr(vm)?.as_wtf8()
-                        )));
-                    }
-                } else {
-                    let attrs = if let Some(attributes) = &attributes {
-                        attributes
-                    } else {
-                        let attrs = zelf
-                            .class()
-                            .get_attr(vm.ctx.intern_str("_attributes"))
-                            .ok_or_else(|| {
-                                vm.new_attribute_error(format!(
-                                    "type object '{}' has no attribute '_attributes'",
-                                    zelf.class().name()
-                                ))
-                            })?;
-                        attributes = Some(attrs);
-                        attributes.as_deref().unwrap()
-                    };
-                    if !attrs.sequence_unchecked().contains(&key_obj, vm)? {
-                        return Err(vm.new_type_error(wtf8_concat!(
-                            zelf.class().fully_qualified_name(vm)?,
-                            ".__init__ got an unexpected keyword argument ",
-                            key_obj.repr(vm)?.as_wtf8()
-                        )));
-                    }
-                }
-
-                zelf.set_attr(vm.ctx.intern_str(key), value, vm)?;
-            }
-
-            // Custom AST subclasses without _field_types retain their permissive
-            // treatment of fields omitted from the constructor.
-            if !remaining_fields.elements().is_empty()
-                && let Some(field_types) = zelf.class().get_attr(vm.ctx.intern_str("_field_types"))
-            {
-                let ft_dict = field_types
-                    .downcast::<PyDict>()
-                    .map_err(|_| vm.new_system_error("bad argument to internal function"))?;
-                let expr_ctx_type: PyObjectRef =
-                    super::super::pyast::NodeExprContext::make_static_type().into();
-                let missing_names = PySet::default().into_ref(&vm.ctx);
-
-                for field in remaining_fields.elements() {
-                    let Some(ftype) = ft_dict.get_item_opt(&*field, vm)? else {
-                        return Err(vm.new_type_error(wtf8_concat!(
-                            "Field ",
-                            field.repr(vm)?.as_wtf8(),
-                            " is missing from ",
-                            zelf.class().fully_qualified_name(vm)?,
-                            "._field_types"
-                        )));
-                    };
-                    if ftype.fast_isinstance(vm.ctx.types.union_type) {
-                        // Optional fields already have a None default on the class.
-                    } else if ftype.class().is(vm.ctx.types.generic_alias_type) {
-                        let empty_list: PyObjectRef = vm.ctx.new_list(vec![]).into();
-                        ast_set_attr(zelf, &field, empty_list, vm)?;
-                    } else if ftype.is(&expr_ctx_type) {
-                        let load_type =
-                            super::super::pyast::NodeExprContextLoad::make_static_type();
-                        let load_instance = load_type
-                            .get_attr(vm.ctx.intern_str("_instance"))
-                            .unwrap_or_else(|| {
-                                vm.ctx.new_base_object(load_type, Some(vm.ctx.new_dict()))
-                            });
-                        ast_set_attr(zelf, &field, load_instance, vm)?;
-                    } else {
-                        missing_names.add(field, vm)?;
-                    }
-                }
-
-                let count = missing_names.elements().len();
-                if count > 0 {
-                    // Match constructor order and preserve non-UTF-8 field names.
-                    let mut message = wtf8_concat!(
-                        zelf.class().fully_qualified_name(vm)?,
-                        ".__init__ missing ",
-                        count,
-                        " required positional argument",
-                        if count == 1 { "" } else { "s" },
-                        ": "
-                    );
-                    let mut num_left = count as isize;
-                    for i in 0..numfields {
-                        let field = fields_seq.get_item(i as isize, vm)?;
-                        if missing_names.contains(&field, vm)? {
-                            let field = field
-                                .downcast::<PyStr>()
-                                .map_err(|_| vm.new_system_error("non-string AST field name"))?;
-                            message.push_wtf8("'".as_ref());
-                            message.push_wtf8(field.as_wtf8());
-                            message.push_wtf8("'".as_ref());
-                            let separator = if num_left == 1 {
-                                ""
-                            } else if count == 2 {
-                                " and "
-                            } else if num_left == 2 {
-                                ", and "
-                            } else {
-                                ", "
-                            };
-                            message.push_wtf8(separator.as_ref());
-                            num_left -= 1;
-                        }
-                    }
-                    return Err(vm.new_type_error(message));
-                }
-            }
-
-            Ok(())
-        }
-
-        fn init(_zelf: &Py<Self>, _args: Self::Args, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_init is defined")
         }
     }
 

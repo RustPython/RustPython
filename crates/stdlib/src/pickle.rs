@@ -17,7 +17,7 @@ mod _pickle {
         function::{ArgIntoBool, FuncArgs, OptionalArg, PySetterValue},
         object::{Traverse, TraverseFn},
         protocol::{PyBuffer, PyIter, PyIterReturn},
-        types::{AsBuffer, Constructor, Initializer},
+        types::{AsBuffer, Constructor},
         utils::ToCString,
     };
     use alloc::collections::TryReserveError;
@@ -643,10 +643,10 @@ mod _pickle {
         }
     }
 
-    impl Initializer for PyUnpickler {
-        type Args = UnpicklerNewArgs;
-
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+    #[pyclass(with(Constructor), flags(BASETYPE, HAS_DICT))]
+    impl PyUnpickler {
+        #[pymethod]
+        fn __init__(zelf: &Py<Self>, args: UnpicklerNewArgs, vm: &VirtualMachine) -> PyResult<()> {
             let mut config = args.options.config(vm)?;
             // On setup failure, the guard must go before staged references:
             // dropping a file method or iterator can run a Python finalizer.
@@ -663,10 +663,7 @@ mod _pickle {
             drop((old_state, old_memo, old_config));
             Ok(())
         }
-    }
 
-    #[pyclass(with(Constructor, Initializer), flags(BASETYPE, HAS_DICT))]
-    impl PyUnpickler {
         #[pymethod]
         fn load(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
             load_impl(zelf, vm)
@@ -2066,10 +2063,10 @@ mod _pickle {
         }
     }
 
-    impl Initializer for PyPickler {
-        type Args = PicklerNewArgs;
-
-        fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+    #[pyclass(with(Constructor), flags(BASETYPE, HAS_DICT))]
+    impl PyPickler {
+        #[pymethod]
+        fn __init__(zelf: &Py<Self>, args: PicklerNewArgs, vm: &VirtualMachine) -> PyResult<()> {
             let fix_imports =
                 ArgIntoBool::try_from_object(vm, args.fix_imports.clone())?.into_bool();
             let mut new_output = Output::default();
@@ -2094,10 +2091,7 @@ mod _pickle {
             drop((old_output, old_memo, old_config));
             Ok(())
         }
-    }
 
-    #[pyclass(with(Constructor, Initializer), flags(BASETYPE, HAS_DICT))]
-    impl PyPickler {
         #[pymethod]
         fn dump(zelf: &Py<Self>, obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
             dump_impl(zelf, &obj, vm)

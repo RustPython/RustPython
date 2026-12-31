@@ -5,7 +5,7 @@ use crate::{
     class::PyClassImpl,
     function::{KwArgs, NameChanges, OptionalArg, PyComparisonValue},
     recursion::ReprGuard,
-    types::{Comparable, Constructor, DefaultConstructor, Initializer, PyComparisonOp},
+    types::{Comparable, Constructor, DefaultConstructor, PyComparisonOp},
 };
 use rustpython_common::wtf8::Wtf8Buf;
 
@@ -25,7 +25,7 @@ impl PyPayload for PyNamespace {
 
 impl DefaultConstructor for PyNamespace {}
 
-#[pyclass(flags(BASETYPE, HAS_DICT), with(Constructor, Initializer, Comparable))]
+#[pyclass(flags(BASETYPE, HAS_DICT), with(Constructor, Comparable))]
 impl PyNamespace {
     #[pymethod]
     #[inline]
@@ -88,20 +88,9 @@ impl PyNamespace {
 
         Ok(result)
     }
-}
 
-#[derive(FromArgs)]
-pub struct NamespaceArgs {
-    #[pyarg(positional, default, py_default = "()")]
-    mapping_or_iterable: OptionalArg<PyObjectRef>,
-    #[pyarg(flatten)]
-    kwargs: KwArgs,
-}
-
-impl Initializer for PyNamespace {
-    type Args = NamespaceArgs;
-
-    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+    #[pymethod]
+    fn __init__(zelf: &Py<Self>, args: NamespaceArgs, vm: &VirtualMachine) -> PyResult<()> {
         // Keep the original input alive through conversion and both updates.
         if let OptionalArg::Present(mapping) = &args.mapping_or_iterable {
             let dict: PyRef<PyDict> = if mapping.class().is(vm.ctx.types.dict_type) {
@@ -136,6 +125,14 @@ impl Initializer for PyNamespace {
         }
         Ok(())
     }
+}
+
+#[derive(FromArgs)]
+struct NamespaceArgs {
+    #[pyarg(positional, default, py_default = "()")]
+    mapping_or_iterable: OptionalArg<PyObjectRef>,
+    #[pyarg(flatten)]
+    kwargs: KwArgs,
 }
 
 impl Comparable for PyNamespace {

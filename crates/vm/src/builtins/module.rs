@@ -9,7 +9,7 @@ use crate::{
         get_spec_file_origin, is_possibly_shadowing_path, is_spec_initializing,
         is_stdlib_module_name,
     },
-    types::{GetAttr, Initializer},
+    types::GetAttr,
 };
 use rustpython_common::wtf8::wtf8_concat;
 
@@ -122,7 +122,7 @@ impl PyPayload for PyModule {
 }
 
 #[derive(FromArgs)]
-pub struct ModuleInitArgs {
+struct ModuleInitArgs {
     name: PyStrRef,
     #[pyarg(any, default)]
     doc: Option<PyObjectRef>,
@@ -341,7 +341,7 @@ impl Py<PyModule> {
     }
 }
 
-#[pyclass(with(GetAttr, Initializer), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
+#[pyclass(with(GetAttr), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
 impl PyModule {
     #[pymethod]
     #[inline]
@@ -484,12 +484,9 @@ impl PyModule {
         dict.inner_pop_item(identifier!(vm, __annotate__), vm)?;
         Ok(())
     }
-}
 
-impl Initializer for PyModule {
-    type Args = ModuleInitArgs;
-
-    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
+    #[pymethod]
+    fn __init__(zelf: &Py<Self>, args: ModuleInitArgs, vm: &VirtualMachine) -> PyResult<()> {
         debug_assert!(
             zelf.class()
                 .slots

@@ -222,3 +222,99 @@ for expression, expected in (
     assert namespace["annotated"].__annotations__["x"] == expected
     instance = eval(compile(template, "<test>", "eval"), {"value": 42})
     assert instance.interpolations[0].expression == expression
+
+
+# A source binding is looked up in the namespace, not in the hidden cell
+# holding that namespace. Deleting the binding restores the usual global fallback.
+for declaration in ("class C:", "class C[T]:"):
+    source = declaration + "\n    __classdict__ = 'local'\n    value: __classdict__"
+    namespace = {"__classdict__": "global"}
+    exec(source, namespace)
+    assert namespace["C"].__annotations__["value"] == "local"
+
+    source = source.replace("    value:", "    del __classdict__\n    value:")
+    exec(source, namespace)
+    assert namespace["C"].__annotations__["value"] == "global"
+
+    namespace = {}
+    exec(source, namespace)
+    with assert_raises(NameError):
+        namespace["C"].__annotations__
+
+    # An explicit global bypasses the class dictionary; the same evaluator
+    # may still use the cell to resolve a different, class-local name.
+    for branch in ("    ", "        "):
+        source = declaration + "\n    global __classdict__\n    tag = 'local'\n"
+        if branch == "        ":
+            source += "    if True:\n"
+        source += branch + "value: (__classdict__, tag)"
+        namespace = {"__classdict__": "global"}
+        exec(source, namespace)
+        assert namespace["C"].__annotations__["value"] == ("global", "local")
+
+        namespace = {}
+        exec(source, namespace)
+        with assert_raises(NameError):
+            namespace["C"].__annotations__
+
+
+# Source-level reads and writes in the class body must not use
+# either of the compiler's private annotation cells.
+for private_name in ("__classdict__", "__conditional_annotations__"):
+    namespace = {private_name: "global", "enabled": True}
+    source = f"""\
+class C[T]:
+    if enabled:
+        value: int
+    {private_name} = "local"
+    before = {private_name}
+    del {private_name}
+    after = {private_name}
+"""
+    exec(source, namespace)
+    cls = namespace["C"]
+    assert (cls.before, cls.after, cls.__annotations__) == (
+        "local",
+        "global",
+        {"value": int},
+    )
+
+# Synthetic AST constants carry their original WTF-8 value separately from
+# Ruff's UTF-8 representation. Annotation unparsing must use the original,
+# including strings nested inside tuples or frozensets and formatted fields.
+for value in (
+    "\ud800", "\udfff", "A\ud800\ufffdB", "\ufffd", "a'\ud800\"b",
+    ("\ud800",), (("x", "\udfff"),), frozenset({"\ud800"}),
+    (frozenset({"\udfff"}), "\ufffd"), b"abc", 123, Ellipsis,
+):
+    for kind in (None, "u", "tag", b"x"):
+        tree = ast.parse("from __future__ import annotations\nx: placeholder")
+        tree.body[1].annotation = ast.copy_location(
+            ast.Constant(value=value, kind=kind), tree.body[1].annotation
+        )
+        namespace = {}
+        exec(compile(tree, "<test>", "exec"), namespace)
+        expected = (
+            "..." if value is Ellipsis else
+            (str(kind) if kind is not None else "") + repr(value)
+        )
+        assert namespace["__annotations__"]["x"] == expected
+
+for form in ("lambda x=marker: marker", "f'{marker}'", "list[marker, marker]"):
+    class ReplaceSurrogateConstant(ast.NodeTransformer):
+        def visit_Name(self, node):
+            if node.id == "marker":
+                return ast.copy_location(ast.Constant("\ud800"), node)
+            return node
+
+    tree = ast.parse(f"from __future__ import annotations\nx: {form}")
+    tree = ReplaceSurrogateConstant().visit(tree)
+    namespace = {}
+    exec(compile(tree, "<test>", "exec"), namespace)
+    if form.startswith("lambda"):
+        expected = r"lambda x='\ud800': '\ud800'"
+    elif form.startswith("f"):
+        expected = r'''f"{'\\ud800'}"'''
+    else:
+        expected = r"list['\ud800', '\ud800']"
+    assert namespace["__annotations__"]["x"] == expected

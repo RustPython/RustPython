@@ -11,7 +11,7 @@ use crate::class::StaticType;
 use crate::convert::{ToPyObject, TryFromObject};
 use crate::function::{ArgIntoFloat, Either, FuncArgs, KwArgs, OptionalArg};
 use crate::protocol::{BufferDescriptor, PyBuffer, PyNumberMethods, PySequenceMethods};
-use crate::types::{AsBuffer, AsNumber, AsSequence, Constructor, Initializer};
+use crate::types::{AsBuffer, AsNumber, AsSequence, Constructor};
 use crate::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine, set_attrs,
 };
@@ -108,8 +108,88 @@ pub(super) fn bigint_to_i128_wrapping(value: &rustpython_bigint::BigInt) -> i128
 #[repr(transparent)]
 pub(crate) struct PyCSimpleType(PyType);
 
-#[pyclass(flags(BASETYPE), with(AsSequence, Initializer))]
+#[pyclass(flags(BASETYPE), with(AsSequence))]
 impl PyCSimpleType {
+    #[pyslot]
+    fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
+        let zelf: &Py<Self> = zelf.try_to_ref(vm)?;
+        // type_init requires exactly 3 positional arguments: name, bases, dict
+        if args.args.len() != 3 {
+            return Err(vm.new_type_error(format!(
+                "type.__init__() takes 3 positional arguments but {} were given",
+                args.args.len()
+            )));
+        }
+
+        // Get the type from the metatype instance
+        let type_ref: PyTypeRef = zelf
+            .as_object()
+            .to_owned()
+            .downcast()
+            .map_err(|_| vm.new_type_error("expected type"))?;
+
+        type_ref.check_not_initialized(vm)?;
+
+        // Get _type_ attribute
+        let type_attr = match type_ref.as_object().get_attr("_type_", vm) {
+            Ok(attr) => attr,
+            Err(_) => {
+                return Err(vm.new_attribute_error("class must define a '_type_' attribute"));
+            }
+        };
+
+        // Validate _type_ is a string
+        let type_str = type_attr.str(vm)?.to_string();
+
+        // Validate _type_ is a single character
+        // Complex ctypes storage and FFI are not implemented. Preserve the
+        // optional-type AttributeError contract for the PEP 3118 codes.
+        if matches!(type_str.as_str(), "Zd" | "Zf" | "Zg") {
+            return Err(vm.new_attribute_error("complex ctypes types are not supported"));
+        }
+
+        if type_str.len() != 1 {
+            return Err(vm.new_value_error(
+                "class must define a '_type_' attribute which must be a string of length 1",
+            ));
+        }
+
+        // Validate _type_ is a valid type character
+        if !SIMPLE_TYPE_CHARS.contains(type_str.as_str()) {
+            return Err(vm.new_attribute_error(format!(
+                "class must define a '_type_' attribute which must be a single character string containing one of '{SIMPLE_TYPE_CHARS}', currently it is '{type_str}'."
+            )));
+        }
+
+        // Initialize StgInfo
+        let size = simple_type_size(&type_str).expect("invalid ctypes simple type");
+        let align = simple_type_align(&type_str).expect("invalid ctypes simple type");
+        let mut stg_info = StgInfo::new(size, align);
+        stg_info.scalar_code = type_str.chars().next();
+
+        // Set format for PEP 3118 buffer protocol
+        stg_info.format = Some(alloc_format_string_for_type(
+            type_str.chars().next().unwrap_or('?'),
+            cfg!(target_endian = "big"),
+        ));
+        stg_info.paramfunc = super::base::ParamFunc::Simple;
+
+        // Set TYPEFLAG_ISPOINTER for pointer types: z (c_char_p), Z (c_wchar_p),
+        // P (c_void_p), s (char array), X (BSTR), O (py_object)
+        if matches!(type_str.as_str(), "z" | "Z" | "P" | "s" | "X" | "O") {
+            stg_info.flags |= StgInfoFlags::TYPEFLAG_ISPOINTER;
+        }
+
+        super::base::set_or_init_stginfo(&type_ref, stg_info);
+
+        // Create __ctype_le__ and __ctype_be__ swapped types
+        if type_ref.class().is(Self::static_type()) {
+            create_swapped_types(&type_ref, &type_str, args, vm)?;
+        }
+
+        Ok(())
+    }
+
     #[pygetset]
     fn __pointer_type__(zelf: PyTypeRef, vm: &VirtualMachine) -> PyResult {
         super::base::pointer_type_get(&zelf, vm)
@@ -335,88 +415,6 @@ impl PyCSimpleType {
 impl AsSequence for PyCSimpleType {
     fn as_sequence() -> &'static PySequenceMethods {
         &super::array::CTYPE_SEQUENCE_METHODS
-    }
-}
-
-impl Initializer for PyCSimpleType {
-    type Args = FuncArgs;
-
-    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-        // type_init requires exactly 3 positional arguments: name, bases, dict
-        if args.args.len() != 3 {
-            return Err(vm.new_type_error(format!(
-                "type.__init__() takes 3 positional arguments but {} were given",
-                args.args.len()
-            )));
-        }
-
-        // Get the type from the metatype instance
-        let type_ref: PyTypeRef = zelf
-            .as_object()
-            .to_owned()
-            .downcast()
-            .map_err(|_| vm.new_type_error("expected type"))?;
-
-        type_ref.check_not_initialized(vm)?;
-
-        // Get _type_ attribute
-        let type_attr = match type_ref.as_object().get_attr("_type_", vm) {
-            Ok(attr) => attr,
-            Err(_) => {
-                return Err(vm.new_attribute_error("class must define a '_type_' attribute"));
-            }
-        };
-
-        // Validate _type_ is a string
-        let type_str = type_attr.str(vm)?.to_string();
-
-        // Validate _type_ is a single character
-        // Complex ctypes storage and FFI are not implemented. Preserve the
-        // optional-type AttributeError contract for the PEP 3118 codes.
-        if matches!(type_str.as_str(), "Zd" | "Zf" | "Zg") {
-            return Err(vm.new_attribute_error("complex ctypes types are not supported"));
-        }
-
-        if type_str.len() != 1 {
-            return Err(vm.new_value_error(
-                "class must define a '_type_' attribute which must be a string of length 1",
-            ));
-        }
-
-        // Validate _type_ is a valid type character
-        if !SIMPLE_TYPE_CHARS.contains(type_str.as_str()) {
-            return Err(vm.new_attribute_error(format!(
-                "class must define a '_type_' attribute which must be a single character string containing one of '{SIMPLE_TYPE_CHARS}', currently it is '{type_str}'."
-            )));
-        }
-
-        // Initialize StgInfo
-        let size = simple_type_size(&type_str).expect("invalid ctypes simple type");
-        let align = simple_type_align(&type_str).expect("invalid ctypes simple type");
-        let mut stg_info = StgInfo::new(size, align);
-        stg_info.scalar_code = type_str.chars().next();
-
-        // Set format for PEP 3118 buffer protocol
-        stg_info.format = Some(alloc_format_string_for_type(
-            type_str.chars().next().unwrap_or('?'),
-            cfg!(target_endian = "big"),
-        ));
-        stg_info.paramfunc = super::base::ParamFunc::Simple;
-
-        // Set TYPEFLAG_ISPOINTER for pointer types: z (c_char_p), Z (c_wchar_p),
-        // P (c_void_p), s (char array), X (BSTR), O (py_object)
-        if matches!(type_str.as_str(), "z" | "Z" | "P" | "s" | "X" | "O") {
-            stg_info.flags |= StgInfoFlags::TYPEFLAG_ISPOINTER;
-        }
-
-        super::base::set_or_init_stginfo(&type_ref, stg_info);
-
-        // Create __ctype_le__ and __ctype_be__ swapped types
-        if type_ref.class().is(Self::static_type()) {
-            create_swapped_types(&type_ref, &type_str, args, vm)?;
-        }
-
-        Ok(())
     }
 }
 
@@ -736,19 +734,6 @@ impl Constructor for PyCSimple {
     }
 }
 
-impl Initializer for PyCSimple {
-    // Simple_init accepts at most one positional value and ignores keywords.
-    type Args = (OptionalArg, KwArgs);
-
-    fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()> {
-        // If an argument is provided, update the value
-        if let Some(value) = args.0.into_option() {
-            Py::<Self>::set_value(zelf.to_owned().into(), value, vm)?;
-        }
-        Ok(())
-    }
-}
-
 // Simple_repr
 impl PyCSimple {
     fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
@@ -772,8 +757,18 @@ impl PyCSimple {
     }
 }
 
-#[pyclass(flags(BASETYPE), with(Constructor, Initializer, AsBuffer, AsNumber))]
+#[pyclass(flags(BASETYPE), with(Constructor, AsBuffer, AsNumber))]
 impl Py<PyCSimple> {
+    #[pymethod]
+    fn __init__(zelf: &Self, args: (OptionalArg, KwArgs), vm: &VirtualMachine) -> PyResult<()> {
+        // Simple_init accepts at most one positional value and ignores keywords.
+        // If an argument is provided, update the value
+        if let Some(value) = args.0.into_option() {
+            Self::set_value(zelf.to_owned().into(), value, vm)?;
+        }
+        Ok(())
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(

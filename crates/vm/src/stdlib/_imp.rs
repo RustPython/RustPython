@@ -207,10 +207,13 @@ mod _imp {
             PyBytesRef, PyCode, PyDict, PyImportError, PyMemoryView, PyModule, PyStrRef,
             PyUtf8StrRef,
         },
+        exceptions::nul_char_error,
         import, version,
     };
 
     use super::FrozenError;
+
+    use memchr::memchr;
 
     // Private exact-dict relocation primitive for future import-cache ordering.
     #[pyfunction]
@@ -366,17 +369,17 @@ mod _imp {
     fn create_dynamic(args: CreateDynamicArgs, vm: &VirtualMachine) -> PyResult {
         let name_obj = args.spec.get_attr("name", vm)?;
         let name: PyUtf8StrRef = name_obj.try_into_value(vm)?;
-        if name.as_str().contains('\0') {
-            return Err(vm.new_value_error("embedded null character".to_owned()));
+        if memchr(0, name.as_bytes()).is_some() {
+            return Err(nul_char_error(vm));
         }
 
         let origin_obj = args.spec.get_attr("origin", vm)?;
         if vm.is_none(&origin_obj) {
-            return Err(vm.new_value_error("origin must be set".to_owned()));
+            return Err(vm.new_value_error("origin must be set"));
         }
         let origin: PyUtf8StrRef = origin_obj.try_into_value(vm)?;
-        if origin.as_str().contains('\0') {
-            return Err(vm.new_value_error("embedded null character".to_owned()));
+        if memchr(0, origin.as_bytes()).is_some() {
+            return Err(nul_char_error(vm));
         }
 
         let sys_modules = vm.sys_modules();

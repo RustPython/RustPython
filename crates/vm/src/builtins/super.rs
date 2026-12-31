@@ -11,7 +11,7 @@ use crate::{
     class::PyClassImpl,
     function::{FuncArgs, IntoFuncArgs, OptionalArg},
     object::PyAtomicRef,
-    types::{Callable, Constructor, GetAttr, GetDescriptor, Initializer},
+    types::{Callable, Constructor, GetAttr, GetDescriptor},
 };
 
 #[pyclass(module = false, name = "super", traverse)]
@@ -75,7 +75,7 @@ impl Constructor for PySuper {
 }
 
 #[derive(FromArgs)]
-pub struct InitArgs {
+struct InitArgs {
     #[pyarg(
         positional,
         optional,
@@ -85,35 +85,6 @@ pub struct InitArgs {
     py_type: OptionalArg<PyTypeRef>,
     #[pyarg(positional, optional)]
     object: OptionalArg<PyObjectRef>,
-}
-
-impl Initializer for PySuper {
-    type Args = InitArgs;
-
-    fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-        let zelf = zelf.try_to_ref::<Self>(vm)?;
-        // Reject keywords before either positional arity or type conversion.
-        if !args.kwargs.is_empty() {
-            return Err(vm.new_type_error("super() takes no keyword arguments"));
-        }
-        Self::init(zelf, args.bind_for(vm, "super")?, vm)
-    }
-
-    fn init(
-        zelf: &Py<Self>,
-        Self::Args { py_type, object }: Self::Args,
-        vm: &VirtualMachine,
-    ) -> PyResult<()> {
-        let typ = match py_type {
-            OptionalArg::Present(ty) => Some(ty),
-            OptionalArg::Missing => None,
-        };
-        let obj = match object {
-            OptionalArg::Present(obj) => Some(obj),
-            OptionalArg::Missing => None,
-        };
-        super_init_impl(zelf, typ, obj, vm)
-    }
 }
 
 /// `super_init_impl`. A null type takes the zero-argument path.
@@ -207,11 +178,25 @@ class C(B):
         super().cmeth(arg)
 ";
 
-#[pyclass(
-    with(GetAttr, GetDescriptor, Constructor, Initializer),
-    flags(BASETYPE)
-)]
+#[pyclass(with(GetAttr, GetDescriptor, Constructor), flags(BASETYPE))]
 impl PySuper {
+    #[pymethod]
+    fn __init__(
+        zelf: &Py<Self>,
+        InitArgs { py_type, object }: InitArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        let typ = match py_type {
+            OptionalArg::Present(ty) => Some(ty),
+            OptionalArg::Missing => None,
+        };
+        let obj = match object {
+            OptionalArg::Present(obj) => Some(obj),
+            OptionalArg::Missing => None,
+        };
+        super_init_impl(zelf, typ, obj, vm)
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(

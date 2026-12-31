@@ -643,8 +643,16 @@ impl PyStr {
             // This only works for `str` itself, not its subclasses.
             return Ok(zelf);
         }
-        repeat_byte_slice(zelf.as_wtf8().as_bytes(), value, vm)
-            .map(|x| Self::from(unsafe { Wtf8Buf::from_bytes_unchecked(x) }).into_ref(&vm.ctx))
+        repeat_byte_slice(zelf.as_wtf8().as_bytes(), value, vm, || {
+            // The helper checks encoded length. CPython's overflow check
+            // uses characters; the actual WTF-8 allocation may be larger.
+            if zelf.char_len() > isize::MAX as usize / value as usize {
+                vm.new_overflow_error("repeated string is too long")
+            } else {
+                vm.no_memory_error()
+            }
+        })
+        .map(|x| Self::from(unsafe { Wtf8Buf::from_bytes_unchecked(x) }).into_ref(&vm.ctx))
     }
 
     pub fn as_utf8(&self) -> Option<&PyUtf8Str> {

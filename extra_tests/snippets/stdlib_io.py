@@ -10,6 +10,7 @@ from io import (
     BufferedIOBase,
     BufferedRandom,
     BufferedReader,
+    BufferedRWPair,
     BufferedWriter,
     BytesIO,
     FileIO,
@@ -21,6 +22,52 @@ from io import (
 from tempfile import TemporaryDirectory
 
 from testutils import assert_raises
+
+
+def test_iobase_optional_closed_and_unsupported():
+    for error in (AttributeError, ValueError):
+
+        class Stream(io.IOBase):
+            @property
+            def closed(self):
+                raise error("closed callback")
+
+        stream = Stream()
+        if error is AttributeError:
+            assert iter(stream) is stream
+            assert stream.__enter__() is stream
+            assert stream._checkClosed() is None
+            assert not stream.isatty()
+        else:
+            for operation in (
+                lambda: iter(stream),
+                stream.__enter__,
+                stream._checkClosed,
+                stream.isatty,
+            ):
+                with assert_raises(ValueError) as caught:
+                    operation()
+                assert str(caught.exception) == "closed callback"
+
+    for cls in (io.IOBase, io.RawIOBase, io.BufferedIOBase, io.TextIOBase):
+        stream = cls()
+        with assert_raises(io.UnsupportedOperation) as caught:
+            stream.fileno()
+        assert str(caught.exception) == "fileno"
+
+    text = io.TextIOBase()
+    assert_raises(TypeError, text.write, b"x")
+    with assert_raises(ValueError) as caught:
+        text.write("a\0b")
+    assert type(caught.exception) is ValueError
+    assert str(caught.exception) == "embedded null character"
+    assert_raises(UnicodeEncodeError, text.write, "\ud800")
+    with assert_raises(io.UnsupportedOperation) as caught:
+        text.write("text")
+    assert str(caught.exception) == "write"
+
+
+test_iobase_optional_closed_and_unsupported()
 
 
 def test_textio_late_error_handler():
@@ -104,6 +151,31 @@ assert stream.tell() == 4
 stream.write("Ж")
 assert stream.getvalue() == "é\0\0\0Ж"
 assert stream.tell() == 5
+
+
+def test_stringio_write_buffer_overflow():
+    for position, message in (
+        (sys.maxsize, "new position too large"),
+        (sys.maxsize - 1, "new buffer size too large"),
+        (sys.maxsize // 2, "new buffer size too large"),
+    ):
+        stream = StringIO("é", newline=None)
+        stream.seek(position)
+        # The translated CRLF adds one code point and observes the newline,
+        # but an overflow must not change the buffer or stream position.
+        with assert_raises(OverflowError) as exc:
+            stream.write("\r\n")
+        assert str(exc.exception) == message
+        assert stream.tell() == position
+        assert stream.getvalue() == "é"
+        assert stream.newlines == "\r\n"
+        assert stream.write("") == 0
+        stream.seek(0)
+        assert stream.write("😀") == 1
+        assert stream.getvalue() == "😀"
+
+
+test_stringio_write_buffer_overflow()
 
 
 def test_bytesio_init_and_writelines_use_native_write():
@@ -648,6 +720,43 @@ def test_textio_operations_respect_subclass_closed():
 test_textio_operations_respect_subclass_closed()
 
 
+def test_textio_finalizing_controls_close_warning():
+    class Buffer(BytesIO):
+        def _dealloc_warn(self, source):
+            self.events.append(("warn", source, source._finalizing))
+
+        def flush(self):
+            self.events.append(("flush",))
+            return super().flush()
+
+        def close(self):
+            if not self.closed:
+                self.events.append(("close",))
+            return super().close()
+
+    class Wrapper(TextIOWrapper):
+        pass
+
+    for cls in (TextIOWrapper, Wrapper):
+        for flag in (False, True):
+            buffer = Buffer()
+            buffer.events = []
+            stream = cls(buffer)
+            assert stream._finalizing is False
+            stream._finalizing = flag
+            with assert_raises(TypeError):
+                stream._finalizing = 1
+            with assert_raises(TypeError):
+                del stream._finalizing
+            assert stream._finalizing is flag
+            stream.close()
+            expected = [("warn", stream, True)] if flag else []
+            assert buffer.events == expected + [("flush",), ("close",)]
+
+
+test_textio_finalizing_controls_close_warning()
+
+
 def test_text_isatty_forwards_without_closed_check():
     calls = []
     sentinel = object()
@@ -755,6 +864,53 @@ def test_abstract_io_variadic_methods_reject_keywords():
 test_abstract_io_variadic_methods_reject_keywords()
 
 
+def test_iobase_internal_closed_marker():
+    class Marker:
+        def __bool__(self):
+            raise AssertionError("the marker is checked by presence")
+
+    for marker in (False, None, Marker()):
+        stream = io.IOBase()
+        stream.__IOBase_closed = marker
+        assert stream.closed is True
+        with assert_raises(ValueError):
+            stream.flush()
+
+    for fail_flush, fail_store in ((True, False), (False, True), (True, True)):
+        flush_error = ValueError("flush")
+        store_error = AttributeError("closed marker")
+        calls = []
+
+        class Stream(io.IOBase):
+            def flush(self):
+                calls.append("flush")
+                if fail_flush:
+                    raise flush_error
+
+            def __setattr__(self, name, value):
+                if name == "__IOBase_closed":
+                    calls.append(name)
+                    if fail_store:
+                        raise store_error
+                super().__setattr__(name, value)
+
+        stream = Stream()
+        expected = store_error if fail_store else flush_error
+        try:
+            with assert_raises(type(expected)) as exc:
+                stream.close()
+            assert exc.exception is expected
+            assert calls == ["flush", "__IOBase_closed"]
+            assert stream.closed is (not fail_store)
+            if fail_flush and fail_store:
+                assert exc.exception.__context__ is flush_error
+        finally:
+            object.__setattr__(stream, "__IOBase_closed", True)
+
+
+test_iobase_internal_closed_marker()
+
+
 # Reinitialization releases arguments after unlocking the stream.
 for _type, _content in ((BytesIO, b"hello"), (StringIO, "hello")):
     _stream = _type(_content)
@@ -850,7 +1006,8 @@ def ascii_codec(name, decoder, encoder=None):
 
 def test_text_codec_factory_order():
     events = []
-    fail_decoder = False
+    factory_error = None
+    error_side = None
 
     class Binary(BytesIO):
         def readable(self):
@@ -861,17 +1018,16 @@ def test_text_codec_factory_order():
             events.append("writable")
             return super().writable()
 
-    class DecoderError(Exception):
-        pass
-
     def decoder(errors):
         events.append("decoder")
-        if fail_decoder:
-            raise DecoderError
+        if error_side == "decoder":
+            raise factory_error
         return codecs.getincrementaldecoder("ascii")(errors)
 
     def encoder(errors):
         events.append("encoder")
+        if error_side == "encoder":
+            raise factory_error
         return codecs.getincrementalencoder("ascii")(errors)
 
     with ascii_codec("rustpython_test_io_codec_order", decoder, encoder) as name:
@@ -881,17 +1037,213 @@ def test_text_codec_factory_order():
             text.reconfigure(encoding=name)
             assert events == ["readable", "decoder", "writable", "encoder"]
             events.clear()
-            fail_decoder = True
-            with assert_raises(DecoderError):
-                text.reconfigure(encoding=name)
-            assert events == ["readable", "decoder"]
-        events.clear()
-        with assert_raises(DecoderError):
-            TextIOWrapper(Binary(), encoding=name)
-        assert events == ["readable", "decoder"]
+            for error_side, expected_events in (
+                ("decoder", ["readable", "decoder"]),
+                ("encoder", ["readable", "decoder", "writable", "encoder"]),
+            ):
+                for error_type in (TypeError, AttributeError, ValueError):
+                    factory_error = error_type("incremental factory failed")
+                    for operation in (
+                        lambda: text.reconfigure(encoding=name),
+                        lambda: TextIOWrapper(Binary(), encoding=name),
+                    ):
+                        events.clear()
+                        with assert_raises(error_type) as caught:
+                            operation()
+                        assert caught.exception is factory_error
+                        assert events == expected_events
 
 
 test_text_codec_factory_order()
+
+
+def test_text_reconfigure_partial_codec_state():
+    raw = BytesIO()
+    text = TextIOWrapper(raw, encoding="ascii", newline="\n")
+    with assert_raises(LookupError):
+        text.reconfigure(encoding="rustpython_missing_io_probe", newline="\r\n")
+    assert text.encoding == "ascii"
+    text.write("\n")
+    text.flush()
+    assert raw.getvalue() == b"\r\n"
+
+    class Decoder(codecs.IncrementalDecoder):
+        def decode(self, input, final=False):
+            return "NEW" if input else ""
+
+        def getstate(self):
+            return b"", 0
+
+    class Binary(BytesIO):
+        allow_read = True
+        allow_write = True
+
+        def readable(self):
+            return self.allow_read
+
+        def writable(self):
+            return self.allow_write
+
+    for error_side in ("decoder", "encoder", None):
+        error = ValueError("factory failed")
+
+        def decoder(errors):
+            if error_side == "decoder":
+                raise error
+            return Decoder(errors)
+
+        def encoder(errors):
+            if error_side == "encoder":
+                raise error
+            return codecs.getincrementalencoder("ascii")(errors)
+
+        with ascii_codec("rustpython_io_partial_codec", decoder, encoder) as name:
+            for readable, writable in ((True, True), (False, True), (True, False)):
+                raw = Binary(b"x")
+                text = TextIOWrapper(raw, encoding="ascii")
+                raw.allow_read, raw.allow_write = readable, writable
+                failed_decoder = readable and error_side == "decoder"
+                failed_encoder = (
+                    not failed_decoder and writable and error_side == "encoder"
+                )
+                if failed_decoder or failed_encoder:
+                    with assert_raises(ValueError) as caught:
+                        text.reconfigure(encoding=name)
+                    assert caught.exception is error
+                    assert text.encoding == "ascii"
+                else:
+                    text.reconfigure(encoding=name)
+                    assert text.encoding == name
+
+                if failed_decoder:
+                    with assert_raises(io.UnsupportedOperation):
+                        text.read()
+                else:
+                    assert text.read() == ("NEW" if readable else "x")
+
+                if failed_encoder:
+                    with assert_raises(io.UnsupportedOperation):
+                        text.write("z")
+                else:
+                    assert text.write("z") == 1
+                text.flush()
+
+
+test_text_reconfigure_partial_codec_state()
+
+
+def test_text_reconfigure_callback_temporary_lifetimes():
+    def run(scenario):
+        events = []
+        armed = False
+        error = RuntimeError("callback failure")
+
+        class Truth:
+            def __init__(self, side):
+                self.side = side
+
+            def __bool__(self):
+                events.append((self.side, "bool"))
+                if scenario == self.side + "_error":
+                    raise error
+                return scenario != self.side + "_false"
+
+            def __del__(self):
+                events.append((self.side, "drop"))
+
+        class Position:
+            def __eq__(self, other):
+                events.append(("position", "compare", other))
+                if scenario == "comparison_error":
+                    raise error
+                return scenario != "nonzero"
+
+            def __del__(self):
+                events.append(("position", "drop"))
+
+        class Binary(BytesIO):
+            def readable(self):
+                if armed:
+                    events.append("readable")
+                    return Truth("readable")
+                return True
+
+            def writable(self):
+                if armed:
+                    events.append("writable")
+                    return Truth("writable")
+                return True
+
+            def tell(self):
+                if armed:
+                    events.append("tell")
+                    return Position()
+                return super().tell()
+
+        class Encoder(codecs.IncrementalEncoder):
+            def encode(self, input, final=False):
+                return input.encode("ascii")
+
+            def setstate(self, state):
+                events.append(("setstate", state))
+
+        def decoder(errors):
+            events.append("decoder")
+            return codecs.getincrementaldecoder("ascii")(errors)
+
+        def encoder(errors):
+            events.append("encoder")
+            return Encoder(errors)
+
+        with ascii_codec("rustpython_io_callback_lifetime", decoder, encoder) as name:
+            raw = Binary()
+            text = TextIOWrapper(raw, encoding="ascii", newline="\n")
+            armed = True
+            try:
+                if scenario.endswith("_error"):
+                    with assert_raises(RuntimeError) as caught:
+                        text.reconfigure(encoding=name)
+                    assert caught.exception is error
+                else:
+                    text.reconfigure(encoding=name)
+            finally:
+                armed = False
+                text.close()
+            # On exceptional __bool__/__eq__, the Python traceback can own
+            # its receiver. Only successful conversions promise the drop
+            # before the next operation.
+            for side, factory in (("readable", "decoder"), ("writable", "encoder")):
+                if side in events and scenario != side + "_error":
+                    assert (
+                        events.index((side, "drop")) == events.index((side, "bool")) + 1
+                    )
+                    if factory in events:
+                        assert events.index((side, "drop")) < events.index(factory)
+            if "tell" in events and scenario != "comparison_error":
+                assert (
+                    events.index(("position", "drop"))
+                    == events.index(("position", "compare", 0)) + 1
+                )
+                if scenario == "nonzero":
+                    assert events.index(("position", "drop")) < events.index(
+                        ("setstate", 0)
+                    )
+                else:
+                    assert ("setstate", 0) not in events
+
+    for scenario in (
+        "zero",
+        "nonzero",
+        "comparison_error",
+        "readable_false",
+        "writable_false",
+        "readable_error",
+        "writable_error",
+    ):
+        run(scenario)
+
+
+test_text_reconfigure_callback_temporary_lifetimes()
 
 
 def test_text_init_capability_order():
@@ -3116,6 +3468,34 @@ def test_textio_tell_takes_snapshot_after_position_conversion():
 test_textio_tell_takes_snapshot_after_position_conversion()
 
 
+def test_buffered_rwpair_keyword_init():
+    from _io import BufferedRWPair
+
+    reader, writer = BytesIO(), BytesIO()
+    with assert_raises(TypeError) as err:
+        BufferedRWPair(reader, writer, foo=1)
+    assert str(err.exception) == "BufferedRWPair() takes no keyword arguments"
+
+    class Plain(BufferedRWPair):
+        pass
+
+    with assert_raises(TypeError) as err:
+        Plain(reader, writer, foo=1)
+    assert str(err.exception) == "BufferedRWPair() takes no keyword arguments"
+
+    class N(BufferedRWPair):
+        def __new__(cls, *a, **k):
+            return super().__new__(cls)
+
+    pair = N(reader, writer, foo=1)
+    assert type(pair) is N
+    assert pair.readable() is True
+    pair.close()
+
+
+test_buffered_rwpair_keyword_init()
+
+
 def test_textio_repr_attribute_callbacks():
     class ReentrantName(io.TextIOWrapper):
         @property
@@ -3338,3 +3718,514 @@ def test_abstract_io_size_uses_c_int():
 
 
 test_abstract_io_size_uses_c_int()
+
+
+def test_abstract_io_clinic_parser():
+    events = []
+
+    class Index:
+        def __init__(self, name, value):
+            self.name = name
+            self.value = value
+
+        def __index__(self):
+            events.append(self.name)
+            return self.value
+
+    for cls in (io.IOBase, io.RawIOBase, io.BufferedIOBase, io.TextIOBase):
+        stream = cls()
+        offset, whence = Index("offset", 0), Index("whence", 1)
+        events.clear()
+        assert_raises(io.UnsupportedOperation, stream.seek, offset, whence)
+        assert events == ["offset", "whence"]
+        events.clear()
+        assert_raises(OverflowError, stream.seek, Index("offset", 2**31), whence)
+        assert events == ["offset"]
+        events.clear()
+        assert_raises(OverflowError, stream.seek, offset, Index("whence", 2**31))
+        assert events == ["offset", "whence"]
+        assert_raises(TypeError, stream.seek, None)
+        events.clear()
+        with assert_raises(TypeError) as caught:
+            stream.seek(offset, whence=1)
+        assert (
+            str(caught.exception)
+            == "seek() got an unexpected keyword argument 'whence'"
+        )
+        assert not events
+        with assert_raises(TypeError) as caught:
+            stream.truncate(None, size=1)
+        assert str(caught.exception) == "truncate() takes at most 1 argument (2 given)"
+
+    for method in (
+        BufferedIOBase().read,
+        BufferedIOBase().read1,
+        BufferedIOBase().write,
+        io.TextIOBase().read,
+        io.TextIOBase().readline,
+        io.TextIOBase().write,
+    ):
+        events.clear()
+        with assert_raises(TypeError) as caught:
+            method(Index("argument", 0), unexpected=True)
+        assert (
+            str(caught.exception)
+            == f"{method.__name__}() takes at most 1 argument (2 given)"
+        )
+        assert not events
+
+    # The abstract wrapper is METH_METHOD with an explicit Clinic parser;
+    # the concrete text wrapper is genuine METH_O despite the same arity.
+    for stream, expected in (
+        (io.TextIOBase(), "argument 1"),
+        (TextIOWrapper(BytesIO(), encoding="utf-8"), "argument"),
+    ):
+        with assert_raises(TypeError) as caught:
+            stream.write(b"x")
+        assert str(caught.exception) == f"write() {expected} must be str, not bytes"
+
+
+test_abstract_io_clinic_parser()
+
+
+def test_textio_seek_callback_lifetimes():
+    for start in (False, True):
+        for case in ("replace", "error", "control"):
+            events = []
+            armed = False
+            error = ValueError("comparison error")
+
+            def encoder(tag):
+                class Encoder(codecs.IncrementalEncoder):
+                    def encode(self, input, final=False):
+                        return input.encode("ascii")
+
+                    def reset(self):
+                        events.append((tag, "reset"))
+
+                    def setstate(self, state):
+                        events.append((tag, "setstate", state))
+
+                    def __del__(self):
+                        events.append((tag, "drop"))
+
+                return Encoder
+
+            class Position:
+                def __eq__(self, other):
+                    assert other == 0
+                    events.append("compare")
+                    if case == "error":
+                        raise error
+                    if case == "replace":
+                        text.reconfigure(encoding=new_name)
+                    return start
+
+            class Raw(BytesIO):
+                def seek(self, offset, whence=0):
+                    result = super().seek(offset, whence)
+                    if armed and whence == io.SEEK_END:
+                        events.append("seek")
+                        return Position()
+                    return result
+
+            decoder = codecs.getincrementaldecoder("ascii")
+            with (
+                ascii_codec("rustpython_seek_old", decoder, encoder("old")) as old_name,
+                ascii_codec("rustpython_seek_new", decoder, encoder("new")) as new_name,
+            ):
+                raw = Raw(b"" if start else b"x")
+                text = TextIOWrapper(raw, encoding=old_name, newline="\n")
+                events.clear()
+                armed = True
+                if case == "error":
+                    with assert_raises(ValueError) as caught:
+                        text.seek(0, io.SEEK_END)
+                    assert caught.exception is error
+                    assert events == ["seek", "compare"]
+                else:
+                    assert isinstance(text.seek(0, io.SEEK_END), Position)
+                    if case == "replace":
+                        expected = ["seek", "compare", ("old", "drop")]
+                        expected += (
+                            [("new", "reset")]
+                            if start
+                            else [("new", "setstate", 0), ("new", "setstate", 0)]
+                        )
+                    else:
+                        expected = ["seek", "compare"]
+                        expected += (
+                            [("old", "reset")] if start else [("old", "setstate", 0)]
+                        )
+                    assert events == expected, events
+                armed = False
+                text.close()
+
+    for mode in ("seek_end", "seek_set"):
+        events = []
+        armed = False
+
+        def reinitialize():
+            text.__init__(BytesIO(), encoding="ascii", newline="\n")
+            events.append("reinit returned")
+
+        class Position:
+            def __eq__(self, other):
+                events.append("compare")
+                reinitialize()
+                return True
+
+        class Raw(BytesIO):
+            def seek(self, offset, whence=0):
+                result = super().seek(offset, whence)
+                if armed:
+                    events.append("seek")
+                    if mode == "seek_end" and whence == io.SEEK_END:
+                        return Position()
+                return result
+
+            def __del__(self):
+                events.append("old buffer drop")
+
+        class Decoder(codecs.IncrementalDecoder):
+            def decode(self, input, final=False):
+                return bytes(input).decode("ascii")
+
+            def reset(self):
+                if armed and mode == "seek_set":
+                    events.append("decoder reset")
+                    reinitialize()
+
+        with ascii_codec("rustpython_seek_buffer", Decoder) as name:
+            text = TextIOWrapper(Raw(b"x"), encoding=name, newline="\n")
+            events.clear()
+            armed = True
+            text.seek(0, io.SEEK_END if mode == "seek_end" else io.SEEK_SET)
+            assert events == [
+                "seek",
+                "compare" if mode == "seek_end" else "decoder reset",
+                "old buffer drop",
+                "reinit returned",
+            ]
+            armed = False
+            text.close()
+
+
+test_textio_seek_callback_lifetimes()
+
+
+def test_textio_seek_restore_releases_buffer():
+    events = []
+    armed = False
+
+    class Raw(BytesIO):
+        def read(self, n=-1):
+            if armed:
+                events.append(("read", n))
+            return super().read(n)
+
+        def seek(self, pos, whence=0):
+            if armed:
+                events.append(("seek", pos, whence))
+            return super().seek(pos, whence)
+
+        def __del__(self):
+            events.append("old buffer drop")
+
+    class Decoder(codecs.IncrementalDecoder):
+        def decode(self, input, final=False):
+            result = "".join(chr(x) * 2 for x in input)
+            if armed:
+                events.append(("decode", bytes(input), final))
+                text.__init__(BytesIO(), encoding="ascii", newline="\n")
+                events.append("reinit returned")
+            return result
+
+        def getstate(self):
+            return (b"", 0)
+
+        def setstate(self, state):
+            pass
+
+    with ascii_codec("rustpython_seek_restore_buffer", Decoder) as name:
+        text = TextIOWrapper(Raw(b"abcdef"), encoding=name, newline="\n")
+        assert text.read(1) == "a"
+        cookie = text.tell()
+        events.clear()
+        armed = True
+        assert text.seek(cookie) == cookie
+        assert events == [
+            ("seek", 0, 0),
+            ("read", 1),
+            ("decode", b"a", False),
+            "old buffer drop",
+            "reinit returned",
+        ]
+        armed = False
+        text.close()
+
+
+test_textio_seek_restore_releases_buffer()
+
+
+# Clinic validates the mode before invoking closefd or processing the file.
+def test_raw_io_mode_conversion():
+    import _io
+
+    class FileName:
+        def __fspath__(self):
+            raise AssertionError("mode must be checked before the file name")
+
+    class CloseFD:
+        def __bool__(self):
+            raise AssertionError("mode must be checked before closefd")
+
+    types = [FileIO]
+    if hasattr(_io, "_WindowsConsoleIO"):
+        types.append(_io._WindowsConsoleIO)
+    for raw_type in types:
+        for value in (None, 0, b"r", object()):
+            type_name = "None" if value is None else type(value).__name__
+            with assert_raises(TypeError) as caught:
+                raw_type(FileName(), value, CloseFD())
+            assert str(caught.exception) == (
+                f"{raw_type.__name__}() argument 'mode' must be str, not {type_name}"
+            )
+        for mode in ("r\0", "r\0b"):
+            with assert_raises(ValueError) as caught:
+                raw_type(FileName(), mode, CloseFD())
+            assert str(caught.exception) == "embedded null character"
+        with assert_raises(UnicodeEncodeError):
+            raw_type(FileName(), "\ud800", CloseFD())
+
+    with TemporaryDirectory() as directory:
+        with FileIO(os.path.join(directory, "mode"), "w+b") as stream:
+            prior_mode = stream.mode
+            for mode, exc in (
+                (None, TypeError),
+                (b"r", TypeError),
+                ("r\0", ValueError),
+            ):
+                with assert_raises(exc):
+                    stream.__init__(FileName(), mode, CloseFD())
+                assert not stream.closed
+                assert stream.mode == prior_mode
+
+
+test_raw_io_mode_conversion()
+
+
+# CPython's native call convention is determined by method flags, not just
+# the number of parameters in its displayed signature.
+def test_concrete_io_clinic_argument_counts():
+    for method in (
+        BytesIO().write,
+        BytesIO().readinto,
+        BytesIO().writelines,
+        StringIO().write,
+        StringIO().__setstate__,
+        BufferedReader(BytesIO()).readinto,
+        BufferedReader(BytesIO()).readinto1,
+        BufferedWriter(BytesIO()).write,
+        TextIOWrapper(BytesIO(), encoding="utf-8").write,
+        IncrementalNewlineDecoder(None, False).setstate,
+    ):
+        receiver = method.__self__
+        descriptor = getattr(type(receiver), method.__name__)
+        for args in ((), (None, None)):
+            expected = f"{method.__qualname__}() takes exactly one argument ({len(args)} given)"
+            with assert_raises(TypeError) as caught:
+                method(*args)
+            assert str(caught.exception) == expected
+            with assert_raises(TypeError) as caught:
+                descriptor(receiver, *args)
+            assert str(caught.exception) == expected
+
+    pair = BufferedRWPair(BytesIO(), BytesIO())
+    for method, owner in (
+        (pair.readinto, "BufferedReader"),
+        (pair.readinto1, "BufferedReader"),
+        (pair.write, "BufferedWriter"),
+    ):
+        with assert_raises(TypeError) as caught:
+            method()
+        assert (
+            str(caught.exception)
+            == f"{owner}.{method.__name__}() takes exactly one argument (0 given)"
+        )
+
+    # METH_METHOD has an explicit zero-argument or UnpackKeywords wrapper.
+    with assert_raises(TypeError) as caught:
+        BytesIO().getbuffer(unexpected=True)
+    assert str(caught.exception) == "getbuffer() takes no arguments"
+
+    with TemporaryDirectory() as directory:
+        with FileIO(os.path.join(directory, "clinic"), "w+b") as stream:
+            for method in (stream.readinto, stream.write):
+                with assert_raises(TypeError) as caught:
+                    method()
+                assert (
+                    str(caught.exception)
+                    == f"{method.__name__}() takes exactly 1 positional argument (0 given)"
+                )
+            for method in (
+                stream.read,
+                stream.truncate,
+                BufferedWriter(BytesIO()).truncate,
+            ):
+                with assert_raises(TypeError) as caught:
+                    method(unexpected=True)
+                assert (
+                    str(caught.exception)
+                    == f"{method.__name__}() got an unexpected keyword argument 'unexpected'"
+                )
+            for method in (stream.readall, stream.close):
+                with assert_raises(TypeError) as caught:
+                    method(unexpected=True)
+                assert (
+                    str(caught.exception) == f"{method.__name__}() takes no arguments"
+                )
+            assert not stream.closed
+
+
+test_concrete_io_clinic_argument_counts()
+
+
+def test_textio_reconfigure_reacquires_buffer():
+    for stage in ("lookup", "readable", "decoder", "writable", "encoder"):
+        wrapper = None
+        armed = False
+        calls = []
+
+        def callback(name):
+            calls.append(name)
+            if armed and stage == name:
+                wrapper.detach()
+
+        class Raw(BytesIO):
+            def readable(self):
+                callback("readable")
+                return True
+
+            def writable(self):
+                callback("writable")
+                return True
+
+            def tell(self):
+                callback("tell")
+                return super().tell()
+
+        def decoder(errors="strict"):
+            callback("decoder")
+            return codecs.getincrementaldecoder("ascii")(errors)
+
+        def encoder(errors="strict"):
+            callback("encoder")
+            return codecs.getincrementalencoder("ascii")(errors)
+
+        def search(name):
+            if name == "test_reconfigure_buffer":
+                callback("lookup")
+                return codecs.CodecInfo(
+                    name=name,
+                    encode=codecs.ascii_encode,
+                    decode=codecs.ascii_decode,
+                    incrementalencoder=encoder,
+                    incrementaldecoder=decoder,
+                )
+
+        codecs.register(search)
+        try:
+            raw = Raw(b"abc")
+            raw.seek(1)
+            wrapper = TextIOWrapper(raw, encoding="latin-1")
+            calls.clear()
+            armed = True
+            with assert_raises(ValueError) as caught:
+                wrapper.reconfigure(
+                    encoding="test_reconfigure_buffer", line_buffering=True
+                )
+            armed = False
+            assert str(caught.exception) == "underlying buffer has been detached"
+            order = ["lookup", "readable", "decoder", "writable", "encoder"]
+            expected_count = (
+                1 if stage == "lookup" else 3 if stage in ("readable", "decoder") else 5
+            )
+            assert calls == order[:expected_count]
+            assert wrapper.encoding == (
+                "latin-1" if expected_count < 5 else "test_reconfigure_buffer"
+            )
+            assert not wrapper.line_buffering
+        finally:
+            codecs.unregister(search)
+
+
+def test_textio_encoder_initial_state_errors():
+    for position in (0, 1):
+        for error_type in (AttributeError, ValueError):
+            error = error_type("encoder setstate failure")
+            calls = []
+
+            class Encoder(codecs.IncrementalEncoder):
+                def encode(self, text, final=False):
+                    return text.encode("ascii")
+
+                def setstate(self, state):
+                    calls.append(state)
+                    raise error
+
+            def search(name):
+                if name == "test_encoder_initial_state":
+                    return codecs.CodecInfo(
+                        name=name,
+                        encode=codecs.ascii_encode,
+                        decode=codecs.ascii_decode,
+                        incrementalencoder=Encoder,
+                        incrementaldecoder=codecs.getincrementaldecoder("ascii"),
+                    )
+
+            codecs.register(search)
+            try:
+                raw = BytesIO(b"x")
+                raw.seek(position)
+                if position:
+                    with assert_raises(error_type) as caught:
+                        TextIOWrapper(raw, encoding="test_encoder_initial_state")
+                    assert caught.exception is error
+                    assert calls == [0]
+                else:
+                    stream = TextIOWrapper(raw, encoding="test_encoder_initial_state")
+                    assert not calls
+                    stream.detach()
+
+                raw = BytesIO(b"x")
+                raw.seek(position)
+                calls.clear()
+                stream = TextIOWrapper(raw, encoding="ascii")
+
+                def change():
+                    stream.reconfigure(
+                        encoding="test_encoder_initial_state",
+                        errors="ignore",
+                        line_buffering=True,
+                        write_through=True,
+                    )
+
+                if position:
+                    with assert_raises(error_type) as caught:
+                        change()
+                    assert caught.exception is error
+                    assert calls == [0]
+                else:
+                    change()
+                    assert not calls
+                assert stream.encoding == "test_encoder_initial_state"
+                assert stream.errors == "ignore"
+                assert stream.line_buffering == (position == 0)
+                assert stream.write_through == (position == 0)
+            finally:
+                codecs.unregister(search)
+
+
+test_textio_reconfigure_reacquires_buffer()
+test_textio_encoder_initial_state_errors()
