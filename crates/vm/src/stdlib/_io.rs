@@ -1249,6 +1249,7 @@ mod _io {
     #[derive(Debug, Default)]
     struct BufferedData {
         flags: BufferedFlags,
+        init_epoch: u64,
         abs_pos: Offset,
         buffer: Vec<u8>,
         pos: Offset,
@@ -2167,6 +2168,7 @@ mod _io {
             {
                 let mut data = self.lock_unchecked(vm)?;
                 self.init_state().store(BufferedState::Uninitialized);
+                data.init_epoch = data.init_epoch.wrapping_add(1);
                 data.flags.remove(BufferedFlags::DETACHED);
             }
 
@@ -2182,17 +2184,23 @@ mod _io {
                 check_stream_capability(&raw, "writable", vm)?;
             }
 
-            let (previous, state) = {
+            let (previous, state, epoch) = {
                 let mut data = self.lock_unchecked(vm)?;
                 let state = self.init_state().swap(BufferedState::Uninitialized);
                 data.flags.remove(BufferedFlags::DETACHED);
-                (self.raw_cell().store(Some(raw)), state)
+                data.init_epoch = data.init_epoch.wrapping_add(1);
+                (self.raw_cell().store(Some(raw)), state, data.init_epoch)
             };
             // Release the previous raw stream outside the data lock.
             drop(previous);
 
             let raw = {
                 let mut data = self.lock_unchecked(vm)?;
+                // Releasing the previous owner can run Python. A more recent
+                // initialization must not have its state replaced here.
+                if data.init_epoch != epoch {
+                    return self.init_state().load().check_ready(vm);
+                }
                 let current_state = self.init_state().swap(BufferedState::Uninitialized);
                 if buffer_size <= 0 {
                     return Err(vm.new_value_error("buffer size must be strictly positive"));
@@ -2217,6 +2225,12 @@ mod _io {
             let position = BufferedData::raw_position(&raw, vm);
 
             let mut data = self.lock_unchecked(vm)?;
+            // tell() may have initialized this stream again, on this or
+            // another thread. Do not commit a stale position or mark a newer
+            // failed initialization as ready.
+            if data.init_epoch != epoch {
+                return self.init_state().load().check_ready(vm);
+            }
             if let Ok(position) = position {
                 data.abs_pos = position;
             }
@@ -2315,6 +2329,7 @@ mod _io {
             vm.call_method(zelf.as_object(), "flush", ())?;
             let mut data = zelf.lock(vm)?;
             data.flags.insert(BufferedFlags::DETACHED);
+            data.init_epoch = data.init_epoch.wrapping_add(1);
             zelf.init_state().store(BufferedState::Detached);
             zelf.raw_cell()
                 .store(None)

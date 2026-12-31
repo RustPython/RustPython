@@ -2207,6 +2207,59 @@ def test_buffered_initialization_stages():
 test_buffered_initialization_stages()
 
 
+def test_buffered_overlapping_initialization():
+    for cls in (BufferedReader, BufferedWriter, BufferedRandom):
+        for size in (4, 0):
+            stream = cls(BytesIO(b"old"), 8)
+            entered, resume = threading.Event(), threading.Event()
+            errors = []
+
+            class Paused(BytesIO):
+                def tell(self):
+                    entered.set()
+                    assert resume.wait(10)
+                    return 0
+
+            def init():
+                try:
+                    stream.__init__(Paused(b"old"), 8)
+                except Exception as error:
+                    errors.append(error)
+
+            worker = threading.Thread(target=init)
+            worker.start()
+            try:
+                assert entered.wait(10)
+                current = BytesIO(b"new")
+                current.seek(2)
+                if size:
+                    stream.__init__(current, size)
+                else:
+                    with assert_raises(ValueError):
+                        stream.__init__(current, size)
+            finally:
+                resume.set()
+                worker.join(10)
+            assert not worker.is_alive()
+            assert stream.raw is current
+            if size:
+                assert not errors, errors
+                assert stream.tell() == 2
+            else:
+                # XXX: RustPython must not let an earlier callback mark a
+                # failed, newer initialization ready.
+                assert len(errors) == 1 and type(errors[0]) is ValueError, errors
+                with assert_raises(ValueError) as error:
+                    stream.tell()
+                assert str(error.exception) == "I/O operation on uninitialized object"
+                stream.__init__(BytesIO(), 8)
+            stream.close()
+
+
+if sys.platform not in ("wasi", "emscripten"):
+    test_buffered_overlapping_initialization()
+
+
 def test_buffered_constructor_capabilities():
     from io import BufferedRandom, BufferedRWPair, BufferedWriter, UnsupportedOperation
 
