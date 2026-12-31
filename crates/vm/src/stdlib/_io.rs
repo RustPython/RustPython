@@ -4465,6 +4465,8 @@ mod _io {
             if at_start {
                 return Ok(());
             }
+            // tell() and the comparison can call Python. Use the current
+            // encoder, not a reference captured before these callbacks.
             let encoder = {
                 let mut data = self.lock(vm)?;
                 data.encoding_start_of_stream = false;
