@@ -1990,8 +1990,87 @@ def test_buffered_pair_isatty_forwarding():
         assert events == ["writer"]
 
 
+def test_buffered_pair_close_forwarding():
+    for flush_fails, reader_fails, writer_fails in (
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (False, True, True),
+        (True, True, True),
+    ):
+        events = []
+        flush_error = ValueError("reader flush")
+        reader_error = RuntimeError("reader close")
+        writer_error = OSError("writer close")
+        result = object()
+
+        class Raw(RawIOBase):
+            def __init__(self, reading):
+                self.reading = reading
+                self.is_closed = False
+
+            @property
+            def closed(self):
+                return self.is_closed
+
+            def readable(self):
+                return self.reading
+
+            def writable(self):
+                return not self.reading
+
+            def write(self, data):
+                events.append(("write", bytes(data)))
+                return len(data)
+
+            def flush(self):
+                assert self.reading
+                events.append("reader flush")
+                # BufferedReader.flush forwards without its buffered lock.
+                assert pair.read(0) == b""
+                if flush_fails:
+                    raise flush_error
+
+            def close(self):
+                self.is_closed = True
+                events.append("reader close" if self.reading else "writer close")
+                if self.reading and reader_fails:
+                    raise reader_error
+                if not self.reading and writer_fails:
+                    raise writer_error
+                return result
+
+        pair = BufferedRWPair(Raw(True), Raw(False), 8)
+        pair.write(b"a")
+        expected = (
+            reader_error if reader_fails else flush_error if flush_fails else None
+        )
+        expected = expected or (writer_error if writer_fails else None)
+        if expected is None:
+            assert pair.close() is result
+        else:
+            with assert_raises(type(expected)) as caught:
+                pair.close()
+            assert caught.exception is expected
+            if writer_fails and expected is not writer_error:
+                assert expected.__context__ is writer_error
+            elif reader_fails and flush_fails:
+                assert expected.__context__ is flush_error
+        assert events == [
+            ("write", b"a"),
+            "writer close",
+            "reader flush",
+            "reader close",
+        ]
+        assert pair.closed
+        assert pair.close() is None
+        assert len(events) == 4
+
+
 test_buffered_stream_capabilities()
 test_buffered_pair_isatty_forwarding()
+test_buffered_pair_close_forwarding()
 
 
 def test_buffered_write_direct_at_buffer_boundary():

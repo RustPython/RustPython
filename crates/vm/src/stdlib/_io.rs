@@ -2440,18 +2440,6 @@ mod _io {
             self.buffer_released().store(true, Ordering::Release);
         }
 
-        fn close_strict(&self, vm: &VirtualMachine) -> PyResult {
-            let mut data = self.lock(vm)?;
-            let raw = data.check_init(self.raw_cell(), vm)?;
-            if data.buffer.is_empty() || file_closed(raw, vm)? {
-                return Ok(vm.ctx.none());
-            }
-            let flush_res = data.flush(self.raw_cell(), vm);
-            let close_res = vm.call_method(raw, "close", ());
-            self.release_buffer(&mut data);
-            exception_chain(flush_res, close_res)
-        }
-
         #[pymethod]
         fn close(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
             {
@@ -3237,9 +3225,11 @@ mod _io {
         fn close(&self, vm: &VirtualMachine) -> PyResult {
             let write_res = self
                 .writer(vm)
-                .and_then(|writer| writer.close_strict(vm))
+                .and_then(|writer| vm.call_method(writer.as_object(), "close", ()))
                 .map(drop);
-            let read_res = self.reader(vm).and_then(|reader| reader.close_strict(vm));
+            let read_res = self
+                .reader(vm)
+                .and_then(|reader| vm.call_method(reader.as_object(), "close", ()));
             exception_chain(write_res, read_res)
         }
     }
@@ -7660,7 +7650,9 @@ mod fileio {
         builtins::PyBaseExceptionRef,
         convert::{IntoPyException, ToPyException},
         exceptions::ToOSErrorBuilder,
-        function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer, ArgNulFreeStr, OptionalArg, UnpackKeywords},
+        function::{
+            ArgBytesLike, ArgIntoBool, ArgMemoryBuffer, ArgNulFreeStr, OptionalArg, UnpackKeywords,
+        },
         ospath::OsPath,
         types::{Constructor, DefaultConstructor, Destructor},
     };
