@@ -2075,6 +2075,138 @@ def test_buffered_initial_raw_position():
 test_buffered_initial_raw_position()
 
 
+def test_buffered_initialization_stages():
+    for cls, capabilities in (
+        (BufferedReader, ("readable",)),
+        (BufferedWriter, ("writable",)),
+        (BufferedRandom, ("seekable", "readable", "writable")),
+    ):
+        for previously_initialized in (False, True):
+            for failing in (*capabilities, "size", "tell", None):
+                old = BytesIO(b"old") if previously_initialized else None
+                stream = cls(old, 8) if old is not None else cls.__new__(cls)
+                seen = []
+
+                class Raw(BytesIO):
+                    def stage(self, name):
+                        seen.append(name)
+                        assert stream.raw is (self if name == "tell" else old)
+                        for operation in (
+                            lambda: stream.closed,
+                            stream.tell,
+                            stream.seekable,
+                            stream.close,
+                        ):
+                            try:
+                                operation()
+                            except ValueError as error:
+                                assert (
+                                    str(error)
+                                    == "I/O operation on uninitialized object"
+                                )
+                            else:
+                                raise AssertionError(
+                                    "partially initialized stream was usable"
+                                )
+                        if name == failing:
+                            raise RuntimeError(name)
+                        return True
+
+                    def seekable(self):
+                        return self.stage("seekable")
+
+                    def readable(self):
+                        return self.stage("readable")
+
+                    def writable(self):
+                        return self.stage("writable")
+
+                    def tell(self):
+                        self.stage("tell")
+                        return 0
+
+                raw = Raw(b"new")
+                try:
+                    stream.__init__(raw, 0 if failing == "size" else 8)
+                except (RuntimeError, ValueError) as error:
+                    assert failing in (*capabilities, "size")
+                    if failing == "size":
+                        assert str(error) == "buffer size must be strictly positive"
+                        assert stream.raw is raw
+                        assert seen == list(capabilities)
+                    else:
+                        assert str(error) == failing
+                        assert stream.raw is old
+                        assert seen == list(
+                            capabilities[: capabilities.index(failing) + 1]
+                        )
+                    try:
+                        stream.tell()
+                    except ValueError as error:
+                        assert str(error) == "I/O operation on uninitialized object"
+                    else:
+                        raise AssertionError("failed initialization became usable")
+                else:
+                    assert failing in ("tell", None)
+                    assert stream.raw is raw
+                    assert not stream.closed
+                    assert seen == [*capabilities, "tell"]
+                # A subsequent successful initialization must restore ordinary use.
+                stream.__init__(BytesIO(b"recovered"), 8)
+                assert stream.tell() == 0
+                stream.close()
+
+        # Recursively initialize from both capability and tell callbacks.
+        for stage in (*capabilities, "tell"):
+            for fail in (False, True):
+                stream = cls(BytesIO(b"old"), 8)
+                nested = BytesIO(b"nested")
+                entered = False
+
+                class NestedRaw(BytesIO):
+                    def stage(self, name):
+                        nonlocal entered
+                        if name == stage and not entered:
+                            entered = True
+                            stream.__init__(nested, 4)
+                            assert stream.raw is nested
+                            assert stream.tell() == 0
+                            if fail:
+                                raise ValueError("outer")
+                        return True
+
+                    def seekable(self):
+                        return self.stage("seekable")
+
+                    def readable(self):
+                        return self.stage("readable")
+
+                    def writable(self):
+                        return self.stage("writable")
+
+                    def tell(self):
+                        self.stage("tell")
+                        return 0
+
+                raw = NestedRaw(b"outer")
+                try:
+                    stream.__init__(raw, 8)
+                except ValueError as error:
+                    assert fail and stage != "tell"
+                    assert str(error) == "outer"
+                    assert stream.raw is nested
+                else:
+                    assert not fail or stage == "tell"
+                    assert stream.raw is (nested if stage == "tell" else raw)
+                assert entered
+                assert not stream.closed
+                stream.__init__(BytesIO(b"recovered"), 8)
+                stream.close()
+
+
+test_buffered_initialization_stages()
+
+
 def test_buffered_constructor_capabilities():
     from io import BufferedRandom, BufferedRWPair, BufferedWriter, UnsupportedOperation
 
