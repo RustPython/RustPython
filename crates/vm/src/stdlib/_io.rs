@@ -7660,7 +7660,9 @@ mod fileio {
         builtins::PyBaseExceptionRef,
         convert::{IntoPyException, ToPyException},
         exceptions::ToOSErrorBuilder,
-        function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer, ArgNulFreeStr, OptionalArg, UnpackKeywords},
+        function::{
+            ArgBytesLike, ArgIntoBool, ArgMemoryBuffer, ArgNulFreeStr, OptionalArg, UnpackKeywords,
+        },
         ospath::OsPath,
         types::{Constructor, DefaultConstructor, Destructor},
     };
