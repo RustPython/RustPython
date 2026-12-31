@@ -3120,6 +3120,219 @@ def test_open_clinic_conversion_order():
 test_open_clinic_conversion_order()
 
 
+def test_textio_native_wide_encoder_bom():
+    import codecs
+
+    class NonSeekable(io.BytesIO):
+        def seekable(self):
+            return False
+
+    suffix = "le" if sys.byteorder == "little" else "be"
+    for encoding in ("utf-16", "utf-32"):
+        native = f"{encoding}-{suffix}"
+        bom = "".encode(encoding)
+
+        # Valid concurrent writes must not emit multiple initial BOMs.
+        # Keep the pending data below the flush threshold.
+        for _ in range(3):
+            raw = io.BytesIO()
+            stream = io.TextIOWrapper(raw, encoding=encoding)
+            count = 65536
+            stream._CHUNK_SIZE = 8_000_000
+            barrier = threading.Barrier(8)
+            written = []
+
+            def write_text(char):
+                barrier.wait()
+                written.append(stream.write(char * count))
+
+            chars = [chr(0x400 + i) for i in range(8)]
+            workers = [
+                threading.Thread(target=write_text, args=(char,)) for char in chars
+            ]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+            assert written == [count] * len(chars)
+            stream.flush()
+            result = raw.getvalue().decode(encoding)
+            assert len(result) == len(chars) * count
+            assert all(result.count(char) == count for char in chars)
+            stream.detach()
+
+        for inner in ("", "in"):
+            raw = io.BytesIO()
+            stream = io.TextIOWrapper(raw, encoding=encoding, newline="")
+            seen = []
+
+            class Text(str):
+                def __del__(self):
+                    seen.append(stream.write(inner))
+
+            assert stream.write(Text("out")) == 3
+            stream.flush()
+            assert seen == [len(inner)]
+            assert raw.getvalue() == ("out" + inner).encode(encoding)
+            stream.detach()
+
+        raw = NonSeekable()
+        stream = io.TextIOWrapper(raw, encoding=encoding)
+        assert stream.write("a") == 1
+        assert stream.write("b") == 1
+        stream.flush()
+        assert raw.getvalue() == "ab".encode(native)
+
+        class TellFails(io.BytesIO):
+            fail = False
+
+            def tell(self):
+                if self.fail:
+                    raise LookupError("tell")
+                return super().tell()
+
+        for prefix in (b"", b"x"):
+            raw = TellFails(prefix)
+            raw.seek(0, io.SEEK_END)
+            stream = io.TextIOWrapper(raw, encoding="ascii")
+            raw.fail = True
+            with assert_raises(LookupError):
+                stream.reconfigure(encoding=encoding)
+            assert stream.encoding == encoding
+            stream.write("a")
+            stream.flush()
+            assert raw.getvalue() == prefix + "a".encode(encoding)
+
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding=encoding)
+        with assert_raises(UnicodeEncodeError) as first:
+            stream.write(chr(0xD800))
+        with assert_raises(UnicodeEncodeError) as second:
+            stream.write(chr(0xD800))
+        assert first.exception.encoding == encoding
+        assert second.exception.encoding == native
+        stream.write("a")
+        stream.flush()
+        assert raw.getvalue() == "a".encode(native)
+        stream.seek(0)
+        stream.write("b")
+        stream.flush()
+        assert raw.getvalue() == "b".encode(encoding)
+        stream.seek(0, io.SEEK_END)
+        stream.write("c")
+        stream.flush()
+        assert raw.getvalue() == "bc".encode(encoding)
+
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii")
+        stream.reconfigure(encoding=encoding)
+        stream.write("")
+        stream.flush()
+        assert raw.getvalue() == bom
+        stream.reconfigure(encoding=encoding)
+        stream.write("a")
+        stream.flush()
+        assert raw.getvalue() == "a".encode(encoding)
+
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii")
+        stream.reconfigure(encoding=encoding, errors="ignore\0suffix")
+        assert stream.write(chr(0xD800)) == 1
+        stream.flush()
+        assert raw.getvalue() == bom
+
+        def replace(exc):
+            stream.write("in")
+            return ("out", exc.end)
+
+        codecs.register_error("textio_wide_reentrant_bom", replace)
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(
+            raw, encoding=encoding, errors="textio_wide_reentrant_bom"
+        )
+        stream.write(chr(0xD800))
+        stream.write("end")
+        stream.flush()
+        assert raw.getvalue() == "in".encode(encoding) + "out".encode(
+            encoding
+        ) + "end".encode(native)
+
+    for encoding in ("utf-8", "utf-16", "utf-32"):
+        seen = []
+
+        class ErrorName(str):
+            def __del__(self):
+                try:
+                    seen.append(stream.write("in"))
+                except Exception as exc:
+                    seen.append(type(exc).__name__)
+
+        def replace_and_reconfigure(exc):
+            stream.reconfigure(errors="strict")
+            return ("out", exc.end)
+
+        codecs.register_error("textio_wide_error_name", replace_and_reconfigure)
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(
+            raw, encoding=encoding, errors=ErrorName("textio_wide_error_name")
+        )
+        assert stream.write(chr(0xD800)) == 1
+        stream.flush()
+        assert seen == [2]
+        assert raw.getvalue() == "in".encode(encoding) + "out".encode(encoding)
+
+
+test_textio_native_wide_encoder_bom()
+
+
+def test_textio_native_encoder_dispatch():
+    class TellFails(io.BytesIO):
+        fail = False
+        seekable_calls = 0
+
+        def seekable(self):
+            self.seekable_calls += 1
+            return super().seekable()
+
+        def tell(self):
+            if self.fail:
+                raise LookupError("tell")
+            return super().tell()
+
+    for encoding in (
+        "ascii",
+        "iso8859-1",
+        "utf-8",
+        "utf-16-be",
+        "utf-16-le",
+        "utf-16",
+        "utf-32-be",
+        "utf-32-le",
+        "utf-32",
+    ):
+        raw = TellFails()
+        raw.fail = True
+        with assert_raises(LookupError):
+            io.TextIOWrapper(raw, encoding=encoding)
+
+        raw.fail = False
+        raw.seekable_calls = 0
+        stream = io.TextIOWrapper(raw, encoding=encoding)
+        assert raw.seekable_calls == 1
+        stream.reconfigure(errors="ignore\0suffix")
+        assert raw.seekable_calls == 1
+        assert stream.write("a\ud800b") == 3
+        stream.flush()
+        assert raw.getvalue() == "ab".encode(encoding)
+
+        raw.fail = True
+        with assert_raises(LookupError):
+            stream.reconfigure(errors="ignore")
+
+
+test_textio_native_encoder_dispatch()
+
+
 def test_buffered_iteration_uses_bytes_payload():
     class Line(bytes):
         def __bool__(self):
