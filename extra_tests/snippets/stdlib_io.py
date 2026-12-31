@@ -234,6 +234,7 @@ def test_bytesio_buffer_exporter():
     assert second.obj is not exporter
     with first[1:] as sliced:
         assert sliced.obj is exporter
+    del sliced
     assert bytes(exporter) == b"abcd"
 
     # An independently acquired view retains the source's export count.

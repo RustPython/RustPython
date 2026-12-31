@@ -6610,13 +6610,25 @@ mod _io {
     }
 
     #[pyattr]
-    #[pyclass(name = "BytesIO", base = _BufferedIOBase)]
+    #[pyclass(name = "BytesIO", base = _BufferedIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct BytesIO {
         _base: _BufferedIOBase,
         buffer: PyRwLock<BytesIOBuffer>,
         closed: AtomicCell<bool>,
         exports: AtomicCell<usize>,
+    }
+
+    // SAFETY: Shared storage owns exactly one reference to exact bytes.
+    // Use a nonblocking borrow during GC, as for other PyRwLock payloads.
+    unsafe impl Traverse for BytesIO {
+        fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+            if let Some(buffer) = self.buffer.try_read_recursive()
+                && let BytesIOStorage::Shared(bytes) = buffer.cursor.get_ref()
+            {
+                bytes.traverse(tracer);
+            }
+        }
     }
 
     impl Constructor for BytesIO {
