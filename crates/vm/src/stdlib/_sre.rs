@@ -6,8 +6,8 @@ mod _sre {
         Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject, VirtualMachine,
         atomic_func,
         builtins::{
-            PyCallableIterator, PyDictRef, PyGenericAlias, PyInt, PyList, PyListRef,
-            PyMappingProxy, PyStr, PyStrRef, PyTuple, PyTupleRef, PyTypeRef,
+            PyBaseExceptionRef, PyCallableIterator, PyDictRef, PyGenericAlias, PyInt, PyList,
+            PyListRef, PyMappingProxy, PyStr, PyStrRef, PyTuple, PyTupleRef, PyTypeRef,
         },
         common::wtf8::{Wtf8, Wtf8Buf, wtf8_concat},
         common::{ascii, hash::PyHash},
@@ -422,8 +422,31 @@ mod _sre {
     impl Pattern {
         fn downcast_str<'a>(string: &'a PyObject, vm: &VirtualMachine) -> PyResult<&'a Py<PyStr>> {
             string.downcast_ref::<PyStr>().ok_or_else(|| {
-                vm.new_type_error(format!("expected string got '{}'", string.class()))
+                if PyBuffer::from_object(vm, string, BufferFlags::SIMPLE).is_ok() {
+                    vm.new_type_error("cannot use a string pattern on a bytes-like object")
+                } else {
+                    Self::new_subject_type_error(string, vm)
+                }
             })
+        }
+
+        /// Export the buffer of a subject searched by a bytes pattern.
+        ///
+        /// Like CPython's `getstring`, a failed export is always reported as a
+        /// `TypeError`, whatever the object itself raised.
+        fn subject_buffer(string: &PyObject, vm: &VirtualMachine) -> PyResult<PyBuffer> {
+            if string.downcastable::<PyStr>() {
+                return Err(vm.new_type_error("cannot use a bytes pattern on a string-like object"));
+            }
+            PyBuffer::from_object(vm, string, BufferFlags::SIMPLE)
+                .map_err(|_| Self::new_subject_type_error(string, vm))
+        }
+
+        fn new_subject_type_error(string: &PyObject, vm: &VirtualMachine) -> PyBaseExceptionRef {
+            vm.new_type_error(format!(
+                "expected string or bytes-like object, got '{}'",
+                string.class().slot_name()
+            ))
         }
 
         /// Whether a `str` subject can take the [`AsciiStr`] drive.
@@ -456,7 +479,7 @@ mod _sre {
         where
             F: FnOnce(&[u8]) -> PyResult<R>,
         {
-            PyBuffer::from_object(vm, string, BufferFlags::SIMPLE)?.contiguous_or_collect(f)
+            Self::subject_buffer(string, vm)?.contiguous_or_collect(f)
         }
 
         fn sub_impl(
@@ -505,7 +528,7 @@ mod _sre {
             // borrow while invoking a replacement. Callbacks may mutate bytes
             // in place or inspect their match; resizing must remain forbidden.
             let buffer = if zelf.isbytes {
-                Some(PyBuffer::from_object(vm, &string, BufferFlags::SIMPLE)?)
+                Some(Self::subject_buffer(&string, vm)?)
             } else {
                 Self::downcast_str(&string, vm)?;
                 None
@@ -757,11 +780,7 @@ mod _sre {
             vm: &VirtualMachine,
         ) -> PyResult<PyRef<SreScanner>> {
             let buffer = if zelf.isbytes {
-                Some(PyBuffer::from_object(
-                    vm,
-                    &string_args.string,
-                    BufferFlags::SIMPLE,
-                )?)
+                Some(Pattern::subject_buffer(&string_args.string, vm)?)
             } else {
                 Pattern::downcast_str(&string_args.string, vm)?;
                 None
