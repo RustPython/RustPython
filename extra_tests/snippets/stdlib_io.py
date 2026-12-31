@@ -334,6 +334,91 @@ def test_bytesio_buffer_exporter():
 test_bytesio_buffer_exporter()
 
 
+def test_bytesio_readinto_overlapping_exports():
+    class Buffer:
+        def __init__(self, stream, view):
+            self.stream = stream
+            self.view = view
+            self.release_position = None
+
+        def __buffer__(self, flags):
+            return self.view
+
+        def __release_buffer__(self, view):
+            self.release_position = self.stream.tell()
+
+    initial = b"01234567"
+    for position in (*range(len(initial) + 2), sys.maxsize):
+        for start in range(len(initial) + 1):
+            for end in range(start, len(initial) + 1):
+                for wrapped in (False, True):
+                    stream = BytesIO(initial)
+                    stream.seek(position)
+                    with stream.getbuffer() as view, view[start:end] as target:
+                        expected = bytearray(initial)
+                        part = initial[position : position + len(target)]
+                        expected[start : start + len(part)] = part
+                        dest = Buffer(stream, target) if wrapped else target
+                        assert stream.readinto(dest) == len(part)
+                        assert stream.tell() == position + len(part)
+                        assert bytes(view) == expected
+                        if wrapped:
+                            assert dest.release_position == position + len(part)
+
+    # Casts preserve offsets in bytes rather than element counts.
+    stream = BytesIO(initial)
+    with stream.getbuffer() as view, view[2:6].cast("H") as target:
+        assert stream.readinto(target) == 4
+        assert bytes(view) == b"01012367"
+
+
+test_bytesio_readinto_overlapping_exports()
+
+
+def test_bytesio_readinto_overlapping_exports_memory():
+    # Only Linux provides VmSize through /proc; use a child so the address
+    # space limit cannot affect unrelated tests.
+    if sys.platform != "linux" or not os.path.isfile("/proc/self/status"):
+        return
+
+    import subprocess
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            """
+import resource
+from io import BytesIO
+
+size = 32 * 1024 * 1024
+with BytesIO(b'x' * size) as stream, stream.getbuffer() as view:
+    with open('/proc/self/status') as status:
+        vm_size = int(next(line.split()[1] for line in status
+                           if line.startswith('VmSize:'))) * 1024
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = vm_size + 8 * 1024 * 1024
+    if soft != resource.RLIM_INFINITY:
+        limit = min(limit, soft)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+    try:
+        for remaining in (0, 1, 1024, size):
+            stream.seek(size - remaining)
+            assert stream.readinto(view) == remaining
+            assert stream.tell() == size
+    finally:
+        resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+""",
+        ],
+        timeout=30,
+        check=True,
+    )
+
+
+test_bytesio_readinto_overlapping_exports_memory()
+
+
 def test_buffered_stream_raw_cycles():
     import weakref
 
