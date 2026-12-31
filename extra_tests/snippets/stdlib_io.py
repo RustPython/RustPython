@@ -4047,6 +4047,196 @@ test_textio_reconfigure_reacquires_buffer()
 test_textio_encoder_initial_state_errors()
 
 
+def test_textio_partial_initialization():
+    class Buffer(BytesIO):
+        name = "partial"
+
+        def fileno(self):
+            return 55
+
+        def readable(self):
+            if stage == "readable":
+                raise error
+            return True
+
+        def writable(self):
+            if stage == "writable":
+                raise error
+            return True
+
+        def seekable(self):
+            if stage == "seekable":
+                raise error
+            return True
+
+        @property
+        def read1(self):
+            if stage == "read1":
+                raise error
+            return super().read1
+
+        def tell(self):
+            if stage == "tell":
+                raise error
+            return super().tell()
+
+    for existing in (False, True):
+        for stage in (
+            "errors",
+            "newline",
+            "codec",
+            "readable",
+            "writable",
+            "seekable",
+            "read1",
+            "tell",
+            "success",
+        ):
+            stream = TextIOWrapper.__new__(TextIOWrapper)
+            old = BytesIO(b"old")
+            if existing:
+                stream.__init__(old, encoding="latin1", line_buffering=True)
+            buffer = Buffer(b"new")
+            error = RuntimeError(stage)
+            kwargs = {"encoding": "utf-8", "write_through": True}
+            if stage == "errors":
+                kwargs["errors"] = 42
+                expected = TypeError
+            elif stage == "newline":
+                kwargs["newline"] = "invalid"
+                expected = ValueError
+            elif stage == "codec":
+                kwargs["encoding"] = "not-a-real-codec"
+                expected = LookupError
+            elif stage == "success":
+                stream.__init__(buffer, **kwargs)
+                assert stream.read() == "new"
+                assert stream.detach() is buffer
+                continue
+            else:
+                expected = RuntimeError
+            with assert_raises(expected) as caught:
+                stream.__init__(buffer, **kwargs)
+            if expected is RuntimeError:
+                assert caught.exception is error
+            assert stream.closed is True
+            assert_raises(ValueError, lambda: stream.errors)
+            assert_raises(ValueError, stream.read, 1)
+            if stage in ("errors", "newline") and existing:
+                assert stream.buffer is old
+                assert stream.encoding == "latin1"
+                assert stream.line_buffering is True
+                assert stream.write_through is False
+            elif stage in ("errors", "newline", "codec"):
+                assert_raises(ValueError, lambda: stream.buffer)
+                assert stream.encoding is None
+                assert stream.line_buffering is existing
+                assert stream.write_through is False
+            else:
+                assert stream.buffer is buffer
+                assert stream.encoding == "utf-8"
+                assert stream.line_buffering is False
+                assert stream.write_through is True
+                assert stream.name == "partial"
+                assert stream.fileno() == 55
+                assert stream.isatty() is False
+            # A failed initialization remains usable for a subsequent __init__.
+            replacement = BytesIO(b"again")
+            stream.__init__(replacement, encoding="utf-8")
+            assert stream.read() == "again"
+            assert stream.detach() is replacement
+
+
+test_textio_partial_initialization()
+
+
+def test_textio_reentrant_initialization():
+    for stage in (
+        "readable",
+        "writable",
+        "seekable",
+        "read1",
+        "tell",
+        "decoder",
+        "encoder",
+        "lookup",
+    ):
+        stream = TextIOWrapper.__new__(TextIOWrapper)
+        nested = BytesIO(b"nested")
+        entered = False
+
+        def reinit(where):
+            nonlocal entered
+            if stage == where and not entered:
+                entered = True
+                stream.__init__(nested, encoding="latin1", write_through=True)
+                assert stream.buffer is nested
+                assert stream.encoding == "latin1"
+
+        class Buffer(BytesIO):
+            def readable(self):
+                reinit("readable")
+                return True
+
+            def writable(self):
+                reinit("writable")
+                return True
+
+            def seekable(self):
+                reinit("seekable")
+                return True
+
+            @property
+            def read1(self):
+                reinit("read1")
+                return super().read1
+
+            def tell(self):
+                reinit("tell")
+                return super().tell()
+
+        class Decoder(codecs.getincrementaldecoder("ascii")):
+            def __init__(self, errors="strict"):
+                reinit("decoder")
+                super().__init__(errors)
+
+        class Encoder(codecs.getincrementalencoder("ascii")):
+            def __init__(self, errors="strict"):
+                reinit("encoder")
+                super().__init__(errors)
+
+        def search(name):
+            if name == "test_nested_textio_init":
+                reinit("lookup")
+                return codecs.CodecInfo(
+                    name=name,
+                    encode=codecs.ascii_encode,
+                    decode=codecs.ascii_decode,
+                    incrementaldecoder=Decoder,
+                    incrementalencoder=Encoder,
+                )
+
+        codecs.register(search)
+        try:
+            outer = Buffer(b"outer")
+            stream.__init__(outer, encoding="test_nested_textio_init")
+            assert entered
+            assert stream.encoding == "latin1"
+            assert stream.closed is False
+            # Codec lookup runs before publication of the outer buffer;
+            # subsequent buffer/codec callbacks use the current receiver.
+            expected = outer if stage == "lookup" else nested
+            assert stream.buffer is expected
+            assert stream.write_through is (stage != "lookup")
+            assert stream.read(1) == ("o" if stage == "lookup" else "n")
+            assert stream.detach() is expected
+        finally:
+            codecs.unregister(search)
+
+
+test_textio_reentrant_initialization()
+
+
 def test_textio_native_locale_and_default_encoding_warning():
     import locale
     import subprocess
