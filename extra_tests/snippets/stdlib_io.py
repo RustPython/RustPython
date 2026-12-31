@@ -283,8 +283,13 @@ def test_bytesio_buffer_exporter():
         first.release()
         second.release()
         another[0] = ord("z")
-        with assert_raises(BufferError):
+        with assert_raises(BufferError) as caught:
             stream.close()
+        assert (
+            str(caught.exception)
+            == "Existing exports of data: object cannot be re-sized"
+        )
+        assert not stream.closed
 
     # A retained exporter can acquire the owner's current storage after the
     # previous views are released, including after the stream has resized.
