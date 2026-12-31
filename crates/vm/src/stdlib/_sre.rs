@@ -443,9 +443,12 @@ mod _sre {
         }
 
         fn new_subject_type_error(string: &PyObject, vm: &VirtualMachine) -> PyBaseExceptionRef {
+            let class = string.class();
+            let name = class.slot_name();
+            // CPython uses %.200s for the type name, which counts bytes.
+            let name = &name[..name.floor_char_boundary(200)];
             vm.new_type_error(format!(
-                "expected string or bytes-like object, got '{:.200}'",
-                string.class().slot_name()
+                "expected string or bytes-like object, got '{name}'"
             ))
         }
 
