@@ -2935,6 +2935,35 @@ def test_textio_native_wide_encoder_bom():
         native = f"{encoding}-{suffix}"
         bom = "".encode(encoding)
 
+        # Valid concurrent writes must not emit multiple initial BOMs.
+        # Keep the pending data below the flush threshold.
+        for _ in range(3):
+            raw = io.BytesIO()
+            stream = io.TextIOWrapper(raw, encoding=encoding)
+            count = 65536
+            stream._CHUNK_SIZE = 8_000_000
+            barrier = threading.Barrier(8)
+            written = []
+
+            def write_text(char):
+                barrier.wait()
+                written.append(stream.write(char * count))
+
+            chars = [chr(0x400 + i) for i in range(8)]
+            workers = [
+                threading.Thread(target=write_text, args=(char,)) for char in chars
+            ]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+            assert written == [count] * len(chars)
+            stream.flush()
+            result = raw.getvalue().decode(encoding)
+            assert len(result) == len(chars) * count
+            assert all(result.count(char) == count for char in chars)
+            stream.detach()
+
         for inner in ("", "in"):
             raw = io.BytesIO()
             stream = io.TextIOWrapper(raw, encoding=encoding, newline="")

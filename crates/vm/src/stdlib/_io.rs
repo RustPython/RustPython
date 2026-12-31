@@ -3466,6 +3466,7 @@ mod _io {
         pub(super) struct NativeTextEncoder {
             encode: EncodeFn,
             pub(super) ascii_compatible: bool,
+            accepts_all_scalars: bool,
         }
 
         struct EncodeInput<'a> {
@@ -3482,29 +3483,54 @@ mod _io {
         }
 
         impl NativeTextEncoder {
-            const fn new(encode: EncodeFn, ascii_compatible: bool) -> Self {
+            const fn new(
+                encode: EncodeFn,
+                ascii_compatible: bool,
+                accepts_all_scalars: bool,
+            ) -> Self {
                 Self {
                     encode,
                     ascii_compatible,
+                    accepts_all_scalars,
                 }
             }
 
             pub(super) fn from_name(name: &str) -> Option<&'static Self> {
                 // Like CPython's encodefuncs, use the codec's canonical name.
                 const ENCODERS: [(&str, NativeTextEncoder); 9] = [
-                    ("ascii", NativeTextEncoder::new(ascii_encode, true)),
-                    ("iso8859-1", NativeTextEncoder::new(latin1_encode, true)),
-                    ("utf-8", NativeTextEncoder::new(utf8_encode, true)),
-                    ("utf-16-be", NativeTextEncoder::new(utf16be_encode, false)),
-                    ("utf-16-le", NativeTextEncoder::new(utf16le_encode, false)),
-                    ("utf-16", NativeTextEncoder::new(utf16_encode, false)),
-                    ("utf-32-be", NativeTextEncoder::new(utf32be_encode, false)),
-                    ("utf-32-le", NativeTextEncoder::new(utf32le_encode, false)),
-                    ("utf-32", NativeTextEncoder::new(utf32_encode, false)),
+                    ("ascii", NativeTextEncoder::new(ascii_encode, true, false)),
+                    (
+                        "iso8859-1",
+                        NativeTextEncoder::new(latin1_encode, true, false),
+                    ),
+                    ("utf-8", NativeTextEncoder::new(utf8_encode, true, true)),
+                    (
+                        "utf-16-be",
+                        NativeTextEncoder::new(utf16be_encode, false, true),
+                    ),
+                    (
+                        "utf-16-le",
+                        NativeTextEncoder::new(utf16le_encode, false, true),
+                    ),
+                    ("utf-16", NativeTextEncoder::new(utf16_encode, false, true)),
+                    (
+                        "utf-32-be",
+                        NativeTextEncoder::new(utf32be_encode, false, true),
+                    ),
+                    (
+                        "utf-32-le",
+                        NativeTextEncoder::new(utf32le_encode, false, true),
+                    ),
+                    ("utf-32", NativeTextEncoder::new(utf32_encode, false, true)),
                 ];
                 ENCODERS
                     .iter()
                     .find_map(|(encoding, entry)| (*encoding == name).then_some(entry))
+            }
+
+            // Valid inputs cannot invoke a registered Python error handler.
+            pub(super) fn can_encode_without_callback(&self, text: &Py<PyStr>) -> bool {
+                text.kind().is_ascii() || (self.accepts_all_scalars && text.is_utf8())
             }
 
             pub(super) fn encode(
@@ -5171,6 +5197,19 @@ mod _io {
                 {
                     textio.encoding_start_of_stream = false;
                     PendingWrite::Utf8(chunk)
+                } else if encode_func.can_encode_without_callback(&chunk) {
+                    // Keep encoding and the BOM transition in the same critical
+                    // section as queuing, so concurrent valid writes cannot
+                    // observe the same initial encoder state.
+                    native_input = chunk;
+                    let encoded = encode_func.encode(
+                        &native_input,
+                        &textio.errors,
+                        textio.encoding_start_of_stream,
+                        vm,
+                    );
+                    textio.encoding_start_of_stream = false;
+                    encoded?
                 } else {
                     let encoded = {
                         let errors = textio.errors.clone();
