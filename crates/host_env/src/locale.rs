@@ -1,4 +1,6 @@
-use alloc::vec::Vec;
+#[cfg(not(windows))]
+use alloc::string::ToString;
+use alloc::{string::String, vec::Vec};
 use core::{ffi::CStr, ptr};
 
 pub use libc::{LC_ALL, LC_COLLATE, LC_CTYPE, LC_MONETARY, LC_NUMERIC, LC_TIME};
@@ -434,6 +436,31 @@ pub fn decode_ansi_bytes(bytes: &[u8]) -> Option<String> {
 pub fn nl_langinfo_codeset() -> Option<Vec<u8>> {
     let codeset = unsafe { libc::nl_langinfo(libc::CODESET) };
     (!codeset.is_null()).then(|| unsafe { CStr::from_ptr(codeset) }.to_bytes().to_vec())
+}
+
+/// Return the locale encoding used by CPython's _Py_GetLocaleEncoding().
+pub fn encoding_name() -> String {
+    #[cfg(windows)]
+    {
+        alloc::format!("cp{}", acp())
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(any(
+            target_os = "wasi",
+            all(
+                unix,
+                not(any(target_os = "ios", target_os = "android", target_os = "redox"))
+            )
+        ))]
+        if let Some(codeset) = nl_langinfo_codeset()
+            && let Ok(name) = core::str::from_utf8(&codeset)
+            && !name.is_empty()
+        {
+            return name.to_string();
+        }
+        "utf-8".to_string()
+    }
 }
 
 #[cfg(target_os = "wasi")]

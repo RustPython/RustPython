@@ -4235,3 +4235,50 @@ def test_textio_reentrant_initialization():
 
 
 test_textio_reentrant_initialization()
+
+
+def test_textio_native_locale_and_default_encoding_warning():
+    import locale
+    import subprocess
+
+    expected = locale.getencoding()
+    original = locale.getencoding
+    try:
+        locale.getencoding = lambda: "not-a-real-encoding"
+        with TextIOWrapper(BytesIO(), encoding="locale") as stream:
+            assert stream.encoding == expected
+        with TextIOWrapper(BytesIO()) as stream:
+            assert stream.encoding == ("utf-8" if sys.flags.utf8_mode else expected)
+    finally:
+        locale.getencoding = original
+
+    # Warning precedes implementation-level validation, but explicitly
+    # selecting an encoding (including "locale") suppresses it.
+    code = """
+import io
+import warnings
+with warnings.catch_warnings():
+    warnings.simplefilter("error", EncodingWarning)
+    for kwargs in ({}, {"errors": 1}, {"newline": "invalid"}):
+        try:
+            io.TextIOWrapper(io.BytesIO(), **kwargs)
+        except EncodingWarning:
+            pass
+        else:
+            raise AssertionError("missing EncodingWarning")
+    for encoding in ("utf-8", "locale"):
+        with io.TextIOWrapper(io.BytesIO(), encoding=encoding):
+            pass
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always", EncodingWarning)
+    with io.TextIOWrapper(io.BytesIO()):
+        pass
+    assert len(caught) == 1 and caught[0].category is EncodingWarning
+"""
+    subprocess.run(
+        [sys.executable, "-X", "warn_default_encoding", "-c", code], check=True
+    )
+
+
+if sys.platform not in ("wasi", "emscripten") and sys.executable:
+    test_textio_native_locale_and_default_encoding_warning()
