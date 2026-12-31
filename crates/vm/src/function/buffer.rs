@@ -3,6 +3,7 @@ use crate::{
     VirtualMachine,
     builtins::{PyBytes, PyBytesRef, PyStr, PyStrRef},
     common::borrow::{BorrowedValue, BorrowedValueMut},
+    function::ArgumentError,
     protocol::{BufferFlags, PyBuffer},
 };
 
@@ -229,6 +230,23 @@ impl<'a> TryFromBorrowedObject<'a> for ArgMemoryBuffer {
         } else {
             Ok(Self(buffer))
         }
+    }
+
+    fn try_from_borrowed_argument(
+        vm: &VirtualMachine,
+        obj: &'a PyObject,
+    ) -> Result<Self, ArgumentError> {
+        // Clinic's writable Py_buffer converter replaces any failed
+        // PyObject_GetBuffer call with _PyArg_BadArgument.
+        Self::try_from_borrowed_object(vm, obj).map_err(|fallback| {
+            ArgumentError::BadArgumentDescription {
+                expected: "read-write bytes-like object",
+                or_none: false,
+                found: obj.to_owned(),
+                name: None,
+                fallback,
+            }
+        })
     }
 }
 
