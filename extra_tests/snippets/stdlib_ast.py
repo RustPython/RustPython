@@ -936,3 +936,44 @@ def check_ast_product_position_validation():
 
 
 check_ast_product_position_validation()
+
+
+def check_finally_scope_identity():
+    # Python AST locations need not reflect the order of nested scopes.
+    # Early returns re-emit the finally suite using its own symbol tables.
+    for handler in ("except ValueError:", "except* ValueError:"):
+        source = f"""
+def f(flag):
+    seen = []
+    try:
+        if flag:
+            return (lambda z: z)(1), seen
+        else:
+            return (lambda a: a)(2), seen
+    {handler}
+        seen.append("handler")
+    finally:
+        g = lambda a, b: a + b
+        seen.extend([g(x, 2) for x in (1, 2)])
+        try:
+            h = lambda x: x
+            seen.append(h(5))
+        finally:
+            k = lambda x, y: x * y
+            seen.append(k(2, 3))
+"""
+        for flatten in (False, True):
+            tree = ast.parse(source)
+            if flatten:
+                for node in ast.walk(tree):
+                    if hasattr(node, "lineno"):
+                        node.lineno = node.end_lineno = 1
+                        node.col_offset = 0
+                        node.end_col_offset = 10
+            namespace = {}
+            exec(compile(tree, "<finally scopes>", "exec"), namespace)
+            assert namespace["f"](True) == (1, [3, 4, 5, 6])
+            assert namespace["f"](False) == (2, [3, 4, 5, 6])
+
+
+check_finally_scope_identity()

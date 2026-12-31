@@ -11,7 +11,7 @@ use crate::{
     IndexMap, IndexSet,
     error::{CodegenError, CodegenErrorType},
     preprocess::{future_import, leading_future_imports},
-    source_location::{CompilerSourceSpan, node_location, signed_location},
+    source_location::{AstNodeKey, CompilerSourceSpan, node_location, signed_location},
 };
 use alloc::{borrow::Cow, fmt};
 use bitflags::bitflags;
@@ -68,6 +68,10 @@ pub struct SymbolTable {
 
     /// Cursor pointing to the next sub-table to consume during compilation.
     pub next_sub_table: usize,
+
+    /// Creation-order boundaries for finally bodies containing nested
+    /// scopes, keyed by the first statement's AST identity.
+    pub(crate) finally_scope_starts: Option<Box<IndexMap<AstNodeKey, usize>>>,
 
     /// Variable names in definition order (parameters first, then locals)
     pub varnames: Vec<Name>,
@@ -145,6 +149,7 @@ impl SymbolTable {
             inlined_comprehension_blocks: vec![],
             next_inlined_comprehension_block: 0,
             next_sub_table: 0,
+            finally_scope_starts: None,
             varnames: Vec::new(),
             needs_class_closure: false,
             needs_classdict: false,
@@ -2122,7 +2127,20 @@ impl SymbolTableBuilder<'_> {
                             builder.scan_statements(body)?;
                         }
                         builder.scan_statements(orelse)?;
-                        builder.scan_statements(finalbody)
+                        let first_block = builder.next_block_index;
+                        builder.scan_statements(finalbody)?;
+                        if let Some(first) = finalbody.first()
+                            && builder.next_block_index != first_block
+                        {
+                            builder
+                                .tables
+                                .last_mut()
+                                .unwrap()
+                                .finally_scope_starts
+                                .get_or_insert_with(Default::default)
+                                .insert(AstNodeKey::new(first), first_block);
+                        }
+                        Ok(())
                     })?;
                 }
                 Stmt::Match(StmtMatch { subject, cases, .. }) => {

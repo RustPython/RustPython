@@ -3870,7 +3870,7 @@ pub struct CodeInfo {
     // PEP 649: Next index for conditional annotation tracking
     // u_next_conditional_annotation_index
     pub next_conditional_annotation_index: u32,
-    pub(crate) deferred_annotations: Vec<(crate::compile::DeferredAnnotationKey, Option<u32>)>,
+    pub(crate) deferred_annotations: Vec<(crate::source_location::AstNodeKey, Option<u32>)>,
 }
 
 impl CodeInfo {
