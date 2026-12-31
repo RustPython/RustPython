@@ -67,7 +67,47 @@ def test_iobase_optional_closed_and_unsupported():
     assert str(caught.exception) == "write"
 
 
+def test_iobase_finalization_checks_closed():
+    for state in (True, False, AttributeError, ValueError):
+        events = []
+
+        class Stream(RawIOBase):
+            @property
+            def closed(self):
+                if isinstance(state, type):
+                    raise state("closed callback")
+                return state
+
+            def close(self):
+                events.append(self._finalizing)
+
+        stream = Stream()
+        del stream
+        gc.collect()
+        assert events == ([True] if state is False else [])
+
+    errors = []
+    error = OSError("close failed")
+
+    class Broken(RawIOBase):
+        def close(self):
+            assert self._finalizing is True
+            raise error
+
+    original_hook = sys.unraisablehook
+    try:
+        sys.unraisablehook = lambda event: errors.append(event.exc_value)
+        stream = Broken()
+        del stream
+        gc.collect()
+        assert errors == [error]
+        error.__traceback__ = None
+    finally:
+        sys.unraisablehook = original_hook
+
+
 test_iobase_optional_closed_and_unsupported()
+test_iobase_finalization_checks_closed()
 
 
 def test_textio_late_error_handler():
@@ -2067,6 +2107,9 @@ def test_buffered_pair_close_forwarding():
         ]
         assert pair.closed
         assert pair.close() is None
+        assert len(events) == 4
+        del pair
+        gc.collect()
         assert len(events) == 4
 
 

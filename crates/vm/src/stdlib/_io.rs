@@ -801,12 +801,7 @@ mod _io {
 
     impl Destructor for _IOBase {
         fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            // C-level IO types (FileIO, Buffered*, TextIOWrapper) have their own
-            // slot_del that calls iobase_finalize with proper _finalizing flag
-            // and _dealloc_warn chain. This base fallback is only reached by
-            // Python-level subclasses, where we silently discard close() errors
-            // to avoid surfacing unraisable from partially initialized objects.
-            let _ = vm.call_method(zelf, "close", ());
+            iobase_finalize(zelf, vm);
             Ok(())
         }
 
