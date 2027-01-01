@@ -5355,35 +5355,48 @@ mod _io {
             let native_input;
             let mut textio = self.lock(vm)?;
 
-            let (encoder, encode_func) = textio
-                .encoder
-                .as_ref()
-                .ok_or_else(|| new_unsupported_operation("not writable", vm))?;
-
+            if textio.encoder.is_none() {
+                return Err(new_unsupported_operation("not writable", vm));
+            }
             let char_len = text.char_len();
-
-            let data = text.as_wtf8();
-
             let replace_nl = match textio.newline {
-                Newlines::Lf => Some("\n"),
                 Newlines::Cr => Some("\r"),
                 Newlines::Crlf => Some("\r\n"),
                 Newlines::Universal if cfg!(windows) => Some("\r\n"),
                 _ => None,
             };
-            let line_buffering = self.line_buffering.load(Ordering::Relaxed);
-            let has_lf =
-                (replace_nl.is_some() || line_buffering) && data.contains_code_point('\n'.into());
-            let flush = line_buffering && (has_lf || data.contains_code_point('\r'.into()));
-            let chunk = if let Some(replace_nl) = replace_nl {
-                if has_lf {
-                    PyStr::from(data.replace("\n".as_ref(), replace_nl.as_ref())).into_ref(&vm.ctx)
+            let has_lf = (replace_nl.is_some() || self.line_buffering.load(Ordering::Relaxed))
+                && text.as_wtf8().contains_code_point('\n'.into());
+            let chunk = if let Some(replace_nl) = replace_nl.filter(|_| has_lf) {
+                if text.class().is(vm.ctx.types.str_type) {
+                    PyStr::from(text.as_wtf8().replace("\n".as_ref(), replace_nl.as_ref()))
+                        .into_ref(&vm.ctx)
                 } else {
-                    text
+                    // CPython invokes replace on a str subclass when newline
+                    // translation is required. Let it run without the state lock.
+                    drop(textio);
+                    let translated =
+                        vm.call_method(text.as_object(), "replace", ("\n", replace_nl))?;
+                    let translated = translated.downcast::<PyStr>().map_err(|obj| {
+                        vm.new_type_error(format!(
+                            "replace() should return a str object, not '{}'",
+                            obj.class().name()
+                        ))
+                    })?;
+                    drop(text);
+                    textio = self.lock(vm)?;
+                    translated
                 }
             } else {
                 text
             };
+            let write_through = self.write_through.load(Ordering::Relaxed);
+            let flush = self.line_buffering.load(Ordering::Relaxed)
+                && (has_lf || chunk.as_wtf8().contains_code_point('\r'.into()));
+            let (encoder, encode_func) = textio
+                .encoder
+                .as_ref()
+                .ok_or_else(|| new_unsupported_operation("not writable", vm))?;
             let chunk = if let Some(encode_func) = *encode_func {
                 // ASCII-compatible encodings can retain short ASCII text directly.
                 if encode_func.ascii_compatible
@@ -5447,37 +5460,63 @@ mod _io {
                 textio = self.lock(vm)?;
                 encoded
             };
-            if textio.pending.num_bytes > 0
-                && textio.pending.num_bytes + chunk.as_bytes().len() > textio.chunk_size
-            {
-                let pending = core::mem::take(&mut textio.pending);
-                drop(textio);
-                self.write_pending_bytes(pending, vm)?;
-                textio = self.lock(vm)?;
-                if textio.pending.num_bytes > 0 {
+            let bytes_len = chunk.as_bytes().len();
+            // Flush existing data before a large individual write, not
+            // before two small chunks cross the threshold. As in CPython,
+            // callbacks can enqueue more data while flushing.
+            if bytes_len >= textio.chunk_size {
+                while textio.pending.num_bytes > 0 {
                     let pending = core::mem::take(&mut textio.pending);
                     drop(textio);
                     self.write_pending_bytes(pending, vm)?;
                     textio = self.lock(vm)?;
                 }
             }
-            textio.pending.push(chunk);
+            if bytes_len > 0 {
+                textio.pending.push(chunk);
+            } else {
+                // In particular, a zero-length encoded bytes subclass may
+                // carry a finalizer and must not be retained by pending data.
+                drop(textio);
+                drop(chunk);
+                textio = self.lock(vm)?;
+            }
             let pending = if textio.pending.num_bytes > 0
-                && (flush
-                    || self.write_through.load(Ordering::Relaxed)
-                    || textio.pending.num_bytes >= textio.chunk_size)
+                && (flush || write_through || textio.pending.num_bytes >= textio.chunk_size)
             {
                 Some(core::mem::take(&mut textio.pending))
             } else {
                 None
             };
-            drop(textio);
-            if let Some(pending) = pending {
-                self.write_pending_bytes(pending, vm)?;
+            // Avoid dropping and re-acquiring the state lock for a buffered
+            // write with no Python calls pending. A raw write or flush may
+            // re-enter the wrapper: reload its state after those callbacks.
+            if pending.is_some() || flush {
+                drop(textio);
+                if let Some(pending) = pending {
+                    self.write_pending_bytes(pending, vm)?;
+                }
+                if flush {
+                    let buffer = text_buffer(&self.buffer, vm)?;
+                    vm.call_method(&buffer, "flush", ())?;
+                }
+                textio = self.lock(vm)?;
             }
-            if flush {
-                let buffer = text_buffer(&self.buffer, vm)?;
-                vm.call_method(&buffer, "flush", ())?;
+
+            // Only a seekable/telling read creates a snapshot. A write
+            // invalidates that logical position and, independently, resets
+            // the decoder even when no snapshot was present. Preserve the
+            // release order because decoded chars may have a finalizer.
+            if textio.snapshot.is_some() {
+                drop(textio);
+                self.set_decoded_chars(None, vm)?;
+                self.set_snapshot(None, vm)?;
+                textio = self.lock(vm)?;
+            }
+            let decoder = textio.decoder.clone();
+            drop(textio);
+            if let Some(decoder) = decoder {
+                vm.call_method(&decoder, "reset", ())?;
             }
 
             Ok(char_len)

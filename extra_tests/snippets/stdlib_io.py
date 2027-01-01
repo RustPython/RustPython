@@ -6159,3 +6159,95 @@ def test_textio_read_after_caught_reinitialization():
 
 
 test_textio_read_after_caught_reinitialization()
+
+
+def test_textio_write_buffer_and_decoder_state():
+    class Raw(BytesIO):
+        def __init__(self, data=b""):
+            super().__init__(data)
+            self.writes = []
+
+        def write(self, data):
+            self.writes.append(bytes(data))
+            return super().write(data)
+
+    for pieces, expected in (
+        (("aa", "aaa", "a"), [b"aaaaa", b"a"]),
+        (("aaa", "aaa"), [b"aaaaaa"]),
+        (("a", "aaaa"), [b"a", b"aaaa"]),
+        (("", "aaa", "aa"), [b"aaaaa"]),
+        (("aaaa", "aaaa"), [b"aaaa", b"aaaa"]),
+    ):
+        raw = Raw()
+        with TextIOWrapper(raw, encoding="utf-8", newline="\n") as stream:
+            stream._CHUNK_SIZE = 4
+            for piece in pieces:
+                assert stream.write(piece) == len(piece)
+            stream.flush()
+            assert raw.writes == expected, raw.writes
+            assert raw.getvalue() == "".join(pieces).encode("ascii")
+
+    events = []
+
+    class Pipe(Raw):
+        def seekable(self):
+            return False
+
+    class Text(str):
+        def replace(self, old, new):
+            events.append(("replace", old, new))
+            return Text(super().replace(old, new))
+
+    class Decoder(codecs.IncrementalDecoder):
+        def decode(self, data, final=False):
+            return bytes(data).decode("ascii")
+
+        def reset(self):
+            events.append(("reset",))
+
+    class EmptyBytes(bytes):
+        def __del__(self):
+            events.append(("release",))
+
+    class Encoder(codecs.IncrementalEncoder):
+        def encode(self, text, final=False):
+            events.append(("encode", type(text).__name__, str(text)))
+            if not text:
+                return EmptyBytes()
+            return str(text).encode("ascii")
+
+    def search(name):
+        if name == "test_write_buffer_state":
+            return codecs.CodecInfo(
+                name=name,
+                encode=codecs.ascii_encode,
+                decode=codecs.ascii_decode,
+                incrementaldecoder=Decoder,
+                incrementalencoder=Encoder,
+            )
+
+    codecs.register(search)
+    try:
+        for raw_type in (Raw, Pipe):
+            for newline, translated in (("\n", "x\n"), ("\r\n", "x\r\n")):
+                raw = raw_type(b"abcd")
+                with TextIOWrapper(
+                    raw, encoding="test_write_buffer_state", newline=newline
+                ) as stream:
+                    assert stream.read(1) == "a"
+                    events.clear()
+                    assert stream.write(Text("x\n")) == 2
+                    expected = [("encode", "Text", translated), ("reset",)]
+                    if newline == "\r\n":
+                        expected.insert(0, ("replace", "\n", "\r\n"))
+                    assert events == expected, events
+                    events.clear()
+                    assert stream.write(Text("")) == 0
+                    assert events == [("encode", "Text", ""), ("release",), ("reset",)]
+                    assert stream.read() == ("" if raw_type is Raw else "bcd")
+                    assert raw.getvalue() == b"abcd" + translated.encode("ascii")
+    finally:
+        codecs.unregister(search)
+
+
+test_textio_write_buffer_and_decoder_state()
