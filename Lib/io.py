@@ -55,15 +55,10 @@ import abc
 
 from _collections_abc import _check_methods
 from _io import (DEFAULT_BUFFER_SIZE, BlockingIOError, UnsupportedOperation,
-                 open, open_code, BytesIO, StringIO, BufferedReader,
+                 open, open_code, FileIO, BytesIO, StringIO, BufferedReader,
                  BufferedWriter, BufferedRWPair, BufferedRandom,
                  IncrementalNewlineDecoder, text_encoding, TextIOWrapper)
 
-# XXX: RUSTPYTHON; FileIO needs host_env, optional without it
-try:
-    from _io import FileIO
-except ImportError:
-    FileIO = None
 
 # for seek()
 SEEK_SET = 0
@@ -85,8 +80,7 @@ class BufferedIOBase(_io._BufferedIOBase, IOBase):
 class TextIOBase(_io._TextIOBase, IOBase):
     __doc__ = _io._TextIOBase.__doc__
 
-if FileIO is not None:  # XXX: RUSTPYTHON; see the try/except above
-    RawIOBase.register(FileIO)
+RawIOBase.register(FileIO)
 
 for klass in (BytesIO, BufferedReader, BufferedWriter, BufferedRandom,
               BufferedRWPair):

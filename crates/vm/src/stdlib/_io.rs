@@ -27,7 +27,6 @@ pub use _io::{OpenArgs, io_open as open};
 use rustpython_host_env::io as host_io;
 
 /// Mirror the file descriptor conversion used by FileIO and WindowsConsoleIO.
-#[cfg(feature = "host_io")]
 fn open_file_descriptor(name: &PyObject, vm: &VirtualMachine) -> PyResult<Option<i32>> {
     if name.class().is(vm.ctx.types.bool_type) {
         crate::stdlib::_warnings::warn(
@@ -422,7 +421,6 @@ mod _io {
         pos: Option<PyObjectRef>,
     }
 
-    #[cfg(feature = "host_io")]
     #[derive(FromArgs)]
     pub(super) struct ObjLen {
         #[pyarg(positional, optional)]
@@ -951,7 +949,7 @@ mod _io {
     }
 
     // Restricted stdio inherits only the existing standard-input stream,
-    // with no FileIO constructor and no ownership of the host descriptor.
+    // without constructing FileIO or taking ownership of the host descriptor.
     #[cfg(all(not(feature = "host_env"), feature = "stdio", not(native_host_io)))]
     #[pyclass(no_attr, name = "_SandboxStdinRaw", base = _RawIOBase)]
     #[derive(Debug, Default)]
@@ -8068,16 +8066,12 @@ mod _io {
         }
     }
 
-    #[cfg_attr(
-        not(feature = "host_io"),
-        expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")
-    )]
     pub(crate) fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
         // Call auto-generated initialization first
         __module_exec(vm, module);
 
-        // Initialize FileIO types (requires host_io for descriptor access)
-        #[cfg(feature = "host_io")]
+        // The FileIO type is part of the io API even when the embedding
+        // configuration denies host descriptor access.
         super::fileio::module_exec(vm, module)?;
 
         // Initialize WindowsConsoleIO type (Windows only)
@@ -8092,7 +8086,7 @@ mod _io {
         Ok(())
     }
 }
-#[cfg(all(feature = "host_io", not(native_host_io)))]
+#[cfg(not(native_host_io))]
 mod fileio_host {
     pub(super) use rustpython_host_env::crt_fd::ftruncate as truncate;
     pub(super) use rustpython_host_env::io::{
@@ -8102,8 +8096,8 @@ mod fileio_host {
     };
 }
 
-// FileIO requires host descriptor access, not the full Python OS module.
-#[cfg(feature = "host_io")]
+// FileIO construction requires host descriptor access, not the full Python
+// OS module. Its type and closed-object behavior do not require that capability.
 #[pymodule]
 mod fileio {
     use super::{_io::*, Offset, iobase_finalize};
@@ -8353,6 +8347,15 @@ mod fileio {
     impl Py<FileIO> {
         #[pymethod]
         fn __init__(zelf: &Self, args: FileIOArgs, vm: &VirtualMachine) -> PyResult<()> {
+            // Reject construction before any path conversion, custom opener,
+            // descriptor binding or host operation when host_io is disabled.
+            // A separately allocated FileIO object stays closed (fd == -1).
+            if !cfg!(feature = "host_io") {
+                return Err(new_unsupported_operation(
+                    "FileIO requires host descriptor access",
+                    vm,
+                ));
+            }
             // Reinitialization detaches the old descriptor before validation or audit.
             #[cfg(native_host_io)]
             zelf.internal_close().map_err(|e| e.to_pyexception(vm))?;
