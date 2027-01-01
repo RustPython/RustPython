@@ -4215,36 +4215,34 @@ mod _io {
             Ok(())
         }
 
-        fn take_decoded_chars(
-            &self,
-            append: Option<PyStrRef>,
+        fn append_decoded_chars(
+            prefix: PyStrRef,
+            decoded: PyStrRef,
             vm: &VirtualMachine,
         ) -> PyResult<PyStrRef> {
-            let empty_str = || vm.ctx.empty_str.to_owned();
-            let (chars_pos, decoded_chars) = {
-                let mut data = self.lock(vm)?;
-                (
-                    core::mem::take(&mut data.decoded_chars_used).bytes,
-                    data.decoded_chars.take(),
-                )
-            };
-            let decoded_chars = match decoded_chars {
-                None => return Ok(append.unwrap_or_else(empty_str)),
-                Some(s) if s.is_empty() => return Ok(append.unwrap_or_else(empty_str)),
-                Some(s) => s,
-            };
-            let append_len = append.as_ref().map_or(0, |s| s.byte_len());
-            if append_len == 0 && chars_pos == 0 {
-                return Ok(decoded_chars);
+            // PyUnicode_AppendAndDel uses exact empty string shortcuts,
+            // not arbitrary empty str subclasses.
+            if prefix.is_empty() && prefix.class().is(vm.ctx.types.str_type) {
+                return Ok(decoded);
             }
-            // TODO: in-place editing of `str` when refcount == 1
-            let decoded_chars_unused = &decoded_chars.as_wtf8()[chars_pos..];
-            let mut s = Wtf8Buf::with_capacity(decoded_chars_unused.len() + append_len);
-            s.push_wtf8(decoded_chars_unused);
-            if let Some(append) = append {
-                s.push_wtf8(append.as_wtf8())
+            if decoded.is_empty() && decoded.class().is(vm.ctx.types.str_type) {
+                return Ok(prefix);
             }
-            Ok(PyStr::from(s).into_ref(&vm.ctx))
+            let len = prefix
+                .byte_len()
+                .checked_add(decoded.byte_len())
+                .ok_or_else(|| vm.new_overflow_error("strings are too large to concat"))?;
+            let mut joined = Wtf8Buf::new();
+            joined
+                .try_reserve_exact(len)
+                .map_err(|_| vm.no_memory_error())?;
+            joined.push_wtf8(prefix.as_wtf8());
+            joined.push_wtf8(decoded.as_wtf8());
+            // Release the inputs before processing the snapshot: either may
+            // be a str subclass carrying a finalizer.
+            drop(prefix);
+            drop(decoded);
+            Ok(vm.ctx.new_str(joined))
         }
 
         fn write_pending(&self, vm: &VirtualMachine) -> PyResult<()> {
@@ -5134,36 +5132,32 @@ mod _io {
             }
 
             let s = if let Some(mut remaining) = size.to_usize() {
-                let mut chunks = Vec::new();
-                let mut chunks_bytes = 0;
-                loop {
-                    if let Some((s, char_len)) = textio.get_decoded_chars(remaining, vm) {
-                        chunks_bytes += s.byte_len();
-                        chunks.push(s);
-                        remaining = remaining.saturating_sub(char_len);
-                    }
-                    if remaining == 0 {
-                        break;
-                    }
-                    drop(textio);
-                    let eof = self.read_chunk_retry(remaining, vm)?;
-                    textio = self.lock(vm)?;
-                    if eof {
-                        break;
-                    }
-                }
-                // Joining can release the last reference to a str subclass.
+                let mut result = textio.get_decoded_chars(remaining, vm);
+                remaining -= result.char_len();
                 drop(textio);
-                if chunks.is_empty() {
-                    vm.ctx.empty_str.to_owned()
-                } else if chunks.len() == 1 {
-                    chunks.pop().unwrap()
-                } else {
-                    let mut ret = Wtf8Buf::with_capacity(chunks_bytes);
-                    for chunk in chunks {
-                        ret.push_wtf8(chunk.as_wtf8())
+                let mut chunks: Option<Vec<PyObjectRef>> = None;
+                while remaining > 0 {
+                    if self.read_chunk_retry(remaining, vm)? {
+                        break;
                     }
-                    PyStr::from(ret).into_ref(&vm.ctx)
+                    // CPython switches to Unicode_Join after a successful
+                    // chunk read, even if only one nonempty chunk is returned.
+                    let chunks = chunks.get_or_insert_with(Vec::new);
+                    if !result.is_empty() {
+                        chunks.try_reserve(1).map_err(|_| vm.no_memory_error())?;
+                        chunks.push(result.into_object());
+                    } else {
+                        drop(result);
+                    }
+                    result = self.lock(vm)?.get_decoded_chars(remaining, vm);
+                    remaining -= result.char_len();
+                }
+                if let Some(mut chunks) = chunks {
+                    chunks.try_reserve(1).map_err(|_| vm.no_memory_error())?;
+                    chunks.push(result.into_object());
+                    PyStr::join_items(&vm.ctx.empty_str, &chunks, vm)?
+                } else {
+                    result
                 }
             } else {
                 drop(textio);
@@ -5185,8 +5179,13 @@ mod _io {
                     .ok_or_else(|| new_unsupported_operation("not readable", vm))?;
                 let decoded = vm.call_method(&decoder, "decode", (bytes, true))?;
                 let decoded = check_decoded(decoded, vm)?;
-                let ret = self.take_decoded_chars(Some(decoded), vm)?;
-                self.set_snapshot(None, vm)?;
+                let prefix = self.lock(vm)?.get_decoded_chars(usize::MAX, vm);
+                let ret = TextIOWrapper::append_decoded_chars(prefix, decoded, vm)?;
+                let has_snapshot = self.lock(vm)?.snapshot.is_some();
+                if has_snapshot {
+                    self.set_decoded_chars(None, vm)?;
+                    self.set_snapshot(None, vm)?;
+                }
                 ret
             };
             Ok(s)
@@ -5671,37 +5670,24 @@ mod _io {
             // errors is the only Python reference left and drops on return.
         }
 
-        /// returns str, str.char_len() (it might not be cached in the str yet but we calculate it
-        /// anyway in this method)
-        fn get_decoded_chars(
-            &mut self,
-            n: usize,
-            vm: &VirtualMachine,
-        ) -> Option<(PyStrRef, usize)> {
-            if n == 0 {
-                return None;
-            }
-            let decoded_chars = self.decoded_chars.as_ref()?;
+        fn get_decoded_chars(&mut self, n: usize, vm: &VirtualMachine) -> PyStrRef {
+            let Some(decoded_chars) = self.decoded_chars.as_ref() else {
+                return vm.ctx.empty_str.to_owned();
+            };
             let avail = &decoded_chars.as_wtf8()[self.decoded_chars_used.bytes..];
-            if avail.is_empty() {
-                return None;
-            }
             let avail_chars = decoded_chars.char_len() - self.decoded_chars_used.chars;
-            let (chars, chars_used) = if n >= avail_chars {
-                if self.decoded_chars_used.bytes == 0 {
-                    (decoded_chars.clone(), avail_chars)
-                } else {
-                    (PyStr::from(avail).into_ref(&vm.ctx), avail_chars)
-                }
+            let n = n.min(avail_chars);
+            let chars = if self.decoded_chars_used.bytes == 0 && n == avail_chars {
+                decoded_chars.clone()
             } else {
-                let s = crate::common::str::get_codepoints(avail, 0..n);
-                (PyStr::from(s).into_ref(&vm.ctx), n)
+                vm.ctx
+                    .new_str(PyStr::from(crate::common::str::get_codepoints(avail, 0..n)))
             };
             self.decoded_chars_used += Utf8size {
                 bytes: chars.byte_len(),
-                chars: chars_used,
+                chars: n,
             };
-            Some((chars, chars_used))
+            chars
         }
     }
 
@@ -6062,7 +6048,12 @@ mod _io {
             }
 
             if output.is_empty() {
-                return Some(vm.ctx.empty_str.to_owned());
+                // Return the decoded object unchanged unless CR handling
+                // actually replaced it (including an empty str subclass).
+                return match output {
+                    Cow::Borrowed(_) => None,
+                    Cow::Owned(_) => Some(vm.ctx.empty_str.to_owned()),
+                };
             }
 
             if (self.seennl == SeenNewline::LF || self.seennl.is_empty())
