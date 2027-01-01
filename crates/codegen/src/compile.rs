@@ -2994,6 +2994,7 @@ impl<'warnings> Compiler<'warnings> {
             self.store_name(&"__conditional_annotations__".into())?;
         }
 
+        // PEP 563: Initialize __annotations__ dict
         if self.future_annotations && annotations_used {
             self.restore_source_span(module_start_loc);
             emit!(self, Instruction::SetupAnnotations)?;
@@ -3124,7 +3125,9 @@ impl<'warnings> Compiler<'warnings> {
             self.emit_load_const(ConstantData::None)?;
         }
         if annotations_used && !self.future_annotations {
+            let result_span = self.current_source_span;
             self.compile_module_annotation_setup_sequence(body, module_start_loc)?;
+            self.restore_source_span(result_span);
         }
         self.emit_return_value()
     }
@@ -13267,6 +13270,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn block_expression_return_keeps_result_location() {
+        let source = "x: int = 1\nx + 1";
+        let source_file = SourceFileBuilder::new("source_path", source).finish();
+        let parsed = ruff_python_parser::parse(
+            source_file.source_text(),
+            ruff_python_parser::Mode::Module.into(),
+        )
+        .unwrap()
+        .into_syntax();
+        let code =
+            compile_top(parsed, source_file, Mode::BlockExpr, CompileOpts::default()).unwrap();
+        let (return_index, _) = code
+            .instructions
+            .iter()
+            .enumerate()
+            .find(|(_, unit)| matches!(unit.op, Instruction::ReturnValue))
+            .unwrap();
+        assert_eq!(code.locations[return_index].0.line.get(), 2);
     }
 
     #[test]

@@ -2077,15 +2077,26 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
             // A preceding, complete type grammar rule can raise CHECK_VERSION
             // before the starred annotation's invalid token is reached. Hints
             // for subsequent syntax must not suppress that first diagnostic.
-            let preceding = parsed
+            let mut preceding = None;
+            let mut limit = error.location.start();
+            for hint in parsed
                 .unsupported_syntax_errors()
                 .iter()
                 .filter(|hint| hint.target_version == target_version)
-                .filter_map(|hint| {
-                    let action = rustpython_compiler::type_version_check_action(&parsed, hint)?;
-                    (action.0 <= error.location.start()).then_some((hint, action))
-                })
-                .min_by_key(|(_, action)| action.0);
+            {
+                // A grammar action cannot complete before its opening token.
+                // Avoid recovering AST statements for hints beyond the first
+                // known diagnostic, even when Ruff reported them earlier.
+                if hint.range.start() > limit {
+                    continue;
+                }
+                if let Some(action) = rustpython_compiler::type_version_check_action(&parsed, hint)
+                    && (action.0 < limit || (action.0 == limit && preceding.is_none()))
+                {
+                    limit = action.0;
+                    preceding = Some((hint, action));
+                }
+            }
             if let Some((hint, action)) = preceding
                 && let Some(error) = cpython_unsupported_syntax_error(
                     hint,
@@ -2175,13 +2186,31 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
         // nested type parameters/defaults before checking the entire alias.
         // Only reorder consecutive type-related grammar actions here.
         if let Some(first_action) = rustpython_compiler::type_version_check_action(&parsed, first) {
-            core::iter::once((first, first_action))
-                .chain(unsupported_errors.map_while(|hint| {
-                    rustpython_compiler::type_version_check_action(&parsed, hint)
-                        .map(|action| (hint, action))
-                }))
-                .min_by_key(|(_, action)| action.0)
-                .map_or(first, |(hint, _)| hint)
+            use parser::UnsupportedSyntaxErrorKind::{
+                TypeAliasStatement, TypeParamDefault, TypeParameterList,
+            };
+            let mut first = first;
+            let mut limit = first_action.0;
+            for hint in unsupported_errors {
+                if !matches!(
+                    hint.kind,
+                    TypeAliasStatement | TypeParamDefault | TypeParameterList
+                ) {
+                    break;
+                }
+                if hint.range.start() > limit {
+                    continue;
+                }
+                let Some(action) = rustpython_compiler::type_version_check_action(&parsed, hint)
+                else {
+                    break;
+                };
+                if action.0 < limit {
+                    first = hint;
+                    limit = action.0;
+                }
+            }
+            first
         } else {
             first
         }

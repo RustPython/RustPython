@@ -793,6 +793,30 @@ for source, version, message, location in [
     ),
     ("def f[T](*args: *A[B] and C): pass", (3, 12), "invalid syntax", (1, 23, 1, 26)),
     (
+        "type X = int\ntype Y = str",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "type X[T=int] = int\ntype Y[U] = str",
+        (3, 11),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "type X[T=int] = int\ntype Y[U=str] = str",
+        (3, 12),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "type X = int\ntype Y = str\ndef f(*args: *A and B): pass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
         "type X = int\r\npass",
         (3, 11),
         "Type statement is only supported in Python 3.12 and greater",
