@@ -1574,3 +1574,33 @@ def test_wasi_uname():
 
 if sys.platform == "wasi":
     test_wasi_uname()
+
+
+def test_wasi_posix_configuration():
+    arg_max = os.sysconf("SC_ARG_MAX")
+    assert arg_max > 0
+    assert arg_max == os.sysconf(os.sysconf_names["SC_ARG_MAX"])
+    path = os.confstr("CS_PATH")
+    assert path
+    assert path == os.confstr(os.confstr_names["CS_PATH"])
+    assert os.pathconf in os.supports_fd
+    with tempfile.TemporaryDirectory() as directory:
+        name_max = os.pathconf(directory, "PC_NAME_MAX")
+        assert name_max > 0
+        assert name_max == os.pathconf(directory, os.pathconf_names["PC_NAME_MAX"])
+        with open(os.path.join(directory, "file"), "wb") as file:
+            fd = file.fileno()
+            assert os.pathconf(fd, "PC_NAME_MAX") == name_max
+            assert os.fpathconf(fd, "PC_NAME_MAX") == name_max
+    for function, args in (
+        (os.sysconf, ("SC_missing",)),
+        (os.confstr, ("CS_missing",)),
+        (os.pathconf, (".", "PC_missing")),
+    ):
+        with assert_raises(ValueError):
+            function(*args)
+    assert os.sched_yield() is None
+
+
+if sys.platform == "wasi":
+    test_wasi_posix_configuration()

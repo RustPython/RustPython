@@ -22,11 +22,11 @@ mod xattr;
 pub mod module {
     use crate::{
         AsObject, Py, PyObjectRef, PyResult, VirtualMachine,
-        builtins::{PyDictRef, PyListRef, PyModule, PyStr, PyTupleRef},
+        builtins::{PyDictRef, PyListRef, PyTupleRef},
         convert::{IntoPyException, ToPyObject, TryFromObject},
-        exceptions::{OSErrorBuilder, ToOSErrorBuilder},
+        exceptions::OSErrorBuilder,
         function::{ArgCInt, ArgIntoBool, ArgMapping, Either, OptionalArg},
-        ospath::{OsPath, OsPathOrFd, PathConverter},
+        ospath::{OsPath, OsPathOrFd},
         stdlib::_io::Fildes,
         stdlib::os::{
             _os, AccessArgs, DirFd, SupportFunc, SymlinkArgs, fs_metadata, warn_if_bool_fd,
@@ -1236,11 +1236,6 @@ pub mod module {
     fn sched_get_priority_min(policy: SchedPolicyArgs, vm: &VirtualMachine) -> PyResult<i32> {
         rustpython_host_env::posix::sched_get_priority_min(policy.policy)
             .map_err(|err| err.into_pyexception(vm))
-    }
-
-    #[pyfunction]
-    fn sched_yield(vm: &VirtualMachine) -> PyResult<()> {
-        rustpython_host_env::posix::sched_yield().map_err(|e| e.into_pyexception(vm))
     }
 
     #[pyfunction]
@@ -2465,28 +2460,6 @@ pub mod module {
         .map_err(|err| err.into_pyexception(vm))
     }
 
-    // CPython's conv_confname looks up the current module table before
-    // converting its value with PyLong_AsInt.
-    fn confname(
-        module: &Py<PyModule>,
-        name: PyObjectRef,
-        table: &'static str,
-        vm: &VirtualMachine,
-    ) -> PyResult<i32> {
-        let name = if name.downcast_ref::<PyStr>().is_some() {
-            module
-                .get_attr(table, vm)?
-                .get_item(name.as_object(), vm)
-                .map_err(|_| vm.new_value_error("unrecognized configuration name"))?
-        } else {
-            name
-        };
-        let index = name.try_index_opt(vm).ok_or_else(|| {
-            vm.new_type_error("configuration names must be strings or integers")
-        })??;
-        ArgCInt::try_from_object(vm, index.into()).map(ArgCInt::into_primitive)
-    }
-
     // Mirror the libc pathconf constants as Python-facing names.
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, EnumIter, EnumString)]
     #[repr(i32)]
@@ -2653,81 +2626,6 @@ pub mod module {
         #[cfg(any(target_os = "dragonfly", target_os = "openbsd"))]
         /// The resolution in nanoseconds for all file timestamps.
         PC_TIMESTAMP_RESOLUTION = host_posix::_PC_TIMESTAMP_RESOLUTION,
-    }
-
-    #[derive(FromArgs)]
-    struct PathconfArgs {
-        #[pyarg(any)]
-        path: PyObjectRef,
-        #[pyarg(any)]
-        name: PyObjectRef,
-    }
-
-    #[pyfunction]
-    fn pathconf(
-        module: &Py<PyModule>,
-        PathconfArgs { path, name }: PathconfArgs,
-        vm: &VirtualMachine,
-    ) -> PyResult<libc::c_long> {
-        let converter = PathConverter::new().function("pathconf");
-        let target = match converter.try_match_str_bytes(path.clone(), vm)? {
-            Ok(path) => Either::A(path),
-            Err(obj) => match obj.try_index_opt(vm) {
-                Some(index) => {
-                    warn_if_bool_fd(&obj, vm)?;
-                    let index = index?;
-                    let fd = i32::try_from(index.as_bigint()).map_err(|_| {
-                        let message = if index.as_bigint().sign() == rustpython_bigint::Sign::Minus
-                        {
-                            "fd is less than minimum"
-                        } else {
-                            "fd is greater than maximum"
-                        };
-                        vm.new_overflow_error(message)
-                    })?;
-                    // path_t accepts negative file descriptors. fpathconf(2)
-                    // decides whether they are invalid for the selected name.
-                    Either::B(fd)
-                }
-                None => Either::A(converter.try_pathlike(obj, true, vm)?),
-            },
-        };
-        let name = confname(module, name, "pathconf_names", vm)?;
-        let (result, filename) = match target {
-            Either::A(path) => {
-                let result = host_posix::pathconf(&path.clone().into_cstring(vm)?, name);
-                (result, Either::A(path))
-            }
-            Either::B(fd) => (host_posix::fpathconf(fd, name), Either::B(path)),
-        };
-        // libc uses -1 without errno for an indeterminate limit.
-        result.map(|value| value.unwrap_or(-1)).map_err(|err| {
-            // EINVAL can be caused by the name, not only the path.
-            if err.raw_os_error() == Some(libc::EINVAL) {
-                return err.into_pyexception(vm);
-            }
-            match filename {
-                Either::A(path) => OSErrorBuilder::with_filename(&err, path, vm),
-                Either::B(path) => err
-                    .to_os_error_builder(vm)
-                    .filename(path)
-                    .build(vm)
-                    .upcast(),
-            }
-        })
-    }
-
-    #[pyfunction]
-    fn fpathconf(
-        module: &Py<PyModule>,
-        Fildes(fd): Fildes,
-        name: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<libc::c_long> {
-        let name = confname(module, name, "pathconf_names", vm)?;
-        host_posix::fpathconf(fd, name)
-            .map(|value| value.unwrap_or(-1))
-            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyattr]
@@ -2899,42 +2797,6 @@ pub mod module {
 
     impl SysconfVar {
         pub const SC_PAGESIZE: Self = Self::SC_PAGE_SIZE;
-    }
-
-    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-    #[pyfunction]
-    fn confstr(
-        module: &Py<PyModule>,
-        name: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<Option<crate::builtins::PyStrRef>> {
-        let name = confname(module, name, "confstr_names", vm)?;
-        host_posix::confstr(name)
-            .map_err(|err| err.into_pyexception(vm))?
-            .map(|value| vm.fsdecode(std::ffi::OsString::from_vec(value.into_bytes())))
-            .transpose()
-    }
-
-    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-    #[pyattr]
-    fn confstr_names(vm: &VirtualMachine) -> PyDictRef {
-        let names = vm.ctx.new_dict();
-        for &(name, value) in host_posix::CONFSTR_NAMES {
-            names
-                .set_item(name, vm.ctx.new_int(value).into(), vm)
-                .expect("dict set_item unexpectedly failed");
-        }
-        names
-    }
-
-    #[pyfunction]
-    fn sysconf(
-        module: &Py<PyModule>,
-        name: PyObjectRef,
-        vm: &VirtualMachine,
-    ) -> PyResult<libc::c_long> {
-        let name = confname(module, name, "sysconf_names", vm)?;
-        host_posix::sysconf(name).map_err(|err| err.into_pyexception(vm))
     }
 
     #[pyattr]

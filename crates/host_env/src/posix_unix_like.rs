@@ -1,5 +1,12 @@
 //! Common POSIX implementations across Unix-likes.
 
+use core::ffi::CStr;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "wasi",
+    all(target_os = "linux", target_env = "gnu")
+))]
+use std::ffi::CString;
 use std::{io, path::Path};
 
 use rustix::{
@@ -326,3 +333,80 @@ mod directory {
 }
 
 pub use directory::{FdDirStream, RawDirEntry};
+
+pub fn pathconf(path: &CStr, name: i32) -> std::io::Result<Option<libc::c_long>> {
+    crate::os::clear_errno();
+    debug_assert_eq!(crate::os::get_errno(), 0);
+    let raw = unsafe { libc::pathconf(path.as_ptr(), name) };
+    if raw == -1 {
+        if crate::os::get_errno() == 0 {
+            Ok(None)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    } else {
+        Ok(Some(raw))
+    }
+}
+
+pub fn fpathconf(fd: i32, name: i32) -> std::io::Result<Option<libc::c_long>> {
+    crate::os::clear_errno();
+    debug_assert_eq!(crate::os::get_errno(), 0);
+    let raw = unsafe { libc::fpathconf(fd, name) };
+    if raw == -1 {
+        if crate::os::get_errno() == 0 {
+            Ok(None)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    } else {
+        Ok(Some(raw))
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "wasi",
+    all(target_os = "linux", target_env = "gnu")
+))]
+pub fn confstr(name: i32) -> std::io::Result<Option<CString>> {
+    #[cfg(not(target_os = "wasi"))]
+    use libc::confstr as libc_confstr;
+    // wasi-libc exposes confstr in unistd.h, but the Rust libc binding does not.
+    #[cfg(target_os = "wasi")]
+    unsafe extern "C" {
+        #[link_name = "confstr"]
+        fn libc_confstr(name: libc::c_int, buf: *mut libc::c_char, len: usize) -> usize;
+    }
+
+    crate::os::clear_errno();
+    let len = unsafe { libc_confstr(name, core::ptr::null_mut(), 0) };
+    if len == 0 {
+        // Without an error, the variable is known but has no value.
+        return if crate::os::get_errno() == 0 {
+            Ok(None)
+        } else {
+            Err(std::io::Error::last_os_error())
+        };
+    }
+    let mut value = vec![0u8; len];
+    if unsafe { libc_confstr(name, value.as_mut_ptr().cast(), len) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(CStr::from_bytes_until_nul(&value).ok().map(CStr::to_owned))
+}
+
+pub fn sysconf(name: i32) -> std::io::Result<libc::c_long> {
+    crate::os::set_errno(0);
+    let raw = unsafe { libc::sysconf(name) };
+    if raw == -1 && crate::os::get_errno() != 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(raw)
+    }
+}
+
+pub fn sched_yield() -> std::io::Result<()> {
+    use crate::os::CheckLibcResult;
+    unsafe { libc::sched_yield() }.check_libc_neg().map(drop)
+}

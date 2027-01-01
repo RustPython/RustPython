@@ -761,10 +761,6 @@ pub fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((rfd, wfd))
 }
 
-pub fn sched_yield() -> std::io::Result<()> {
-    nix::sched::sched_yield().map_err(std::io::Error::from)
-}
-
 #[cfg(not(target_os = "redox"))]
 pub fn nice(increment: i32) -> std::io::Result<i32> {
     crate::os::clear_errno();
@@ -1640,36 +1636,6 @@ pub fn madvise(addr: usize, len: usize, advice: i32) -> std::io::Result<()> {
     }
 }
 
-pub fn pathconf(path: &CStr, name: i32) -> std::io::Result<Option<libc::c_long>> {
-    crate::os::clear_errno();
-    debug_assert_eq!(crate::os::get_errno(), 0);
-    let raw = unsafe { libc::pathconf(path.as_ptr(), name) };
-    if raw == -1 {
-        if crate::os::get_errno() == 0 {
-            Ok(None)
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    } else {
-        Ok(Some(raw))
-    }
-}
-
-pub fn fpathconf(fd: i32, name: i32) -> std::io::Result<Option<libc::c_long>> {
-    crate::os::clear_errno();
-    debug_assert_eq!(crate::os::get_errno(), 0);
-    let raw = unsafe { libc::fpathconf(fd, name) };
-    if raw == -1 {
-        if crate::os::get_errno() == 0 {
-            Ok(None)
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    } else {
-        Ok(Some(raw))
-    }
-}
-
 // Configuration-name additions from CPython's POSIX tables for glibc.
 // _SC_MINSIGSTKSZ is a fixed glibc ABI value in <unistd.h>, not yet
 // exported by the Rust libc crate.
@@ -1783,35 +1749,6 @@ pub const CONFSTR_NAMES: &[(&str, i32)] = &[
     ("CS_XBS5_LPBIG_OFFBIG_LIBS", 34),
     ("CS_XBS5_LPBIG_OFFBIG_LINTFLAGS", 35),
 ];
-
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-pub fn confstr(name: i32) -> std::io::Result<Option<CString>> {
-    crate::os::clear_errno();
-    let len = unsafe { libc::confstr(name, core::ptr::null_mut(), 0) };
-    if len == 0 {
-        // Without an error, the variable is known but has no value.
-        return if crate::os::get_errno() == 0 {
-            Ok(None)
-        } else {
-            Err(std::io::Error::last_os_error())
-        };
-    }
-    let mut value = vec![0u8; len];
-    if unsafe { libc::confstr(name, value.as_mut_ptr().cast(), len) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(CStr::from_bytes_until_nul(&value).ok().map(CStr::to_owned))
-}
-
-pub fn sysconf(name: i32) -> std::io::Result<libc::c_long> {
-    crate::os::set_errno(0);
-    let raw = unsafe { libc::sysconf(name) };
-    if raw == -1 && crate::os::get_errno() != 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(raw)
-    }
-}
 
 #[cfg(target_os = "linux")]
 /// # Safety
