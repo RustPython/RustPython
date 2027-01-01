@@ -5902,3 +5902,58 @@ def test_textio_read_snapshot_buffer_exports():
 
 
 test_textio_read_snapshot_buffer_exports()
+
+
+def test_textio_position_after_caught_reinitialization():
+    class Raw(BytesIO):
+        def __init__(self, callback):
+            super().__init__(b"ab\ncd")
+            self.callback = callback
+            self.stream = None
+            self.caught = 0
+
+        def retry_init(self, callback):
+            if (
+                callback == self.callback
+                and self.stream is not None
+                and not self.caught
+            ):
+                with assert_raises(TypeError):
+                    self.stream.__init__(self, errors=42)
+                self.caught += 1
+
+        def seek(self, *args):
+            result = super().seek(*args)
+            self.retry_init("seek")
+            return result
+
+        def tell(self):
+            result = super().tell()
+            self.retry_init("tell")
+            return result
+
+        def flush(self):
+            super().flush()
+            self.retry_init("flush")
+
+        def truncate(self, *args):
+            result = super().truncate(*args)
+            self.retry_init("truncate")
+            return result
+
+    for method, args, expected, callbacks in (
+        ("seek", (0,), 0, ("seek", "flush")),
+        ("seek", (0, 2), 5, ("seek", "flush")),
+        ("tell", (), 0, ("tell", "flush")),
+        ("truncate", (2,), 2, ("truncate", "flush")),
+    ):
+        for callback in callbacks:
+            raw = Raw(callback)
+            stream = TextIOWrapper(raw, encoding="utf-8")
+            raw.stream = stream
+            assert getattr(stream, method)(*args) == expected
+            assert raw.caught == 1
+            raw.stream = None
+
+
+test_textio_position_after_caught_reinitialization()

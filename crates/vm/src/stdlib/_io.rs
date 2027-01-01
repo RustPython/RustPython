@@ -4300,12 +4300,15 @@ mod _io {
         // Python subclasses can finalize on their last reference. Return the
         // replaced value out of the guard's scope before releasing it, in the
         // same order as CPython's Py_XSETREF / Py_CLEAR operations.
+        // These are internal state updates for operations which already
+        // checked initialization: a callback may have left retained data
+        // in Partial by catching an early initialization failure.
         fn set_decoded_chars(&self, chars: Option<PyStrRef>, vm: &VirtualMachine) -> PyResult<()> {
             let _ = {
-                let mut data = self.lock(vm)?;
+                let mut data = self.lock_data(vm)?;
                 core::mem::replace(&mut data.decoded_chars, chars)
             };
-            self.lock(vm)?.decoded_chars_used = Utf8size::default();
+            self.lock_data(vm)?.decoded_chars_used = Utf8size::default();
             Ok(())
         }
 
@@ -4315,7 +4318,7 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             let _ = {
-                let mut data = self.lock(vm)?;
+                let mut data = self.lock_data(vm)?;
                 core::mem::replace(&mut data.snapshot, snapshot)
             };
             Ok(())
@@ -4924,7 +4927,7 @@ mod _io {
                 } else {
                     vm.call_method(encoder, "setstate", (0,))
                 };
-                if let Ok(mut data) = zelf.lock(vm) {
+                if let Ok(mut data) = zelf.lock_data(vm) {
                     data.encoding_start_of_stream = start_of_stream;
                 }
                 result
@@ -4959,21 +4962,21 @@ mod _io {
                         let decoder = {
                             zelf.set_decoded_chars(None, vm)?;
                             zelf.set_snapshot(None, vm)?;
-                            zelf.lock(vm)?.decoder.clone()
+                            zelf.lock_data(vm)?.decoder.clone()
                         };
                         if let Some(decoder) = decoder {
                             vm.call_method(&decoder, "reset", ())?;
                         }
                         let res = {
-                            let buffer = text_buffer(&zelf.buffer, vm)?;
+                            let buffer = zelf.buffer_access_safe(vm)?;
                             vm.call_method(&buffer, "seek", (0, 2))?
                         };
-                        if zelf.lock(vm)?.encoder.is_some() {
+                        if zelf.lock_data(vm)?.encoder.is_some() {
                             let start_of_stream = vm.bool_eq(&res, vm.ctx.new_int(0).as_ref())?;
                             // The comparison can replace the encoder. As in CPython,
                             // resolve it after the comparison, not before it.
                             let encoder = zelf
-                                .lock(vm)?
+                                .lock_data(vm)?
                                 .encoder
                                 .as_ref()
                                 .map(|(encoder, _)| encoder.clone())
@@ -5010,20 +5013,20 @@ mod _io {
                     .ok_or_else(|| vm.new_overflow_error("int too big to convert"))?
             };
             {
-                let buffer = text_buffer(&zelf.buffer, vm)?;
+                let buffer = zelf.buffer_access_safe(vm)?;
                 vm.call_method(&buffer, "seek", (cookie.start_pos,))?;
             }
             let decoder = {
                 zelf.set_decoded_chars(None, vm)?;
                 zelf.set_snapshot(None, vm)?;
-                zelf.lock(vm)?.decoder.clone()
+                zelf.lock_data(vm)?.decoder.clone()
             };
             if let Some(decoder) = decoder {
                 cookie.set_decoder_state(&decoder, vm)?;
             }
             if cookie.chars_to_skip != 0 {
                 let input_chunk = {
-                    let buffer = text_buffer(&zelf.buffer, vm)?;
+                    let buffer = zelf.buffer_access_safe(vm)?;
                     vm.call_method(&buffer, "read", (cookie.bytes_to_feed,))?
                 };
                 let input_chunk: PyBytesRef = input_chunk.downcast().map_err(|obj| {
@@ -5037,7 +5040,7 @@ mod _io {
                         Some((cookie.dec_flags.to_pyobject(vm), input_chunk.clone())),
                         vm,
                     )?;
-                    zelf.lock(vm)?
+                    zelf.lock_data(vm)?
                         .decoder
                         .clone()
                         .ok_or_else(|| vm.new_value_error("invalid cookie"))?
@@ -5054,14 +5057,14 @@ mod _io {
                 if !pos_is_valid {
                     return Err(vm.new_os_error("can't restore logical file position"));
                 }
-                zelf.lock(vm)?.decoded_chars_used = num_to_skip;
+                zelf.lock_data(vm)?.decoded_chars_used = num_to_skip;
             } else {
                 zelf.set_snapshot(
                     Some((cookie.dec_flags.to_pyobject(vm), vm.ctx.new_bytes(vec![]))),
                     vm,
                 )?;
             }
-            let encoder = zelf.lock(vm)?.encoder.clone();
+            let encoder = zelf.lock_data(vm)?.encoder.clone();
             if let Some((encoder, _)) = encoder {
                 let start_of_stream = cookie.start_pos == 0 && cookie.dec_flags == 0;
                 reset_encoder(&encoder, start_of_stream)?;
@@ -5086,10 +5089,13 @@ mod _io {
             }
             zelf.write_pending(vm)?;
             vm.call_method(zelf.as_object(), "flush", ())?;
-            let buffer = text_buffer(&zelf.buffer, vm)?;
+            let buffer = zelf.buffer_access_safe(vm)?;
             let pos = vm.call_method(&buffer, "tell", ())?;
             let snapshot = {
-                let data = zelf.lock(vm)?;
+                let state = zelf.lock_opt(vm)?;
+                let Some(data) = state.data() else {
+                    return Ok(pos);
+                };
                 match (&data.decoder, &data.snapshot) {
                     (Some(_), Some(snapshot)) => pos
                         .class()
@@ -5104,7 +5110,10 @@ mod _io {
             let ((dec_flags, next_input), decoded_chars_used) = match snapshot {
                 Some(snapshot) => snapshot,
                 None => {
-                    let data = zelf.lock(vm)?;
+                    let state = zelf.lock_opt(vm)?;
+                    let Some(data) = state.data() else {
+                        return Ok(pos.to_pyobject(vm));
+                    };
                     match (&data.decoder, &data.snapshot) {
                         (Some(_), Some(snapshot)) => (snapshot.clone(), data.decoded_chars_used),
                         _ => return Ok(pos.to_pyobject(vm)),
@@ -5119,7 +5128,7 @@ mod _io {
             let decoded_chars_used = if flags_are_int {
                 decoded_chars_used
             } else {
-                zelf.lock(vm)?.decoded_chars_used
+                zelf.lock_data(vm)?.decoded_chars_used
             };
             let mut cookie = TextIOCookie {
                 start_pos: pos - next_input.as_bytes().len() as Offset,
@@ -5132,7 +5141,7 @@ mod _io {
             // A callback may replace the decoder. Like CPython, resolve the
             // current decoder for each call, owning only that call's receiver.
             let current_decoder = || {
-                zelf.lock(vm)?
+                zelf.lock_data(vm)?
                     .decoder
                     .clone()
                     .ok_or_else(|| new_unsupported_operation("not readable", vm))
@@ -5156,7 +5165,7 @@ mod _io {
             let replay = {
                 let next_input = next_input;
                 (|| -> PyResult<()> {
-                    let b2cratio = zelf.lock(vm)?.b2cratio;
+                    let b2cratio = zelf.lock_data(vm)?.b2cratio;
                     let mut num_to_skip = decoded_chars_used;
                     // The ratio can come from a longer chunk than the current input.
                     let mut skip_bytes = ((b2cratio * num_to_skip.chars as f64) as isize)
@@ -5485,7 +5494,7 @@ mod _io {
                 text_buffer(&zelf.buffer, vm)?;
             }
             vm.call_method(zelf.as_object(), "flush", ())?;
-            let buffer = text_buffer(&zelf.buffer, vm)?;
+            let buffer = zelf.buffer_access_safe(vm)?;
             let pos = pos.pos.into_option().unwrap_or_else(|| vm.ctx.none());
             vm.call_method(&buffer, "truncate", (pos,))
         }
