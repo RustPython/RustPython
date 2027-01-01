@@ -2978,6 +2978,98 @@ def test_newline_decoder_state_protocol():
 test_newline_decoder_state_protocol()
 
 
+def test_newline_decoder_lifecycle():
+    import gc
+    import weakref
+
+    cls = IncrementalNewlineDecoder
+    assert cls.__new__ is object.__new__
+    assert gc.is_tracked(cls(None, False))
+
+    class Marker:
+        pass
+
+    class Sub(cls):
+        pass
+
+    sub = Sub(None, True)
+    sub.marker = Marker()
+    assert weakref.ref(sub)() is sub
+    assert sub.decode("a\r\nb", True) == "a\nb"
+    exact = cls(None, False)
+    with assert_raises(TypeError):
+        weakref.ref(exact)
+    with assert_raises(AttributeError):
+        exact.marker = None
+
+    for field in ("decoder", "errors"):
+        marker = Marker()
+        ref = weakref.ref(marker)
+        decoder = cls(
+            marker if field == "decoder" else None,
+            True,
+            marker if field == "errors" else "strict",
+        )
+        del marker
+        gc.collect()
+        assert ref() is not None
+        ref().decoder = decoder
+        del decoder
+        gc.collect()
+        assert ref() is None, field
+
+    # __init__ releases the old errors before replacing the old decoder,
+    # then releases the decoder before resetting the newline state.
+    holder = {}
+    observed = []
+
+    class Inner:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def decode(self, data, final=False):
+            return data
+
+        def getstate(self):
+            return (self.tag, 0)
+
+        def __del__(self):
+            if self.tag == b"old":
+                decoder = holder["decoder"]
+                observed.append(("decoder", decoder.getstate(), decoder.newlines))
+            elif self.tag == b"reenter":
+                holder["decoder"].__init__(Inner(b"nested"), True)
+
+    class ErrorOwner:
+        def __del__(self):
+            decoder = holder["decoder"]
+            observed.append(("errors", decoder.getstate(), decoder.newlines))
+
+    decoder = cls(Inner(b"old"), True, ErrorOwner())
+    holder["decoder"] = decoder
+    assert decoder.decode("a\r\nb\r") == "a\nb"
+    decoder.__init__(Inner(b"new"), False, None)
+    assert observed == [
+        ("errors", (b"old", 1), "\r\n"),
+        ("decoder", (b"new", 1), "\r\n"),
+    ]
+    assert decoder.getstate() == (b"new", 0)
+    assert decoder.newlines is None
+
+    decoder.__init__(Inner(b"reenter"), True)
+    decoder.__init__(Inner(b"outer"), False)
+    assert decoder.getstate() == (b"nested", 0)
+    assert decoder.decode("a\r\nb", True) == "a\r\nb"
+
+    uninitialized = object.__new__(cls)
+    with assert_raises(ValueError) as caught:
+        uninitialized.newlines
+    assert str(caught.exception) == "IncrementalNewlineDecoder.__init__() not called"
+
+
+test_newline_decoder_lifecycle()
+
+
 # A BOM belongs at the start of the stream only, whichever spelling of the
 # encoding is used.
 for encoding, bom, encoded in (

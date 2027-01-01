@@ -4397,7 +4397,7 @@ mod _io {
                     } else {
                         ArgIntoBool::FALSE
                     },
-                    errors: None,
+                    errors: OptionalArg::Missing,
                 };
                 let decoder = IncrementalNewlineDecoder::default().into_ref(&vm.ctx);
                 Py::<IncrementalNewlineDecoder>::__init__(&decoder, args, vm)?;
@@ -5798,18 +5798,36 @@ mod _io {
     }
 
     #[pyattr]
-    #[pyclass(name)]
+    #[pyclass(name, traverse = "manual")]
     #[derive(Debug, PyPayload, Default)]
     struct IncrementalNewlineDecoder {
-        // TODO: Traverse
         data: PyThreadMutex<Option<IncrementalNewlineDecoderData>>,
+    }
+
+    // SAFETY: Both fields own Python references. The guard prevents mutation
+    // during traversal; clearing moves them to the GC's deferred release list.
+    unsafe impl Traverse for IncrementalNewlineDecoder {
+        fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+            if let Ok(data) = self.data.try_lock()
+                && let Some(data) = &*data
+            {
+                data.decoder.traverse(tracer);
+                data.errors.traverse(tracer);
+            }
+        }
+
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            if let Some(data) = core::mem::take(&mut self.data).into_inner() {
+                out.push(data.decoder);
+                out.push(data.errors);
+            }
+        }
     }
 
     #[derive(Debug)]
     struct IncrementalNewlineDecoderData {
         decoder: PyObjectRef,
-        // currently this is used for nothing
-        // errors: PyObjectRef,
+        errors: PyObjectRef,
         pendingcr: bool,
         translate: bool,
         seennl: SeenNewline,
@@ -5855,17 +5873,14 @@ mod _io {
         }
     }
 
-    impl DefaultConstructor for IncrementalNewlineDecoder {}
-
     #[derive(FromArgs)]
     struct IncrementalNewlineDecoderArgs {
         #[pyarg(any)]
         decoder: PyObjectRef,
         #[pyarg(any)]
         translate: ArgIntoBool,
-        // Accepted and ignored. strict is the reported default.
         #[pyarg(any, default, py_default = "'strict'")]
-        errors: Option<PyObjectRef>,
+        errors: OptionalArg<PyObjectRef>,
     }
 
     impl IncrementalNewlineDecoder {
@@ -5888,24 +5903,53 @@ mod _io {
         }
     }
 
-    #[pyclass(with(Constructor))]
+    #[pyclass(flags(BASETYPE, HEAPTYPE))]
     impl Py<IncrementalNewlineDecoder> {
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            IncrementalNewlineDecoder::default()
+                .into_ref_with_type(vm, cls)
+                .map(Into::into)
+        }
+
         #[pymethod]
         fn __init__(
             zelf: &Self,
             args: IncrementalNewlineDecoderArgs,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            let _ = args.errors;
-            let _ = {
+            let errors = args
+                .errors
+                .unwrap_or_else(|| identifier!(vm, strict).to_owned().into());
+            let translate = args.translate.into_bool();
+            // First initialization has no previous references to release.
+            // On reinitialization CPython replaces errors, then decoder, then
+            // resets newline state. Release each old object outside the guard
+            // so its finalizer can observe and reenter the same stages.
+            let old_errors = {
                 let mut data = zelf.lock_opt(vm)?;
-                data.replace(IncrementalNewlineDecoderData {
-                    decoder: args.decoder,
-                    translate: args.translate.into_bool(),
-                    pendingcr: false,
-                    seennl: SeenNewline::empty(),
-                })
+                let Some(data) = data.as_mut() else {
+                    *data = Some(IncrementalNewlineDecoderData {
+                        decoder: args.decoder,
+                        errors,
+                        translate,
+                        pendingcr: false,
+                        seennl: SeenNewline::empty(),
+                    });
+                    return Ok(());
+                };
+                core::mem::replace(&mut data.errors, errors)
             };
+            drop(old_errors);
+            let old_decoder = {
+                let mut data = zelf.lock(vm)?;
+                core::mem::replace(&mut data.decoder, args.decoder)
+            };
+            drop(old_decoder);
+            let mut data = zelf.lock(vm)?;
+            data.translate = translate;
+            data.seennl = SeenNewline::empty();
+            data.pendingcr = false;
             Ok(())
         }
 
