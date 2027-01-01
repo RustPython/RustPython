@@ -418,6 +418,7 @@ impl StrData {
 
     /// Obtain a bounded prefix's code point count and ending byte offset
     /// without constructing a random-access index or measuring the unused tail.
+    #[inline(never)]
     pub fn prefix_at_most(&self, limit: usize) -> (usize, usize) {
         if self.kind.is_ascii() {
             let kept = limit.min(self.data.len());
