@@ -1,6 +1,6 @@
 //! Implementation of the _thread module
 
-#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+#[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
 pub(crate) use _thread::after_fork_child;
 
 pub use _thread::get_ident;
