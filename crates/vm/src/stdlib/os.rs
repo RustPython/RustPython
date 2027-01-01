@@ -10,13 +10,12 @@ use crate::{
     ospath::{OsPath, PathConverter},
 };
 use core::marker::PhantomData;
-use std::io;
 
 #[cfg(not(target_os = "wasi"))]
 pub(crate) fn fs_metadata<P: AsRef<std::path::Path>>(
     path: P,
     follow_symlink: bool,
-) -> io::Result<std::fs::Metadata> {
+) -> std::io::Result<std::fs::Metadata> {
     if follow_symlink {
         crate::host_env::fs::metadata(path.as_ref())
     } else {
