@@ -1737,8 +1737,10 @@ impl ToOSErrorBuilder for std::io::Error {
             self.to_string()
         };
         #[cfg(any(unix, target_os = "wasi"))]
-        let msg =
-            crate::host_env::errno::strerror_string(errno).unwrap_or_else(|| self.to_string());
+        let msg = self
+            .raw_os_error()
+            .and_then(crate::host_env::errno::strerror_string)
+            .unwrap_or_else(|| self.to_string());
         #[cfg(not(any(windows, unix, target_os = "wasi")))]
         let msg = self.to_string();
 
@@ -1749,6 +1751,44 @@ impl ToOSErrorBuilder for std::io::Error {
             builder = builder.winerror(winerror.to_pyobject(vm));
         }
         builder
+    }
+}
+
+#[cfg(all(test, any(unix, target_os = "wasi")))]
+mod io_error_tests {
+    use super::*;
+
+    #[test]
+    fn custom_io_error_keeps_host_message() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let error = std::io::Error::other("host callback failed").to_pyexception(vm);
+            let args = error.args();
+            assert_eq!(
+                args.as_slice()[1]
+                    .downcast_ref::<PyStr>()
+                    .unwrap()
+                    .as_wtf8(),
+                "host callback failed"
+            );
+        });
+    }
+
+    #[test]
+    fn raw_io_error_uses_native_errno_message() {
+        crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let errno = crate::stdlib::errno::errors::ENOENT;
+            let expected = crate::host_env::errno::strerror_string(errno).unwrap();
+            let error = std::io::Error::from_raw_os_error(errno).to_pyexception(vm);
+            assert!(error.class().is(vm.ctx.exceptions.file_not_found_error));
+            let args = error.args();
+            assert_eq!(
+                args.as_slice()[1]
+                    .downcast_ref::<PyStr>()
+                    .unwrap()
+                    .as_wtf8(),
+                expected.as_str()
+            );
+        });
     }
 }
 
