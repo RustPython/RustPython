@@ -18,7 +18,7 @@ mod _overlapped {
         function::{ArgBytesLike, ArgCInt, ArgMemoryBuffer, OptionalArg},
         object::{Traverse, TraverseFn},
         protocol::PyBuffer,
-        types::{Constructor, Destructor},
+        types::Constructor,
     };
     use rustpython_host_env::{
         overlapped as host_overlapped, winapi as host_winapi, windows as host_windows,
@@ -303,8 +303,56 @@ mod _overlapped {
         flags: u32,
     }
 
-    #[pyclass(with(Constructor, Destructor))]
+    #[pyclass(with(Constructor))]
     impl Overlapped {
+        #[pymethod]
+        fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
+            use host_winapi::{ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, ERROR_SUCCESS};
+
+            let mut inner = zelf.inner.lock();
+            let olderr = host_winapi::get_last_error();
+
+            // Cancel pending I/O and wait for completion
+            let pending_error = if !host_overlapped::has_overlapped_io_completed(&inner.overlapped)
+                && !matches!(inner.data, OverlappedData::NotStarted)
+            {
+                !matches!(
+                    vm.allow_threads(|| host_overlapped::cancel_overlapped_for_drop(
+                        inner.handle,
+                        &inner.overlapped
+                    ))
+                    .error,
+                    ERROR_SUCCESS | ERROR_NOT_FOUND | ERROR_OPERATION_ABORTED
+                )
+            } else {
+                false
+            };
+
+            // Close the event handle
+            if !inner.overlapped.hEvent.is_null() {
+                let _ = host_winapi::close_handle(inner.overlapped.hEvent);
+                inner.overlapped.hEvent = core::ptr::null_mut();
+            }
+            // Debug formatting takes inner again; the unraisable hook can also
+            // re-enter this object. Complete native cleanup before either runs.
+            drop(inner);
+            if pending_error {
+                let msg = format!(
+                    "{zelf:?} still has pending operation at deallocation, the process may crash"
+                );
+                let exc = vm.new_runtime_error(msg);
+                let err_msg = Some(format!(
+                    "Exception ignored while deallocating overlapped operation {zelf:?}"
+                ));
+                vm.run_unraisable(exc, err_msg, vm.ctx.none());
+            }
+
+            // Restore last error
+            host_windows::set_last_error(olderr);
+
+            Ok(())
+        }
+
         #[pygetset]
         fn address(zelf: &Py<Self>, _vm: &VirtualMachine) -> usize {
             let inner = zelf.inner.lock();
@@ -1197,55 +1245,6 @@ mod _overlapped {
             Ok(Self {
                 inner: PyMutex::new(inner),
             })
-        }
-    }
-
-    impl Destructor for Overlapped {
-        fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-            use host_winapi::{ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, ERROR_SUCCESS};
-
-            let mut inner = zelf.inner.lock();
-            let olderr = host_winapi::get_last_error();
-
-            // Cancel pending I/O and wait for completion
-            let pending_error = if !host_overlapped::has_overlapped_io_completed(&inner.overlapped)
-                && !matches!(inner.data, OverlappedData::NotStarted)
-            {
-                !matches!(
-                    vm.allow_threads(|| host_overlapped::cancel_overlapped_for_drop(
-                        inner.handle,
-                        &inner.overlapped
-                    ))
-                    .error,
-                    ERROR_SUCCESS | ERROR_NOT_FOUND | ERROR_OPERATION_ABORTED
-                )
-            } else {
-                false
-            };
-
-            // Close the event handle
-            if !inner.overlapped.hEvent.is_null() {
-                let _ = host_winapi::close_handle(inner.overlapped.hEvent);
-                inner.overlapped.hEvent = core::ptr::null_mut();
-            }
-            // Debug formatting takes inner again; the unraisable hook can also
-            // re-enter this object. Complete native cleanup before either runs.
-            drop(inner);
-            if pending_error {
-                let msg = format!(
-                    "{zelf:?} still has pending operation at deallocation, the process may crash"
-                );
-                let exc = vm.new_runtime_error(msg);
-                let err_msg = Some(format!(
-                    "Exception ignored while deallocating overlapped operation {zelf:?}"
-                ));
-                vm.run_unraisable(exc, err_msg, vm.ctx.none());
-            }
-
-            // Restore last error
-            host_windows::set_last_error(olderr);
-
-            Ok(())
         }
     }
 

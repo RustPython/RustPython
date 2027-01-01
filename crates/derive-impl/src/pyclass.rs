@@ -1369,6 +1369,27 @@ fn has_native_slot_signature(
             if one_type_argument(ty, "PyResult").is_some_and(return_matches))
 }
 
+fn has_typed_destructor_signature(sig: &syn::Signature) -> bool {
+    let mut args = sig.inputs.iter();
+    let borrowed_receiver = match args.next() {
+        Some(syn::FnArg::Receiver(receiver)) => {
+            matches!(&receiver.kind, syn::ReceiverKind::Reference(_, _, None))
+        }
+        Some(syn::FnArg::Typed(arg)) => matches!(arg.ty.as_ref(),
+            syn::Type::Reference(reference) if reference.mutability.is_none()
+                && !is_native_slot_named_type(&reference.elem, "PyObject")),
+        _ => false,
+    };
+    borrowed_receiver
+        && matches!(args.next(), Some(syn::FnArg::Typed(arg)) if matches!(arg.ty.as_ref(),
+            syn::Type::Reference(reference) if reference.mutability.is_none()
+                && is_native_slot_named_type(&reference.elem, "VirtualMachine")))
+        && args.next().is_none()
+        && matches!(&sig.output, syn::ReturnType::Type(_, ty)
+            if one_type_argument(ty, "PyResult").is_some_and(|ty|
+                matches!(ty, syn::Type::Tuple(tuple) if tuple.elems.is_empty())))
+}
+
 fn typed_initializer_arg(sig: &syn::Signature) -> Option<&syn::Type> {
     let mut args = sig.inputs.iter();
     let borrowed = |ty: &syn::Type| {
@@ -1481,16 +1502,43 @@ where
             ));
         }
 
+        if py_name == "__del__"
+            && !coexist
+            && self.inner.attr_name == AttrName::Method
+            && !item_meta.raw()?
+            && let Some(payload) = &args.context.typed_init_payload
+            && has_typed_destructor_signature(func.sig())
+        {
+            args.context.extend_slots_items.add_item(
+                ident.clone(),
+                vec!["(slot del)".to_owned()],
+                args.cfgs.to_vec(),
+                quote_spanned! { ident.span() =>
+                    slots.del.store(Some(|obj, vm| {
+                        ::rustpython_vm::types::invoke_typed_destructor::<#payload>(
+                            obj, vm, Self::#ident,
+                        )
+                    }));
+                },
+                2,
+            );
+            return Ok(());
+        }
+
         // An exact native signature is sugar for #[pyslot]: register the
         // function itself. Do not change the meaning of ordinary methods.
         let string_slot = matches!(py_name.as_str(), "__str__" | "__repr__");
         let native_slot = if string_slot {
             has_native_slot_signature(func.sig(), is_string_slot_ref)
+        } else if py_name == "__hash__" {
+            has_native_slot_signature(func.sig(), |ty| is_native_slot_named_type(ty, "PyHash"))
+        } else if py_name == "__del__" {
+            has_native_slot_signature(
+                func.sig(),
+                |ty| matches!(ty, syn::Type::Tuple(tuple) if tuple.elems.is_empty()),
+            )
         } else {
-            py_name == "__hash__"
-                && has_native_slot_signature(func.sig(), |ty| {
-                    is_native_slot_named_type(ty, "PyHash")
-                })
+            false
         };
         if native_slot
             && self.inner.attr_name == AttrName::Method
@@ -1527,6 +1575,12 @@ where
                 return Err(syn::Error::new(
                     ident.span(),
                     "`#[pymethod] __init__` requires a borrowed receiver, owned FromArgs input, &VirtualMachine, and PyResult<()> to register the init slot directly.",
+                ));
+            }
+            if py_name == "__del__" {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "`#[pymethod] __del__` requires a borrowed object receiver, &VirtualMachine, and PyResult<()> to register the del slot directly.",
                 ));
             }
             const FORBIDDEN_SLOT_METHODS: &[(&str, &str)] = &[
@@ -2937,6 +2991,12 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
                                     "`with(Initializer)` is no longer supported. Define `#[pymethod] fn __init__(zelf: &Py<Self>, args: Args, vm: &VirtualMachine) -> PyResult<()>` for typed arguments, or `#[pyslot] fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()>` for raw FuncArgs."
                                 )
                             }
+                            if path.is_ident("Destructor") {
+                                bail_span!(
+                                    meta,
+                                    "`with(Destructor)` is no longer supported. Define `#[pymethod] fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()>` or use `#[pyslot] fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()>`."
+                                )
+                            }
                             (
                                 quote!(<Self as #path>::__extend_py_class),
                                 quote!(<Self as #path>::__OWN_METHOD_DEFS),
@@ -3479,6 +3539,67 @@ mod native_slot_tests {
             assert!(tokens.contains("to register the init slot directly"));
             assert!(!tokens.contains("slots . init . store"));
         }
+    }
+
+    #[test]
+    fn destructor_slot_signatures_use_native_registration() {
+        let raw = impl_pyclass_impl(
+            parse_quote!(flags(BASETYPE)),
+            parse_quote! {
+                impl Example {
+                    #[pymethod]
+                    fn __del__(obj: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+                        todo!()
+                    }
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+        assert!(raw.contains("slots . del . store (Some (Self :: __del__ as _))"));
+        assert!(!raw.contains("PyMethodDef :: new_const"));
+        let typed = impl_pyclass_impl(
+            parse_quote!(flags(BASETYPE)),
+            parse_quote! {
+                impl Py<Example> {
+                    #[pymethod]
+                    fn __del__(&self, vm: &VirtualMachine) -> PyResult<()> {
+                        todo!()
+                    }
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+        assert!(typed.contains("slots . del . store"));
+        assert!(typed.contains("invoke_typed_destructor :: < Example >"));
+        assert!(!typed.contains("PyMethodDef :: new_const"));
+    }
+
+    #[test]
+    fn invalid_destructor_signature_and_legacy_trait_are_rejected() {
+        let tokens = impl_pyclass_impl(
+            parse_quote!(),
+            parse_quote! {
+                impl Example {
+                    #[pymethod]
+                    fn __del__(&self, arg: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+                        todo!()
+                    }
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+        assert!(tokens.contains("compile_error"));
+        assert!(tokens.contains("to register the del slot directly"));
+        assert!(!tokens.contains("slots . del . store"));
+        let error = impl_pyclass_impl(
+            parse_quote!(with(Destructor)),
+            parse_quote! { impl Example {} },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("with(Destructor)"));
     }
 
     #[test]

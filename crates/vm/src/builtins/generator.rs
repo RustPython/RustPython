@@ -11,7 +11,7 @@ use crate::{
     function::OptionalArg,
     object::{Traverse, TraverseFn},
     protocol::PyIterReturn,
-    types::{Destructor, IterNext, Iterable, SelfIter},
+    types::{IterNext, Iterable, SelfIter},
 };
 
 #[pyclass(module = false, name = "generator", traverse = "manual")]
@@ -51,12 +51,22 @@ impl PyGenerator {
     }
 }
 
-#[pyclass(
-    itemsize = core::mem::size_of::<crate::PyObjectRef>(),
+#[pyclass(itemsize = core::mem::size_of::<crate::PyObjectRef>(),
     flags(DISALLOW_INSTANTIATION, HAS_WEAKREF),
-    with(Py, IterNext, Iterable , Destructor)
-)]
+    with(Py, IterNext, Iterable))]
 impl PyGenerator {
+    #[pymethod]
+    fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
+        // _PyGen_Finalize: close the generator if it's still suspended
+        if zelf.inner.closed() || zelf.inner.running() {
+            return Ok(());
+        }
+        if let Err(e) = zelf.inner.close(zelf.as_object(), vm) {
+            crate::coroutine::unraisable_while_closing(zelf.as_object(), &zelf.inner, e, vm);
+        }
+        Ok(())
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
@@ -183,19 +193,6 @@ impl IterNext for PyGenerator {
     }
 }
 
-impl Destructor for PyGenerator {
-    fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-        // _PyGen_Finalize: close the generator if it's still suspended
-        if zelf.inner.closed() || zelf.inner.running() {
-            return Ok(());
-        }
-        if let Err(e) = zelf.inner.close(zelf.as_object(), vm) {
-            crate::coroutine::unraisable_while_closing(zelf.as_object(), &zelf.inner, e, vm);
-        }
-        Ok(())
-    }
-}
-
 impl Drop for PyGenerator {
     fn drop(&mut self) {
         if let Some(frame) = self.inner.frame_opt() {
@@ -205,7 +202,7 @@ impl Drop for PyGenerator {
 }
 
 /// Fast, VM-free check mirroring the read-only-state branches of
-/// `<PyGenerator as Destructor>::del`: a generator that's already closed or
+/// `PyGenerator::__del__`: a generator that's already closed or
 /// currently running needs no `close()`-style cleanup, so its `del` slot is a
 /// documented no-op. Skipping the call avoids attaching to a VM
 /// (`with_vm`) on every generator drop for the common case of a generator

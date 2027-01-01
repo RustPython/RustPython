@@ -77,8 +77,8 @@ mod _sqlite3 {
         },
         sliceable::{SaturatedSliceIter, SliceableSequenceOp},
         types::{
-            AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, Destructor,
-            IterNext, Iterable, PyComparisonOp, SelfIter,
+            AsMapping, AsNumber, AsSequence, Callable, Comparable, Constructor, IterNext, Iterable,
+            PyComparisonOp, SelfIter,
         },
         utils::ToCString,
     };
@@ -1293,8 +1293,14 @@ mod _sqlite3 {
         }
     }
 
-    impl Destructor for Connection {
-        fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
+    #[pyclass(
+        with(Constructor, Callable),
+        flags(BASETYPE, HAS_WEAKREF),
+        instance_text_signature
+    )]
+    impl Connection {
+        #[pymethod]
+        fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
             let teardown = vm.state.finalizing.load(Ordering::Acquire);
             if teardown {
                 let db = zelf.db.lock().clone();
@@ -1341,14 +1347,7 @@ mod _sqlite3 {
             }
             Ok(())
         }
-    }
 
-    #[pyclass(
-        with(Constructor, Callable, Destructor),
-        flags(BASETYPE, HAS_WEAKREF),
-        instance_text_signature
-    )]
-    impl Connection {
         #[pymethod]
         fn __init__(zelf: &Py<Self>, args: ConnectArgs, vm: &VirtualMachine) -> PyResult<()> {
             vm.audit("sqlite3.connect", || (args.database.clone(),))?;

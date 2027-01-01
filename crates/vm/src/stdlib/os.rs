@@ -251,7 +251,7 @@ pub(super) mod _os {
         protocol::PyIterReturn,
         recursion::ReprGuard,
         stdlib::_io::Fildes,
-        types::{Destructor, IterNext, Iterable, PyStructSequence, PyStructSequenceData, SelfIter},
+        types::{IterNext, Iterable, PyStructSequence, PyStructSequenceData, SelfIter},
         vm::VirtualMachine,
     };
     use core::hint::cold_path;
@@ -1164,8 +1164,25 @@ pub(super) mod _os {
         mode: OutputMode,
     }
 
-    #[pyclass(flags(DISALLOW_INSTANTIATION), with(Destructor, IterNext, Iterable))]
+    #[pyclass(flags(DISALLOW_INSTANTIATION), with(IterNext, Iterable))]
     impl Py<ScandirIterator> {
+        #[pymethod]
+        fn __del__(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
+            // Emit ResourceWarning if the iterator is not yet exhausted/closed
+            let resource = zelf.entries.write().take();
+            if let Some(resource) = resource {
+                // Close and release the lock before invoking the warning machinery.
+                drop(resource);
+                crate::warn::warn_unclosed_resource(
+                    "scandir iterator",
+                    zelf.as_object(),
+                    zelf.as_object(),
+                    vm,
+                );
+            }
+            Ok(())
+        }
+
         #[pymethod]
         fn close(&self) {
             let _dropped = self.entries.write().take();
@@ -1184,24 +1201,6 @@ pub(super) mod _os {
         #[pymethod]
         fn __reduce__(&self, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error("cannot pickle 'ScandirIterator' object"))
-        }
-    }
-
-    impl Destructor for ScandirIterator {
-        fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-            // Emit ResourceWarning if the iterator is not yet exhausted/closed
-            let resource = zelf.entries.write().take();
-            if let Some(resource) = resource {
-                // Close and release the lock before invoking the warning machinery.
-                drop(resource);
-                crate::warn::warn_unclosed_resource(
-                    "scandir iterator",
-                    zelf.as_object(),
-                    zelf.as_object(),
-                    vm,
-                );
-            }
-            Ok(())
         }
     }
 
@@ -1318,8 +1317,24 @@ pub(super) mod _os {
     }
 
     #[cfg(all(unix, not(target_os = "redox")))]
-    #[pyclass(flags(DISALLOW_INSTANTIATION), with(Destructor, IterNext, Iterable))]
+    #[pyclass(flags(DISALLOW_INSTANTIATION), with(IterNext, Iterable))]
     impl Py<ScandirIteratorFd> {
+        #[pymethod]
+        fn __del__(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
+            let resource = zelf.dir.lock().take();
+            if let Some(resource) = resource {
+                // Close and release the lock before invoking the warning machinery.
+                drop(resource);
+                crate::warn::warn_unclosed_resource(
+                    "scandir iterator",
+                    zelf.as_object(),
+                    zelf.as_object(),
+                    vm,
+                );
+            }
+            Ok(())
+        }
+
         #[pymethod]
         fn close(&self) {
             let _dropped = self.dir.lock().take();
@@ -1342,23 +1357,6 @@ pub(super) mod _os {
     }
 
     #[cfg(all(unix, not(target_os = "redox")))]
-    impl Destructor for ScandirIteratorFd {
-        fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-            let resource = zelf.dir.lock().take();
-            if let Some(resource) = resource {
-                // Close and release the lock before invoking the warning machinery.
-                drop(resource);
-                crate::warn::warn_unclosed_resource(
-                    "scandir iterator",
-                    zelf.as_object(),
-                    zelf.as_object(),
-                    vm,
-                );
-            }
-            Ok(())
-        }
-    }
-
     #[cfg(all(unix, not(target_os = "redox")))]
     impl SelfIter for ScandirIteratorFd {}
 

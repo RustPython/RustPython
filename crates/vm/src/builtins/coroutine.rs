@@ -7,7 +7,7 @@ use crate::{
     function::OptionalArg,
     object::{Traverse, TraverseFn},
     protocol::PyIterReturn,
-    types::{Destructor, IterNext, Iterable, SelfIter},
+    types::{IterNext, Iterable, SelfIter},
 };
 use crossbeam_utils::atomic::AtomicCell;
 
@@ -60,12 +60,26 @@ impl PyCoroutine {
     }
 }
 
-#[pyclass(
-    itemsize = core::mem::size_of::<crate::PyObjectRef>(),
+#[pyclass(itemsize = core::mem::size_of::<crate::PyObjectRef>(),
     flags(DISALLOW_INSTANTIATION, HAS_WEAKREF),
-    with(Py , Destructor)
-)]
+    with(Py))]
 impl PyCoroutine {
+    #[pymethod]
+    fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
+        if zelf.inner.closed() || zelf.inner.running() {
+            return Ok(());
+        }
+        if !zelf.inner.started() {
+            crate::warn::warn_unawaited_coroutine(zelf.as_object(), &zelf.inner.qualname(), vm);
+            zelf.inner.closed.store(true);
+            return Ok(());
+        }
+        if let Err(e) = zelf.inner.close(zelf.as_object(), vm) {
+            crate::coroutine::unraisable_while_closing(zelf.as_object(), &zelf.inner, e, vm);
+        }
+        Ok(())
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
@@ -187,23 +201,6 @@ impl PyCoroutine {
     }
 }
 
-impl Destructor for PyCoroutine {
-    fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-        if zelf.inner.closed() || zelf.inner.running() {
-            return Ok(());
-        }
-        if !zelf.inner.started() {
-            crate::warn::warn_unawaited_coroutine(zelf.as_object(), &zelf.inner.qualname(), vm);
-            zelf.inner.closed.store(true);
-            return Ok(());
-        }
-        if let Err(e) = zelf.inner.close(zelf.as_object(), vm) {
-            crate::coroutine::unraisable_while_closing(zelf.as_object(), &zelf.inner, e, vm);
-        }
-        Ok(())
-    }
-}
-
 #[pyclass(module = false, name = "coroutine_wrapper", traverse = "manual")]
 #[derive(Debug)]
 // PyCoroWrapper_Type in CPython
@@ -288,7 +285,7 @@ impl Drop for PyCoroutine {
 }
 
 /// Fast, VM-free check mirroring the read-only-state branches of
-/// `<PyCoroutine as Destructor>::del`: an already-closed or currently
+/// `PyCoroutine::__del__`: an already-closed or currently
 /// running coroutine needs no `close()`-style cleanup, so `del` is a
 /// documented no-op. Skipping the call avoids attaching to a VM (`with_vm`)
 /// on every coroutine drop for the common case of a coroutine driven to

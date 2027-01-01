@@ -189,7 +189,7 @@ mod _io {
             BufferDescriptor, BufferMethods, BufferResizeGuard, PyBuffer, PyIterReturn, VecBuffer,
         },
         recursion::ReprGuard,
-        types::{AsBuffer, Callable, Constructor, Destructor, IterNext, Iterable, SelfIter},
+        types::{AsBuffer, Callable, Constructor, IterNext, Iterable, SelfIter},
         vm::VirtualMachine,
     };
     use alloc::{borrow::Cow, collections::TryReserveError};
@@ -597,10 +597,16 @@ mod _io {
     pub(super) struct _IOBase;
 
     #[pyclass(
-        with(IterNext, Iterable, Destructor),
+        with(IterNext, Iterable),
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE)
     )]
     impl _IOBase {
+        #[pymethod]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
         #[pymethod]
         fn seek(
             _zelf: PyObjectRef,
@@ -795,18 +801,6 @@ mod _io {
         fn check_seekable(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
             check_stream_capability(&zelf, "seekable", vm)?;
             Ok(true)
-        }
-    }
-
-    impl Destructor for _IOBase {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
         }
     }
 
@@ -2840,10 +2834,19 @@ mod _io {
     }
 
     #[pyclass(
-        with(BufferedMixin, BufferedReadable, Destructor),
+        with(BufferedMixin, BufferedReadable),
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE)
     )]
     impl BufferedReader {
+        #[pymethod]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(buf) = zelf.downcast_ref::<Self>() {
+                buf.finalizing.store(true, Ordering::Relaxed);
+            }
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
         #[pyslot]
         fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
             Self::default().into_ref_with_type(vm, cls).map(Into::into)
@@ -2868,21 +2871,6 @@ mod _io {
                 },
                 vm,
             )
-        }
-    }
-
-    impl Destructor for BufferedReader {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            if let Some(buf) = zelf.downcast_ref::<Self>() {
-                buf.finalizing.store(true, Ordering::Relaxed);
-            }
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
         }
     }
 
@@ -2981,10 +2969,19 @@ mod _io {
     }
 
     #[pyclass(
-        with(BufferedMixin, BufferedWritable, Destructor),
+        with(BufferedMixin, BufferedWritable),
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE)
     )]
     impl BufferedWriter {
+        #[pymethod]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(buf) = zelf.downcast_ref::<Self>() {
+                buf.finalizing.store(true, Ordering::Relaxed);
+            }
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
         #[pyslot]
         fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
             Self::default().into_ref_with_type(vm, cls).map(Into::into)
@@ -2999,21 +2996,6 @@ mod _io {
                 },
                 vm,
             )
-        }
-    }
-
-    impl Destructor for BufferedWriter {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            if let Some(buf) = zelf.downcast_ref::<Self>() {
-                buf.finalizing.store(true, Ordering::Relaxed);
-            }
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
         }
     }
 
@@ -3088,10 +3070,19 @@ mod _io {
     }
 
     #[pyclass(
-        with(BufferedMixin, BufferedReadable, BufferedWritable, Destructor),
+        with(BufferedMixin, BufferedReadable, BufferedWritable),
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE)
     )]
     impl BufferedRandom {
+        #[pymethod]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(buf) = zelf.downcast_ref::<Self>() {
+                buf.finalizing.store(true, Ordering::Relaxed);
+            }
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
         #[pyslot]
         fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
             Self::default().into_ref_with_type(vm, cls).map(Into::into)
@@ -3116,21 +3107,6 @@ mod _io {
                 },
                 vm,
             )
-        }
-    }
-
-    impl Destructor for BufferedRandom {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            if let Some(buf) = zelf.downcast_ref::<Self>() {
-                buf.finalizing.store(true, Ordering::Relaxed);
-            }
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
         }
     }
 
@@ -3220,8 +3196,14 @@ mod _io {
         }
     }
 
-    #[pyclass(with(Destructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE))]
+    #[pyclass(flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE))]
     impl Py<BufferedRWPair> {
+        #[pymethod]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
         #[pyslot]
         fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
             BufferedRWPair::default()
@@ -3374,18 +3356,6 @@ mod _io {
                 .reader(vm)
                 .and_then(|reader| vm.call_method(reader.as_object(), "close", ()));
             exception_chain(write_res, read_res)
-        }
-    }
-
-    impl Destructor for BufferedRWPair {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
         }
     }
 
@@ -4683,11 +4653,17 @@ mod _io {
         })
     }
 
-    #[pyclass(
-        with(Destructor, Iterable, IterNext),
-        flags(BASETYPE, HAS_WEAKREF, HEAPTYPE)
-    )]
+    #[pyclass(with(Iterable, IterNext), flags(BASETYPE, HAS_WEAKREF, HEAPTYPE))]
     impl Py<TextIOWrapper> {
+        #[pymethod]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(wrapper) = zelf.downcast_ref::<TextIOWrapper>() {
+                wrapper._finalizing.store(true, Ordering::Relaxed);
+            }
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
         #[pyslot]
         fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
             TextIOWrapper::default()
@@ -5816,21 +5792,6 @@ mod _io {
                 chars: n,
             };
             chars
-        }
-    }
-
-    impl Destructor for TextIOWrapper {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            if let Some(wrapper) = zelf.downcast_ref::<Self>() {
-                wrapper._finalizing.store(true, Ordering::Relaxed);
-            }
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
         }
     }
 
@@ -8143,7 +8104,7 @@ mod fileio {
         function::{
             ArgBytesLike, ArgIntoBool, ArgMemoryBuffer, ArgNulFreeStr, OptionalArg, UnpackKeywords,
         },
-        types::{Constructor, DefaultConstructor, Destructor},
+        types::{Constructor, DefaultConstructor},
     };
     #[cfg(feature = "host_io")]
     use crate::{
@@ -8374,8 +8335,17 @@ mod fileio {
         }
     }
 
-    #[pyclass(with(Constructor, Destructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
+    #[pyclass(with(Constructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
     impl Py<FileIO> {
+        #[pymethod]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(fileio) = zelf.downcast_ref::<FileIO>() {
+                fileio.finalizing.store(true, Ordering::Relaxed);
+            }
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
         #[pymethod]
         fn __init__(zelf: &Self, args: FileIOArgs, vm: &VirtualMachine) -> PyResult<()> {
             #[cfg(feature = "host_io")]
@@ -8979,21 +8949,6 @@ mod fileio {
             }
         }
     }
-
-    impl Destructor for FileIO {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            if let Some(fileio) = zelf.downcast_ref::<Self>() {
-                fileio.finalizing.store(true, Ordering::Relaxed);
-            }
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
-        }
-    }
 }
 
 // WindowsConsoleIO requires host environment and Windows
@@ -9009,7 +8964,7 @@ mod winconsoleio {
         function::{
             ArgBytesLike, ArgMemoryBuffer, ArgNulFreeStr, FsPath, OptionalArg, UnpackKeywords,
         },
-        types::{Constructor, DefaultConstructor, Destructor},
+        types::{Constructor, DefaultConstructor},
     };
     use crossbeam_utils::atomic::AtomicCell;
     use rustpython_host_env::io as host_io;
@@ -9192,8 +9147,17 @@ mod winconsoleio {
         }
     }
 
-    #[pyclass(with(Constructor, Destructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
+    #[pyclass(with(Constructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
     impl Py<WindowsConsoleIO> {
+        #[pymethod]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(cio) = zelf.downcast_ref::<WindowsConsoleIO>() {
+                cio.finalizing.store(true);
+            }
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
         #[pymethod]
         fn __init__(zelf: &Self, args: WindowsConsoleIOArgs, vm: &VirtualMachine) -> PyResult<()> {
             let mode_str = match &args.mode {
@@ -9536,21 +9500,6 @@ mod winconsoleio {
         #[pymethod]
         fn __reduce__(_zelf: &Self, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error("cannot pickle '_WindowsConsoleIO' instances"))
-        }
-    }
-
-    impl Destructor for WindowsConsoleIO {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            if let Some(cio) = zelf.downcast_ref::<Self>() {
-                cio.finalizing.store(true);
-            }
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
         }
     }
 }

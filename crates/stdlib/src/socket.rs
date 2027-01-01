@@ -31,7 +31,7 @@ mod _socket {
             ArgBytesLike, ArgIndex, ArgIntoFloat, ArgMemoryBuffer, ArgSpec, ArgStrOrBytesLike,
             FsPath, FuncArgs, OptionalArg,
         },
-        types::{Constructor, DefaultConstructor, Destructor},
+        types::{Constructor, DefaultConstructor},
         utils::ToCString,
     };
     use rustpython_common::wtf8::wtf8_concat;
@@ -1984,8 +1984,10 @@ mod _socket {
         }
     }
 
-    impl Destructor for PySocket {
-        fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
+    #[pyclass(with(Constructor), flags(BASETYPE, HEAPTYPE))]
+    impl PySocket {
+        #[pymethod]
+        fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
             // Emit ResourceWarning if socket is still open
             if zelf.sock.read().is_some() {
                 let repr = zelf
@@ -2001,10 +2003,7 @@ mod _socket {
             let _ = Self::close(zelf);
             Ok(())
         }
-    }
 
-    #[pyclass(with(Constructor, Destructor), flags(BASETYPE, HEAPTYPE))]
-    impl PySocket {
         #[pymethod]
         fn __init__(zelf: &Py<Self>, args: SocketInitArgs, vm: &VirtualMachine) -> PyResult<()> {
             let result = Self::_init(zelf, args, vm);
