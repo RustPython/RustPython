@@ -5786,3 +5786,119 @@ def test_textio_read_decoder_chunks():
 
 
 test_textio_read_decoder_chunks()
+
+
+def test_textio_read_snapshot_buffer_exports():
+    events = []
+
+    class Exporter:
+        def __init__(self, data):
+            self.data = data
+
+        def __buffer__(self, flags):
+            events.append("export")
+            return memoryview(self.data)
+
+        def __release_buffer__(self, view):
+            events.append("release")
+
+    class Decoder(codecs.IncrementalDecoder):
+        def getstate(self):
+            events.append("state")
+            return b"", 0
+
+        def decode(self, data, final=False):
+            events.append("decode")
+            return bytes(data).decode("ascii")
+
+    class Raw(BytesIO):
+        def read1(self, size=-1):
+            return Exporter(super().read(min(size, 2)))
+
+    class Pipe(Raw):
+        def seekable(self):
+            return False
+
+    class FailingExporter(Exporter):
+        def __init__(self, data):
+            super().__init__(data)
+            self.acquisitions = 0
+
+        def __buffer__(self, flags):
+            self.acquisitions += 1
+            if self.acquisitions == 2:
+                events.append("export")
+                raise ValueError("second acquisition")
+            return super().__buffer__(flags)
+
+    class LiteralDecoder(Decoder):
+        def decode(self, data, final=False):
+            events.append("decode")
+            return "" if final else "a"
+
+    class FailingRaw(Raw):
+        def read1(self, size=-1):
+            return FailingExporter(BytesIO.read(self, min(size, 1)))
+
+    class FailingPipe(FailingRaw):
+        def seekable(self):
+            return False
+
+    def search(name):
+        decoders = {
+            "test_snapshot_buffer_exports": Decoder,
+            "test_snapshot_second_export": LiteralDecoder,
+        }
+        if name in decoders:
+            return codecs.CodecInfo(
+                name=name,
+                encode=codecs.ascii_encode,
+                decode=codecs.ascii_decode,
+                incrementaldecoder=decoders[name],
+                incrementalencoder=codecs.getincrementalencoder("ascii"),
+            )
+
+    codecs.register(search)
+    try:
+        for raw_type in (Raw, Pipe):
+            with TextIOWrapper(
+                raw_type(b"ab"), encoding="test_snapshot_buffer_exports", newline="\n"
+            ) as stream:
+                events.clear()
+                assert stream.read(1) == "a"
+                expected = ["export", "decode", "export", "release", "release"]
+                if raw_type is Raw:
+                    expected = ["state", *expected, "export", "release"]
+                assert events == expected, events
+                events.clear()
+                assert stream.read(1) == "b"
+                assert not events
+                assert stream.read(1) == ""
+                assert events == expected, events
+        for raw_type in (FailingRaw, FailingPipe):
+            with TextIOWrapper(
+                raw_type(b"b"), encoding="test_snapshot_second_export", newline="\n"
+            ) as stream:
+                events.clear()
+                if raw_type is FailingRaw:
+                    with assert_raises(TypeError) as caught:
+                        stream.read(1)
+                    assert (
+                        str(caught.exception) == "can't concat FailingExporter to bytes"
+                    )
+                    assert events == ["state", "export", "decode", "release", "export"]
+                    events.clear()
+                    # Decoding succeeded before snapshot preparation failed.
+                    assert stream.read(1) == "a"
+                    assert not events
+                else:
+                    assert stream.read(1) == "a"
+                    assert events == ["export", "decode", "release"]
+                    events.clear()
+                    assert stream.read(1) == ""
+                    assert events == ["export", "decode", "release"]
+    finally:
+        codecs.unregister(search)
+
+
+test_textio_read_snapshot_buffer_exports()
