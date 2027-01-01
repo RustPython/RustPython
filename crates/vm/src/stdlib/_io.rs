@@ -6546,15 +6546,48 @@ mod _io {
             }
         }
 
-        fn translate_newlines(data: &Wtf8, newline: Newlines) -> Wtf8Buf {
-            match newline {
-                Newlines::Universal => data
-                    .replace("\r\n".as_ref(), "\n".as_ref())
-                    .replace("\r".as_ref(), "\n".as_ref()),
-                Newlines::Cr => data.replace("\n".as_ref(), "\r".as_ref()),
-                Newlines::Crlf => data.replace("\n".as_ref(), "\r\n".as_ref()),
-                Newlines::Passthrough | Newlines::Lf => data.to_owned(),
+        // Like CPython's write_str, the unchanged input is borrowed. Only
+        // newline translation requires an additional string allocation.
+        fn translate_newlines<'a>(
+            data: &'a Wtf8,
+            newline: Newlines,
+            vm: &VirtualMachine,
+        ) -> PyResult<Cow<'a, Wtf8>> {
+            let (needle, replacement) = match newline {
+                Newlines::Universal => (b'\r', "\n"),
+                Newlines::Cr => (b'\n', "\r"),
+                Newlines::Crlf => (b'\n', "\r\n"),
+                Newlines::Passthrough | Newlines::Lf => return Ok(Cow::Borrowed(data)),
+            };
+            let bytes = data.as_bytes();
+            let mut matches = memchr::memchr_iter(needle, bytes);
+            let Some(first) = matches.next() else {
+                return Ok(Cow::Borrowed(data));
+            };
+            let capacity = if matches!(newline, Newlines::Crlf) {
+                bytes
+                    .len()
+                    .checked_add(memchr::memchr_iter(needle, &bytes[first..]).count())
+                    .ok_or_else(|| vm.new_overflow_error("new buffer size too large"))?
+            } else {
+                bytes.len()
+            };
+            let mut output = Wtf8Buf::new();
+            output
+                .try_reserve_exact(capacity)
+                .map_err(|_| vm.no_memory_error())?;
+            let mut start = 0;
+            for end in core::iter::once(first).chain(matches) {
+                // An ASCII newline cannot occur inside a WTF-8 code point.
+                output.push_wtf8(Self::text(&bytes[start..end]));
+                output.push_str(replacement);
+                start = end + 1;
+                if matches!(newline, Newlines::Universal) && bytes.get(start) == Some(&b'\n') {
+                    start += 1;
+                }
             }
+            output.push_wtf8(Self::text(&bytes[start..]));
+            Ok(Cow::Owned(output))
         }
 
         fn observe_newlines(&self, data: &Wtf8, newline: Newlines) {
@@ -6629,9 +6662,15 @@ mod _io {
                 OptionalArg::Present(StringIONewline(newline)) => newline,
             };
             let initial_value = StringIO::initial_text(initial_value.as_deref(), vm)?;
-            let raw_bytes = initial_value.map_or_else(Vec::new, |v| {
-                StringIO::translate_newlines(v.as_wtf8(), newline).into_bytes()
-            });
+            let raw_bytes = match initial_value {
+                None => Vec::new(),
+                Some(value) => match StringIO::translate_newlines(value.as_wtf8(), newline, vm)? {
+                    Cow::Borrowed(text) => {
+                        try_copy_memory_bytes(text.as_bytes()).map_err(|_| vm.no_memory_error())?
+                    }
+                    Cow::Owned(text) => text.into_bytes(),
+                },
+            };
             let mut buffer = zelf.buffer.write();
             *buffer = StringIOBuffer::new(raw_bytes);
             zelf.newline.store(newline);
@@ -6713,8 +6752,10 @@ mod _io {
                 return Ok(0);
             }
             let newline = self.newline.load();
-            let output = StringIO::translate_newlines(text.as_wtf8(), newline);
-            let count = if matches!(newline, Newlines::Universal | Newlines::Crlf) {
+            let output = StringIO::translate_newlines(text.as_wtf8(), newline, vm)?;
+            let count = if matches!(output, Cow::Owned(_))
+                && matches!(newline, Newlines::Universal | Newlines::Crlf)
+            {
                 output.code_points().count()
             } else {
                 size
@@ -8091,6 +8132,31 @@ mod _io {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn memory_text_translation_borrows_unchanged_text() {
+            crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                let source = Wtf8Buf::from_bytes(b"a\xed\xa0\x80\r\n\xc3\xa9\rb\n".to_vec()).unwrap();
+                for (newline, expected) in [
+                    (Newlines::Universal, &b"a\xed\xa0\x80\n\xc3\xa9\nb\n"[..]),
+                    (Newlines::Cr, &b"a\xed\xa0\x80\r\r\xc3\xa9\rb\r"[..]),
+                    (Newlines::Crlf, &b"a\xed\xa0\x80\r\r\n\xc3\xa9\rb\r\n"[..]),
+                ] {
+                    let result = StringIO::translate_newlines(&source, newline, vm).unwrap();
+                    assert!(matches!(result, Cow::Owned(_)));
+                    assert_eq!(result.as_bytes(), expected);
+                }
+                for newline in [Newlines::Passthrough, Newlines::Lf] {
+                    let result = StringIO::translate_newlines(&source, newline, vm).unwrap();
+                    assert!(matches!(result, Cow::Borrowed(text) if core::ptr::eq(text, source.as_slice())));
+                }
+                let source = Wtf8::new("é🙂");
+                for newline in [Newlines::Universal, Newlines::Cr, Newlines::Crlf] {
+                    let result = StringIO::translate_newlines(source, newline, vm).unwrap();
+                    assert!(matches!(result, Cow::Borrowed(text) if core::ptr::eq(text, source)));
+                }
+            });
+        }
 
         #[test]
         fn closed_memory_streams_release_storage() {
