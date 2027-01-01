@@ -5537,3 +5537,64 @@ with warnings.catch_warnings(record=True) as caught:
 
 if sys.platform not in ("wasi", "emscripten") and sys.executable:
     test_textio_native_locale_and_default_encoding_warning()
+
+
+def test_textio_read_decoder_chunks():
+    class Decoded(str):
+        pass
+
+    class Decoder(codecs.IncrementalDecoder):
+        def decode(self, data, final=False):
+            return Decoded(bytes(data).decode("latin-1").replace("!", "\ud800"))
+
+    class Raw(BytesIO):
+        def read1(self, size=-1):
+            return super().read(min(size, 2))
+
+    class Pipe(Raw):
+        def seekable(self):
+            return False
+
+    def search(name):
+        if name == "test_read_decoder_chunks":
+            return codecs.CodecInfo(
+                name=name,
+                encode=codecs.ascii_encode,
+                decode=codecs.ascii_decode,
+                incrementaldecoder=Decoder,
+                incrementalencoder=codecs.getincrementalencoder("ascii"),
+            )
+
+    codecs.register(search)
+    try:
+        for raw_type in (Raw, Pipe):
+            for data, sizes, expected in (
+                (b"", (1, 0, -1), ((str, ""), (Decoded, ""), (str, ""))),
+                (b"a", (2, 0, -1), ((str, "a"), (Decoded, ""), (str, ""))),
+                (b"a!", (1, 0, -1), ((str, "a"), (str, ""), (str, "\ud800"))),
+                (b"a!", (2, 0, -1), ((str, "a\ud800"), (str, ""), (Decoded, ""))),
+                (b"abcd", (2, 0, -1), ((str, "ab"), (str, ""), (Decoded, "cd"))),
+                (b"abcd", (-1, 0, -1), ((Decoded, "abcd"), (str, ""), (Decoded, ""))),
+            ):
+                with TextIOWrapper(
+                    raw_type(data), encoding="test_read_decoder_chunks", newline="\n"
+                ) as f:
+                    for size, (expected_type, expected_value) in zip(sizes, expected):
+                        value = f.read(size)
+                        assert type(value) is expected_type, (data, size, type(value))
+                        assert value == expected_value
+
+            with TextIOWrapper(
+                raw_type(b"a\r\nb"), encoding="test_read_decoder_chunks", newline=None
+            ) as f:
+                assert f.read(1) == "a"
+                assert f.read(1) == "\n"
+                value = f.read(1)
+                assert type(value) is str and value == "b"
+                value = f.read()
+                assert type(value) is Decoded and value == ""
+    finally:
+        codecs.unregister(search)
+
+
+test_textio_read_decoder_chunks()
