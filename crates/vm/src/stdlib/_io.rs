@@ -1192,6 +1192,25 @@ mod _io {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BufferedState {
+        Uninitialized,
+        Ready,
+        Detached,
+    }
+
+    impl BufferedState {
+        fn check_ready(self, vm: &VirtualMachine) -> PyResult<()> {
+            match self {
+                Self::Ready => Ok(()),
+                Self::Uninitialized => {
+                    Err(vm.new_value_error("I/O operation on uninitialized object"))
+                }
+                Self::Detached => Err(vm.new_value_error("raw stream has been detached")),
+            }
+        }
+    }
+
     type RawCell = crate::object::PyAtomicRef<Option<PyObject>>;
 
     enum RawWrite {
@@ -1231,6 +1250,7 @@ mod _io {
     #[derive(Debug, Default)]
     struct BufferedData {
         flags: BufferedFlags,
+        init_epoch: u64,
         abs_pos: Offset,
         buffer: Vec<u8>,
         pos: Offset,
@@ -1417,6 +1437,12 @@ mod _io {
         }
 
         fn cache_raw_position(&mut self, raw: &PyObject, vm: &VirtualMachine) -> PyResult<Offset> {
+            let offset = Self::raw_position(raw, vm)?;
+            self.abs_pos = offset;
+            Ok(offset)
+        }
+
+        fn raw_position(raw: &PyObject, vm: &VirtualMachine) -> PyResult<Offset> {
             let ret = vm.call_method(raw, "tell", ())?;
             let offset = get_offset(&ret, vm)?;
             if offset < 0 {
@@ -1424,7 +1450,6 @@ mod _io {
                     vm.new_os_error(format!("Raw stream returned invalid position {offset}"))
                 );
             }
-            self.abs_pos = offset;
             Ok(offset)
         }
 
@@ -2134,10 +2159,20 @@ mod _io {
 
         fn data(&self) -> &PyThreadMutex<BufferedData>;
         fn raw_cell(&self) -> &RawCell;
+        fn init_state(&self) -> &AtomicCell<BufferedState>;
         fn buffer_released(&self) -> &AtomicBool;
         fn finalizing(&self) -> &AtomicBool;
 
         fn lock(&self, vm: &VirtualMachine) -> PyResult<PyThreadMutexGuard<'_, BufferedData>> {
+            let data = self.lock_unchecked(vm)?;
+            self.init_state().load().check_ready(vm)?;
+            Ok(data)
+        }
+
+        fn lock_unchecked(
+            &self,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyThreadMutexGuard<'_, BufferedData>> {
             #[cfg(feature = "threading")]
             if vm.state.finalizing.load(Ordering::Acquire) {
                 return shutdown_io_lock(
@@ -2163,45 +2198,85 @@ mod _io {
             BufferSize { buffer_size }: BufferSize,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            let mut data = self.lock(vm)?;
-            self.raw_cell().store(None);
-            data.flags.remove(BufferedFlags::DETACHED);
+            // CHECK_INITIALIZED is independent of the raw member: failed
+            // capability checks retain the old raw stream, and failures after
+            // publishing the new one retain that new stream.
+            {
+                let mut data = self.lock_unchecked(vm)?;
+                self.init_state().store(BufferedState::Uninitialized);
+                data.init_epoch = data.init_epoch.wrapping_add(1);
+                data.flags.remove(BufferedFlags::DETACHED);
+            }
 
+            // Capability checks can call back into the object or even
+            // initialize it recursively. Do not hold the data lock across them.
             if Self::SEEKABLE {
                 check_stream_capability(&raw, "seekable", vm)?;
             }
             if Self::READABLE {
-                data.flags.insert(BufferedFlags::READABLE);
                 check_stream_capability(&raw, "readable", vm)?;
             }
             if Self::WRITABLE {
-                data.flags.insert(BufferedFlags::WRITABLE);
                 check_stream_capability(&raw, "writable", vm)?;
             }
 
-            if buffer_size <= 0 {
-                return Err(vm.new_value_error("buffer size must be strictly positive"));
-            }
-            let buffer_size = buffer_size as usize;
+            let (previous, state, epoch) = {
+                let mut data = self.lock_unchecked(vm)?;
+                let state = self.init_state().swap(BufferedState::Uninitialized);
+                data.flags.remove(BufferedFlags::DETACHED);
+                data.init_epoch = data.init_epoch.wrapping_add(1);
+                (self.raw_cell().store(Some(raw)), state, data.init_epoch)
+            };
+            // Release the previous raw stream outside the data lock.
+            drop(previous);
 
-            data.buffer = vm.new_zeroed_bytes(buffer_size)?;
-            self.buffer_released().store(false, Ordering::Release);
-
-            // CPython's _buffered_init seeds the absolute position if the
-            // raw stream can tell, without making that a condition of init.
-            let _ = data.cache_raw_position(&raw, vm);
-
-            if Self::READABLE {
+            let raw = {
+                let mut data = self.lock_unchecked(vm)?;
+                // Releasing the previous owner can run Python. A more recent
+                // initialization must not have its state replaced here.
+                if data.init_epoch != epoch {
+                    return self.init_state().load().check_ready(vm);
+                }
+                let current_state = self.init_state().swap(BufferedState::Uninitialized);
+                if buffer_size <= 0 {
+                    return Err(vm.new_value_error("buffer size must be strictly positive"));
+                }
+                data.buffer = vm.new_zeroed_bytes(buffer_size as usize)?;
+                self.buffer_released().store(false, Ordering::Release);
+                data.flags.set(BufferedFlags::READABLE, Self::READABLE);
+                data.flags.set(BufferedFlags::WRITABLE, Self::WRITABLE);
                 data.reset_read();
-            }
-            if Self::WRITABLE {
                 data.reset_write();
-            }
-            if Self::SEEKABLE {
                 data.pos = 0;
-            }
+                // A nested initialization may have completed in a capability
+                // callback. Its ready state remains visible to tell().
+                if state == BufferedState::Ready || current_state == BufferedState::Ready {
+                    self.init_state().store(BufferedState::Ready);
+                }
+                data.raw_owned(self.raw_cell(), vm)?
+            };
 
-            self.raw_cell().store(Some(raw));
+            // _buffered_init probes tell() after publishing raw, still before
+            // the first successful initialization becomes ready.
+            let position = BufferedData::raw_position(&raw, vm);
+
+            let mut data = self.lock_unchecked(vm)?;
+            // tell() may have initialized this stream again, on this or
+            // another thread. Do not commit a stale position or mark a newer
+            // failed initialization as ready.
+            if data.init_epoch != epoch {
+                return self.init_state().load().check_ready(vm);
+            }
+            if let Ok(position) = position {
+                data.abs_pos = position;
+            }
+            data.reset_read();
+            data.reset_write();
+            data.pos = 0;
+            // A tell callback can have reinitialized or detached the stream.
+            // Never publish a ready buffer without a raw owner.
+            data.check_init(self.raw_cell(), vm)?;
+            self.init_state().store(BufferedState::Ready);
 
             Ok(())
         }
@@ -2290,6 +2365,8 @@ mod _io {
             vm.call_method(zelf.as_object(), "flush", ())?;
             let mut data = zelf.lock(vm)?;
             data.flags.insert(BufferedFlags::DETACHED);
+            data.init_epoch = data.init_epoch.wrapping_add(1);
+            zelf.init_state().store(BufferedState::Detached);
             zelf.raw_cell()
                 .store(None)
                 .ok_or_else(|| vm.new_value_error("raw stream has been detached"))
@@ -2305,7 +2382,9 @@ mod _io {
         /// while readinto holds that lock. RawCell supplies an owned reference
         /// without borrowing the mutable BufferedData used by the active read.
         fn get_raw_unlocked(&self, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+            self.init_state().load().check_ready(vm)?;
             if let Some(raw) = self.raw_cell().load_owned() {
+                self.init_state().load().check_ready(vm)?;
                 return Ok(raw);
             }
             // Keep the distinct detached/uninitialized diagnostics. Retry the
@@ -2358,6 +2437,7 @@ mod _io {
             #[cfg(not(feature = "threading"))]
             let finalizing = false;
             if !finalizing && let Ok(data) = self.data().try_lock() {
+                self.init_state().load().check_ready(vm)?;
                 let raw = data.check_init(self.raw_cell(), vm)?;
                 if invalid_size {
                     return Err(invalid_size_error());
@@ -2650,12 +2730,9 @@ mod _io {
         }
 
         // Check initialization without keeping the buffer locked across an
-        // overridden readline() call. The raw pointer is never dereferenced.
+        // overridden readline() call.
         let reader = buffered.reader();
-        let raw = reader.raw_cell();
-        if raw.load_ptr().is_null() {
-            reader.lock(vm)?.check_init(raw, vm)?;
-        }
+        reader.init_state().load().check_ready(vm)?;
         let line = vm.call_method(zelf, "readline", ())?;
         let bytes = line.downcast::<PyBytes>().map_err(|object| {
             let class = object.class();
@@ -2712,6 +2789,7 @@ mod _io {
         _base: _BufferedIOBase,
         #[pymember]
         raw: RawCell,
+        init_state: AtomicCell<BufferedState>,
         data: PyThreadMutex<BufferedData>,
         buffer_released: AtomicBool,
         finalizing: AtomicBool,
@@ -2722,6 +2800,7 @@ mod _io {
             Self {
                 _base: _BufferedIOBase::default(),
                 raw: RawCell::new_empty(),
+                init_state: AtomicCell::new(BufferedState::Uninitialized),
                 data: PyThreadMutex::default(),
                 buffer_released: AtomicBool::new(false),
                 finalizing: AtomicBool::new(false),
@@ -2741,6 +2820,10 @@ mod _io {
 
         fn raw_cell(&self) -> &RawCell {
             &self.raw
+        }
+
+        fn init_state(&self) -> &AtomicCell<BufferedState> {
+            &self.init_state
         }
 
         fn buffer_released(&self) -> &AtomicBool {
@@ -2847,6 +2930,7 @@ mod _io {
         _base: _BufferedIOBase,
         #[pymember]
         raw: RawCell,
+        init_state: AtomicCell<BufferedState>,
         data: PyThreadMutex<BufferedData>,
         buffer_released: AtomicBool,
         finalizing: AtomicBool,
@@ -2857,6 +2941,7 @@ mod _io {
             Self {
                 _base: _BufferedIOBase::default(),
                 raw: RawCell::new_empty(),
+                init_state: AtomicCell::new(BufferedState::Uninitialized),
                 data: PyThreadMutex::default(),
                 buffer_released: AtomicBool::new(false),
                 finalizing: AtomicBool::new(false),
@@ -2876,6 +2961,10 @@ mod _io {
 
         fn raw_cell(&self) -> &RawCell {
             &self.raw
+        }
+
+        fn init_state(&self) -> &AtomicCell<BufferedState> {
+            &self.init_state
         }
 
         fn buffer_released(&self) -> &AtomicBool {
@@ -2939,6 +3028,7 @@ mod _io {
         _base: _BufferedIOBase,
         #[pymember]
         raw: RawCell,
+        init_state: AtomicCell<BufferedState>,
         data: PyThreadMutex<BufferedData>,
         buffer_released: AtomicBool,
         finalizing: AtomicBool,
@@ -2949,6 +3039,7 @@ mod _io {
             Self {
                 _base: _BufferedIOBase::default(),
                 raw: RawCell::new_empty(),
+                init_state: AtomicCell::new(BufferedState::Uninitialized),
                 data: PyThreadMutex::default(),
                 buffer_released: AtomicBool::new(false),
                 finalizing: AtomicBool::new(false),
@@ -2969,6 +3060,10 @@ mod _io {
 
         fn raw_cell(&self) -> &RawCell {
             &self.raw
+        }
+
+        fn init_state(&self) -> &AtomicCell<BufferedState> {
+            &self.init_state
         }
 
         fn buffer_released(&self) -> &AtomicBool {
