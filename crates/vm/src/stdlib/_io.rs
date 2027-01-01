@@ -194,7 +194,7 @@ mod _io {
         },
         vm::VirtualMachine,
     };
-    use alloc::borrow::Cow;
+    use alloc::{borrow::Cow, collections::TryReserveError};
     use bstr::ByteSlice;
     use core::{
         hint::cold_path,
@@ -474,9 +474,16 @@ mod _io {
         cursor: Cursor<T>,
     }
 
+    fn try_copy_memory_bytes(bytes: &[u8]) -> Result<Vec<u8>, TryReserveError> {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(bytes.len())?;
+        copy.extend_from_slice(bytes);
+        Ok(copy)
+    }
+
     impl BufferedIO {
-        fn getvalue(&self) -> Vec<u8> {
-            self.cursor.clone().into_inner()
+        fn getvalue(&self) -> Result<Vec<u8>, TryReserveError> {
+            try_copy_memory_bytes(self.cursor.get_ref())
         }
 
         fn truncate(&mut self, pos: Option<usize>) -> usize {
@@ -495,15 +502,32 @@ mod _io {
             self.cursor.seek(seek)
         }
 
-        //Read k bytes from the object and return.
-        fn read(&mut self, bytes: Option<usize>) -> Option<Vec<u8>> {
-            let pos = self.cursor.position().to_usize()?;
-            let avail_slice = self.cursor.get_ref().as_ref().get(pos..)?;
-            // if we don't specify the number of bytes, or it's too big, give the whole rest of the slice
-            let n = bytes.map_or(avail_slice.len(), |n| core::cmp::min(n, avail_slice.len()));
-            let b = avail_slice[..n].to_vec();
+        fn available(&self, size: Option<usize>) -> &[u8] {
+            let Some(available) = self
+                .cursor
+                .position()
+                .to_usize()
+                .and_then(|pos| self.cursor.get_ref().as_ref().get(pos..))
+            else {
+                return &[];
+            };
+            &available[..size.map_or(available.len(), |n| n.min(available.len()))]
+        }
+
+        // CPython's memory streams advance the position before allocating the
+        // result. Never index beyond the buffer when the stream is overseeked.
+        fn read_slice(&mut self, size: Option<usize>) -> &[u8] {
+            let n = self.available(size).len();
+            if n == 0 {
+                return &[];
+            }
+            let pos = self.cursor.position() as usize;
             self.cursor.set_position((pos + n) as u64);
-            Some(b)
+            &self.cursor.get_ref().as_ref()[pos..pos + n]
+        }
+
+        fn read(&mut self, size: Option<usize>) -> Result<Vec<u8>, TryReserveError> {
+            try_copy_memory_bytes(self.read_slice(size))
         }
 
         const fn tell(&self) -> u64 {
@@ -520,32 +544,9 @@ mod _io {
             byte: u8,
             vm: &VirtualMachine,
         ) -> PyResult<Vec<u8>> {
-            let size = match size {
-                None => {
-                    let mut buf: Vec<u8> = Vec::new();
-                    self.cursor
-                        .read_until(byte, &mut buf)
-                        .map_err(|err| os_err(vm, err))?;
-                    return Ok(buf);
-                }
-                Some(0) => {
-                    return Ok(Vec::new());
-                }
-                Some(size) => size,
-            };
-
-            let available = {
-                // For Cursor, fill_buf returns all of the remaining data unlike other BufReads which have outer reading source.
-                // Unless we add other data by write, there will be no more data.
-                let buf = self.cursor.fill_buf().map_err(|err| os_err(vm, err))?;
-                if size < buf.len() { &buf[..size] } else { buf }
-            };
-            let buf = match available.find_byte(byte) {
-                Some(i) => available[..=i].to_vec(),
-                _ => available.to_vec(),
-            };
-            self.cursor.consume(buf.len());
-            Ok(buf)
+            let available = self.available(size);
+            let len = available.find_byte(byte).map_or(available.len(), |i| i + 1);
+            self.read(Some(len)).map_err(|_| vm.no_memory_error())
         }
     }
 
@@ -6207,10 +6208,12 @@ mod _io {
             self.position = position;
         }
 
-        fn read(&mut self, size: usize) -> Vec<u8> {
-            let data = self.bytes.read(Some(size)).unwrap_or_default();
-            self.position += StringIO::text(&data).code_points().count();
-            data
+        fn read(&mut self, size: usize) -> Result<Vec<u8>, TryReserveError> {
+            let data = self.bytes.read_slice(Some(size));
+            // Match the realized StringIO path: even a failed allocation
+            // has consumed the selected characters.
+            self.position += StringIO::text(data).code_points().count();
+            try_copy_memory_bytes(data)
         }
 
         fn write(&mut self, data: &Wtf8, count: usize, vm: &VirtualMachine) -> PyResult<()> {
@@ -6580,7 +6583,11 @@ mod _io {
         // return the entire contents of the underlying
         #[pymethod]
         fn getvalue(&self, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
-            let bytes = self.buffer(vm)?.bytes.getvalue();
+            let bytes = self
+                .buffer(vm)?
+                .bytes
+                .getvalue()
+                .map_err(|_| vm.no_memory_error())?;
             Wtf8Buf::from_bytes(bytes).map_err(|_| vm.new_value_error("Error Retrieving Value"))
         }
 
@@ -6615,7 +6622,7 @@ mod _io {
         fn read(&self, size: OptionalSize, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let mut buffer = self.buffer(vm)?;
             let size = StringIO::read_size(&buffer.bytes, size.to_usize(), None);
-            let data = buffer.read(size);
+            let data = buffer.read(size).map_err(|_| vm.no_memory_error())?;
 
             let value = Wtf8Buf::from_bytes(data)
                 .map_err(|_| vm.new_value_error("Error Retrieving Value"))?;
@@ -6632,7 +6639,7 @@ mod _io {
             let mut buffer = self.buffer(vm)?;
             let size =
                 StringIO::read_size(&buffer.bytes, size.to_usize(), Some(self.newline.load()));
-            let input = buffer.read(size);
+            let input = buffer.read(size).map_err(|_| vm.no_memory_error())?;
             Wtf8Buf::from_bytes(input).map_err(|_| vm.new_value_error("Error Retrieving Value"))
         }
 
@@ -6662,8 +6669,9 @@ mod _io {
         #[pymethod]
         fn __getstate__(zelf: PyRef<StringIO>, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
             let buffer = zelf.buffer(vm)?;
-            let content = Wtf8Buf::from_bytes(buffer.bytes.getvalue())
-                .map_err(|_| vm.new_value_error("Error Retrieving Value"))?;
+            let content =
+                Wtf8Buf::from_bytes(buffer.bytes.getvalue().map_err(|_| vm.no_memory_error())?)
+                    .map_err(|_| vm.new_value_error("Error Retrieving Value"))?;
             let pos = buffer.position;
             let newline = zelf.newline.load();
             drop(buffer);
@@ -7065,7 +7073,9 @@ mod _io {
             if let Some(shared) = buffer.consume_shared(size, false, self.exports.load(), vm)? {
                 return Ok(shared);
             }
-            Ok(vm.ctx.new_bytes(buffer.read(size).unwrap_or_default()))
+            Ok(vm
+                .ctx
+                .new_bytes(buffer.read(size).map_err(|_| vm.no_memory_error())?))
         }
 
         #[pymethod]
@@ -7170,6 +7180,7 @@ mod _io {
                     break;
                 }
                 total += line.len();
+                lines.try_reserve(1).map_err(|_| vm.no_memory_error())?;
                 lines.push(vm.ctx.new_bytes(line).into());
                 if maxsize > 0 && total >= maxsize as usize {
                     break;
@@ -7214,18 +7225,7 @@ mod _io {
 
         #[pymethod]
         fn close(&self, vm: &VirtualMachine) -> PyResult<()> {
-            if self.exports.load() > 0 {
-                return Err(
-                    vm.new_buffer_error("Existing exports of data: object cannot be closed")
-                );
-            }
-            let mut buffer = self.buffer.write();
-            if self.exports.load() > 0 {
-                drop(buffer);
-                return Err(
-                    vm.new_buffer_error("Existing exports of data: object cannot be closed")
-                );
-            }
+            let mut buffer = self.try_resizable(vm)?;
             self.closed.store(true);
             *buffer = BytesIOBuffer::new(Cursor::new(BytesIOStorage::default()));
             Ok(())
@@ -7920,6 +7920,10 @@ mod _io {
             };
 
             assert_eq!(buffered.read(bytes).unwrap(), data);
+            assert_eq!(buffered.tell(), 4);
+            buffered.seek(SeekFrom::Start(u64::MAX)).unwrap();
+            assert!(buffered.read(None).unwrap().is_empty());
+            assert_eq!(buffered.tell(), u64::MAX);
         }
 
         #[test]
@@ -7941,7 +7945,7 @@ mod _io {
                 cursor: Cursor::new(data.clone()),
             };
 
-            assert_eq!(buffered.getvalue(), data);
+            assert_eq!(buffered.getvalue().unwrap(), data);
         }
     }
 
