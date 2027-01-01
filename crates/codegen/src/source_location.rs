@@ -57,6 +57,12 @@ impl CompilerSourceSpan {
     }
 }
 
+impl From<TextRange> for CompilerSourceSpan {
+    fn from(range: TextRange) -> Self {
+        Self::parsed(range)
+    }
+}
+
 /// Use Python AST coordinates when supplied, otherwise Ruff's UTF-8 text range.
 pub(crate) fn signed_location(
     source_file: &SourceFile,

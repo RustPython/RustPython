@@ -98,6 +98,9 @@ pub struct SymbolTable {
     pub annotations_used: bool,
 
     has_nonlocal_directives: bool,
+    // CPython's ste_directives retains the first location for a name. Only
+    // synthetic AST input needs a separate record of its signed coordinates.
+    directive_locations: Option<Box<IndexMap<Name, SourceLocationRange>>>,
 
     /// Optional description of the current type-variable evaluator context.
     pub scope_info: Option<&'static str>,
@@ -128,6 +131,10 @@ pub struct SymbolTable {
 }
 
 impl SymbolTable {
+    fn directive_location(&self, name: &Name) -> Option<SourceLocationRange> {
+        self.directive_locations.as_ref()?.get(name).copied()
+    }
+
     fn new(
         name: Name,
         typ: CompilerScope,
@@ -159,6 +166,7 @@ impl SymbolTable {
             returns_value: false,
             annotations_used: false,
             has_nonlocal_directives: false,
+            directive_locations: None,
             scope_info: None,
             in_unevaluated_annotation: false,
             comp_inlined: false,
@@ -408,6 +416,7 @@ pub struct SymbolTableError {
     error: String,
     location: Option<SourceLocation>,
     end_location: Option<SourceLocation>,
+    ast_location: Option<SourceLocationRange>,
 }
 
 impl SymbolTableError {
@@ -415,6 +424,11 @@ impl SymbolTableError {
     pub fn into_codegen_error(self, source_path: String) -> CodegenError {
         let error = if self.error == RECURSION_ERROR {
             CodegenErrorType::RecursionError
+        } else if let Some(location) = self.ast_location {
+            CodegenErrorType::AstAttributeDiagnostic {
+                error: Box::new(CodegenErrorType::SymbolTable(self.error)),
+                location,
+            }
         } else {
             CodegenErrorType::SymbolTable(self.error)
         };
@@ -466,6 +480,7 @@ fn analyze_symbol_table(
             error,
             location: symbol.location,
             end_location: symbol.end_location,
+            ast_location: symbol_table.directive_location(&symbol.name),
         });
     }
 
@@ -706,7 +721,7 @@ impl SymbolTableAnalyzer {
         if symbol_table.typ != CompilerScope::Module && symbol_table.has_nonlocal_directives {
             for symbol in symbol_table.symbols.values() {
                 if symbol.flags.contains(SymbolFlags::DEF_NONLOCAL) && symbol.location.is_some() {
-                    self.validate_nonlocal(symbol)?;
+                    self.validate_nonlocal(symbol, symbol_table.directive_location(&symbol.name))?;
                 }
             }
         }
@@ -918,7 +933,11 @@ impl SymbolTableAnalyzer {
         Ok(newfree)
     }
 
-    fn validate_nonlocal(&self, symbol: &Symbol) -> SymbolTableResult {
+    fn validate_nonlocal(
+        &self,
+        symbol: &Symbol,
+        ast_location: Option<SourceLocationRange>,
+    ) -> SymbolTableResult {
         let error = if symbol.flags.contains(SymbolFlags::DEF_GLOBAL) {
             format!("name '{}' is nonlocal and global", symbol.name)
         } else if self.tables.is_empty() {
@@ -945,6 +964,7 @@ impl SymbolTableAnalyzer {
                             ),
                             location: symbol.location,
                             end_location: symbol.end_location,
+                            ast_location,
                         });
                     }
                     if sym.is_bound() {
@@ -958,6 +978,7 @@ impl SymbolTableAnalyzer {
             error,
             location: symbol.location,
             end_location: symbol.end_location,
+            ast_location,
         })
     }
 
@@ -971,7 +992,8 @@ impl SymbolTableAnalyzer {
         if symbol.flags.contains(SymbolFlags::DEF_NONLOCAL)
             && (st_typ == CompilerScope::Module || symbol.location.is_none())
         {
-            self.validate_nonlocal(symbol)?;
+            // Generated nonlocal bindings have no explicit directive.
+            self.validate_nonlocal(symbol, None)?;
         }
         match symbol.scope {
             SymbolScope::Free if symbol.flags.contains(SymbolFlags::DEF_NONLOCAL) => {
@@ -1499,7 +1521,11 @@ impl SymbolTableBuilder<'_> {
         // CPython reports the whole arg node, including any annotation.
         // Ruff parameter ranges also include * or **, so start at the name.
         let range = TextRange::new(parameter.name.start(), parameter.end());
-        self.register_name(parameter.name.id(), SymbolUsage::Parameter, range)
+        self.register_name(
+            parameter.name.id(),
+            SymbolUsage::Parameter,
+            self.span_with_range(parameter, range),
+        )
     }
 
     /// Scan an annotation from an AnnAssign statement (can be conditional)
@@ -1673,6 +1699,9 @@ impl SymbolTableBuilder<'_> {
                 error: "from __future__ imports must occur at the beginning of the file".to_owned(),
                 location: location(actual.line, actual.col),
                 end_location: location(actual.end_line, actual.end_col),
+                ast_location: self
+                    .ast_locations
+                    .and_then(|locations| node_location(locations, import)),
             });
         }
         Ok(())
@@ -1703,7 +1732,7 @@ impl SymbolTableBuilder<'_> {
             }
         };
         if let Some(reason) = reason {
-            Err(self.error_ranged(reason, statement.range()))
+            Err(self.error_ranged(reason, self.span(statement)))
         } else {
             Ok(())
         }
@@ -1741,6 +1770,7 @@ impl SymbolTableBuilder<'_> {
                 error: RECURSION_ERROR.to_owned(),
                 location: None,
                 end_location: None,
+                ast_location: None,
             });
         }
         self.recursion_depth += 1;
@@ -1750,13 +1780,13 @@ impl SymbolTableBuilder<'_> {
             match &statement {
                 Stmt::Global(StmtGlobal { names, .. }) => {
                     for name in names {
-                        self.register_name(name.id(), SymbolUsage::Global, statement.range())?;
+                        self.register_name(name.id(), SymbolUsage::Global, self.span(statement))?;
                     }
                 }
                 Stmt::Nonlocal(StmtNonlocal { names, .. }) => {
                     self.has_module_nonlocal |= self.tables.len() == 1;
                     for name in names {
-                        self.register_name(name.id(), SymbolUsage::Nonlocal, statement.range())?;
+                        self.register_name(name.id(), SymbolUsage::Nonlocal, self.span(statement))?;
                     }
                 }
                 Stmt::FunctionDef(StmtFunctionDef {
@@ -1777,7 +1807,11 @@ impl SymbolTableBuilder<'_> {
                         if *is_async { "async def " } else { "def " },
                     );
 
-                    self.register_name(name.id(), SymbolUsage::Assigned, def_range)?;
+                    self.register_name(
+                        name.id(),
+                        SymbolUsage::Assigned,
+                        self.span_with_range(statement, def_range),
+                    )?;
                     self.scan_parameter_defaults(parameters)?;
                     self.scan_decorators(decorator_list, ExpressionContext::Load)?;
 
@@ -1835,7 +1869,11 @@ impl SymbolTableBuilder<'_> {
                         "class ",
                     );
 
-                    self.register_name(name.id(), SymbolUsage::Assigned, def_range)?;
+                    self.register_name(
+                        name.id(),
+                        SymbolUsage::Assigned,
+                        self.span_with_range(statement, def_range),
+                    )?;
                     self.scan_decorators(decorator_list, ExpressionContext::Load)?;
 
                     if let Some(type_params) = type_params {
@@ -1874,7 +1912,11 @@ impl SymbolTableBuilder<'_> {
                         self.scan_expressions(&arguments.args, ExpressionContext::Load)?;
                         for keyword in &arguments.keywords {
                             if let Some(arg) = &keyword.arg {
-                                self.check_name(arg.id(), ExpressionContext::Store, keyword.range)?;
+                                self.check_name(
+                                    arg.id(),
+                                    ExpressionContext::Store,
+                                    self.span(keyword),
+                                )?;
                             }
                         }
                         for keyword in &arguments.keywords {
@@ -1939,7 +1981,7 @@ impl SymbolTableBuilder<'_> {
                     if *is_async && !self.tables.last().unwrap().is_coroutine {
                         return Err(self.error_ranged(
                             "'async for' outside async function".to_owned(),
-                            statement.range(),
+                            self.span(statement),
                         ));
                     }
                     self.scan_expression(target, ExpressionContext::Store)?;
@@ -1972,7 +2014,7 @@ impl SymbolTableBuilder<'_> {
                             if self.tables.last().unwrap().typ != CompilerScope::Module {
                                 return Err(self.error_ranged(
                                     "import * only allowed at module level".to_owned(),
-                                    alias.range,
+                                    self.span(alias),
                                 ));
                             }
                             continue;
@@ -1982,7 +2024,11 @@ impl SymbolTableBuilder<'_> {
                                 None => Cow::Borrowed(alias.name.id()),
                             }
                         };
-                        self.register_name(&imported_name, SymbolUsage::Imported, alias.range)?;
+                        self.register_name(
+                            &imported_name,
+                            SymbolUsage::Imported,
+                            self.span(alias),
+                        )?;
                     }
                     // symtable_visit_stmt checks placement after visiting aliases.
                     self.check_future_import_location(statement)?;
@@ -2015,17 +2061,12 @@ impl SymbolTableBuilder<'_> {
                     annotation,
                     value,
                     simple,
-                    range,
                     ..
                 }) => {
                     self.tables.last_mut().unwrap().annotations_used = true;
                     // https://github.com/python/cpython/blob/main/Python/symtable.c#L1233
                     match &**target {
-                        Expr::Name(ast::ExprName {
-                            id,
-                            range: target_range,
-                            ..
-                        }) => {
+                        Expr::Name(ast::ExprName { id, .. }) => {
                             if *simple {
                                 let existing_flags = self.tables.last().and_then(|table| {
                                     let name = maybe_mangle_name(
@@ -2051,17 +2092,21 @@ impl SymbolTableBuilder<'_> {
                                     };
                                     return Err(self.error_ranged(
                                         format!("annotated name '{id}' can't be {usage}"),
-                                        *range,
+                                        self.span(statement),
                                     ));
                                 }
 
                                 self.register_name(
                                     id,
                                     SymbolUsage::AnnotationAssigned,
-                                    *target_range,
+                                    self.span(target.as_ref()),
                                 )?;
                             } else if value.is_some() {
-                                self.register_name(id, SymbolUsage::Assigned, *target_range)?;
+                                self.register_name(
+                                    id,
+                                    SymbolUsage::Assigned,
+                                    self.span(target.as_ref()),
+                                )?;
                             }
                         }
                         _ => {
@@ -2085,7 +2130,7 @@ impl SymbolTableBuilder<'_> {
                     if *is_async && !self.tables.last().unwrap().is_coroutine {
                         return Err(self.error_ranged(
                             "'async with' outside async function".to_owned(),
-                            statement.range(),
+                            self.span(statement),
                         ));
                     }
                     self.with_scan_region(ScanRegion::CONDITIONAL, |builder| {
@@ -2121,7 +2166,7 @@ impl SymbolTableBuilder<'_> {
                                 builder.register_name(
                                     name.id(),
                                     SymbolUsage::Assigned,
-                                    handler.range(),
+                                    builder.span(handler),
                                 )?;
                             }
                             builder.scan_statements(body)?;
@@ -2172,9 +2217,10 @@ impl SymbolTableBuilder<'_> {
                     ..
                 }) => {
                     let Some(name_expr) = name.as_name_expr() else {
-                        return Err(
-                            self.error_ranged("type alias expects name".to_owned(), name.range())
-                        );
+                        return Err(self.error_ranged(
+                            "type alias expects name".to_owned(),
+                            self.span(name.as_ref()),
+                        ));
                     };
                     let alias_name = name_expr.id();
                     self.scan_expression(name, ExpressionContext::Store)?;
@@ -2211,7 +2257,7 @@ impl SymbolTableBuilder<'_> {
                     }
                 }
                 Stmt::IpyEscapeCommand(stmt) => {
-                    return Err(self.error_ranged("invalid syntax".to_owned(), stmt.range));
+                    return Err(self.error_ranged("invalid syntax".to_owned(), self.span(stmt)));
                 }
             }
             Ok(())
@@ -2267,6 +2313,7 @@ impl SymbolTableBuilder<'_> {
                 error: RECURSION_ERROR.to_owned(),
                 location: None,
                 end_location: None,
+                ast_location: None,
             });
         }
         self.recursion_depth += 1;
@@ -2308,7 +2355,7 @@ impl SymbolTableBuilder<'_> {
                 if let Some(context_name) = context_name {
                     return Err(self.error_ranged(
                         format!("{keyword} expression cannot be used within {context_name}"),
-                        expression.range(),
+                        self.span(expression),
                     ));
                 }
             }
@@ -2329,10 +2376,8 @@ impl SymbolTableBuilder<'_> {
                     self.scan_expression(value, ExpressionContext::Load)?;
                     self.scan_expression(slice, ExpressionContext::Load)?;
                 }
-                Expr::Attribute(ExprAttribute {
-                    value, attr, range, ..
-                }) => {
-                    self.check_name(attr.id(), context, *range)?;
+                Expr::Attribute(ExprAttribute { value, attr, .. }) => {
+                    self.check_name(attr.id(), context, self.span(expression))?;
                     self.scan_expression(value, ExpressionContext::Load)?;
                 }
                 Expr::Dict(ExprDict { items, .. }) => {
@@ -2352,7 +2397,7 @@ impl SymbolTableBuilder<'_> {
                     {
                         return Err(self.error_ranged(
                             "'await' outside function".to_owned(),
-                            expression.range(),
+                            self.span(expression),
                         ));
                     }
                     if current_scope != CompilerScope::AsyncFunction
@@ -2361,7 +2406,7 @@ impl SymbolTableBuilder<'_> {
                     {
                         return Err(self.error_ranged(
                             "'await' outside async function".to_owned(),
-                            expression.range(),
+                            self.span(expression),
                         ));
                     }
                     self.scan_expression(value, context)?;
@@ -2380,7 +2425,7 @@ impl SymbolTableBuilder<'_> {
                     {
                         return Err(self.error_ranged(
                             format!("'yield' inside {context_name}"),
-                            expression.range(),
+                            self.span(expression),
                         ));
                     }
                 }
@@ -2395,7 +2440,7 @@ impl SymbolTableBuilder<'_> {
                     {
                         return Err(self.error_ranged(
                             format!("'yield' inside {context_name}"),
-                            expression.range(),
+                            self.span(expression),
                         ));
                     }
                 }
@@ -2424,10 +2469,7 @@ impl SymbolTableBuilder<'_> {
                     }
                 }
                 Expr::Generator(ExprGenerator {
-                    elt,
-                    generators,
-                    range,
-                    ..
+                    elt, generators, ..
                 }) => {
                     // Generator expression - is_generator = true
                     self.scan_comprehension(
@@ -2435,15 +2477,12 @@ impl SymbolTableBuilder<'_> {
                         elt,
                         None,
                         generators,
-                        *range,
+                        self.span(expression),
                         true,
                     )?;
                 }
                 Expr::ListComp(ExprListComp {
-                    elt,
-                    generators,
-                    range,
-                    ..
+                    elt, generators, ..
                 }) => {
                     // List comprehension - is_generator = false (can be inlined)
                     self.scan_comprehension(
@@ -2451,15 +2490,12 @@ impl SymbolTableBuilder<'_> {
                         elt,
                         None,
                         generators,
-                        *range,
+                        self.span(expression),
                         false,
                     )?;
                 }
                 Expr::SetComp(ExprSetComp {
-                    elt,
-                    generators,
-                    range,
-                    ..
+                    elt, generators, ..
                 }) => {
                     // Set comprehension - is_generator = false (can be inlined)
                     self.scan_comprehension(
@@ -2467,7 +2503,7 @@ impl SymbolTableBuilder<'_> {
                         elt,
                         None,
                         generators,
-                        *range,
+                        self.span(expression),
                         false,
                     )?;
                 }
@@ -2475,7 +2511,6 @@ impl SymbolTableBuilder<'_> {
                     key,
                     value,
                     generators,
-                    range,
                     ..
                 }) => {
                     // Dict comprehension - is_generator = false (can be inlined)
@@ -2488,7 +2523,7 @@ impl SymbolTableBuilder<'_> {
                         element,
                         value,
                         generators,
-                        *range,
+                        self.span(expression),
                         false,
                     )?;
                 }
@@ -2500,7 +2535,11 @@ impl SymbolTableBuilder<'_> {
                     self.scan_expressions(&arguments.args, ExpressionContext::Load)?;
                     for keyword in &arguments.keywords {
                         if let Some(arg) = &keyword.arg {
-                            self.check_name(arg.id(), ExpressionContext::Store, keyword.range)?;
+                            self.check_name(
+                                arg.id(),
+                                ExpressionContext::Store,
+                                self.span(keyword),
+                            )?;
                         }
                     }
                     for keyword in &arguments.keywords {
@@ -2508,7 +2547,7 @@ impl SymbolTableBuilder<'_> {
                     }
                 }
                 Expr::Name(ExprName { id, range, .. }) => {
-                    self.check_name(id, context, *range)?;
+                    self.check_name(id, context, self.span(expression))?;
 
                     if !self
                         .tables
@@ -2518,16 +2557,24 @@ impl SymbolTableBuilder<'_> {
                         // Determine the contextual usage of this symbol:
                         match context {
                             ExpressionContext::Delete => {
-                                self.register_name(id, SymbolUsage::Assigned, *range)?;
+                                self.register_name(
+                                    id,
+                                    SymbolUsage::Assigned,
+                                    self.span(expression),
+                                )?;
                             }
                             ExpressionContext::Load => {
-                                self.register_name(id, SymbolUsage::Used, *range)?;
+                                self.register_name(id, SymbolUsage::Used, self.span(expression))?;
                             }
                             ExpressionContext::Store => {
-                                self.register_name(id, SymbolUsage::Assigned, *range)?;
+                                self.register_name(
+                                    id,
+                                    SymbolUsage::Assigned,
+                                    self.span(expression),
+                                )?;
                             }
                             ExpressionContext::Iter => {
-                                self.register_name(id, SymbolUsage::Iter, *range)?;
+                                self.register_name(id, SymbolUsage::Iter, self.span(expression))?;
                             }
                         }
                         // Interesting stuff about the __class__ variable:
@@ -2615,7 +2662,7 @@ impl SymbolTableBuilder<'_> {
                 | Expr::NoneLiteral(_)
                 | Expr::EllipsisLiteral(_) => {}
                 Expr::IpyEscapeCommand(expr) => {
-                    return Err(self.error_ranged("invalid syntax".to_owned(), expr.range));
+                    return Err(self.error_ranged("invalid syntax".to_owned(), self.span(expr)));
                 }
                 Expr::If(ExprIf {
                     test, body, orelse, ..
@@ -2625,30 +2672,21 @@ impl SymbolTableBuilder<'_> {
                     self.scan_expression(orelse, ExpressionContext::Load)?;
                 }
 
-                Expr::Named(ExprNamed {
-                    target,
-                    value,
-                    range,
-                    ..
-                }) => {
+                Expr::Named(ExprNamed { target, value, .. }) => {
                     // named expressions are not allowed in the definition of
                     // comprehension iterator definitions (including nested comprehensions)
                     if self.in_iter_def_exp {
                         return Err(self.error_ranged(
                             "assignment expression cannot be used in a comprehension iterable expression"
                                 .to_string(),
-                            *range,
+                            self.span(expression),
                         ));
                     }
 
                     if self.tables.last().unwrap().typ == CompilerScope::Comprehension
-                        && let Expr::Name(ExprName {
-                            id,
-                            range: target_range,
-                            ..
-                        }) = &**target
+                        && let Expr::Name(ExprName { id, .. }) = &**target
                     {
-                        self.extend_namedexpr_scope(id, *target_range)?;
+                        self.extend_namedexpr_scope(id, self.span(target.as_ref()))?;
                     }
 
                     // CPython resolves the comprehension binding first,
@@ -2678,9 +2716,10 @@ impl SymbolTableBuilder<'_> {
         elt1: &ast::Expr,
         elt2: Option<&ast::Expr>,
         generators: &[ast::Comprehension],
-        range: TextRange,
+        span: CompilerSourceSpan,
         is_generator: bool,
     ) -> SymbolTableResult {
+        let range = span.range;
         assert!(!generators.is_empty());
         let outermost = &generators[0];
 
@@ -2760,7 +2799,7 @@ impl SymbolTableBuilder<'_> {
         {
             return Err(self.error_ranged(
                 "asynchronous comprehension outside of an asynchronous function".to_owned(),
-                range,
+                span,
             ));
         }
         if propagate_coroutine {
@@ -2807,6 +2846,7 @@ impl SymbolTableBuilder<'_> {
                     error: RECURSION_ERROR.to_owned(),
                     location: None,
                     end_location: None,
+                    ast_location: None,
                 });
             }
             self.recursion_depth += 1;
@@ -2815,18 +2855,21 @@ impl SymbolTableBuilder<'_> {
                     ast::TypeParam::TypeVar(ast::TypeParamTypeVar {
                         name,
                         bound,
-                        range: type_var_range,
                         default,
                         ..
                     }) => {
-                        self.register_name(name.id(), SymbolUsage::TypeParam, *type_var_range)?;
+                        self.register_name(
+                            name.id(),
+                            SymbolUsage::TypeParam,
+                            self.span(type_param),
+                        )?;
                         if name.as_str() == "__classdict__" {
                             return Err(self.error_ranged(
                                 format!(
                                     "reserved name '{}' cannot be used for type parameter",
                                     name.as_str()
                                 ),
-                                *type_var_range,
+                                self.span(type_param),
                             ));
                         }
 
@@ -2850,16 +2893,17 @@ impl SymbolTableBuilder<'_> {
                         }
                     }
                     ast::TypeParam::ParamSpec(ast::TypeParamParamSpec {
-                        name,
-                        range: param_spec_range,
-                        default,
-                        ..
+                        name, default, ..
                     }) => {
-                        self.register_name(name.id(), SymbolUsage::TypeParam, *param_spec_range)?;
+                        self.register_name(
+                            name.id(),
+                            SymbolUsage::TypeParam,
+                            self.span(type_param),
+                        )?;
                         if name == "__classdict__" {
                             return Err(self.error_ranged(
                                 format!("reserved name '{name}' cannot be used for type parameter"),
-                                *param_spec_range,
+                                self.span(type_param),
                             ));
                         }
 
@@ -2874,19 +2918,18 @@ impl SymbolTableBuilder<'_> {
                     }
                     ast::TypeParam::TypeVarTuple(ast::TypeParamTypeVarTuple {
                         name,
-                        range: type_var_tuple_range,
                         default,
                         ..
                     }) => {
                         self.register_name(
                             name.id(),
                             SymbolUsage::TypeParam,
-                            *type_var_tuple_range,
+                            self.span(type_param),
                         )?;
                         if name == "__classdict__" {
                             return Err(self.error_ranged(
                                 format!("reserved name '{name}' cannot be used for type parameter"),
-                                *type_var_tuple_range,
+                                self.span(type_param),
                             ));
                         }
 
@@ -2921,6 +2964,7 @@ impl SymbolTableBuilder<'_> {
                 error: RECURSION_ERROR.to_owned(),
                 location: None,
                 end_location: None,
+                ast_location: None,
             });
         }
         self.recursion_depth += 1;
@@ -2947,9 +2991,12 @@ impl SymbolTableBuilder<'_> {
                     self.scan_patterns(patterns)?;
                     if let Some(rest) = rest {
                         if rest.as_str() == "_" {
-                            return Err(self.error_ranged("invalid syntax".to_owned(), rest.range));
+                            return Err(self.error_ranged(
+                                "invalid syntax".to_owned(),
+                                self.span_with_range(pattern, rest.range),
+                            ));
                         }
-                        self.register_name(rest.id(), SymbolUsage::Assigned, pattern.range())?;
+                        self.register_name(rest.id(), SymbolUsage::Assigned, self.span(pattern))?;
                     }
                 }
                 MatchClass(ast::PatternMatchClass { cls, arguments, .. }) => {
@@ -2959,7 +3006,7 @@ impl SymbolTableBuilder<'_> {
                         self.check_name(
                             kw.attr.id(),
                             ExpressionContext::Store,
-                            kw.pattern.range(),
+                            self.span(&kw.pattern),
                         )?;
                     }
                     for kw in &arguments.keywords {
@@ -2968,7 +3015,7 @@ impl SymbolTableBuilder<'_> {
                 }
                 MatchStar(ast::PatternMatchStar { name, .. }) => {
                     if let Some(name) = name {
-                        self.register_name(name.id(), SymbolUsage::Assigned, pattern.range())?;
+                        self.register_name(name.id(), SymbolUsage::Assigned, self.span(pattern))?;
                     }
                 }
                 MatchAs(ast::PatternMatchAs {
@@ -2980,7 +3027,7 @@ impl SymbolTableBuilder<'_> {
                         self.scan_pattern(as_pattern)?;
                     }
                     if let Some(name) = name {
-                        self.register_name(name.id(), SymbolUsage::Assigned, pattern.range())?;
+                        self.register_name(name.id(), SymbolUsage::Assigned, self.span(pattern))?;
                     }
                 }
                 MatchOr(ast::PatternMatchOr { patterns, .. }) => self.scan_patterns(patterns)?,
@@ -3054,12 +3101,36 @@ impl SymbolTableBuilder<'_> {
         Ok(())
     }
 
-    fn error_ranged(&self, error: String, range: TextRange) -> SymbolTableError {
+    fn span(&self, node: &(impl Ranged + ast::HasNodeIndex)) -> CompilerSourceSpan {
+        CompilerSourceSpan {
+            range: node.range(),
+            location: self
+                .ast_locations
+                .and_then(|locations| node_location(locations, node)),
+        }
+    }
+
+    fn span_with_range(
+        &self,
+        node: &(impl Ranged + ast::HasNodeIndex),
+        range: TextRange,
+    ) -> CompilerSourceSpan {
+        CompilerSourceSpan {
+            range,
+            ..self.span(node)
+        }
+    }
+
+    fn error_ranged(&self, error: String, span: impl Into<CompilerSourceSpan>) -> SymbolTableError {
+        let span = span.into();
         let source_code = self.source_file.to_source_code();
         SymbolTableError {
             error,
-            location: Some(source_code.source_location(range.start(), PositionEncoding::Utf8)),
-            end_location: Some(source_code.source_location(range.end(), PositionEncoding::Utf8)),
+            location: Some(source_code.source_location(span.range.start(), PositionEncoding::Utf8)),
+            end_location: Some(
+                source_code.source_location(span.range.end(), PositionEncoding::Utf8),
+            ),
+            ast_location: span.location,
         }
     }
 
@@ -3067,7 +3138,7 @@ impl SymbolTableBuilder<'_> {
         &self,
         name: &Name,
         context: ExpressionContext,
-        range: TextRange,
+        range: impl Into<CompilerSourceSpan>,
     ) -> SymbolTableResult {
         if name == "__debug__" {
             match context {
@@ -3086,7 +3157,11 @@ impl SymbolTableBuilder<'_> {
     // Mirrors symtable_extend_namedexpr_scope(): assignment expressions
     // inside comprehensions bind in the nearest function/module-like scope, not
     // in the synthetic comprehension scope itself.
-    fn extend_namedexpr_scope(&mut self, name: &Name, range: TextRange) -> SymbolTableResult {
+    fn extend_namedexpr_scope(
+        &mut self,
+        name: &Name,
+        range: CompilerSourceSpan,
+    ) -> SymbolTableResult {
         for table_idx in (0..self.tables.len()).rev() {
             let table_type = self.tables[table_idx].typ;
             let mangled = maybe_mangle_name(
@@ -3178,8 +3253,10 @@ impl SymbolTableBuilder<'_> {
         &mut self,
         name: &Name,
         role: SymbolUsage,
-        range: TextRange,
+        span: impl Into<CompilerSourceSpan>,
     ) -> SymbolTableResult {
+        let span = span.into();
+        let range = span.range;
         let source_code = self.source_file.to_source_code();
         let location = Some(source_code.source_location(range.start(), PositionEncoding::Utf8));
         let end_location = Some(source_code.source_location(range.end(), PositionEncoding::Utf8));
@@ -3197,7 +3274,7 @@ impl SymbolTableBuilder<'_> {
                 | SymbolUsage::Iter
                 | SymbolUsage::TypeParam
         ) {
-            self.check_name(name, ExpressionContext::Store, range)?;
+            self.check_name(name, ExpressionContext::Store, span)?;
         }
 
         let table = self.tables.last_mut().unwrap();
@@ -3222,6 +3299,7 @@ impl SymbolTableBuilder<'_> {
                     ),
                     location,
                     end_location,
+                    ast_location: span.location,
                 });
             }
 
@@ -3241,6 +3319,7 @@ impl SymbolTableBuilder<'_> {
                     error,
                     location,
                     end_location,
+                    ast_location: span.location,
                 });
             }
             match role {
@@ -3277,6 +3356,7 @@ impl SymbolTableBuilder<'_> {
                             error,
                             location,
                             end_location,
+                            ast_location: span.location,
                         });
                     }
                 }
@@ -3294,6 +3374,7 @@ impl SymbolTableBuilder<'_> {
                         error: format!("annotated name '{name}' can't be {usage}"),
                         location,
                         end_location,
+                        ast_location: span.location,
                     });
                 }
                 _ => {
@@ -3313,6 +3394,12 @@ impl SymbolTableBuilder<'_> {
         {
             symbol.location = location;
             symbol.end_location = end_location;
+            if let Some(ast_location) = span.location {
+                table
+                    .directive_locations
+                    .get_or_insert_with(Default::default)
+                    .insert(symbol.name.clone(), ast_location);
+            }
         }
 
         // Set proper scope and flags on symbol:

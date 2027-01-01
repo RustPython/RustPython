@@ -426,7 +426,12 @@ fn lower_ast<'a>(
         source_file,
         mut locations,
     } = input;
-    opts.future_features |= checked_future_features(&ast, &source_file)?;
+    opts.future_features |= match locations.as_ref() {
+        Some(locations) => {
+            preprocess::checked_future_features_with_ast_locations(&ast, &source_file, locations)?
+        }
+        None => checked_future_features(&ast, &source_file)?,
+    };
     let future_location = match &ast {
         ast::Mod::Module(module) => Some(crate::symboltable::leading_future_location(
             &module.body,
