@@ -137,3 +137,54 @@ pub fn pwrite(fd: i32, buf: &[u8], offset: libc::off_t) -> std::io::Result<usize
         Ok(ret as usize)
     }
 }
+
+#[cfg(not(target_os = "redox"))]
+const fn timespec(time: crate::os::FileTime) -> libc::timespec {
+    libc::timespec {
+        tv_sec: time.seconds,
+        tv_nsec: time.nanoseconds as _,
+    }
+}
+
+#[cfg(not(target_os = "redox"))]
+pub fn set_file_times(
+    fd: i32,
+    access: crate::os::FileTime,
+    modified: crate::os::FileTime,
+) -> std::io::Result<()> {
+    let times = [timespec(access), timespec(modified)];
+    let ret = unsafe { libc::futimens(fd, times.as_ptr()) };
+    if ret < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "redox"))]
+pub fn set_file_times_at(
+    dir_fd: i32,
+    path: &core::ffi::CStr,
+    access: crate::os::FileTime,
+    modified: crate::os::FileTime,
+    follow_symlinks: bool,
+) -> std::io::Result<()> {
+    let times = [timespec(access), timespec(modified)];
+    let ret = unsafe {
+        libc::utimensat(
+            dir_fd,
+            path.as_ptr(),
+            times.as_ptr(),
+            if follow_symlinks {
+                0
+            } else {
+                libc::AT_SYMLINK_NOFOLLOW
+            },
+        )
+    };
+    if ret < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
