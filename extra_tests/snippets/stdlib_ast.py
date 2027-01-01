@@ -447,6 +447,141 @@ for source, name, location in [
         else:
             raise AssertionError("duplicate parameter accepted")
 
+# Symbol-table and future-feature diagnostics store coordinates as attributes
+# rather than a constructor tuple. In particular each absent coordinate is
+# independent, and the line number itself remains signed.
+for source, kind, index, message, changes in (
+    (
+        "from a import *",
+        ast.ImportFrom,
+        0,
+        "lazy from ... import * is not allowed",
+        {"is_lazy": 1},
+    ),
+    (
+        "def f():\n import a",
+        ast.Import,
+        0,
+        "lazy import not allowed inside functions",
+        {"is_lazy": 1},
+    ),
+    (
+        "def f():\n x=1\n global x",
+        ast.Global,
+        0,
+        "name 'x' is assigned to before global declaration",
+        {},
+    ),
+    ("def f():\n nonlocal x", ast.Nonlocal, 0, "no binding for nonlocal 'x' found", {}),
+    (
+        "nonlocal x",
+        ast.Nonlocal,
+        0,
+        "nonlocal declaration not allowed at module level",
+        {},
+    ),
+    (
+        "def f():\n nonlocal x\n nonlocal x",
+        ast.Nonlocal,
+        0,
+        "no binding for nonlocal 'x' found",
+        {},
+    ),
+    ("__debug__=1", ast.Name, 0, "cannot assign to __debug__", {}),
+    ("import a as __debug__", ast.alias, 0, "cannot assign to __debug__", {}),
+    (
+        "def f():\n from a import *",
+        ast.alias,
+        0,
+        "import * only allowed at module level",
+        {},
+    ),
+    (
+        "def f(a,a): pass",
+        ast.arg,
+        1,
+        "duplicate parameter 'a' in function definition",
+        {},
+    ),
+    (
+        "x=1\nfrom __future__ import annotations",
+        ast.ImportFrom,
+        0,
+        "from __future__ imports must occur at the beginning of the file",
+        {},
+    ),
+    (
+        "from __future__ import annotations",
+        ast.alias,
+        0,
+        "future feature not_a_feature is not defined",
+        {"name": "not_a_feature"},
+    ),
+    (
+        "from __future__ import annotations",
+        ast.alias,
+        0,
+        "not a chance",
+        {"name": "braces"},
+    ),
+    ("f(__debug__=1)", ast.keyword, 0, "cannot assign to __debug__", {}),
+    ("def __debug__(): pass", ast.FunctionDef, 0, "cannot assign to __debug__", {}),
+    ("class __debug__: pass", ast.ClassDef, 0, "cannot assign to __debug__", {}),
+    (
+        "async for x in y: pass",
+        ast.AsyncFor,
+        0,
+        "'async for' outside async function",
+        {},
+    ),
+    ("async with x: pass", ast.AsyncWith, 0, "'async with' outside async function", {}),
+    ("await x", ast.Await, 0, "'await' outside function", {}),
+    ("def f[T,T](): pass", ast.TypeVar, 1, "duplicate type parameter 'T'", {}),
+    (
+        "class C[__classdict__]: pass",
+        ast.TypeVar,
+        0,
+        "reserved name '__classdict__' cannot be used for type parameter",
+        {},
+    ),
+):
+    for coords in (
+        (0, 0, 0, 0),
+        (0, 0, 1, 2),
+        (-1, 0, -1, 0),
+        (7, 2, 8, 4),
+        (0, -1, 0, -1),
+        (-1, -2, -1, -2),
+    ):
+        tree = ast.parse(source)
+        node = [node for node in ast.walk(tree) if isinstance(node, kind)][index]
+        for name, value in changes.items():
+            setattr(node, name, value)
+        node.lineno, node.col_offset, node.end_lineno, node.end_col_offset = coords
+        line, col, end_line, end_col = coords
+        # CPython compares future placement with its initial (-1, -1)
+        # boundary; this earlier artificial coordinate is accepted.
+        accepted = source == "x=1\nfrom __future__ import annotations" and coords == (
+            -1,
+            -2,
+            -1,
+            -2,
+        )
+        try:
+            compile(tree, "<symtable AST>", "exec")
+        except SyntaxError as error:
+            assert not accepted, (source, coords, error)
+            assert error.args == (message,), (source, error.args)
+            assert (error.lineno, error.offset, error.end_lineno, error.end_offset) == (
+                line,
+                col + 1 if col >= -1 else None,
+                end_line if end_line >= 0 else None,
+                end_col + 1 if end_col >= -1 else None,
+            ), (source, coords, error)
+        else:
+            assert accepted, (source, coords)
+
+
 # Code generation diagnostics use the compiler's explicit AST coordinates,
 # even if one node has moved independently of the rest of the source tree.
 for source, indices, message in [
