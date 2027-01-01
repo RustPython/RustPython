@@ -52,9 +52,9 @@ repos:
           - manual
 
       - id: generate-py-opcode-metadata
-        name: generate python opcode metadata
+        name: check canonical python opcode metadata
         entry: python3 tools/opcode_metadata/generate_py_opcode_metadata.py
-        files: '^(crates/compiler-core/src/bytecode/instruction\.rs|tools/opcode_metadata/*)$'
+        files: '^(Lib/_opcode_metadata\.py|crates/compiler-core/src/bytecode/instruction\.rs|tools/opcode_metadata/.*)$'
         pass_filenames: false
         language: system
         require_serial: true
