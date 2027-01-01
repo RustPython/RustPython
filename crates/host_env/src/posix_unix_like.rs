@@ -11,6 +11,14 @@ pub use rustix::fs::RawMode;
 
 use crate::{crt_fd, fileutils::StatStruct};
 
+pub struct UnameInfo {
+    pub sysname: String,
+    pub nodename: String,
+    pub release: String,
+    pub version: String,
+    pub machine: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccessError {
     InvalidMode,
