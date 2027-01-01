@@ -1708,15 +1708,30 @@ fn find_recovered_statement<'a, T>(
 pub fn type_version_check_action(
     parsed: &parser::Parsed<ast::Mod>,
     error: &parser::UnsupportedSyntaxError,
-) -> Option<TextSize> {
+) -> Option<(TextSize, parser::UnsupportedSyntaxErrorKind)> {
+    use parser::UnsupportedSyntaxErrorKind::{
+        TypeAliasStatement, TypeParamDefault, TypeParameterList,
+    };
     match error.kind {
-        parser::UnsupportedSyntaxErrorKind::TypeAliasStatement => {
-            find_recovered_statement(parsed.syntax(), error.range, |stmt| {
-                matches!(stmt, ast::Stmt::TypeAlias(_)).then_some(stmt.range().end())
-            })
-        }
-        parser::UnsupportedSyntaxErrorKind::TypeParameterList
-        | parser::UnsupportedSyntaxErrorKind::TypeParamDefault => Some(error.range.end()),
+        TypeAliasStatement => find_recovered_statement(parsed.syntax(), error.range, |stmt| {
+            let ast::Stmt::TypeAlias(alias) = stmt else {
+                return None;
+            };
+            // Ruff reports TypeAliasStatement for the opening "type" token,
+            // but unlike class/function declarations it does not emit a
+            // TypeParameterList hint for the alias. PEG's completed type_params
+            // action precedes the alias's CHECK_VERSION.
+            if let Some(params) = &alias.type_params {
+                let end = params.range().end();
+                return parsed
+                    .tokens()
+                    .iter()
+                    .any(|token| token.end() == end && token.kind() == TokenKind::Rsqb)
+                    .then_some((end, TypeParameterList));
+            }
+            Some((stmt.range().end(), TypeAliasStatement))
+        }),
+        TypeParameterList | TypeParamDefault => Some((error.range.end(), error.kind)),
         _ => None,
     }
 }

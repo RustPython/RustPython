@@ -1500,9 +1500,9 @@ fn feature_version_ast_syntax_error(
 }
 
 fn cpython_unsupported_syntax_message(
-    error: &parser::UnsupportedSyntaxError,
+    kind: parser::UnsupportedSyntaxErrorKind,
 ) -> Option<&'static str> {
-    match error.kind {
+    match kind {
         parser::UnsupportedSyntaxErrorKind::Match => {
             Some("Pattern matching is only supported in Python 3.10 and greater")
         }
@@ -1534,14 +1534,80 @@ fn cpython_unsupported_syntax_message(
     }
 }
 
+/// CHECK_VERSION uses the last filled PEG token (pegen_errors.c), not
+/// the AST span. After a type-alias/default expression, this is the next
+/// token used to finish parsing the expression. A logical NEWLINE includes
+/// an optional trailing comment and stays on the previous line in CPython.
+fn type_version_diagnostic(
+    kind: parser::UnsupportedSyntaxErrorKind,
+    message: &str,
+    source_file: &SourceFile,
+    action: TextSize,
+    tokens: &ast::token::Tokens,
+) -> Option<CompileError> {
+    use ast::token::TokenKind;
+    let token = if matches!(kind, parser::UnsupportedSyntaxErrorKind::TypeParameterList) {
+        tokens
+            .iter()
+            .rev()
+            .find(|token| token.end() == action && token.kind() == TokenKind::Rsqb)?
+    } else {
+        tokens
+            .iter()
+            .find(|token| token.start() >= action && token.kind() != TokenKind::NonLogicalNewline)?
+    };
+    let range = token.range();
+    let source_code = source_file.to_source_code();
+    let location = source_code.source_location(range.start(), PositionEncoding::Utf32);
+    let end_location = if matches!(
+        token.kind(),
+        TokenKind::Newline | TokenKind::EndOfFile | TokenKind::Comment
+    ) {
+        let end = if token.kind() == TokenKind::Comment {
+            source_code
+                .source_location(range.end(), PositionEncoding::Utf32)
+                .character_offset
+                .get()
+        } else {
+            location.character_offset.get()
+        };
+        SourceLocation {
+            line: location.line,
+            character_offset: OneIndexed::new(end + 1)?,
+        }
+    } else {
+        source_code.source_location(range.end(), PositionEncoding::Utf32)
+    };
+    Some(CompileError::from(ParseError {
+        error: parser::ParseErrorType::OtherError(message.to_owned()),
+        raw_location: range,
+        location,
+        end_location,
+        source_path: source_file.name().to_owned(),
+        is_unclosed_bracket: false,
+        is_unclosed_string: false,
+        eof_token: None,
+    }))
+}
+
 fn cpython_unsupported_syntax_error(
     error: &parser::UnsupportedSyntaxError,
     source: &str,
     source_file: &SourceFile,
-    type_action: Option<TextSize>,
+    type_action: Option<(
+        (TextSize, parser::UnsupportedSyntaxErrorKind),
+        &ast::token::Tokens,
+    )>,
 ) -> Option<CompileError> {
-    let message = cpython_unsupported_syntax_message(error)?;
-    let start = match error.kind {
+    let kind = type_action.map_or(error.kind, |((_, kind), _)| kind);
+    let message = cpython_unsupported_syntax_message(kind)?;
+    if let Some(((action, _), tokens)) = type_action
+        && let Some(error) = type_version_diagnostic(kind, message, source_file, action, tokens)
+    {
+        return Some(error);
+    }
+    let type_action = type_action.map(|((action, _), _)| action);
+    let start = match kind {
         parser::UnsupportedSyntaxErrorKind::Match
         | parser::UnsupportedSyntaxErrorKind::ExceptStar
         | parser::UnsupportedSyntaxErrorKind::UnparenthesizedExceptionTypes => {
@@ -1572,7 +1638,7 @@ fn cpython_unsupported_syntax_error(
 }
 
 fn should_report_unsupported_syntax_error(error: &parser::UnsupportedSyntaxError) -> bool {
-    cpython_unsupported_syntax_message(error).is_some()
+    cpython_unsupported_syntax_message(error.kind).is_some()
         || matches!(
             error.kind,
             parser::UnsupportedSyntaxErrorKind::LazyImportStatement
@@ -1768,6 +1834,7 @@ impl ParserAstValidator {
         vm: &VirtualMachine,
         source: &str,
         source_file: &SourceFile,
+        tokens: Option<&ast::token::Tokens>,
     ) -> Option<E> {
         let (range, kind) = self.error?;
         match kind {
@@ -1785,7 +1852,15 @@ impl ParserAstValidator {
                 },
                 source,
                 source_file,
-                None,
+                tokens.map(|tokens| {
+                    (
+                        (
+                            range.end(),
+                            parser::UnsupportedSyntaxErrorKind::TypeParamDefault,
+                        ),
+                        tokens,
+                    )
+                }),
             )
             .map(Into::into),
             ParserAstError::EscapeCommand => {
@@ -2008,12 +2083,16 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
                 .filter(|hint| hint.target_version == target_version)
                 .filter_map(|hint| {
                     let action = rustpython_compiler::type_version_check_action(&parsed, hint)?;
-                    (action <= error.location.start()).then_some((hint, action))
+                    (action.0 <= error.location.start()).then_some((hint, action))
                 })
-                .min_by_key(|(_, action)| *action);
+                .min_by_key(|(_, action)| action.0);
             if let Some((hint, action)) = preceding
-                && let Some(error) =
-                    cpython_unsupported_syntax_error(hint, source, &source_file, Some(action))
+                && let Some(error) = cpython_unsupported_syntax_error(
+                    hint,
+                    source,
+                    &source_file,
+                    Some((action, parsed.tokens())),
+                )
             {
                 return Err(error.into());
             }
@@ -2087,10 +2166,27 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
     use ast::visitor::source_order::SourceOrderVisitor;
     let mut validator = ParserAstValidator::new(target_version);
     validator.visit_mod(parsed.syntax());
-    let unsupported = parsed
+    let mut unsupported_errors = parsed
         .unsupported_syntax_errors()
         .iter()
-        .find(|error| should_report_unsupported_syntax_error(error));
+        .filter(|error| should_report_unsupported_syntax_error(error));
+    let unsupported = unsupported_errors.next().map(|first| {
+        // Ruff emits a type-alias hint for its opening keyword; PEG checks
+        // nested type parameters/defaults before checking the entire alias.
+        // Only reorder consecutive type-related grammar actions here.
+        if let Some(first_action) = rustpython_compiler::type_version_check_action(&parsed, first) {
+            core::iter::once((first, first_action))
+                .chain(unsupported_errors.map_while(|hint| {
+                    rustpython_compiler::type_version_check_action(&parsed, hint)
+                        .map(|action| (hint, action))
+                }))
+                .min_by_key(|(_, action)| action.0)
+                .map(|(hint, _)| hint)
+                .unwrap_or(first)
+        } else {
+            first
+        }
+    });
     if validator.error.as_ref().is_some_and(|(range, _)| {
         unsupported.is_none_or(|error| {
             // Defaults are version-checked after their RHS has been parsed.
@@ -2104,7 +2200,7 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
             };
             range.start() < action
         })
-    }) && let Some(error) = validator.into_error(vm, source, &source_file)
+    }) && let Some(error) = validator.into_error(vm, source, &source_file, Some(parsed.tokens()))
     {
         return Err(error);
     }
@@ -2113,7 +2209,8 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
             error,
             source,
             &source_file,
-            rustpython_compiler::type_version_check_action(&parsed, error),
+            rustpython_compiler::type_version_check_action(&parsed, error)
+                .map(|action| (action, parsed.tokens())),
         ) {
             return Err(error.into());
         }
@@ -2420,7 +2517,7 @@ pub(crate) fn parse_func_type<E: From<CompileError> + From<crate::builtins::PyBa
     }
     validator.visit_expr(&returns);
     let validation_source = SourceFileBuilder::new(filename.to_owned(), source.to_owned()).finish();
-    if let Some(error) = validator.into_error(vm, source, &validation_source) {
+    if let Some(error) = validator.into_error(vm, source, &validation_source, None) {
         return Err(error);
     }
 
