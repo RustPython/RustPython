@@ -171,6 +171,16 @@ mod _socket {
         Ok(())
     }
 
+    #[cfg(target_os = "wasi")]
+    #[pyfunction(signature_from_flags)]
+    fn gethostname(vm: &VirtualMachine) -> PyResult<rustpython_vm::builtins::PyStrRef> {
+        vm.audit("socket.gethostname", || ())?;
+        let hostname =
+            rustpython_host_env::socket::hostname().map_err(|err| err.into_pyexception(vm))?;
+        vm.fsdecode(hostname)
+    }
+
+    #[cfg(not(target_os = "wasi"))]
     #[pyfunction(signature_from_flags)]
     fn gethostname(vm: &VirtualMachine) -> PyResult<String> {
         Err(unsupported(vm, "gethostname").into())

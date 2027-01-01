@@ -31,3 +31,16 @@ if sys.platform == "wasi":
     from test.support import socket_helper
 
     assert not socket_helper.IPV6_ENABLED
+
+    # Lower-level WASI hostname retrieval does not open a socket.
+    events = []
+
+    def audit(event, args):
+        if event == "socket.gethostname":
+            events.append(args)
+
+    sys.addaudithook(audit)
+    hostname = socket.gethostname()
+    assert isinstance(hostname, str) and hostname
+    assert socket.gethostname() == hostname
+    assert events == [(), ()]
