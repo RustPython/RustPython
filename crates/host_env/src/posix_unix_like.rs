@@ -188,3 +188,103 @@ pub fn set_file_times_at(
         Ok(())
     }
 }
+
+mod directory {
+    use core::ptr::NonNull;
+    #[derive(Clone, Debug)]
+    pub struct RawDirEntry {
+        pub name: Vec<u8>,
+        pub d_type: Option<u8>,
+        pub ino: u64,
+    }
+
+    pub struct FdDirStream(NonNull<libc::DIR>);
+
+    #[cfg(not(target_os = "redox"))]
+    impl FdDirStream {
+        #[cfg(unix)]
+        pub fn from_fd(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<Self> {
+            use std::os::fd::IntoRawFd;
+            let new_fd = crate::posix::dup_fd(fd)?;
+            let raw_fd = new_fd.into_raw_fd();
+            let ptr = unsafe { libc::fdopendir(raw_fd) };
+            match NonNull::new(ptr) {
+                Some(ptr) => Ok(Self(ptr)),
+                None => {
+                    unsafe { libc::close(raw_fd) };
+                    Err(std::io::Error::last_os_error())
+                }
+            }
+        }
+
+        #[cfg(target_os = "wasi")]
+        pub fn from_path(path: &core::ffi::CStr) -> std::io::Result<Self> {
+            let ptr = unsafe { libc::opendir(path.as_ptr()) };
+            NonNull::new(ptr)
+                .map(Self)
+                .ok_or_else(std::io::Error::last_os_error)
+        }
+
+        pub fn next_entry(&mut self) -> std::io::Result<Option<RawDirEntry>> {
+            loop {
+                crate::os::clear_errno();
+                let ptr = unsafe { libc::readdir(self.0.as_ptr()) };
+                if ptr.is_null() {
+                    let err = crate::os::get_errno();
+                    return if err == 0 {
+                        Ok(None)
+                    } else {
+                        Err(std::io::Error::from_raw_os_error(err))
+                    };
+                }
+
+                // SAFETY: readdir returned a live NUL-terminated name. On WASI
+                // d_name is a flexible array member; use the raw field address
+                // instead of borrowing the zero-length Rust array.
+                let name =
+                    unsafe { core::ffi::CStr::from_ptr(core::ptr::addr_of!((*ptr).d_name).cast()) }
+                        .to_bytes();
+                let d_type = unsafe { (*ptr).d_type };
+                if name == b"." || name == b".." {
+                    continue;
+                }
+                #[cfg(target_os = "freebsd")]
+                let ino = unsafe { (*ptr).d_fileno } as u64;
+                #[cfg(not(target_os = "freebsd"))]
+                let ino = unsafe { (*ptr).d_ino } as u64;
+
+                return Ok(Some(RawDirEntry {
+                    name: name.to_vec(),
+                    d_type: (d_type != libc::DT_UNKNOWN).then_some(d_type),
+                    ino,
+                }));
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "redox"))]
+    impl Drop for FdDirStream {
+        fn drop(&mut self) {
+            unsafe {
+                // fdopendir's duplicated descriptor shares the original offset.
+                #[cfg(unix)]
+                libc::rewinddir(self.0.as_ptr());
+                libc::closedir(self.0.as_ptr());
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "redox"))]
+    impl core::fmt::Debug for FdDirStream {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_tuple("FdDirStream").field(&self.0).finish()
+        }
+    }
+
+    #[cfg(not(target_os = "redox"))]
+    unsafe impl Send for FdDirStream {}
+    #[cfg(not(target_os = "redox"))]
+    unsafe impl Sync for FdDirStream {}
+}
+
+pub use directory::{FdDirStream, RawDirEntry};

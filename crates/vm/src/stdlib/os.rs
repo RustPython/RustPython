@@ -810,8 +810,8 @@ pub(super) mod _os {
         file_name: std::ffi::OsString,
         pathval: PathBuf,
         file_type: io::Result<fs::FileType>,
-        /// dirent d_type value, used when file_type is unavailable (fd-based scandir)
-        #[cfg(unix)]
+        /// dirent d_type value, used when file_type is unavailable
+        #[cfg(any(unix, target_os = "wasi"))]
         d_type: Option<u8>,
         /// Parent directory fd for fd-based scandir, used for fstatat
         #[cfg(not(any(windows, target_os = "redox")))]
@@ -819,11 +819,11 @@ pub(super) mod _os {
         mode: OutputMode,
         stat: OnceCell<PyObjectRef>,
         lstat: OnceCell<PyObjectRef>,
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         ino: AtomicCell<u64>,
         #[cfg(windows)]
         ino: AtomicCell<Option<u128>>,
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         ino: AtomicCell<Option<u64>>,
         /// `WIN32_FIND_DATAW` from `rposix_scandir.nextentry`.
         #[cfg(windows)]
@@ -852,7 +852,7 @@ pub(super) mod _os {
         }
 
         /// Stat-based mode test fallback. Uses fstatat when dir_fd is available.
-        #[cfg(any(unix, windows))]
+        #[cfg(any(unix, windows, target_os = "wasi"))]
         fn test_mode_via_stat(
             &self,
             follow_symlinks: bool,
@@ -886,15 +886,15 @@ pub(super) mod _os {
             if let Ok(file_type) = &self.file_type {
                 return Ok(file_type.is_symlink());
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             if let Some(dt) = self.d_type
                 && dt != libc::DT_UNKNOWN
             {
                 return Ok(dt == libc::DT_LNK);
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             return self.test_mode_via_stat(false, libc::S_IFLNK as _, vm);
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, target_os = "wasi")))]
             match &self.file_type {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
                 Err(e) => {
@@ -988,7 +988,7 @@ pub(super) mod _os {
             {
                 return Ok(file_type.is_dir());
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             if let Some(dt) = self.d_type {
                 let is_symlink = dt == libc::DT_LNK;
                 let need_stat = dt == libc::DT_UNKNOWN || (follow_symlinks && is_symlink);
@@ -996,9 +996,9 @@ pub(super) mod _os {
                     return Ok(dt == libc::DT_DIR);
                 }
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             return self.test_mode_via_stat(follow_symlinks, libc::S_IFDIR as _, vm);
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, target_os = "wasi")))]
             match super::fs_metadata(&self.pathval, follow_symlinks) {
                 Ok(meta) => Ok(meta.is_dir()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -1022,7 +1022,7 @@ pub(super) mod _os {
             {
                 return Ok(file_type.is_file());
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             if let Some(dt) = self.d_type {
                 let is_symlink = dt == libc::DT_LNK;
                 let need_stat = dt == libc::DT_UNKNOWN || (follow_symlinks && is_symlink);
@@ -1030,9 +1030,9 @@ pub(super) mod _os {
                     return Ok(dt == libc::DT_REG);
                 }
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             return self.test_mode_via_stat(follow_symlinks, libc::S_IFREG as _, vm);
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, target_os = "wasi")))]
             match super::fs_metadata(&self.pathval, follow_symlinks) {
                 Ok(meta) => Ok(meta.is_file()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -1076,13 +1076,13 @@ pub(super) mod _os {
             }
         }
 
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         #[pymethod]
         fn inode(&self, _vm: &VirtualMachine) -> u64 {
             self.ino.load()
         }
 
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         #[pymethod]
         fn inode(&self, _vm: &VirtualMachine) -> Option<u64> {
             self.ino.load()
@@ -1159,7 +1159,11 @@ pub(super) mod _os {
     struct ScandirIterator {
         #[cfg(windows)]
         entries: PyRwLock<Option<host_nt::Scandir>>,
-        #[cfg(not(windows))]
+        #[cfg(target_os = "wasi")]
+        entries: PyRwLock<Option<host_posix::FdDirStream>>,
+        #[cfg(target_os = "wasi")]
+        path: PathBuf,
+        #[cfg(not(any(windows, target_os = "wasi")))]
         entries: PyRwLock<Option<fs::ReadDir>>,
         mode: OutputMode,
     }
@@ -1257,7 +1261,43 @@ pub(super) mod _os {
                     }
                 }
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "wasi")]
+            {
+                let mut entryref = zelf.entries.write();
+                let Some(inner) = entryref.as_mut() else {
+                    return Ok(PyIterReturn::StopIteration(None));
+                };
+                match inner.next_entry() {
+                    Ok(Some(entry)) => {
+                        let file_name = super::bytes_as_os_str(&entry.name, vm)?.to_owned();
+                        let pathval = zelf.path.join(&file_name);
+                        Ok(PyIterReturn::Return(
+                            DirEntry {
+                                file_name,
+                                pathval,
+                                file_type: Err(io::Error::other("file_type taken from dirent")),
+                                d_type: entry.d_type,
+                                dir_fd: None,
+                                mode: zelf.mode,
+                                stat: OnceCell::new(),
+                                lstat: OnceCell::new(),
+                                ino: AtomicCell::new(entry.ino),
+                            }
+                            .into_ref(&vm.ctx)
+                            .into(),
+                        ))
+                    }
+                    Ok(None) => {
+                        let _dropped = entryref.take();
+                        Ok(PyIterReturn::StopIteration(None))
+                    }
+                    Err(err) => {
+                        let _dropped = entryref.take();
+                        Err(err.into_pyexception(vm))
+                    }
+                }
+            }
+            #[cfg(not(any(windows, target_os = "wasi")))]
             {
                 let entryref: &mut Option<fs::ReadDir> = &mut zelf.entries.write();
 
@@ -1427,7 +1467,21 @@ pub(super) mod _os {
                     .into_ref(&vm.ctx)
                     .into())
                 }
-                #[cfg(not(windows))]
+                #[cfg(target_os = "wasi")]
+                {
+                    let cpath = path.clone().into_cstring(vm)?;
+                    let entries = host_posix::FdDirStream::from_path(&cpath)
+                        .map_err(|err| OSErrorBuilder::with_filename(&err, path.clone(), vm))?;
+                    let mode = path.mode();
+                    Ok(ScandirIterator {
+                        entries: PyRwLock::new(Some(entries)),
+                        path: PathBuf::from(path.path),
+                        mode,
+                    }
+                    .into_ref(&vm.ctx)
+                    .into())
+                }
+                #[cfg(not(any(windows, target_os = "wasi")))]
                 {
                     let entries = crate::host_env::fs::read_dir(&path.path)
                         .map_err(|err| OSErrorBuilder::with_filename(&err, path.clone(), vm))?;

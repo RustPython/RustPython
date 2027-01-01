@@ -3,7 +3,6 @@
 use alloc::ffi::CString;
 use alloc::vec::Vec;
 use core::ffi::CStr;
-use core::ptr::NonNull;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::FromRawFd;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd};
@@ -360,17 +359,6 @@ pub struct StatVfsInfo {
     pub f_namemax: libc::c_ulong,
     pub f_fsid: libc::c_ulong,
 }
-
-#[cfg(unix)]
-#[derive(Clone, Debug)]
-pub struct RawDirEntry {
-    pub name: Vec<u8>,
-    pub d_type: Option<u8>,
-    pub ino: u64,
-}
-
-#[cfg(unix)]
-pub struct FdDirStream(NonNull<libc::DIR>);
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub type PriorityWhichType = libc::__priority_which_t;
@@ -1624,75 +1612,6 @@ pub fn dup2(fd: BorrowedFd<'_>, fd2: OwnedFd, inheritable: bool) -> std::io::Res
     }
     Ok(fd2)
 }
-
-#[cfg(all(unix, not(target_os = "redox")))]
-impl FdDirStream {
-    pub fn from_fd(fd: BorrowedFd<'_>) -> std::io::Result<Self> {
-        let new_fd = dup_fd(fd)?;
-        let raw_fd = new_fd.into_raw_fd();
-        let ptr = unsafe { libc::fdopendir(raw_fd) };
-        match NonNull::new(ptr) {
-            Some(ptr) => Ok(Self(ptr)),
-            None => {
-                unsafe { libc::close(raw_fd) };
-                Err(std::io::Error::last_os_error())
-            }
-        }
-    }
-
-    pub fn next_entry(&mut self) -> std::io::Result<Option<RawDirEntry>> {
-        loop {
-            crate::os::clear_errno();
-            let ptr = unsafe { libc::readdir(self.0.as_ptr()) };
-            if ptr.is_null() {
-                let err = crate::os::get_errno();
-                return if err == 0 {
-                    Ok(None)
-                } else {
-                    Err(std::io::Error::from_raw_os_error(err))
-                };
-            }
-
-            let entry = unsafe { &*ptr };
-            let name = unsafe { CStr::from_ptr(entry.d_name.as_ptr()) }.to_bytes();
-            if name == b"." || name == b".." {
-                continue;
-            }
-            #[cfg(target_os = "freebsd")]
-            let ino = entry.d_fileno as u64;
-            #[cfg(not(target_os = "freebsd"))]
-            let ino = entry.d_ino as u64;
-
-            return Ok(Some(RawDirEntry {
-                name: name.to_vec(),
-                d_type: (entry.d_type != libc::DT_UNKNOWN).then_some(entry.d_type),
-                ino,
-            }));
-        }
-    }
-}
-
-#[cfg(all(unix, not(target_os = "redox")))]
-impl Drop for FdDirStream {
-    fn drop(&mut self) {
-        unsafe {
-            libc::rewinddir(self.0.as_ptr());
-            libc::closedir(self.0.as_ptr());
-        }
-    }
-}
-
-#[cfg(all(unix, not(target_os = "redox")))]
-impl core::fmt::Debug for FdDirStream {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("FdDirStream").field(&self.0).finish()
-    }
-}
-
-#[cfg(all(unix, not(target_os = "redox")))]
-unsafe impl Send for FdDirStream {}
-#[cfg(all(unix, not(target_os = "redox")))]
-unsafe impl Sync for FdDirStream {}
 
 pub fn get_terminal_size(fd: libc::c_int) -> std::io::Result<(u16, u16)> {
     let mut w = libc::winsize {
