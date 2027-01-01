@@ -3877,7 +3877,9 @@ def test_buffered_readall_protocol():
                     if prefill:
                         assert stream.read(1) == b"a"
                     value = stream.read()
-                    if not prefix and (mode != "missing" or not result):
+                    if not prefix and (
+                        mode != "missing" or not result or type(result) is bytes
+                    ):
                         assert value is result
                     else:
                         assert value == prefix + (result or b"")
@@ -3911,6 +3913,51 @@ def test_buffered_readall_protocol():
                 assert raw.calls == (
                     ["lookup"] if mode == "raises" else ["lookup", "read"]
                 )
+
+        # Concatenating or joining a bytes subclass uses its buffer.
+        for prefill in (False, True):
+            for mode in ("inherited", "missing"):
+                for fails in (False, True):
+                    events = []
+
+                    class ExportedChunk(bytes):
+                        def __buffer__(self, flags):
+                            events.append(("buffer", flags))
+                            if fails:
+                                raise RuntimeError("buffer failed")
+                            return memoryview(b"alternative")
+
+                        def __release_buffer__(self, view):
+                            events.append(("release",))
+
+                    result = ExportedChunk(b"XYZ")
+                    stream = cls(Raw(mode, result), 4)
+                    if prefill:
+                        assert stream.read(1) == b"a"
+                    if mode == "inherited" and not prefill:
+                        assert stream.read() is result
+                        assert not events
+                    elif fails:
+                        with assert_raises(TypeError) as exc:
+                            stream.read()
+                        if mode == "inherited":
+                            assert (
+                                str(exc.exception)
+                                == "can't concat ExportedChunk to bytes"
+                            )
+                        else:
+                            index = int(prefill)
+                            assert str(exc.exception) == (
+                                f"sequence item {index}: expected a bytes-like object, "
+                                "ExportedChunk found"
+                            )
+                        assert events == [("buffer", 0)]
+                    else:
+                        assert (
+                            stream.read()
+                            == (b"bcd" if prefill else b"") + b"alternative"
+                        )
+                        assert events == [("buffer", 0), ("release",)]
 
 
 test_buffered_readall_protocol()

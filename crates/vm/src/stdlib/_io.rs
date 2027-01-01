@@ -168,6 +168,7 @@ mod _io {
             PyMemoryView, PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str,
             PyUtf8StrRef,
         },
+        bytes_inner::BytesJoin,
         class::StaticType,
         codecs::PyCodec,
         common::lock::{
@@ -1828,7 +1829,25 @@ mod _io {
                 };
                 let ret = if let Some(mut data) = data {
                     if let Some(bytes) = res {
-                        data.extend_from_slice(bytes.as_bytes());
+                        // PyBytes_Concat obtains a simple buffer even from a
+                        // bytes subclass. Exact bytes need no Python callback.
+                        if bytes.class().is(vm.ctx.types.bytes_type) {
+                            data.try_reserve_exact(bytes.as_bytes().len())
+                                .map_err(|_| vm.no_memory_error())?;
+                            data.extend_from_slice(bytes.as_bytes());
+                        } else {
+                            let buf = ArgBytesLike::try_from_borrowed_object(vm, bytes.as_object())
+                                .map_err(|_| {
+                                    vm.new_type_error(format!(
+                                        "can't concat {} to bytes",
+                                        bytes.class().slot_name()
+                                    ))
+                                })?;
+                            let buf = buf.borrow_buf();
+                            data.try_reserve_exact(buf.len())
+                                .map_err(|_| vm.no_memory_error())?;
+                            data.extend_from_slice(&buf);
+                        }
                     }
                     Some(PyBytes::from(data).into_ref(&vm.ctx))
                 } else {
@@ -1837,9 +1856,14 @@ mod _io {
                 return Ok(ret);
             }
 
-            let mut chunks = Vec::new();
-
-            let mut read_size = 0;
+            // CPython retains each chunk until PyBytes_Join, which may call
+            // a bytes subclass's buffer protocol and return a single exact
+            // bytes object unchanged.
+            let mut chunks: Vec<PyObjectRef> = Vec::new();
+            if let Some(data) = data {
+                chunks.try_reserve(1).map_err(|_| vm.no_memory_error())?;
+                chunks.push(vm.ctx.new_bytes(data).into());
+            }
             loop {
                 // Unlike raw readinto(), the read-all fallback calls the
                 // Python read() method directly and propagates its exceptions.
@@ -1853,22 +1877,23 @@ mod _io {
                 match read_data {
                     Some(b) if !b.as_bytes().is_empty() => {
                         let l = b.as_bytes().len();
-                        read_size += l;
                         if self.abs_pos != -1 {
                             self.abs_pos += l as Offset;
                         }
-                        chunks.push(b);
+                        chunks.try_reserve(1).map_err(|_| vm.no_memory_error())?;
+                        chunks.push(b.into());
                     }
                     read_data => {
-                        let ret = if data.is_none() && read_size == 0 {
+                        let ret = if chunks.is_empty() {
                             read_data
                         } else {
-                            let mut data = data.unwrap_or_default();
-                            data.reserve(read_size);
-                            for bytes in &chunks {
-                                data.extend_from_slice(bytes.as_bytes())
-                            }
-                            Some(PyBytes::from(data).into_ref(&vm.ctx))
+                            let items = BytesJoin::new(vm.ctx.new_tuple(chunks).into(), vm)?;
+                            let joined = if let Some(only) = items.single_bytes(vm) {
+                                only
+                            } else {
+                                vm.ctx.new_bytes(items.join(0, || (&[][..]).into(), vm)?)
+                            };
+                            Some(joined)
                         };
                         break Ok(ret);
                     }
