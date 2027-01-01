@@ -29,6 +29,7 @@ Use this workflow for adding missing C-API functions to RustPython.
 8. Add basic tests only; do not overfit with very specific edge-case clutter.
 9. In tests, use `pyo3` only as a safe wrapper over the API. Avoid raw pointer-heavy direct FFI-style tests.
 10. Run tests from `crates/capi`.
+11. When adding a new exported C-API symbol, update `rustpython-capi-exports.def` so Windows builds export it.
 
 ## Testing rules
 
@@ -44,11 +45,13 @@ Use this workflow for adding missing C-API functions to RustPython.
 - Only expose and implement ABI-stable C-API surface needed for `abi3` / `abi3t`.
 - Add comments only when they explain non-obvious behavior.
 - Keep edits minimal and focused on requested API expansion.
+- Keep `rustpython-capi-exports.def` in sync with newly added exported C-API functions.
 
 ## Completion checklist
 
 - [ ] All requested functions implemented in mapped target file.
 - [ ] New module exported in `crates/capi/src/lib.rs` when applicable.
+- [ ] `rustpython-capi-exports.def` updated for any new exported symbols.
 - [ ] Basic safe-wrapper `pyo3` tests added/updated.
 - [ ] Tests executed from `crates/capi` and passing for changed area.
 - [ ] Final response includes changed file paths and test command summary.
