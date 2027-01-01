@@ -1,12 +1,12 @@
 //! Common POSIX implementations across Unix-likes.
 
-use core::ffi::CStr;
 #[cfg(any(
     target_os = "macos",
     target_os = "wasi",
     all(target_os = "linux", target_env = "gnu")
 ))]
-use std::ffi::CString;
+use alloc::ffi::CString;
+use core::ffi::CStr;
 use std::{io, path::Path};
 
 use rustix::{
