@@ -6909,16 +6909,17 @@ mod _io {
     #[derive(Debug)]
     enum BytesIOStorage {
         // Only exact bytes, so this leaf reference cannot own the stream or
-        // invoke user code when released.
-        Shared(PyBytesRef),
-        Owned { data: Vec<u8>, exact: bool },
+        // invoke user code when released. The logical length may be smaller
+        // than the retained allocation after truncate or repeated init.
+        Shared { bytes: PyBytesRef, len: usize },
+        Owned { data: Vec<u8>, allocated: usize },
     }
 
     impl Default for BytesIOStorage {
         fn default() -> Self {
             Self::Owned {
                 data: Vec::new(),
-                exact: false,
+                allocated: 0,
             }
         }
     }
@@ -6926,20 +6927,45 @@ mod _io {
     impl AsRef<[u8]> for BytesIOStorage {
         fn as_ref(&self) -> &[u8] {
             match self {
-                Self::Shared(data) => data.as_bytes(),
+                Self::Shared { bytes, len } => &bytes.as_bytes()[..*len],
                 Self::Owned { data, .. } => data,
             }
         }
     }
 
     impl BytesIOStorage {
+        fn from_bytes(bytes: PyBytesRef) -> Self {
+            let len = bytes.as_bytes().len();
+            Self::Shared { bytes, len }
+        }
+
+        // A reset changes the string size, not the underlying allocation.
         fn clear(&mut self) {
             match self {
-                Self::Shared(_) => *self = Self::default(),
-                Self::Owned { data, exact } => {
-                    data.clear();
-                    *exact = false;
-                }
+                Self::Shared { len, .. } => *len = 0,
+                Self::Owned { data, .. } => data.clear(),
+            }
+        }
+
+        fn allocated(&self) -> usize {
+            match self {
+                Self::Shared { bytes, .. } => bytes.as_bytes().len(),
+                Self::Owned { allocated, .. } => *allocated,
+            }
+        }
+
+        // Match bytesio.c resize_buffer_lock_held: distinguish the logical
+        // string size from the allocation (and from the allocator's capacity).
+        fn resized_allocation(allocated: usize, size: usize) -> usize {
+            if size < allocated / 2 {
+                size + 1
+            } else if size < allocated {
+                allocated
+            } else if size <= allocated.saturating_add(allocated / 8) {
+                size.saturating_add(size / 8)
+                    .saturating_add(if size < 9 { 3 } else { 6 })
+            } else {
+                size + 1
             }
         }
 
@@ -6952,44 +6978,98 @@ mod _io {
             Ok(owned)
         }
 
-        fn make_owned(&mut self, required: usize, vm: &VirtualMachine) -> PyResult<&mut Vec<u8>> {
-            if let Self::Shared(bytes) = self {
-                let data = bytes.as_bytes();
-                *self = Self::Owned {
-                    data: Self::copy_data(data, required.max(data.len()), vm)?,
-                    exact: required <= data.len(),
-                };
+        fn detach(&mut self, allocated: usize, vm: &VirtualMachine) -> PyResult<()> {
+            if matches!(self, Self::Shared { .. }) {
+                let data = Self::copy_data(self.as_ref(), allocated, vm)?;
+                *self = Self::Owned { data, allocated };
             }
-            let Self::Owned { data, exact } = self else {
+            Ok(())
+        }
+
+        // CPython detaches a shared buffer to the exact needed length when a
+        // write fits; only a write beyond the allocation uses growth policy.
+        fn prepare_write(&mut self, end: usize, vm: &VirtualMachine) -> PyResult<&mut Vec<u8>> {
+            if let Self::Shared { bytes, len } = self {
+                let old_alloc = bytes.as_bytes().len();
+                let allocated = if end > old_alloc {
+                    Self::resized_allocation(old_alloc, end)
+                } else {
+                    end.max(*len)
+                };
+                let data = Self::copy_data(&bytes.as_bytes()[..*len], allocated, vm)?;
+                *self = Self::Owned { data, allocated };
+            }
+            let Self::Owned { data, allocated } = self else {
                 unreachable!()
             };
-            if required > data.len() {
-                data.try_reserve(required - data.len())
+            if end > *allocated {
+                let new_alloc = Self::resized_allocation(*allocated, end);
+                // CPython's logical allocation controls sharing, but the
+                // Rust Vec is free to grow geometrically underneath it.
+                data.try_reserve(new_alloc - data.len())
                     .map_err(|_| vm.no_memory_error())?;
-                *exact = false;
+                *allocated = new_alloc;
             }
             Ok(data)
         }
 
-        fn snapshot(&mut self, exports: usize, vm: &VirtualMachine) -> PyResult<PyBytesRef> {
-            let data = self.as_ref();
-            if exports != 0 || data.len() <= 1 {
-                return Ok(vm.ctx.new_bytes(Self::copy_data(data, data.len(), vm)?));
+        fn truncate(&mut self, size: usize, vm: &VirtualMachine) -> PyResult<()> {
+            if size >= self.as_ref().len() {
+                return Ok(());
             }
+            let old_alloc = self.allocated();
+            let allocated = Self::resized_allocation(old_alloc, size);
             match self {
-                Self::Shared(bytes) => Ok(bytes.clone()),
-                Self::Owned { data, .. } => {
-                    let bytes = vm.ctx.new_bytes(core::mem::take(data));
-                    *self = Self::Shared(bytes.clone());
-                    Ok(bytes)
+                Self::Shared { len, .. } if allocated == old_alloc => {
+                    *len = size;
+                }
+                Self::Shared { .. } => {
+                    let data = Self::copy_data(&self.as_ref()[..size], allocated, vm)?;
+                    *self = Self::Owned { data, allocated };
+                }
+                Self::Owned {
+                    data,
+                    allocated: current,
+                } => {
+                    data.truncate(size);
+                    if allocated < *current {
+                        data.shrink_to(allocated);
+                    }
+                    *current = allocated;
                 }
             }
+            Ok(())
+        }
+
+        fn prepare_export(&mut self, vm: &VirtualMachine) -> PyResult<usize> {
+            let len = self.as_ref().len();
+            self.detach(len, vm)?;
+            Ok(len)
+        }
+
+        fn snapshot(&mut self, exports: usize, vm: &VirtualMachine) -> PyResult<PyBytesRef> {
+            let len = self.as_ref().len();
+            if exports != 0 || len <= 1 {
+                return Ok(vm.ctx.new_bytes(Self::copy_data(self.as_ref(), len, vm)?));
+            }
+            let bytes = match self {
+                Self::Shared { bytes, len } => {
+                    if *len == bytes.as_bytes().len() {
+                        return Ok(bytes.clone());
+                    }
+                    vm.ctx
+                        .new_bytes(Self::copy_data(&bytes.as_bytes()[..*len], *len, vm)?)
+                }
+                Self::Owned { data, .. } => vm.ctx.new_bytes(core::mem::take(data)),
+            };
+            *self = Self::from_bytes(bytes.clone());
+            Ok(bytes)
         }
 
         fn exported_bytes_mut(&mut self) -> &mut [u8] {
             match self {
                 Self::Owned { data, .. } => data,
-                Self::Shared(_) => unreachable!("exported BytesIO must own its storage"),
+                Self::Shared { .. } => unreachable!("exported BytesIO must own its storage"),
             }
         }
     }
@@ -7010,12 +7090,12 @@ mod _io {
             // A first writable export of shared bytes detaches into an
             // exact-length allocation. Once the last view is released,
             // a full read may publish that allocation again.
-            let data = match self.cursor.get_ref() {
-                BytesIOStorage::Shared(data) => data.as_bytes(),
-                BytesIOStorage::Owned { data, exact: true } => data,
-                _ => return Ok(None),
-            };
+            let storage = self.cursor.get_ref();
+            let data = storage.as_ref();
             let len = data.len();
+            if storage.allocated() != len {
+                return Ok(None);
+            }
             if len <= 1 || size.is_some_and(|size| size < len) {
                 return Ok(None);
             }
@@ -7043,7 +7123,7 @@ mod _io {
     unsafe impl Traverse for BytesIO {
         fn traverse(&self, tracer: &mut TraverseFn<'_>) {
             if let Some(buffer) = self.buffer.try_read_recursive()
-                && let BytesIOStorage::Shared(bytes) = buffer.cursor.get_ref()
+                && let BytesIOStorage::Shared { bytes, .. } = buffer.cursor.get_ref()
             {
                 bytes.traverse(tracer);
             }
@@ -7108,9 +7188,7 @@ mod _io {
                     .as_ref()
                     .and_then(|obj| obj.downcast_ref_if_exact::<PyBytes>(vm))
                 {
-                    if !bytes.as_bytes().is_empty() {
-                        *storage = BytesIOStorage::Shared(bytes.to_owned());
-                    }
+                    *storage = BytesIOStorage::from_bytes(bytes.to_owned());
                     zelf.closed.store(false);
                     return Ok(());
                 }
@@ -7177,7 +7255,7 @@ mod _io {
                 .checked_add(b.len() as u64)
                 .filter(|&position| isize::try_from(position).is_ok())
                 .ok_or_else(|| vm.new_overflow_error("new buffer size too large"))?;
-            let data = buffer.cursor.get_mut().make_owned(end as usize, vm)?;
+            let data = buffer.cursor.get_mut().prepare_write(end as usize, vm)?;
             let mut writer = Cursor::new(data);
             writer.set_position(pos);
             b.with_ref(|bytes| writer.write_all(bytes))
@@ -7346,19 +7424,7 @@ mod _io {
                 return Err(vm.new_value_error("I/O operation on closed file."));
             }
             let pos = pos.unwrap_or_else(|| buffer.tell() as usize);
-            let storage = buffer.cursor.get_mut();
-            if pos < storage.as_ref().len() {
-                match storage {
-                    BytesIOStorage::Shared(bytes) => {
-                        let data = BytesIOStorage::copy_data(&bytes.as_bytes()[..pos], pos, vm)?;
-                        *storage = BytesIOStorage::Owned { data, exact: false };
-                    }
-                    BytesIOStorage::Owned { data, exact } => {
-                        data.truncate(pos);
-                        *exact = false;
-                    }
-                }
-            }
+            buffer.cursor.get_mut().truncate(pos, vm)?;
             Ok(pos)
         }
 
@@ -7409,7 +7475,11 @@ mod _io {
 
             // CPython resets the stream before writing the new buffer, even if
             // validating the content or position subsequently fails.
-            *zelf.try_resizable(vm)? = BytesIOBuffer::new(Cursor::new(BytesIOStorage::default()));
+            {
+                let mut buffer = zelf.try_resizable(vm)?;
+                buffer.cursor.set_position(0);
+                buffer.cursor.get_mut().clear();
+            }
             let content = ArgContiguousBytesLike::try_from_object(vm, state.as_slice()[0].clone())?;
             zelf.write(content, vm)?;
 
@@ -7475,7 +7545,7 @@ mod _io {
         // time, as the exporter itself may outlive earlier views.
         fn as_buffer(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyBuffer> {
             let mut storage = zelf.source.buffer(vm)?;
-            let len = storage.cursor.get_mut().make_owned(0, vm)?.len();
+            let len = storage.cursor.get_mut().prepare_export(vm)?;
             Ok(PyBuffer::new(
                 zelf.to_owned().into(),
                 BufferDescriptor::simple(len, false),
@@ -8038,7 +8108,7 @@ mod _io {
 
                 let storage = BytesIOStorage::Owned {
                     data: vec![0; 1024],
-                    exact: false,
+                    allocated: 1024,
                 };
                 let bytes = BytesIO {
                     _base: Default::default(),
