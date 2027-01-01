@@ -2511,6 +2511,8 @@ pub mod module {
         /// Maximum number of bytes that is guaranteed to be atomic when writing to
         /// a pipe.
         PC_PIPE_BUF = host_posix::_PC_PIPE_BUF,
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        PC_SOCK_MAXBUF = host_posix::_PC_SOCK_MAXBUF,
         #[cfg(any(
             target_os = "android",
             target_os = "dragonfly",
@@ -2721,6 +2723,12 @@ pub mod module {
     fn pathconf_names(vm: &VirtualMachine) -> PyDictRef {
         let pathname = vm.ctx.new_dict();
         for variant in PathconfVar::iter() {
+            // CPython does not expose this constant in its glibc name table.
+            // Keep the Rust enum variant for existing Rust callers.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if variant == PathconfVar::PC_2_SYMLINKS {
+                continue;
+            }
             // get the name of variant as a string to use as the dictionary key
             let key = vm.ctx.new_str(format!("{variant:?}"));
             // get the enum from the string and convert it to an integer for the dictionary value
@@ -2882,7 +2890,7 @@ pub mod module {
         pub const SC_PAGESIZE: Self = Self::SC_PAGE_SIZE;
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     #[pyfunction]
     fn confstr(
         module: &Py<PyModule>,
@@ -2896,7 +2904,7 @@ pub mod module {
             .transpose()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     #[pyattr]
     fn confstr_names(vm: &VirtualMachine) -> PyDictRef {
         let names = vm.ctx.new_dict();
@@ -2937,6 +2945,12 @@ pub mod module {
                 vm,
             )
             .expect("dict set_item unexpectedly failed");
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        for &(name, value) in host_posix::GLIBC_SYSCONF_ADDITIONAL_NAMES {
+            names
+                .set_item(name, vm.ctx.new_int(value).into(), vm)
+                .expect("dict set_item unexpectedly failed");
+        }
         names
     }
 
