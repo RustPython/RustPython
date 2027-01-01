@@ -3318,7 +3318,7 @@ impl<'warnings> Compiler<'warnings> {
         let is_function_like = self.ctx.in_func();
 
         // Look up the symbol, handling ast::TypeParams and Annotation scopes specially
-        let (symbol_scope, can_see_class_scope, class_declared_global) = {
+        let (symbol_scope, can_see_class_scope) = {
             let current_idx = self.symbol_table_stack.len() - 1;
             let current_table = &self.symbol_table_stack[current_idx];
             let is_typeparams = current_table.typ == CompilerScope::TypeParams;
@@ -3340,19 +3340,7 @@ impl<'warnings> Compiler<'warnings> {
             } else {
                 symbol
             };
-            let class_declared_global = can_see_class
-                && self.symbol_table_stack[..current_idx]
-                    .iter()
-                    .rev()
-                    .find(|table| table.typ == CompilerScope::Class)
-                    .and_then(|table| table.lookup(&name))
-                    .is_some_and(|symbol| symbol.flags.contains(SymbolFlags::DEF_GLOBAL));
-
-            (
-                symbol.map(|s| s.scope),
-                can_see_class,
-                class_declared_global,
-            )
+            (symbol.map(|s| s.scope), can_see_class)
         };
 
         // In annotation or type params scope, missing symbols are treated as global implicit
@@ -3413,9 +3401,7 @@ impl<'warnings> Compiler<'warnings> {
             SymbolScope::GlobalImplicit => {
                 // PEP 649: In annotation scope with class visibility, use DictOrGlobals
                 // to check classdict first before globals
-                if class_declared_global {
-                    NameOp::Global
-                } else if can_see_class_scope && usage == NameUsage::Load {
+                if can_see_class_scope && usage == NameUsage::Load {
                     NameOp::DictOrGlobals
                 } else if is_function_like {
                     NameOp::Global
@@ -3423,16 +3409,10 @@ impl<'warnings> Compiler<'warnings> {
                     NameOp::Name
                 }
             }
-            SymbolScope::GlobalExplicit => {
-                // A global declared in the owning class body must bypass the
-                // classdict, but an explicit global inherited from an outer
-                // function still participates in DictOrGlobals lookup.
-                if can_see_class_scope && !class_declared_global && usage == NameUsage::Load {
-                    NameOp::DictOrGlobals
-                } else {
-                    NameOp::Global
-                }
-            }
+            // As in CPython codegen_nameop, class-visible implicit globals
+            // consult the class namespace; explicit globals never do.
+            // analyze_name is responsible for assigning that scope.
+            SymbolScope::GlobalExplicit => NameOp::Global,
             SymbolScope::Unknown => NameOp::Name,
         };
 
