@@ -335,8 +335,10 @@ pub(crate) fn end_finalize_request() {
     EVAL_BREAKER.end_finalize();
 }
 
-#[cfg(all(test, feature = "threading"))]
+#[cfg(test)]
 mod tests {
+    #![cfg(feature = "threading")]
+
     use super::*;
 
     #[test]
