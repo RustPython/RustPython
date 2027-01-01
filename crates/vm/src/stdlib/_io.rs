@@ -4277,13 +4277,20 @@ mod _io {
             .map_err(|_| vm.new_value_error("I/O operation on uninitialized object"))
         }
 
+        fn lock_existing_data(
+            &self,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<PyMappedThreadMutexGuard<'_, TextIOData>>> {
+            let lock = self.lock_opt(vm)?;
+            Ok(PyThreadMutexGuard::try_map(lock, TextIOState::data_mut).ok())
+        }
+
         fn lock_data(
             &self,
             vm: &VirtualMachine,
         ) -> PyResult<PyMappedThreadMutexGuard<'_, TextIOData>> {
-            let lock = self.lock_opt(vm)?;
-            PyThreadMutexGuard::try_map(lock, TextIOState::data_mut)
-                .map_err(|_| vm.new_value_error("I/O operation on uninitialized object"))
+            self.lock_existing_data(vm)?
+                .ok_or_else(|| vm.new_value_error("I/O operation on uninitialized object"))
         }
 
         fn lock_attached(
@@ -4371,7 +4378,7 @@ mod _io {
             // can reenter the wrapper and queue separate pending writes.
             loop {
                 let result = {
-                    let buffer = text_buffer(&self.buffer, vm)?;
+                    let buffer = self.buffer_access_safe(vm)?;
                     vm.call_method(&buffer, "write", (bytes.clone(),))
                 };
                 if trap_eintr(result, vm)?.is_some() {
@@ -5384,7 +5391,7 @@ mod _io {
                         ))
                     })?;
                     drop(text);
-                    textio = self.lock(vm)?;
+                    textio = self.lock_data(vm)?;
                     translated
                 }
             } else {
@@ -5393,10 +5400,11 @@ mod _io {
             let write_through = self.write_through.load(Ordering::Relaxed);
             let flush = self.line_buffering.load(Ordering::Relaxed)
                 && (has_lf || chunk.as_wtf8().contains_code_point('\r'.into()));
-            let (encoder, encode_func) = textio
-                .encoder
-                .as_ref()
-                .ok_or_else(|| new_unsupported_operation("not writable", vm))?;
+            let Some((encoder, encode_func)) = textio.encoder.as_ref() else {
+                // A translated str subclass may finalize when this call fails.
+                drop(textio);
+                return Err(new_unsupported_operation("not writable", vm));
+            };
             let chunk = if let Some(encode_func) = *encode_func {
                 // ASCII-compatible encodings can retain short ASCII text directly.
                 if encode_func.ascii_compatible
@@ -5428,7 +5436,7 @@ mod _io {
                         drop(textio);
                         encode_func.encode(&native_input, &errors, start, vm)
                     };
-                    let mut current = self.lock(vm);
+                    let mut current = self.lock_data(vm);
                     // CPython consumes the native BOM state even when encode fails.
                     if let Ok(data) = &mut current {
                         data.encoding_start_of_stream = false;
@@ -5457,7 +5465,7 @@ mod _io {
                             }
                         })?
                 };
-                textio = self.lock(vm)?;
+                textio = self.lock_data(vm)?;
                 encoded
             };
             let bytes_len = chunk.as_bytes().len();
@@ -5469,7 +5477,7 @@ mod _io {
                     let pending = core::mem::take(&mut textio.pending);
                     drop(textio);
                     self.write_pending_bytes(pending, vm)?;
-                    textio = self.lock(vm)?;
+                    textio = self.lock_data(vm)?;
                 }
             }
             if bytes_len > 0 {
@@ -5479,7 +5487,7 @@ mod _io {
                 // carry a finalizer and must not be retained by pending data.
                 drop(textio);
                 drop(chunk);
-                textio = self.lock(vm)?;
+                textio = self.lock_data(vm)?;
             }
             let pending = if textio.pending.num_bytes > 0
                 && (flush || write_through || textio.pending.num_bytes >= textio.chunk_size)
@@ -5497,10 +5505,16 @@ mod _io {
                     self.write_pending_bytes(pending, vm)?;
                 }
                 if flush {
-                    let buffer = text_buffer(&self.buffer, vm)?;
+                    let buffer = self.buffer_access_safe(vm)?;
                     vm.call_method(&buffer, "flush", ())?;
                 }
-                textio = self.lock(vm)?;
+                // Like CPython, do not check initialization again after the
+                // bytes have been delivered. A callback can catch a failure
+                // during reinitialization, leaving retained data or none.
+                let Some(data) = self.lock_existing_data(vm)? else {
+                    return Ok(char_len);
+                };
+                textio = data;
             }
 
             // Only a seekable/telling read creates a snapshot. A write
@@ -5508,10 +5522,20 @@ mod _io {
             // the decoder even when no snapshot was present. Preserve the
             // release order because decoded chars may have a finalizer.
             if textio.snapshot.is_some() {
+                let chars = textio.decoded_chars.take();
                 drop(textio);
-                self.set_decoded_chars(None, vm)?;
-                self.set_snapshot(None, vm)?;
-                textio = self.lock(vm)?;
+                drop(chars);
+                let Some(mut data) = self.lock_existing_data(vm)? else {
+                    return Ok(char_len);
+                };
+                data.decoded_chars_used = Utf8size::default();
+                let snapshot = data.snapshot.take();
+                drop(data);
+                drop(snapshot);
+                let Some(data) = self.lock_existing_data(vm)? else {
+                    return Ok(char_len);
+                };
+                textio = data;
             }
             let decoder = textio.decoder.clone();
             drop(textio);

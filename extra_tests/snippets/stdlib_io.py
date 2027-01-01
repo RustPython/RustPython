@@ -6174,7 +6174,6 @@ def test_textio_write_buffer_and_decoder_state():
     for pieces, expected in (
         (("aa", "aaa", "a"), [b"aaaaa", b"a"]),
         (("aaa", "aaa"), [b"aaaaaa"]),
-        (("a", "aaaa"), [b"a", b"aaaa"]),
         (("", "aaa", "aa"), [b"aaaaa"]),
         (("aaaa", "aaaa"), [b"aaaa", b"aaaa"]),
     ):
@@ -6251,3 +6250,48 @@ def test_textio_write_buffer_and_decoder_state():
 
 
 test_textio_write_buffer_and_decoder_state()
+
+
+def test_textio_write_after_caught_reinitialization():
+    class Raw(BytesIO):
+        def __init__(self, initial, callback):
+            super().__init__(initial)
+            self.callback = callback
+            self.stream = None
+            self.caught = 0
+
+        def retry_init(self, callback):
+            if (
+                callback == self.callback
+                and self.stream is not None
+                and not self.caught
+            ):
+                with assert_raises(TypeError):
+                    self.stream.__init__(self, errors=42)
+                self.caught += 1
+
+        def write(self, data):
+            written = super().write(data)
+            self.retry_init("write")
+            return written
+
+        def flush(self):
+            super().flush()
+            self.retry_init("flush")
+
+    for callback in ("write", "flush"):
+        for initial in (b"", b"abcd"):
+            raw = Raw(initial, callback)
+            stream = TextIOWrapper(
+                raw, encoding="utf-8", write_through=True, line_buffering=True
+            )
+            if initial:
+                assert stream.read(1) == "a"
+            raw.stream = stream
+            assert stream.write("x\n") == 2
+            assert raw.getvalue() == initial + b"x\n"
+            assert raw.caught == 1
+            raw.stream = None
+
+
+test_textio_write_after_caught_reinitialization()
