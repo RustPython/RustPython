@@ -501,6 +501,68 @@ test_memory_stream_state_snapshot()
 test_stringio_restore_state()
 
 
+def test_buffered_and_text_reduction_uses_object():
+    import copyreg
+
+    stream_types = (BufferedReader, BufferedWriter, BufferedRandom, TextIOWrapper)
+    for base in (*stream_types, BufferedRWPair):
+        assert base.__new__ is object.__new__
+        assert base.__reduce_ex__ is object.__reduce_ex__
+        assert type(object.__new__(base)) is base
+
+        class State(base):
+            def __getstate__(self):
+                return ("state",)
+
+            def __getnewargs_ex__(self):
+                return ("newarg",), {"keyword": "value"}
+
+        stream = object.__new__(State)
+        for protocol in (-1, 0, 1):
+            assert stream.__reduce_ex__(protocol) == (
+                copyreg._reconstructor,
+                (State, object, None),
+                ("state",),
+            )
+        for protocol in (2, 3, 4, 5, 6):
+            assert stream.__reduce_ex__(protocol) == (
+                copyreg.__newobj_ex__,
+                (State, ("newarg",), {"keyword": "value"}),
+                ("state",),
+                None,
+                None,
+            )
+
+        class Override(base):
+            def __reduce__(self):
+                return (str, ("custom",))
+
+        stream = object.__new__(Override)
+        for protocol in (-1, 0, 1, 2, 5):
+            assert stream.__reduce_ex__(protocol) == (str, ("custom",))
+        with assert_raises(OverflowError):
+            stream.__reduce_ex__(1 << 40)
+
+    for base in stream_types:
+        stream = base(BytesIO())
+        for protocol in (-1, 0, 1, 2, 5):
+            with assert_raises(TypeError) as error:
+                stream.__reduce_ex__(protocol)
+            assert str(error.exception) == f"cannot pickle '{base.__name__}' instances"
+
+    pair = BufferedRWPair(BytesIO(), BytesIO())
+    for protocol in (-1, 0, 1):
+        assert pair.__reduce_ex__(protocol) == (
+            copyreg._reconstructor,
+            (BufferedRWPair, object, None),
+        )
+    for protocol in (2, 5):
+        assert_raises(TypeError, pair.__reduce_ex__, protocol)
+
+
+test_buffered_and_text_reduction_uses_object()
+
+
 # Test that IOBase.isatty() raises ValueError when called on a closed file.
 # Minimal subclass that inherits IOBase.isatty() without overriding it.
 class MinimalRaw(RawIOBase):

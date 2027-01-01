@@ -1019,7 +1019,7 @@ mod _io {
     #[repr(transparent)]
     struct _BufferedIOBase(_IOBase);
 
-    #[pyclass(flags(BASETYPE, HAS_WEAKREF))]
+    #[pyclass(flags(BASETYPE, HAS_WEAKREF, HEAPTYPE))]
     impl _BufferedIOBase {
         #[pymethod]
         fn read(
@@ -1097,7 +1097,7 @@ mod _io {
     #[repr(transparent)]
     struct _TextIOBase(_IOBase);
 
-    #[pyclass(flags(BASETYPE, HAS_WEAKREF))]
+    #[pyclass(flags(BASETYPE, HAS_WEAKREF, HEAPTYPE))]
     impl _TextIOBase {
         #[pymethod]
         fn read(
@@ -2471,17 +2471,6 @@ mod _io {
         }
 
         #[pymethod]
-        fn __reduce_ex__(zelf: PyObjectRef, protocol: usize, vm: &VirtualMachine) -> PyResult {
-            if zelf.class().is(Self::static_type()) {
-                return Err(
-                    vm.new_type_error(format!("cannot pickle '{}' object", zelf.class().name()))
-                );
-            }
-            let _ = protocol;
-            reduce_ex_for_subclass(&zelf, vm)
-        }
-
-        #[pymethod]
         fn _dealloc_warn(
             zelf: PyRef<Self>,
             source: PyObjectRef,
@@ -2735,10 +2724,15 @@ mod _io {
     }
 
     #[pyclass(
-        with(Constructor, BufferedMixin, BufferedReadable, Destructor),
-        flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
+        with(BufferedMixin, BufferedReadable, Destructor),
+        flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE)
     )]
     impl BufferedReader {
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            Self::default().into_ref_with_type(vm, cls).map(Into::into)
+        }
+
         #[pyslot]
         fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
             buffered_iternext::<Self>(zelf, vm)
@@ -2775,8 +2769,6 @@ mod _io {
             unreachable!("slot_del is implemented")
         }
     }
-
-    impl DefaultConstructor for BufferedReader {}
 
     #[pyclass]
     trait BufferedWritable: PyPayload {
@@ -2867,10 +2859,15 @@ mod _io {
     }
 
     #[pyclass(
-        with(Constructor, BufferedMixin, BufferedWritable, Destructor),
-        flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
+        with(BufferedMixin, BufferedWritable, Destructor),
+        flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE)
     )]
     impl BufferedWriter {
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            Self::default().into_ref_with_type(vm, cls).map(Into::into)
+        }
+
         #[pymethod]
         fn __init__(zelf: &Py<Self>, args: BufferedInitArgs, vm: &VirtualMachine) -> PyResult<()> {
             zelf.init(
@@ -2897,8 +2894,6 @@ mod _io {
             unreachable!("slot_del is implemented")
         }
     }
-
-    impl DefaultConstructor for BufferedWriter {}
 
     #[pyattr]
     #[pyclass(name = "BufferedRandom", base = _BufferedIOBase, traverse = "manual")]
@@ -2965,16 +2960,15 @@ mod _io {
     }
 
     #[pyclass(
-        with(
-            Constructor,
-            BufferedMixin,
-            BufferedReadable,
-            BufferedWritable,
-            Destructor
-        ),
-        flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
+        with(BufferedMixin, BufferedReadable, BufferedWritable, Destructor),
+        flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE)
     )]
     impl BufferedRandom {
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            Self::default().into_ref_with_type(vm, cls).map(Into::into)
+        }
+
         #[pyslot]
         fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
             buffered_iternext::<Self>(zelf, vm)
@@ -3011,8 +3005,6 @@ mod _io {
             unreachable!("slot_del is implemented")
         }
     }
-
-    impl DefaultConstructor for BufferedRandom {}
 
     // BufferedRWPair exposes positional METH_VARARGS forwarders. The child
     // must be held before binding arguments: conversions can reinitialize
@@ -3100,10 +3092,15 @@ mod _io {
         }
     }
 
-    impl DefaultConstructor for BufferedRWPair {}
-
-    #[pyclass(with(Constructor, Destructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
+    #[pyclass(with(Destructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE))]
     impl Py<BufferedRWPair> {
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            BufferedRWPair::default()
+                .into_ref_with_type(vm, cls)
+                .map(Into::into)
+        }
+
         #[pymethod(drop_kwargs_when_new_overridden)]
         fn __init__(
             &self,
@@ -3386,22 +3383,6 @@ mod _io {
                 _ => Err(vm.new_value_error(format!("illegal newline value: {s}"))),
             }
         }
-    }
-
-    fn reduce_ex_for_subclass(zelf: &PyObject, vm: &VirtualMachine) -> PyResult {
-        let cls = zelf.class();
-        let new = vm
-            .get_attribute_opt(cls.as_object(), "__new__")?
-            .ok_or_else(|| vm.new_attribute_error("type has no attribute '__new__'"))?;
-        let args = vm.ctx.new_tuple(vec![cls.to_owned().into()]);
-        let state = if let Some(getstate) = vm.get_attribute_opt(zelf, "__getstate__")? {
-            getstate.call((), vm)?
-        } else if let Ok(dict) = zelf.get_attr("__dict__", vm) {
-            dict
-        } else {
-            vm.ctx.none()
-        };
-        Ok(vm.ctx.new_tuple(vec![new, args.into(), state]).into())
     }
 
     /// A length of or index into a UTF-8 string, measured in both chars and bytes
@@ -3952,8 +3933,6 @@ mod _io {
             }
         }
     }
-
-    impl DefaultConstructor for TextIOWrapper {}
 
     #[derive(FromArgs)]
     struct TextIOWrapperInitArgs {
@@ -4553,10 +4532,17 @@ mod _io {
     }
 
     #[pyclass(
-        with(Constructor, Destructor, Iterable, IterNext),
-        flags(BASETYPE, HAS_WEAKREF)
+        with(Destructor, Iterable, IterNext),
+        flags(BASETYPE, HAS_WEAKREF, HEAPTYPE)
     )]
     impl Py<TextIOWrapper> {
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            TextIOWrapper::default()
+                .into_ref_with_type(vm, cls)
+                .map(Into::into)
+        }
+
         #[pymethod]
         fn __init__(zelf: &Self, args: TextIOWrapperInitArgs, vm: &VirtualMachine) -> PyResult<()> {
             TextIOWrapper::init(zelf, args, vm)
@@ -5600,17 +5586,6 @@ mod _io {
         #[pymethod]
         fn __getstate__(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error(format!("cannot pickle '{}' instances", zelf.class().name())))
-        }
-
-        #[pymethod]
-        fn __reduce_ex__(zelf: PyObjectRef, protocol: usize, vm: &VirtualMachine) -> PyResult {
-            if zelf.class().is(TextIOWrapper::static_type()) {
-                return Err(
-                    vm.new_type_error(format!("cannot pickle '{}' object", zelf.class().name()))
-                );
-            }
-            let _ = protocol;
-            reduce_ex_for_subclass(&zelf, vm)
         }
     }
 
