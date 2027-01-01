@@ -6281,17 +6281,26 @@ def test_textio_write_after_caught_reinitialization():
 
     for callback in ("write", "flush"):
         for initial in (b"", b"abcd"):
-            raw = Raw(initial, callback)
-            stream = TextIOWrapper(
-                raw, encoding="utf-8", write_through=True, line_buffering=True
-            )
-            if initial:
-                assert stream.read(1) == "a"
-            raw.stream = stream
-            assert stream.write("x\n") == 2
-            assert raw.getvalue() == initial + b"x\n"
-            assert raw.caught == 1
-            raw.stream = None
+            for newline, translated in (
+                (None, "x" + os.linesep),
+                ("\n", "x\n"),
+                ("\r\n", "x\r\n"),
+            ):
+                raw = Raw(initial, callback)
+                stream = TextIOWrapper(
+                    raw,
+                    encoding="utf-8",
+                    newline=newline,
+                    write_through=True,
+                    line_buffering=True,
+                )
+                if initial:
+                    assert stream.read(1) == "a"
+                raw.stream = stream
+                assert stream.write("x\n") == 2
+                assert raw.getvalue() == initial + translated.encode("ascii")
+                assert raw.caught == 1
+                raw.stream = None
 
 
 test_textio_write_after_caught_reinitialization()
