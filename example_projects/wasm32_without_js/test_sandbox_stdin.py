@@ -67,6 +67,30 @@ CASES = (
 )
 
 
+CAPABILITY_CHECK = """
+import sys
+import io
+import _io
+assert io.FileIO is _io.FileIO
+assert issubclass(io.FileIO, io.RawIOBase)
+assert io.FileIO.__new__(io.FileIO).closed
+def forbidden_opener(*args):
+    raise AssertionError("sandbox dispatched the opener")
+for attempt in (
+    lambda: io.FileIO(0, "r", closefd=False),
+    lambda: io.FileIO("__sandbox_fileio_probe__", "w"),
+    lambda: io.FileIO("__sandbox_fileio_probe__", "r", opener=forbidden_opener),
+    lambda: open("__sandbox_fileio_probe__", "w"),
+):
+    try:
+        attempt()
+    except io.UnsupportedOperation:
+        pass
+    else:
+        raise AssertionError("sandbox accepted host descriptor access")
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wasmer", required=True, type=Path)
@@ -82,7 +106,7 @@ def main():
     with tempfile.TemporaryDirectory() as cwd:
         for stdin, script in CASES:
             source = (
-                "import sys\nimport _io\nassert not hasattr(_io, 'FileIO')\n"
+                CAPABILITY_CHECK
                 + textwrap.dedent(script)
                 + "\nprint('stdout')\nsys.stderr.write('stderr\\n')\nraise SystemExit(7)"
             )
@@ -98,6 +122,7 @@ def main():
                 b"stdout\n",
                 b"stderr\n",
             ), result
+            assert not (Path(cwd) / "__sandbox_fileio_probe__").exists()
         # A WASI runtime can report piped stdin as a terminal. Even then
         # the restricted build must start the basic REPL without importing os.
         result = subprocess.run(
@@ -105,7 +130,7 @@ def main():
                 *command,
                 "-i",
                 "-c",
-                "import _io; assert not hasattr(_io, 'FileIO'); print('script')",
+                CAPABILITY_CHECK + "\nprint('script')",
             ],
             cwd=cwd,
             input=b"print('interactive')\nraise SystemExit(7)\n",
@@ -118,6 +143,7 @@ def main():
             b"interactive",
         ], result
         assert b"Traceback" not in result.stderr, result
+        assert not (Path(cwd) / "__sandbox_fileio_probe__").exists()
     print(f"{len(CASES)} restricted WASI stdin cases and the basic REPL passed")
 
 

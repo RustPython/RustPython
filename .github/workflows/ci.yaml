@@ -357,7 +357,7 @@ jobs:
       - name: sandbox smoke test
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
         run: |
-          target/debug/rustpython extra_tests/snippets/sandbox_smoke.py
+          target/debug/rustpython extra_tests/snippets/sandbox_smoke.py --sandbox
           target/debug/rustpython extra_tests/snippets/stdlib_re.py
 
       - name: Test openssl build
