@@ -26,6 +26,7 @@ from test.support.import_helper import import_module
 from test.support.pty_helper import run_pty, FakeInput
 from test.support.script_helper import kill_python
 from unittest.mock import patch
+from test.support import rustpython_helper  # TODO: RUSTPYTHON; conditional test markers
 
 SKIP_CORO_TESTS = False
 
@@ -5097,7 +5098,7 @@ class PdbTestColorize(unittest.TestCase):
 @support.force_not_colorized_test_class
 @support.requires_subprocess()
 class TestREPLSession(unittest.TestCase):
-    @unittest.expectedFailureIf(sys.platform == "android", "TODO: RUSTPYTHON")
+    @rustpython_helper.expectedFailureIf(sys.platform == "android", "TODO: RUSTPYTHON")
     def test_return_from_inline_mode_to_REPL(self):
         # GH-124703: Raise BdbQuit when exiting pdb in REPL session.
         # This allows the REPL session to continue.

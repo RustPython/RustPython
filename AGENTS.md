@@ -84,11 +84,12 @@ Markers take one of these forms:
 
 ```python
 @unittest.expectedFailure  # TODO: RUSTPYTHON; <reason>
-@unittest.expectedFailureIf(<condition>, "TODO: RUSTPYTHON; <reason>")
+@rustpython_helper.expectedFailureIf(<condition>, "TODO: RUSTPYTHON; <reason>")
 @unittest.skip("TODO: RUSTPYTHON; <reason>")
 @unittest.skipIf(<condition>, "TODO: RUSTPYTHON; <reason>")
 ```
 
+- Import `rustpython_helper` from `test.support` for RustPython-specific conditional markers.
 - Prefer `expectedFailure` / `expectedFailureIf`. The test body still runs, so a later fix surfaces as an unexpected pass. Use the `*If` form when the failure is environment-specific (e.g., a platform or build flag).
 - Use `skip` / `skipIf` only when running the test would take down the test process: segfaults, Rust panics, aborts, or hangs.
 

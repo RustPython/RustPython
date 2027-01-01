@@ -917,7 +917,7 @@ class MarkerOverrideTests(unittest.TestCase):
         status, result = self.invoke(narrow)
         self.assertEqual(status, 0)
         self.assertIn(
-            'unittest.expectedFailureIf(MS_WINDOWS, "TODO: RUSTPYTHON; old failure")',
+            'rustpython_helper.expectedFailureIf(MS_WINDOWS, "TODO: RUSTPYTHON; old failure")',
             result,
         )
         self.assertIn('unittest.skip("TODO: RUSTPYTHON; retained guard")', result)

@@ -18,6 +18,7 @@ from test.support import import_helper, is_apple, os_helper
 from test.support.script_helper import (
     make_pkg, make_script, make_zip_pkg, make_zip_script,
     assert_python_ok, assert_python_failure, spawn_python, kill_python)
+from test.support import rustpython_helper  # TODO: RUSTPYTHON; conditional test markers
 
 verbose = support.verbose
 
@@ -551,7 +552,7 @@ class CmdLineTest(unittest.TestCase):
             self.assertStartsWith(text[1], '  File ')
             self.assertStartsWith(text[3], 'NameError')
 
-    @unittest.expectedFailureIf(sys.platform == "android", "TODO: RUSTPYTHON")
+    @rustpython_helper.expectedFailureIf(sys.platform == "android", "TODO: RUSTPYTHON")
     def test_non_ascii(self):
         # Apple platforms deny the creation of a file with an invalid UTF-8 name.
         # Windows allows creating a name with an arbitrary bytes name, but

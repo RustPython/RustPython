@@ -17,6 +17,7 @@ from test.support import (
     SHORT_TIMEOUT,
 )
 from test.support.script_helper import kill_python
+from test.support import rustpython_helper  # TODO: RUSTPYTHON; conditional test markers
 
 try:
     import pty
@@ -169,7 +170,7 @@ class TestInteractiveInterpreter(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertIn(long_value, output)
 
-    @unittest.expectedFailureIf(sys.platform == "android", "TODO: RUSTPYTHON; AssertionError: 101 != 0")
+    @rustpython_helper.expectedFailureIf(sys.platform == "android", "TODO: RUSTPYTHON; AssertionError: 101 != 0")
     def test_close_stdin(self):
         user_input = dedent('''
             import os

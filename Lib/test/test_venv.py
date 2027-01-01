@@ -28,6 +28,7 @@ from test.support.os_helper import (can_symlink, EnvironmentVarGuard, rmtree,
 import unittest
 import venv
 from unittest.mock import patch, Mock
+from test.support import rustpython_helper  # TODO: RUSTPYTHON; conditional test markers
 
 try:
     import ctypes
@@ -117,7 +118,7 @@ class BasicTest(BaseTest):
         fn = self.get_env_file(*args)
         self.assertTrue(os.path.isdir(fn))
 
-    @unittest.expectedFailureIf(os.name != "nt", "TODO: RUSTPYTHON; POSIX site-packages uses the RustPython prefix")
+    @rustpython_helper.expectedFailureIf(os.name != "nt", "TODO: RUSTPYTHON; POSIX site-packages uses the RustPython prefix")
     def test_defaults_with_str_path(self):
         """
         Test the create function with default arguments and a str path.
@@ -126,7 +127,7 @@ class BasicTest(BaseTest):
         self.run_with_capture(venv.create, self.env_dir)
         self._check_output_of_default_create()
 
-    @unittest.expectedFailureIf(os.name != "nt", "TODO: RUSTPYTHON; POSIX site-packages uses the RustPython prefix")
+    @rustpython_helper.expectedFailureIf(os.name != "nt", "TODO: RUSTPYTHON; POSIX site-packages uses the RustPython prefix")
     def test_defaults_with_pathlike(self):
         """
         Test the create function with default arguments and a path-like path.
@@ -420,7 +421,7 @@ class BasicTest(BaseTest):
             self.assertRaises((ValueError, OSError), venv.create, self.env_dir)
             self.clear_directory(self.env_dir)
 
-    @unittest.expectedFailureIf(os.name != "nt", "TODO: RUSTPYTHON; POSIX site-packages uses the RustPython prefix")
+    @rustpython_helper.expectedFailureIf(os.name != "nt", "TODO: RUSTPYTHON; POSIX site-packages uses the RustPython prefix")
     def test_upgrade(self):
         """
         Test upgrading an existing environment directory.
@@ -950,7 +951,7 @@ class BasicTest(BaseTest):
                     self.assertFalse(same_path(path1, path2))
 
     # gh-126084: venvwlauncher should run pythonw, not python
-    @unittest.expectedFailureIfWindows("TODO: RUSTPYTHON")
+    @rustpython_helper.expectedFailureIfWindows("TODO: RUSTPYTHON")
     @requireVenvCreate
     @unittest.skipUnless(os.name == 'nt', 'only relevant on Windows')
     def test_venvwlauncher(self):
