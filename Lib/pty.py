@@ -75,7 +75,7 @@ def fork():
                 pass
         return pid, fd
 
-    # XXX: RustPython: resolve the optional fork API before allocating fds.
+    # TODO: RUSTPYTHON; resolve the optional fork API before allocating fds.
     fork_process = os.fork
     master_fd, slave_fd = openpty()
     pid = fork_process()

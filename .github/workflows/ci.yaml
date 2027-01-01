@@ -404,7 +404,8 @@ jobs:
           # Default build uses the embedder-compatible, no-fork API surface.
           target/debug/rustpython -c 'import os; assert not hasattr(os, "fork"); assert not hasattr(os, "forkpty"); assert not hasattr(os, "register_at_fork")'
           target/debug/rustpython -c 'import subprocess, sys; subprocess.run([sys.executable, "-c", "pass"], check=True)'
-          target/debug/rustpython extra_tests/snippets/stdlib_multiprocessing_fork_sharer.py
+          # A failed subprocess/worker cleanup must not consume the full CI timeout.
+          timeout --kill-after=5s 30s target/debug/rustpython extra_tests/snippets/stdlib_multiprocessing_fork_sharer.py
           target/debug/rustpython - <<'PY'
           import pty
           import subprocess

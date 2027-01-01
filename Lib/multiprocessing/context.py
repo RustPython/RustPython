@@ -339,7 +339,7 @@ if sys.platform != 'win32':
         'forkserver': ForkServerContext(),
     }
 
-    # XXX: RustPython: Python execution after fork is an optional feature.
+    # TODO: RUSTPYTHON; Python execution after fork is an optional feature.
     if not hasattr(os, 'fork'):
         del _concrete_contexts['fork'], _concrete_contexts['forkserver']
 

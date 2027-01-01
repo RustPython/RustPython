@@ -28,12 +28,23 @@ if __name__ == "__main__":
                     raise AssertionError(f"unexpected {method} context")
             proc = multiprocessing.Process(target=child)
             proc.start()
-            proc.join(timeout=8)
-            assert proc.exitcode == 0, proc.exitcode
+            try:
+                proc.join(timeout=8)
+                assert proc.exitcode == 0, proc.exitcode
+            finally:
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=8)
             from concurrent.futures import ProcessPoolExecutor
 
-            with ProcessPoolExecutor(max_workers=1) as executor:
+            executor = ProcessPoolExecutor(max_workers=1)
+            try:
                 assert executor.submit(abs, -42).result(timeout=8) == 42
+            except BaseException:
+                executor.kill_workers()
+                raise
+            else:
+                executor.shutdown()
         raise SystemExit(0)
     if "fork" not in multiprocessing.get_all_start_methods():
         raise AssertionError("fork available but not registered")
