@@ -457,17 +457,6 @@ pub mod module {
     }
 
     #[pyfunction]
-    fn _create_environ(vm: &VirtualMachine) -> PyDictRef {
-        let environ = vm.ctx.new_dict();
-        for (key, value) in crate::host_env::os::vars_os() {
-            let key: PyObjectRef = vm.ctx.new_bytes(key.into_vec()).into();
-            let value: PyObjectRef = vm.ctx.new_bytes(value.into_vec()).into();
-            environ.set_item(&*key, value, vm).unwrap();
-        }
-        environ
-    }
-
-    #[pyfunction]
     pub(super) fn symlink(args: SymlinkArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
         if args.src.path.len() >= libc::PATH_MAX as usize
             || args.dst.path.len() >= libc::PATH_MAX as usize

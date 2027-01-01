@@ -287,7 +287,7 @@ pub(super) mod _os {
     const RMDIR_DIR_FD: bool = cfg!(not(windows));
     const SCANDIR_FD: bool = cfg!(all(unix, not(target_os = "redox")));
     const CHDIR_FD: bool = cfg!(all(unix, not(target_os = "redox")));
-    const UTIME_FD: bool = cfg!(all(unix, not(target_os = "redox")));
+    const UTIME_FD: bool = cfg!(all(any(unix, target_os = "wasi"), not(target_os = "redox")));
 
     #[pyattr]
     use crate::host_env::os::{O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
@@ -2178,9 +2178,9 @@ pub(super) mod _os {
     ) -> PyResult<()> {
         let path = match path {
             OsPathOrFd::Path(path) => path,
-            #[cfg(not(all(unix, not(target_os = "redox"))))]
+            #[cfg(not(all(any(unix, target_os = "wasi"), not(target_os = "redox"))))]
             OsPathOrFd::Fd(_) => unreachable!("descriptors are not converted here"),
-            #[cfg(all(unix, not(target_os = "redox")))]
+            #[cfg(all(any(unix, target_os = "wasi"), not(target_os = "redox")))]
             OsPathOrFd::Fd(fd) => {
                 if dir_fd.get_opt().is_some() {
                     return Err(
@@ -2686,12 +2686,7 @@ pub(super) mod _os {
             SupportFunc::new("truncate", Some(true), Some(false), Some(false)),
             SupportFunc::new("ftruncate", Some(true), Some(false), Some(false)),
             SupportFunc::new("fsync", Some(true), Some(false), Some(false)),
-            SupportFunc::new(
-                "utime",
-                Some(UTIME_FD),
-                Some(UTIME_DIR_FD),
-                Some(cfg!(all(unix, not(target_os = "redox")))),
-            ),
+            SupportFunc::new("utime", Some(UTIME_FD), Some(UTIME_DIR_FD), Some(UTIME_FD)),
         ]);
         supports
     }

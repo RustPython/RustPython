@@ -47,6 +47,11 @@ pub(crate) mod _posix_unix_like {
 
     #[pyattr]
     fn environ(vm: &VirtualMachine) -> PyDictRef {
+        _create_environ(vm)
+    }
+
+    #[pyfunction]
+    fn _create_environ(vm: &VirtualMachine) -> PyDictRef {
         let environ = vm.ctx.new_dict();
         for (key, value) in crate::host_env::os::vars_os() {
             let key: PyObjectRef = vm.ctx.new_bytes(key.into_vec()).into();
