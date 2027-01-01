@@ -4426,14 +4426,19 @@ mod _io {
                     input_chunk.class().name()
                 ))
             })?;
-            let nbytes = buf.borrow_buf().len();
+            let nbytes = buf.len();
             let decoder = self
                 .lock(vm)?
                 .decoder
                 .clone()
                 .ok_or_else(|| new_unsupported_operation("not readable", vm))?;
-            let decoded = vm.call_method(&decoder, "decode", (input_chunk, nbytes == 0))?;
-            let decoded = check_decoded(decoded, vm)?;
+            let decoded = vm
+                .call_method(&decoder, "decode", (input_chunk.clone(), nbytes == 0))
+                .and_then(|decoded| check_decoded(decoded, vm));
+            // textiowrapper_read_chunk releases the decode export before
+            // replacing decoded_chars and acquiring the snapshot's input.
+            drop(buf);
+            let decoded = decoded?;
             let char_len = decoded.char_len();
             self.set_decoded_chars(Some(decoded), vm)?;
             let telling = {
@@ -4446,12 +4451,33 @@ mod _io {
                 data.telling
             };
             if telling && let Some((dec_buffer, dec_flags)) = dec_state {
-                let mut next_input = dec_buffer.as_bytes().to_vec();
-                next_input.extend_from_slice(&buf.borrow_buf());
-                self.set_snapshot(
-                    Some((dec_flags, PyBytes::from(next_input).into_ref(&vm.ctx))),
-                    vm,
-                )?;
+                // PyBytes_Concat uses exact empty operand shortcuts. For
+                // normal reads the decoder buffer is empty and the raw input
+                // is exact bytes; retain it instead of copying the chunk.
+                let next_input = match input_chunk.downcast_ref::<PyBytes>() {
+                    Some(input)
+                        if input.class().is(vm.ctx.types.bytes_type)
+                            && dec_buffer.as_bytes().is_empty() =>
+                    {
+                        input.to_owned()
+                    }
+                    Some(input)
+                        if input.class().is(vm.ctx.types.bytes_type)
+                            && input.as_bytes().is_empty()
+                            && dec_buffer.class().is(vm.ctx.types.bytes_type) =>
+                    {
+                        dec_buffer
+                    }
+                    _ => {
+                        let bytes = crate::bytes_inner::concat_buffers(
+                            dec_buffer.as_object(),
+                            &input_chunk,
+                            vm,
+                        )?;
+                        vm.ctx.new_bytes(bytes)
+                    }
+                };
+                self.set_snapshot(Some((dec_flags, next_input)), vm)?;
             }
             Ok(nbytes == 0 && char_len == 0)
         }
