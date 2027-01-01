@@ -1020,6 +1020,27 @@ def test_link_argument_conversion():
 test_link_argument_conversion()
 
 
+# glibc POSIX configuration name tables (CPython posixmodule.c).
+if sys.platform == "linux" and "-linux-gnu" in getattr(
+    sys.implementation, "_multiarch", ""
+):
+    assert os.confstr("CS_GNU_LIBC_VERSION").startswith("glibc ")
+    assert os.confstr("CS_GNU_LIBPTHREAD_VERSION") == os.confstr(
+        os.confstr_names["CS_GNU_LIBPTHREAD_VERSION"]
+    )
+    assert os.confstr("CS_LFS_CFLAGS") == os.confstr(os.confstr_names["CS_LFS_CFLAGS"])
+    assert os.confstr("CS_XBS5_LP64_OFF64_CFLAGS") == os.confstr(
+        os.confstr_names["CS_XBS5_LP64_OFF64_CFLAGS"]
+    )
+    assert os.sysconf("SC_CHAR_BIT") == 8
+    assert os.sysconf("SC_UIO_MAXIOV") == os.sysconf("SC_IOV_MAX")
+    assert os.sysconf("SC_PII_SOCKET") == os.sysconf(os.sysconf_names["SC_PII_SOCKET"])
+    assert os.pathconf(".", "PC_SOCK_MAXBUF") == os.pathconf(
+        ".", os.pathconf_names["PC_SOCK_MAXBUF"]
+    )
+    assert "PC_2_SYMLINKS" not in os.pathconf_names
+
+
 # Testing for os.pathconf_names
 if not sys.platform.startswith("win"):
     assert len(os.pathconf_names) > 0
