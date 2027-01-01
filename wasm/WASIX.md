@@ -45,13 +45,13 @@ They do not invent descriptors or report successful network operations. A
 WASIX build cannot be instantiated on a host missing its required imports.
 
 This backend does not provide Unix-domain/raw sockets, ancillary messages,
-multicast configuration, interface enumeration, reverse DNS, system hostname,
-service-name lookup or IPv6 flowinfo/scope IDs. Unsupported flags and options
+multicast configuration, interface enumeration, reverse DNS, service-name
+lookup or IPv6 flowinfo/scope IDs. Unsupported flags and options
 raise errors instead of being silently ignored. `getaddrinfo` accepts
 `AI_PASSIVE`, `AI_NUMERICHOST` and `AI_NUMERICSERV`; other flags are rejected.
 `gethostbyaddr` raises `ENOTSUP`, allowing `getfqdn` to fall back to an explicit
-name. Wildcard HTTP server bindings still need a hostname provider or an
-application override because `gethostname` is unavailable.
+name. `gethostname()` uses the platform WASI libc implementation; the
+returned name is not necessarily the actual host name (for example, `(none)`).
 
 Wasmer's descriptor metadata identifies connected TCP and unbound sockets,
 but not TCP listeners or bound UDP sockets. Pass explicit `family` and `type`
