@@ -25,7 +25,7 @@ use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use itertools::Itertools;
 #[cfg(feature = "jit")]
-use rustpython_jit::CompiledCode;
+use {crate::common::rc::PyRc, rustpython_jit::CompiledCode};
 
 fn format_missing_args(
     qualname: impl core::fmt::Display,
@@ -87,7 +87,7 @@ pub struct PyFunction {
     doc: PyAtomicRef<Option<PyObject>>,
     func_version: AtomicU32,
     #[cfg(feature = "jit")]
-    jitted_code: PyMutex<Option<CompiledCode>>,
+    jitted_code: PyMutex<Option<PyRc<CompiledCode>>>,
     /// Whether `jitted_code` is set, readable without its lock on every call.
     #[cfg(feature = "jit")]
     is_jitted: AtomicBool,
@@ -630,6 +630,17 @@ impl Py<PyFunction> {
         }
     }
 
+    /// The compiled code, and the bytecode it was compiled from. Both are
+    /// owned and the lock is released, because a call that bails out runs
+    /// Python code, which can call this function again or replace its code.
+    #[cfg(feature = "jit")]
+    fn jitted_code(&self) -> Option<(PyRc<CompiledCode>, PyRef<PyCode>)> {
+        // `set___code__` replaces both while it holds the lock.
+        let guard = self.jitted_code.lock();
+        let jitted_code = guard.as_ref()?;
+        Some((jitted_code.clone(), self.code.to_owned()))
+    }
+
     pub fn invoke_with_locals(
         &self,
         func_args: FuncArgs,
@@ -637,12 +648,11 @@ impl Py<PyFunction> {
         vm: &VirtualMachine,
     ) -> PyResult {
         #[cfg(feature = "jit")]
-        if let Some(jitted_code) = self.jitted_code.lock().as_ref() {
-            use crate::convert::ToPyObject;
-            match jit::get_jit_args(self, &func_args, jitted_code, vm) {
-                Ok(args) => {
-                    return Ok(args.invoke().to_pyobject(vm));
-                }
+        if !jit::is_observed(vm)
+            && let Some((jitted_code, code)) = self.jitted_code()
+        {
+            match jit::get_jit_args(self, &code, &func_args, &jitted_code, vm) {
+                Ok(args) => return jit::invoke(self, &code, &jitted_code, &args, vm),
                 Err(err) => info!(
                     "jit: function `{}` is falling back to being interpreted because of the \
                     error: {}",
@@ -696,6 +706,33 @@ impl Py<PyFunction> {
         }
 
         // Fast path: stack-allocated InterpreterFrame, no FrameObject.
+        self.run_in_new_frame(code, locals, vm, |iframe| {
+            match self.fill_locals_from_args_iframe(code, iframe, func_args, vm) {
+                Ok(()) => vm.run_frame_fast(iframe),
+                Err(exc) => {
+                    iframe.end_preparing(crate::vm::thread::get_current_frame());
+                    Err(exc)
+                }
+            }
+        })
+    }
+
+    /// Runs this function in a new frame on the data stack: creates the empty
+    /// frame, has `fill_and_run` fill and execute it, and frees it afterwards.
+    /// `code` is the function's code, or was when the call started. If
+    /// `fill_and_run` fails before it enters the frame, it has to call
+    /// `end_preparing`.
+    ///
+    /// Used to run a function from the start, and to continue one that compiled
+    /// code couldn't finish.
+    #[inline(always)]
+    fn run_in_new_frame(
+        &self,
+        code: &Py<PyCode>,
+        locals: Option<ArgMapping>,
+        vm: &VirtualMachine,
+        fill_and_run: impl FnOnce(&mut crate::frame::InterpreterFrame) -> PyResult,
+    ) -> PyResult {
         let locals = if code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
             crate::frame::FrameLocals::lazy()
         } else if let Some(locals) = locals {
@@ -709,8 +746,8 @@ impl Py<PyFunction> {
         // Use self.as_object() as raw pointer — no refcount inc/dec.
         // The function is alive on the caller's stack for the call duration.
         let iframe = unsafe {
-            // SAFETY: `self` is borrowed for this call; its code, globals,
-            // builtins, and the function object outlive `iframe`.
+            // SAFETY: `self` and `code` are borrowed for this call; the code,
+            // globals, builtins, and the function object outlive `iframe`.
             crate::frame::InterpreterFrame::new_on_datastack(
                 code,
                 &self.globals,
@@ -721,13 +758,7 @@ impl Py<PyFunction> {
                 vm,
             )
         };
-        let result = match self.fill_locals_from_args_iframe(code, iframe, func_args, vm) {
-            Ok(()) => vm.run_frame_fast(iframe),
-            Err(exc) => {
-                iframe.end_preparing(crate::vm::thread::get_current_frame());
-                Err(exc)
-            }
-        };
+        let result = fill_and_run(iframe);
         // Release data stack memory — must happen on both success and error.
         unsafe {
             if let Some((base, size)) = iframe.release_datastack_frame() {
@@ -1391,7 +1422,7 @@ impl Py<PyFunction> {
         let code: &Py<PyCode> = &zelf.code;
         let compiled = rustpython_jit::compile(&code.code, &arg_types, ret_type)
             .map_err(|err| jit::new_jit_error(err.to_string(), vm))?;
-        *jit_guard = Some(compiled);
+        *jit_guard = Some(PyRc::new(compiled));
         zelf.is_jitted.store(true, Relaxed);
         Ok(())
     }

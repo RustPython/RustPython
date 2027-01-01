@@ -1,5 +1,9 @@
 // spell-checker: disable
-use super::{JitCompileError, JitSig, JitType};
+use super::{
+    JitCompileError, JitSig, JitType,
+    bailout::{self, BailPoint, BailTable, StackEntry},
+    slot_offset,
+};
 use alloc::collections::BTreeSet;
 use cranelift::codegen::ir::{BlockArg, FuncRef};
 use cranelift::prelude::*;
@@ -9,12 +13,6 @@ use rustpython_compiler_core::bytecode::{
     IntrinsicFunction1, Label, OpArg, OpArgState, oparg,
 };
 use std::collections::{HashMap, hash_map::Entry};
-
-#[repr(u16)]
-enum CustomTrapCode {
-    /// Raised when shifting by a negative number
-    NegativeShiftCount = 1,
-}
 
 #[derive(Clone)]
 struct Local {
@@ -78,6 +76,18 @@ struct LabeledBlock {
     entry_stack: Vec<JitValue>,
 }
 
+/// A block that leaves the compiled function, and what is needed to generate its
+/// code. Only used while compiling.
+struct BailBlock {
+    block: Block,
+    /// Where to continue, and what is on the stack there. It is kept after
+    /// compiling, to read the stored state.
+    point: BailPoint,
+    /// Where compiled code has the values of the stack entries. The values
+    /// themselves only exist when it runs.
+    stack_sources: Vec<Value>,
+}
+
 #[derive(Clone)]
 struct DDValue {
     hi: Value,
@@ -90,6 +100,21 @@ pub(crate) struct FunctionCompiler<'a, 'b> {
     variables: Box<[Option<Local>]>,
     labeled_blocks: HashMap<Label, LabeledBlock>,
     pub(crate) sig: JitSig,
+    /// For each local, whether it is assigned at the current position, as an
+    /// `i8`. `None` for arguments, which always are.
+    bound: Box<[Option<Variable>]>,
+    /// The `i8` constants 0 and 1. All assignments of a `bound` variable share
+    /// them, so that Cranelift sees when it is the same on all paths.
+    bound_values: [Value; 2],
+    /// The `BailContext`, the function's last parameter.
+    bail_ctx: Value,
+    /// `resume_callee`
+    resume_ref: FuncRef,
+    /// The blocks that leave the function. They are filled in at the end, see
+    /// `fill_bail_blocks`.
+    bail_blocks: Vec<BailBlock>,
+    /// The result of `fill_bail_blocks`.
+    pub(crate) bails: BailTable,
 }
 
 impl<'a, 'b> FunctionCompiler<'a, 'b> {
@@ -99,7 +124,24 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         arg_types: &[JitType],
         ret_type: Option<JitType>,
         entry_block: Block,
+        resume_ref: FuncRef,
     ) -> Self {
+        let params = builder.func.dfg.block_params(entry_block).to_vec();
+        let (&bail_ctx, params) = params
+            .split_last()
+            .expect("the last parameter is the bail context");
+        let bound_values = [0, 1].map(|val| builder.ins().iconst(types::I8, val));
+        let bound = (0..num_variables)
+            .map(|idx| {
+                // Every local that isn't an argument starts as unassigned.
+                // Arguments have None, because they always have a value.
+                (idx >= arg_types.len()).then(|| {
+                    let var = builder.declare_var(types::I8);
+                    builder.def_var(var, bound_values[0]);
+                    var
+                })
+            })
+            .collect();
         let mut compiler = Self {
             builder,
             stack: Vec::new(),
@@ -109,9 +151,14 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                 args: arg_types.to_vec(),
                 ret: ret_type,
             },
+            bound,
+            bound_values,
+            bail_ctx,
+            resume_ref,
+            bail_blocks: Vec::new(),
+            bails: BailTable::default(),
         };
-        let params = compiler.builder.func.dfg.block_params(entry_block).to_vec();
-        for (i, (ty, val)) in arg_types.iter().zip(params).enumerate() {
+        for (i, (ty, &val)) in arg_types.iter().zip(params).enumerate() {
             compiler
                 .store_variable(
                     (i as u32).into(),
@@ -143,6 +190,9 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             Err(JitCompileError::NotSupported)
         } else {
             self.builder.def_var(local.var, val.into_value().unwrap());
+            if let Some(bound) = self.bound[idx] {
+                self.builder.def_var(bound, self.bound_values[1]);
+            }
             Ok(())
         }
     }
@@ -281,6 +331,12 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         let mut target_arg_state = OpArgState::default();
         for (offset, &raw_instr) in clean_instructions.iter().enumerate() {
             let (instruction, arg) = target_arg_state.get(raw_instr);
+            // A bailout creates a new object for each local, so `is` would see
+            // two objects after `b = a`. It may only run after a bailout, in an
+            // exception handler, which isn't compiled.
+            if matches!(instruction, Instruction::IsOp { .. }) {
+                return Err(JitCompileError::NotSupported);
+            }
             if let Some(target) = Self::instruction_target(offset as u32, instruction, arg)? {
                 label_targets.insert(target);
             }
@@ -351,7 +407,144 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                 self.builder.ins().trap(TrapCode::user(0).unwrap());
             }
         }
+
+        self.fill_bail_blocks()
+    }
+
+    /// Does the initial setup of a block that leaves the function: creates it,
+    /// still empty, and records that the interpreter should continue at `lasti`
+    /// with the stack as it is now. `fill_bail_blocks` generates its code later.
+    ///
+    /// The block is only used if it is passed to `bail_if` or added to
+    /// `bail_blocks`.
+    ///
+    /// Used by the operators that can bail out, before they pop their operands,
+    /// and by `check_callee`.
+    fn bail_block(&mut self, lasti: u32) -> BailBlock {
+        let block = self.builder.create_block();
+        self.builder.set_cold_block(block);
+        let mut stack_sources = Vec::new();
+        let stack_layout = self
+            .stack
+            .iter()
+            .map(|val| Self::stack_entry(val, &mut stack_sources))
+            .collect();
+        BailBlock {
+            block,
+            point: BailPoint {
+                lasti,
+                stack_layout,
+            },
+            stack_sources,
+        }
+    }
+
+    /// Leaves the function through `bail` if `cond` isn't zero. The code
+    /// generated next runs only if it is zero.
+    ///
+    /// Used by operators for operands they can't handle, such as on overflow.
+    fn bail_if(&mut self, cond: Value, bail: BailBlock) {
+        let continue_block = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(cond, bail.block, &[], continue_block, &[]);
+        self.bail_blocks.push(bail);
+        self.builder.switch_to_block(continue_block);
+    }
+
+    /// Generates the code of all bail blocks: store the locals and the stack,
+    /// say which bail point this is, and return. Used at the end of `compile`.
+    ///
+    /// This has to wait until the rest is compiled. Only then are all locals
+    /// known, and in a loop one that first appears further down can already be
+    /// assigned. The return type may also have been inferred only at the end.
+    fn fill_bail_blocks(&mut self) -> Result<(), JitCompileError> {
+        let locals: Vec<_> = self
+            .variables
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, local)| Some((idx, local.clone()?)))
+            .collect();
+        let ptr_ty = self.builder.func.dfg.value_type(self.bail_ctx);
+        let mut points = Vec::with_capacity(self.bail_blocks.len());
+
+        for (id, bail) in core::mem::take(&mut self.bail_blocks)
+            .into_iter()
+            .enumerate()
+        {
+            self.builder.switch_to_block(bail.block);
+
+            let mut sources = Vec::with_capacity(2 * locals.len() + bail.stack_sources.len());
+            for (idx, local) in &locals {
+                sources.push(match self.bound[*idx] {
+                    Some(bound) => self.builder.use_var(bound),
+                    None => self.bound_values[1],
+                });
+                sources.push(self.builder.use_var(local.var));
+            }
+            sources.extend(bail.stack_sources);
+
+            let slots = self.builder.ins().load(
+                ptr_ty,
+                MemFlagsData::trusted(),
+                self.bail_ctx,
+                bailout::SLOTS_OFFSET,
+            );
+            for (i, source) in sources.into_iter().enumerate() {
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), source, slots, slot_offset(i)?);
+            }
+            let status = self.builder.ins().iconst(types::I64, id as i64 + 1);
+            self.builder.ins().store(
+                MemFlagsData::trusted(),
+                status,
+                self.bail_ctx,
+                bailout::STATUS_OFFSET,
+            );
+
+            // The caller checks the status before using the result.
+            let ret = match self.sig.ret {
+                Some(JitType::Int) => Some(self.builder.ins().iconst(types::I64, 0)),
+                Some(JitType::Float) => Some(self.builder.ins().f64const(0.0)),
+                Some(JitType::Bool) => Some(self.bound_values[0]),
+                Some(JitType::None) | None => None,
+            };
+            self.builder.ins().return_(ret.as_slice());
+
+            points.push(bail.point);
+        }
+
+        let locals = locals.into_iter().map(|(idx, local)| (idx, local.ty));
+        self.bails = BailTable::new(locals.collect(), points);
         Ok(())
+    }
+
+    /// Splits an entry of the stack into what kind of entry it is, which is known
+    /// at compile time, and where compiled code has its values, which is added to
+    /// `sources`.
+    ///
+    /// Used by `bail_block`: compiled code stores the values from the `sources`,
+    /// and the entry tells `StackEntry::read` how to read them back.
+    fn stack_entry(val: &JitValue, sources: &mut Vec<Value>) -> StackEntry {
+        let mut slot = |source, ty| {
+            sources.push(source);
+            StackEntry::Slot(ty)
+        };
+        match val {
+            JitValue::Int(val) => slot(*val, JitType::Int),
+            JitValue::Float(val) => slot(*val, JitType::Float),
+            JitValue::Bool(val) => slot(*val, JitType::Bool),
+            JitValue::None => StackEntry::None,
+            JitValue::Null => StackEntry::Null,
+            JitValue::FuncRef(_) => StackEntry::Function,
+            JitValue::Tuple(elements) => StackEntry::Tuple(
+                elements
+                    .iter()
+                    .map(|val| Self::stack_entry(val, sources))
+                    .collect(),
+            ),
+        }
     }
 
     fn prepare_const<C: bytecode::Constant>(
@@ -416,6 +609,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         match instruction {
             Instruction::BinaryOp { op } => {
                 let op = op.get(arg);
+                let bail = self.bail_block(offset);
                 // the rhs is popped off first
                 let b = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
                 let a = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
@@ -430,14 +624,14 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                         JitValue::Int(b),
                     ) => {
                         let (out, carry) = self.builder.ins().sadd_overflow(a, b);
-                        self.builder.ins().trapnz(carry, TrapCode::INTEGER_OVERFLOW);
+                        self.bail_if(carry, bail);
                         JitValue::Int(out)
                     }
                     (
                         BinaryOperator::Subtract | BinaryOperator::InplaceSubtract,
                         JitValue::Int(a),
                         JitValue::Int(b),
-                    ) => JitValue::Int(self.compile_sub(a, b)),
+                    ) => JitValue::Int(self.compile_sub(a, b, bail)),
                     (
                         BinaryOperator::FloorDivide | BinaryOperator::InplaceFloorDivide,
                         JitValue::Int(a),
@@ -448,10 +642,10 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                         JitValue::Int(a),
                         JitValue::Int(b),
                     ) => {
-                        // Check if b == 0, If so trap with a division by zero error
-                        self.builder
-                            .ins()
-                            .trapz(b, TrapCode::INTEGER_DIVISION_BY_ZERO);
+                        // Check if b == 0, If so let the interpreter raise the
+                        // division by zero error
+                        let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, b, 0);
+                        self.bail_if(is_zero, bail);
                         // Else convert to float and divide
                         let a_float = self.builder.ins().fcvt_from_sint(types::F64, a);
                         let b_float = self.builder.ins().fcvt_from_sint(types::F64, b);
@@ -461,7 +655,11 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                         BinaryOperator::Multiply | BinaryOperator::InplaceMultiply,
                         JitValue::Int(a),
                         JitValue::Int(b),
-                    ) => JitValue::Int(self.builder.ins().imul(a, b)),
+                    ) => {
+                        let (out, carry) = self.builder.ins().smul_overflow(a, b);
+                        self.bail_if(carry, bail);
+                        JitValue::Int(out)
+                    }
                     (
                         BinaryOperator::Remainder | BinaryOperator::InplaceRemainder,
                         JitValue::Int(a),
@@ -478,12 +676,10 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                         JitValue::Int(b),
                     ) => {
                         // Shifts throw an exception if we have a negative shift count
-                        // Remove all bits except the sign bit, and trap if its 1 (i.e. negative).
+                        // Remove all bits except the sign bit, and let the interpreter raise
+                        // it if its 1 (i.e. negative).
                         let sign = self.builder.ins().ushr_imm_u(b, 63);
-                        self.builder.ins().trapnz(
-                            sign,
-                            TrapCode::user(CustomTrapCode::NegativeShiftCount as u8).unwrap(),
-                        );
+                        self.bail_if(sign, bail);
 
                         let out =
                             if matches!(op, BinaryOperator::Lshift | BinaryOperator::InplaceLshift)
@@ -602,6 +798,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                     }
                     args.push(arg.into_value().ok_or(JitCompileError::NotSupported)?);
                 }
+                args.push(self.bail_ctx);
 
                 // Pop self_or_null (should be Null for JIT-compiled recursive calls)
                 let self_or_null = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
@@ -627,6 +824,8 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                             (Some(ty), Some(val)) => JitValue::from_type_and_value(ty, val),
                             _ => return Err(JitCompileError::NotSupported),
                         };
+                        let caches = instruction.cache_entries() as u32;
+                        let val = self.check_callee(val, offset + 1 + caches);
                         self.stack.push(val);
 
                         Ok(())
@@ -707,10 +906,9 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                     _ => Err(JitCompileError::NotSupported),
                 }
             }
-            Instruction::ExtendedArg
-            | Instruction::Cache
-            | Instruction::MakeCell { .. }
-            | Instruction::CopyFreeVars { .. } => Ok(()),
+            Instruction::ExtendedArg | Instruction::Cache | Instruction::CopyFreeVars { .. } => {
+                Ok(())
+            }
 
             Instruction::JumpBackward { .. }
             | Instruction::JumpBackwardNoInterrupt { .. }
@@ -887,11 +1085,12 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                 Ok(())
             }
             Instruction::UnaryNegative => {
+                let bail = self.bail_block(offset);
                 match self.stack.pop().ok_or(JitCompileError::BadBytecode)? {
                     JitValue::Int(val) => {
                         // Compile minus as 0 - val.
                         let zero = self.builder.ins().iconst(types::I64, 0);
-                        let out = self.compile_sub(zero, val);
+                        let out = self.compile_sub(zero, val, bail);
                         self.stack.push(JitValue::Int(out));
                         Ok(())
                     }
@@ -917,9 +1116,65 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         }
     }
 
-    fn compile_sub(&mut self, a: Value, b: Value) -> Value {
+    /// After a call that returned `result`: if the callee bailed out, have
+    /// `resume_callee` finish it. Returns the result to continue with, or
+    /// leaves the function at `next_offset` if the callee's outcome can't be
+    /// used here. The callee and its arguments must be popped already.
+    ///
+    /// Used after every recursive call.
+    fn check_callee(&mut self, result: JitValue, next_offset: u32) -> JitValue {
+        let resume_block = self.builder.create_block();
+        self.builder.set_cold_block(resume_block);
+        let continue_block = self.builder.create_block();
+
+        // The result is passed as a parameter, as it comes from two places.
+        let direct = result.clone().into_value();
+        let ty = direct.map(|val| self.builder.func.dfg.value_type(val));
+        let merged = ty.map(|ty| self.builder.append_block_param(continue_block, ty));
+
+        let status = self.builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.bail_ctx,
+            bailout::STATUS_OFFSET,
+        );
+        let args: Vec<_> = direct.map(BlockArg::from).into_iter().collect();
+        self.builder
+            .ins()
+            .brif(status, resume_block, &[], continue_block, &args);
+
+        self.builder.switch_to_block(resume_block);
+        let call = self.builder.ins().call(self.resume_ref, &[self.bail_ctx]);
+        let has_result = self.builder.inst_results(call)[0];
+        let resumed = ty.map(|ty| {
+            let ptr_ty = self.builder.func.dfg.value_type(self.bail_ctx);
+            let slots = self.builder.ins().load(
+                ptr_ty,
+                MemFlagsData::trusted(),
+                self.bail_ctx,
+                bailout::SLOTS_OFFSET,
+            );
+            self.builder
+                .ins()
+                .load(ty, MemFlagsData::trusted(), slots, 0)
+        });
+        let args: Vec<_> = resumed.map(BlockArg::from).into_iter().collect();
+        let bail = self.bail_block(next_offset);
+        self.builder
+            .ins()
+            .brif(has_result, continue_block, &args, bail.block, &[]);
+        self.bail_blocks.push(bail);
+
+        self.builder.switch_to_block(continue_block);
+        merged.map_or(JitValue::None, |val| result.new_of_same_type(val))
+    }
+
+    /// Computes `a - b`, or leaves the function through `bail` if that overflows.
+    ///
+    /// Used for subtraction and for negation, which is compiled as `0 - a`.
+    fn compile_sub(&mut self, a: Value, b: Value, bail: BailBlock) -> Value {
         let (out, carry) = self.builder.ins().ssub_overflow(a, b);
-        self.builder.ins().trapnz(carry, TrapCode::INTEGER_OVERFLOW);
+        self.bail_if(carry, bail);
         out
     }
 

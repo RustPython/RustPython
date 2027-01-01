@@ -1,14 +1,18 @@
+mod bailout;
 mod instructions;
 
 extern crate alloc;
 
 use alloc::fmt;
+use bailout::{BailContext, BailTable};
 use core::mem::ManuallyDrop;
 use cranelift::prelude::*;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleError};
 use instructions::FunctionCompiler;
 use rustpython_compiler_core::bytecode;
+
+pub use bailout::{Bailout, Outcome, Resumed, StackValue};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -36,6 +40,9 @@ pub enum JitArgumentError {
     WrongNumberOfArguments,
 }
 
+/// The name compiled code calls [`bailout::resume_callee`] by.
+const RESUME_CALLEE: &str = "rustpython_jit_resume_callee";
+
 struct Jit {
     builder_context: FunctionBuilderContext,
     ctx: codegen::Context,
@@ -44,8 +51,9 @@ struct Jit {
 
 impl Jit {
     fn new() -> Self {
-        let builder = JITBuilder::new(cranelift_module::default_libcall_names())
+        let mut builder = JITBuilder::new(cranelift_module::default_libcall_names())
             .expect("Failed to build JITBuilder");
+        builder.symbol(RESUME_CALLEE, bailout::resume_callee as *const u8);
         let module = JITModule::new(builder);
         Self {
             builder_context: FunctionBuilderContext::new(),
@@ -59,11 +67,14 @@ impl Jit {
         bytecode: &bytecode::CodeObject<C>,
         args: &[JitType],
         ret: Option<JitType>,
-    ) -> Result<(FuncId, JitSig), JitCompileError> {
+    ) -> Result<(FuncId, JitSig, BailTable), JitCompileError> {
+        let ptr_ty = self.module.target_config().pointer_type();
         for arg in args {
             let arg = arg.to_cranelift().ok_or(JitCompileError::NotSupported)?;
             self.ctx.func.signature.params.push(AbiParam::new(arg));
         }
+        // The `BailContext`, after the arguments.
+        self.ctx.func.signature.params.push(AbiParam::new(ptr_ty));
 
         if let Some(ret) = ret.as_ref().and_then(JitType::to_cranelift) {
             self.ctx.func.signature.returns.push(AbiParam::new(ret));
@@ -77,23 +88,34 @@ impl Jit {
 
         let func_ref = self.module.declare_func_in_func(id, &mut self.ctx.func);
 
+        let mut resume_sig = self.module.make_signature();
+        resume_sig.params.push(AbiParam::new(ptr_ty));
+        resume_sig.returns.push(AbiParam::new(types::I8));
+        let resume_id =
+            self.module
+                .declare_function(RESUME_CALLEE, Linkage::Import, &resume_sig)?;
+        let resume_ref = self
+            .module
+            .declare_func_in_func(resume_id, &mut self.ctx.func);
+
         let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.builder_context);
         let entry_block = builder.create_block();
         builder.append_block_params_for_function_params(entry_block);
         builder.switch_to_block(entry_block);
 
-        let sig = {
+        let (sig, bails) = {
             let mut compiler = FunctionCompiler::new(
                 &mut builder,
                 bytecode.varnames.len(),
                 args,
                 ret,
                 entry_block,
+                resume_ref,
             );
 
             compiler.compile(func_ref, bytecode)?;
 
-            compiler.sig
+            (compiler.sig, compiler.bails)
         };
 
         builder.seal_all_blocks();
@@ -109,12 +131,13 @@ impl Jit {
 
         let entry = self.build_entry(bytecode.obj_name.as_ref(), id, &body_sig, &sig)?;
 
-        Ok((entry, sig))
+        Ok((entry, sig, bails))
     }
 
-    /// Builds the function Rust calls, `entry(args, out)`: it loads each
+    /// Builds the function Rust calls, `entry(args, out, bail_ctx)`: it loads each
     /// argument from its slot in `args`, calls the body with its native
-    /// signature, and stores each result in its slot in `out`.
+    /// signature, and stores each result in its slot in `out`. `bail_ctx` is passed
+    /// on to the body.
     fn build_entry(
         &mut self,
         name: &str,
@@ -124,8 +147,9 @@ impl Jit {
     ) -> Result<FuncId, JitCompileError> {
         let ptr_ty = self.module.target_config().pointer_type();
         let mut entry_sig = self.module.make_signature();
-        entry_sig.params.push(AbiParam::new(ptr_ty));
-        entry_sig.params.push(AbiParam::new(ptr_ty));
+        for _ in 0..3 {
+            entry_sig.params.push(AbiParam::new(ptr_ty));
+        }
 
         let id = self.module.declare_function(
             &format!("jit_{name}_entry"),
@@ -140,12 +164,12 @@ impl Jit {
         let block = builder.create_block();
         builder.append_block_params_for_function_params(block);
         builder.switch_to_block(block);
-        let (args_ptr, out_ptr) = match *builder.block_params(block) {
-            [args_ptr, out_ptr] => (args_ptr, out_ptr),
-            _ => unreachable!("the entry signature must have two parameters"),
+        let (args_ptr, out_ptr, bail_ctx) = match *builder.block_params(block) {
+            [args_ptr, out_ptr, bail_ctx] => (args_ptr, out_ptr, bail_ctx),
+            _ => unreachable!("the entry signature must have three parameters"),
         };
 
-        let mut args = Vec::with_capacity(sig.args.len());
+        let mut args = Vec::with_capacity(sig.args.len() + 1);
         for (i, ty) in sig.args.iter().enumerate() {
             let ty = ty.to_cranelift().ok_or(JitCompileError::NotSupported)?;
             let offset = slot_offset(i)?;
@@ -155,6 +179,8 @@ impl Jit {
                     .load(ty, MemFlagsData::trusted(), args_ptr, offset),
             );
         }
+
+        args.push(bail_ctx);
 
         let body_sig_ref = builder.import_signature(body_sig.clone());
         let callee = builder.ins().func_addr(ptr_ty, body_ref);
@@ -194,21 +220,27 @@ pub fn compile<C: bytecode::Constant>(
 ) -> Result<CompiledCode, JitCompileError> {
     let mut jit = Jit::new();
 
-    let (id, sig) = jit.build_function(bytecode, args, ret)?;
+    let (id, sig, bails) = jit.build_function(bytecode, args, ret)?;
 
     jit.module.finalize_definitions()?;
 
     let code = jit.module.get_finalized_function(id);
     Ok(CompiledCode {
         sig,
+        bails,
         code,
         module: ManuallyDrop::new(jit.module),
     })
 }
 
 /// How compiled code is entered: `args` points at one slot per argument, in
-/// order, and `out` at one slot per result.
-type JitEntry = unsafe extern "C" fn(args: *const UnTypedAbiValue, out: *mut UnTypedAbiValue);
+/// order, and `out` at one slot per result. If the function bails out, `bail_ctx`
+/// says so and `out` holds no result.
+type JitEntry = unsafe extern "C" fn(
+    args: *const UnTypedAbiValue,
+    out: *mut UnTypedAbiValue,
+    bail_ctx: *mut BailContext<'_>,
+);
 
 /// The size of one argument or result slot, a `UnTypedAbiValue`.
 const SLOT_SIZE: i32 = 8;
@@ -216,6 +248,7 @@ const _: () = assert!(core::mem::size_of::<UnTypedAbiValue>() == SLOT_SIZE as us
 
 pub struct CompiledCode {
     sig: JitSig,
+    bails: BailTable,
     /// The entry wrapper, a `JitEntry`.
     code: *const u8,
     module: ManuallyDrop<JITModule>,
@@ -226,7 +259,25 @@ impl CompiledCode {
         ArgsBuilder::new(self)
     }
 
-    pub fn invoke(&self, args: &[AbiValue]) -> Result<Option<AbiValue>, JitArgumentError> {
+    /// Whether `value` is of the type this function returns, so that
+    /// [`Resumed::Value`] can take it.
+    #[must_use]
+    pub fn returns(&self, value: Option<&AbiValue>) -> bool {
+        self.sig.returns(value)
+    }
+
+    /// Runs the compiled code. If a recursive call inside it bails out,
+    /// `resume` has to finish that call. If the outermost call bails out, the
+    /// outcome is the state to continue from.
+    ///
+    /// `resume` must not panic, and may only return a [`Resumed::Value`] that
+    /// [`CompiledCode::returns`] accepts. It is called from compiled code, which
+    /// can't be unwound, so either mistake aborts the process.
+    pub fn invoke(
+        &self,
+        args: &[AbiValue],
+        resume: &mut dyn FnMut(Bailout) -> Resumed,
+    ) -> Result<Outcome, JitArgumentError> {
         if self.sig.args.len() != args.len() {
             return Err(JitArgumentError::WrongNumberOfArguments);
         }
@@ -238,26 +289,47 @@ impl CompiledCode {
             .zip(args.iter())
             .map(|(ty, val)| type_check(ty, val).map(|_| UnTypedAbiValue::from_typed(val)))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(unsafe { self.invoke_raw(&slots) })
+        // SAFETY: the number and types of the arguments were checked above.
+        Ok(unsafe { self.invoke_raw(slots, resume) })
     }
 
+    /// Runs the entry wrapper with a new `BailContext`, and turns what it leaves
+    /// there or in its result slot into an `Outcome`.
+    ///
+    /// Used by `CompiledCode::invoke` and `Args::invoke`, which check the
+    /// arguments and convert them to slots.
+    ///
     /// # Safety
     ///
     /// `args` must hold one slot per argument, each of the argument's type.
-    unsafe fn invoke_raw(&self, args: &[UnTypedAbiValue]) -> Option<AbiValue> {
+    unsafe fn invoke_raw(
+        &self,
+        mut args: Vec<UnTypedAbiValue>,
+        resume: &mut dyn FnMut(Bailout) -> Resumed,
+    ) -> Outcome {
         debug_assert_eq!(args.len(), self.sig.args.len());
+        // The bail buffer follows the arguments, to allocate only once.
+        let nargs = args.len();
+        args.resize(nargs + self.bails.slot_count, UnTypedAbiValue { int: 0 });
+        let (args, bail_slots) = args.split_at_mut(nargs);
+        let mut bail_ctx = BailContext::new(bail_slots, &self.bails, &self.sig, resume);
         // SAFETY: `code` is the entry wrapper `build_entry` generated, which has
         // the `JitEntry` signature.
         let entry = unsafe { core::mem::transmute::<*const u8, JitEntry>(self.code) };
         let mut out = [UnTypedAbiValue { int: 0 }];
         // SAFETY: the entry reads one slot per argument, which the caller
         // provides, and writes at most one result, for which `out` has room.
-        unsafe { entry(args.as_ptr(), out.as_mut_ptr()) };
-        match self.sig.ret.as_ref() {
+        // `bail_ctx` was made for this code.
+        unsafe { entry(args.as_ptr(), out.as_mut_ptr(), &raw mut bail_ctx) };
+        // SAFETY: only this code ran with `bail_ctx`.
+        if let Some(bailout) = unsafe { bail_ctx.take_bailout() } {
+            return Outcome::Bailed(bailout);
+        }
+        Outcome::Returned(match self.sig.ret.as_ref() {
             Some(JitType::None) | None => None,
             // SAFETY: the entry stored a value of the return type in `out[0]`.
             Some(ty) => Some(unsafe { out[0].to_typed(ty) }),
-        }
+        })
     }
 }
 
@@ -449,15 +521,17 @@ pub struct Args<'a> {
 }
 
 impl Args<'_> {
+    /// Runs the compiled code with these arguments, which are checked already.
+    /// For `resume` and the outcome, see [`CompiledCode::invoke`].
     #[must_use]
-    pub fn invoke(&self) -> Option<AbiValue> {
-        let slots: Vec<_> = self
+    pub fn invoke(&self, resume: &mut dyn FnMut(Bailout) -> Resumed) -> Outcome {
+        let slots = self
             .values
             .iter()
             .map(UnTypedAbiValue::from_typed)
             .collect();
         // SAFETY: `ArgsBuilder::set` checked every value against its argument's
         // type, and `into_args` that all of them are set.
-        unsafe { self.code.invoke_raw(&slots) }
+        unsafe { self.code.invoke_raw(slots, resume) }
     }
 }
