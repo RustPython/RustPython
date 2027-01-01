@@ -5957,3 +5957,54 @@ def test_textio_position_after_caught_reinitialization():
 
 
 test_textio_position_after_caught_reinitialization()
+
+
+def test_textio_lifecycle_after_caught_reinitialization():
+    class Raw(BytesIO):
+        def __init__(self, callback):
+            super().__init__()
+            self.callback = callback
+            self.stream = None
+            self.caught = 0
+
+        def retry_init(self, callback):
+            if (
+                callback == self.callback
+                and self.stream is not None
+                and not self.caught
+            ):
+                with assert_raises(TypeError):
+                    self.stream.__init__(self, errors=42)
+                self.caught += 1
+
+        def flush(self):
+            super().flush()
+            self.retry_init("flush")
+
+        def write(self, data):
+            written = super().write(data)
+            self.retry_init("write")
+            return written
+
+    for method, kwargs in (
+        ("flush", {}),
+        ("close", {}),
+        ("detach", {}),
+        ("reconfigure", {"line_buffering": True}),
+        ("reconfigure", {"encoding": "latin-1"}),
+    ):
+        for callback in ("write", "flush"):
+            raw = Raw(callback)
+            stream = TextIOWrapper(raw, encoding="utf-8")
+            stream.write("a")
+            raw.stream = stream
+            result = getattr(stream, method)(**kwargs)
+            assert result is (raw if method == "detach" else None)
+            assert raw.caught == 1
+            assert raw.closed == (method == "close")
+            if not raw.closed:
+                assert raw.getvalue() == b"a"
+            raw.stream = None
+
+
+test_textio_lifecycle_after_caught_reinitialization()

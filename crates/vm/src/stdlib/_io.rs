@@ -4764,7 +4764,7 @@ mod _io {
 
             vm.call_method(self.as_object(), "flush", ())?;
             {
-                let mut data = self.lock(vm)?;
+                let mut data = self.lock_data(vm)?;
                 data.b2cratio = 0.0;
                 if let Some(newline) = newline {
                     data.newline = newline;
@@ -4772,7 +4772,7 @@ mod _io {
             }
 
             if change_codec {
-                let current_errors = self.lock(vm)?.errors.clone();
+                let current_errors = self.lock_data(vm)?.errors.clone();
                 // CPython validates Unicode types before checking the read buffer, but
                 // does not convert either name to UTF-8 until after flushing.
                 let encoding: Option<PyUtf8StrRef> = args
@@ -4816,7 +4816,7 @@ mod _io {
                 )?;
                 self.encoding.store(Some(encoding.clone().into()));
                 let _ = {
-                    let mut data = self.lock(vm)?;
+                    let mut data = self.lock_data(vm)?;
                     core::mem::replace(&mut data.errors, errors)
                 };
                 self.set_decoded_chars(None, vm)?;
@@ -4832,10 +4832,18 @@ mod _io {
         #[pymethod]
         fn detach(zelf: PyRef<TextIOWrapper>, vm: &VirtualMachine) -> PyResult {
             vm.call_method(zelf.as_object(), "flush", ())?;
-            let _data = zelf.lock(vm)?;
-            let buffer = text_buffer(&zelf.buffer, vm)?;
-            zelf.buffer.store(None);
-            Ok(buffer)
+            // Transfer the current buffer, including one retained after a
+            // failed initialization during the flush. Do not publish Partial.
+            let mut state = zelf.lock_opt(vm)?;
+            match &mut *state {
+                TextIOState::Ready(_) => zelf
+                    .buffer
+                    .store(None)
+                    .ok_or_else(|| vm.new_value_error("underlying buffer has been detached")),
+                TextIOState::Partial { buffer, .. } => buffer
+                    .take()
+                    .ok_or_else(|| vm.new_value_error("I/O operation on uninitialized object")),
+            }
         }
 
         #[pymethod]
@@ -5483,7 +5491,7 @@ mod _io {
                 data.telling = data.seekable;
             }
             self.write_pending(vm)?;
-            let buffer = text_buffer(&self.buffer, vm)?;
+            let buffer = self.buffer_access_safe(vm)?;
             vm.call_method(&buffer, "flush", ())
         }
 
@@ -5712,22 +5720,31 @@ mod _io {
                 return Err(vm.new_value_error("underlying buffer has been detached"));
             };
             drop(_textio);
-            if file_closed(&buffer, vm)? {
+            let closed = file_closed(&buffer, vm)?;
+            drop(buffer);
+            if closed {
                 return Ok(vm.ctx.none());
             }
             // https://github.com/python/cpython/issues/142594
             // The file_closed() check above may have triggered a reentrant
             // call to detach() via a custom `closed` property.
             // If so, the buffer is now detached and we should return early.
-            if zelf.buffer.deref().is_none() {
+            let detached = {
+                let state = zelf.lock_opt(vm)?;
+                matches!(&*state, TextIOState::Ready(_)) && zelf.buffer.deref().is_none()
+            };
+            if detached {
                 return Ok(vm.ctx.none());
             }
             if zelf._finalizing.load(Ordering::Relaxed) {
                 // _dealloc_warn: delegate to buffer._dealloc_warn(source)
-                let _ = vm.call_method(&buffer, "_dealloc_warn", (zelf.as_object().to_owned(),));
+                let _ = zelf.buffer_access_safe(vm).and_then(|buffer| {
+                    vm.call_method(&buffer, "_dealloc_warn", (zelf.as_object().to_owned(),))
+                });
             }
             let flush_res = vm.call_method(zelf.as_object(), "flush", ()).map(drop);
-            let close_res = text_buffer(&zelf.buffer, vm)
+            let close_res = zelf
+                .buffer_access_safe(vm)
                 .and_then(|buffer| vm.call_method(&buffer, "close", ()));
             exception_chain(flush_res, close_res)
         }
