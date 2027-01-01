@@ -291,6 +291,37 @@ def test_isolated_command_mounts_only_private_snapshot(tmp_path):
     assert not any("RUSTPYTHONPATH=" in part for part in command)
 
 
+@pytest.mark.parametrize(
+    "name", ["test_calendar", "test_platform", "test_strptime", "test_time"]
+)
+def test_executable_readers_receive_private_executable(tmp_path, monkeypatch, name):
+    source = tmp_path / "source"
+    source.mkdir()
+    module = source / runner.WASI_MODULE
+    module.parent.mkdir(parents=True)
+    module.write_bytes(b"executable")
+    monkeypatch.setattr(runner, "ROOT", source)
+    monkeypatch.setattr(runner, "copy_sources", lambda snapshot, stdlib: snapshot)
+
+    def run(command, **kwargs):
+        snapshot = kwargs["cwd"]
+        executable = snapshot / runner.WASI_MODULE.name
+        assert str(executable) in command
+        assert executable.read_bytes() == module.read_bytes()
+        assert executable != module
+        assert [
+            command[i + 1] for i, value in enumerate(command) if value == "--volume"
+        ] == [str(snapshot)]
+        return subprocess.CompletedProcess(
+            command, 0, "Total tests: run=1\nWASI_LIB_TEST_EXECUTED=1\n"
+        )
+
+    monkeypatch.setattr(runner.subprocess, "run", run)
+    state, _ = runner.run_suite(name, tmp_path, 60, Path("Lib"))
+    assert state == "passed"
+    assert sorted(tmp_path.iterdir()) == [source]
+
+
 def test_disposable_sources_are_not_shared(tmp_path, monkeypatch):
     source = tmp_path / "source"
     (source / "Lib").mkdir(parents=True)
