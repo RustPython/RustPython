@@ -884,7 +884,7 @@ unsafe impl Sync for WaitCallbackData {}
 
 unsafe extern "system" fn post_to_queue_callback(
     parameter: *mut core::ffi::c_void,
-    timer_or_wait_fired: bool,
+    timer_or_wait_fired: u8,
 ) {
     let raw_ptr = parameter as *const WaitCallbackData;
     let data = unsafe { Arc::from_raw(raw_ptr) };
