@@ -2181,8 +2181,7 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
                         .map(|action| (hint, action))
                 }))
                 .min_by_key(|(_, action)| action.0)
-                .map(|(hint, _)| hint)
-                .unwrap_or(first)
+                .map_or(first, |(hint, _)| hint)
         } else {
             first
         }
