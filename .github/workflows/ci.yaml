@@ -389,7 +389,7 @@ jobs:
           cargo build --target-dir target --manifest-path example_projects/frozen_stdlib/Cargo.toml
           # The outer example's manifest intentionally has no parking_lot patch.
           # Check a threaded host-enabled embedder without requesting fork.
-          cargo check --target-dir target --manifest-path example_projects/barebone/Cargo.toml --features rustpython-vm/threading,rustpython-vm/host_env
+          cargo check --target-dir target --manifest-path example_projects/barebone/Cargo.toml --features rustpython-vm/threading,rustpython-vm/host_env,rustpython-vm/compiler
 
       - name: Run example projects
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
