@@ -51,7 +51,7 @@ jobs:
       - name: Run cargo-llvm-cov with Python test suite.
         id: python-suite
         # One worker at a time, with a fresh process for each test module.
-        run: cargo llvm-cov --no-report run -- -m test -j 1 -u all --slowest --fail-env-changed
+        run: cargo llvm-cov --no-report run --features fork -- -m test -j 1 -u all --slowest --fail-env-changed
         continue-on-error: true
 
       - name: Prepare code coverage data

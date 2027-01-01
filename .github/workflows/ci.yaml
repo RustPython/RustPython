@@ -404,9 +404,19 @@ jobs:
           # Default build uses the embedder-compatible, no-fork API surface.
           target/debug/rustpython -c 'import os; assert not hasattr(os, "fork"); assert not hasattr(os, "forkpty"); assert not hasattr(os, "register_at_fork")'
           target/debug/rustpython -c 'import subprocess, sys; subprocess.run([sys.executable, "-c", "pass"], check=True)'
+          target/debug/rustpython extra_tests/snippets/stdlib_multiprocessing_fork_sharer.py
           target/debug/rustpython - <<'PY'
+          import pty
           import subprocess
           import sys
+          from unittest.mock import patch
+          with patch.object(pty, "openpty", side_effect=AssertionError("allocated PTY without fork")):
+              try:
+                  pty.fork()
+              except AttributeError:
+                  pass
+              else:
+                  raise AssertionError("pty.fork must require fork support")
           try:
               subprocess.run([sys.executable, "-c", "pass"], preexec_fn=lambda: None)
           except RuntimeError as exc:
