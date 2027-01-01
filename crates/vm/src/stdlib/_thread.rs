@@ -1728,7 +1728,7 @@ pub(crate) mod _thread {
     }
 
     /// Reset a parking_lot::Mutex to unlocked state after fork.
-    #[cfg(all(unix, feature = "host_env"))]
+    #[cfg(all(unix, feature = "host_env", feature = "fork"))]
     fn reinit_parking_lot_mutex<T: ?Sized>(mutex: &parking_lot::Mutex<T>) {
         unsafe { rustpython_common::lock::zero_reinit_after_fork(mutex.raw()) };
     }
@@ -1736,7 +1736,7 @@ pub(crate) mod _thread {
     /// Reset a parking_lot::Condvar after fork.
     ///
     /// `notify_all()` would unpark waiters that did not survive the fork.
-    #[cfg(all(unix, feature = "host_env"))]
+    #[cfg(all(unix, feature = "host_env", feature = "fork"))]
     fn reinit_parking_lot_condvar(cvar: &parking_lot::Condvar) {
         unsafe { rustpython_common::lock::zero_reinit_after_fork(cvar) };
     }
