@@ -5,7 +5,7 @@
 pub(crate) use _io::new_sandbox_stdin_raw;
 pub(crate) use _io::{bytesio_buffer_owner, module_def};
 
-#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+#[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
 pub(crate) use _io::reinit_std_streams_after_fork;
 
 cfg_select! {
@@ -7718,7 +7718,7 @@ mod _io {
     ///
     /// Must only be called from the single-threaded child process immediately
     /// after `fork()`, before any other thread is created.
-    #[cfg(all(unix, feature = "threading", feature = "host_env"))]
+    #[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
     pub(crate) unsafe fn reinit_std_streams_after_fork(vm: &VirtualMachine) {
         for name in ["stdin", "stdout", "stderr"] {
             let Ok(stream) = vm.sys_module.get_attr(name, vm) else {
@@ -7728,7 +7728,7 @@ mod _io {
         }
     }
 
-    #[cfg(all(unix, feature = "threading", feature = "host_env"))]
+    #[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
     fn reinit_io_locks(obj: &PyObject) {
         use crate::common::lock::reinit_thread_mutex_after_fork;
 

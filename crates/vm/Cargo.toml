@@ -24,6 +24,8 @@ flame-it = ["flame", "flamer"]
 freeze-stdlib = ["encodings"]
 jit = ["rustpython-jit"]
 threading = ["rustpython-common/threading", "dep:parking_lot_core"]
+# Opt in to fork-child repair; see the workspace parking_lot_core patch.
+fork = []
 gc = []
 compiler = ["parser", "codegen", "rustpython-compiler"]
 ast = ["ruff_python_ast", "ruff_text_size"]

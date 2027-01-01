@@ -61,7 +61,7 @@ mod lock {
         bump_depth();
     }
 
-    #[cfg(all(unix, feature = "host_env"))]
+    #[cfg(all(unix, feature = "host_env", feature = "fork"))]
     pub(super) fn release_lock_after_fork_parent() {
         if IMP_LOCK.is_locked() && IMP_LOCK.is_owned_by_current_thread() {
             unsafe { IMP_LOCK.unlock() };
@@ -78,7 +78,7 @@ mod lock {
     /// # Safety
     ///
     /// Must only be called from single-threaded child after fork().
-    #[cfg(all(unix, feature = "host_env"))]
+    #[cfg(all(unix, feature = "host_env", feature = "fork"))]
     pub(crate) unsafe fn reinit_after_fork() {
         let depth = IMP_LOCK_DEPTH.with(Cell::get);
         unsafe { rustpython_common::lock::zero_reinit_after_fork(&IMP_LOCK) };
@@ -90,7 +90,7 @@ mod lock {
     /// Restore the child's import lock, then drop the extra hold taken
     /// before `fork()`. Nested `imp.acquire_lock()` holds stay so the
     /// child's `release_lock()` can unwind them.
-    #[cfg(all(unix, feature = "host_env"))]
+    #[cfg(all(unix, feature = "host_env", feature = "fork"))]
     pub(super) unsafe fn after_fork_child_reinit_and_release() {
         unsafe { reinit_after_fork() };
         if IMP_LOCK.is_locked() && IMP_LOCK.is_owned_by_current_thread() {
@@ -106,22 +106,22 @@ mod lock {
 /// wait honors a concurrent stop-the-world request instead of pinning this
 /// thread attached on IMP_LOCK; re-attach completes before `stop_the_world`, so
 /// the fork requester protocol is unaffected.
-#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+#[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
 pub(crate) fn acquire_imp_lock_for_fork(vm: &VirtualMachine) {
     vm.allow_threads(lock::acquire_lock_for_fork);
 }
 
-#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+#[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
 pub(crate) fn release_imp_lock_after_fork_parent() {
     lock::release_lock_after_fork_parent();
 }
 
-#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+#[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
 pub(crate) unsafe fn reinit_imp_lock_after_fork() {
     unsafe { lock::reinit_after_fork() }
 }
 
-#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+#[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
 pub(crate) unsafe fn after_fork_child_imp_lock_release() {
     unsafe { lock::after_fork_child_reinit_and_release() }
 }

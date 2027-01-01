@@ -615,6 +615,7 @@ pub mod module {
         )
     }
 
+    #[cfg(feature = "fork")]
     #[derive(FromArgs)]
     struct RegisterAtForkArgs {
         #[pyarg(named, optional)]
@@ -625,6 +626,7 @@ pub mod module {
         after_in_parent: OptionalArg<PyObjectRef>,
     }
 
+    #[cfg(feature = "fork")]
     impl RegisterAtForkArgs {
         fn into_validated(
             self,
@@ -658,6 +660,7 @@ pub mod module {
         }
     }
 
+    #[cfg(feature = "fork")]
     #[pyfunction]
     fn register_at_fork(args: RegisterAtForkArgs, vm: &VirtualMachine) -> PyResult<()> {
         let (before, after_in_parent, after_in_child) = args.into_validated(vm)?;
@@ -674,6 +677,7 @@ pub mod module {
         Ok(())
     }
 
+    #[cfg(feature = "fork")]
     fn run_at_forkers(mut funcs: Vec<PyObjectRef>, reversed: bool, vm: &VirtualMachine) {
         if !funcs.is_empty() {
             if reversed {
@@ -691,12 +695,13 @@ pub mod module {
         }
     }
 
-    #[cfg(feature = "threading")]
+    #[cfg(all(feature = "fork", feature = "threading"))]
     use crate::vm::stop_the_world::ForkStopTheWorld;
-    #[cfg(not(feature = "threading"))]
+    #[cfg(all(feature = "fork", not(feature = "threading")))]
     pub struct ForkStopTheWorld;
 
     /// `PyOS_BeforeFork`. Pass the result to the after-fork call of each process.
+    #[cfg(feature = "fork")]
     pub fn py_os_before_fork(vm: &VirtualMachine) -> ForkStopTheWorld {
         let before_forkers: Vec<PyObjectRef> = vm.state.before_forkers.lock().clone();
         // functions must be executed in reversed order as they are registered
@@ -722,6 +727,7 @@ pub mod module {
     /// # Safety
     /// Call only in the child, right after the `fork()` that `_stopped` was
     /// made for, while the calling thread is the only one.
+    #[cfg(feature = "fork")]
     pub unsafe fn py_os_after_fork_child(vm: &VirtualMachine, _stopped: &mut ForkStopTheWorld) {
         #[cfg(feature = "threading")]
         unsafe {
@@ -823,7 +829,7 @@ pub mod module {
     /// After fork(), only the calling thread survives. Any locks held by other
     /// (now-dead) threads would cause deadlocks. We unconditionally reset them
     /// to unlocked by zeroing the raw lock bytes.
-    #[cfg(all(unix, feature = "threading"))]
+    #[cfg(all(unix, feature = "threading", feature = "fork"))]
     fn reinit_locks_after_fork(vm: &VirtualMachine) {
         use rustpython_common::lock::reinit_mutex_after_fork;
 
@@ -870,7 +876,7 @@ pub mod module {
     ///
     /// # Safety
     /// Must only be called after `fork()` in the child, when no other threads exist.
-    #[cfg(all(unix, feature = "threading"))]
+    #[cfg(all(unix, feature = "threading", feature = "fork"))]
     fn reinit_other_interpreters_after_fork(vm: &VirtualMachine, stopped: &mut ForkStopTheWorld) {
         use rustpython_common::lock::reinit_mutex_after_fork;
 
@@ -911,6 +917,7 @@ pub mod module {
     }
 
     /// `PyOS_AfterFork_Parent`. Call also when `fork()` failed.
+    #[cfg(feature = "fork")]
     pub fn py_os_after_fork_parent(vm: &VirtualMachine, _stopped: &mut ForkStopTheWorld) {
         #[cfg(feature = "threading")]
         _stopped.restart();
@@ -924,12 +931,14 @@ pub mod module {
 
     /// Best-effort number of OS threads in this process.
     /// Returns <= 0 when unavailable.
+    #[cfg(feature = "fork")]
     fn get_number_of_os_threads() -> isize {
         rustpython_host_env::posix::get_number_of_os_threads()
     }
 
     /// Warn if forking from a multi-threaded process.
     /// `num_os_threads` should be captured before parent after-fork hooks run.
+    #[cfg(feature = "fork")]
     fn warn_if_multi_threaded(
         name: &str,
         num_os_threads: isize,
@@ -978,6 +987,7 @@ pub mod module {
         Ok(())
     }
 
+    #[cfg(feature = "fork")]
     #[pyfunction]
     fn fork(vm: &VirtualMachine) -> PyResult<i32> {
         if vm
@@ -1023,6 +1033,7 @@ pub mod module {
         }
     }
 
+    #[cfg(feature = "fork")]
     #[cfg(not(any(target_os = "redox", target_os = "wasi")))]
     #[pyfunction]
     fn forkpty(vm: &VirtualMachine) -> PyResult<(i32, i32)> {

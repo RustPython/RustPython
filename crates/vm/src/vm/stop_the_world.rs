@@ -114,7 +114,7 @@ impl Drop for StopTheWorldGroup {
 }
 
 /// The barrier of a fork, with child-only repair and deferred drops.
-#[cfg(all(unix, feature = "host_env"))]
+#[cfg(all(unix, feature = "host_env", feature = "fork"))]
 pub struct ForkStopTheWorld {
     // ThreadSlot owns Python exception/trace/profile references. Keep removed
     // slots alive until repair has finished and the permit is released.
@@ -125,7 +125,7 @@ pub struct ForkStopTheWorld {
     child_repair_incomplete: bool,
 }
 
-#[cfg(all(unix, feature = "host_env"))]
+#[cfg(all(unix, feature = "host_env", feature = "fork"))]
 impl ForkStopTheWorld {
     pub(crate) fn new() -> Self {
         let group = StopTheWorldGroup::new();
@@ -168,7 +168,7 @@ impl ForkStopTheWorld {
     }
 }
 
-#[cfg(all(unix, feature = "host_env"))]
+#[cfg(all(unix, feature = "host_env", feature = "fork"))]
 impl Drop for ForkStopTheWorld {
     fn drop(&mut self) {
         if self.child_repair_incomplete {

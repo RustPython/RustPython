@@ -143,7 +143,7 @@ impl GcGeneration {
     /// # Safety
     /// Must only be called after fork() in the child process when no other
     /// threads exist.
-    #[cfg(all(unix, feature = "threading"))]
+    #[cfg(all(unix, feature = "threading", feature = "fork"))]
     unsafe fn reinit_stats_after_fork(&self) {
         unsafe { crate::common::lock::reinit_mutex_after_fork(&self.stats) };
     }
@@ -351,7 +351,7 @@ impl GcListsTable {
     /// # Safety
     /// Must only be called after fork() in the child process when no other
     /// threads exist. The calling thread must NOT hold any of these locks.
-    #[cfg(all(unix, feature = "threading"))]
+    #[cfg(all(unix, feature = "threading", feature = "fork"))]
     unsafe fn reinit_after_fork(&self) {
         unsafe {
             crate::common::lock::reinit_mutex_after_fork(&self.alloc_lock);
@@ -378,7 +378,7 @@ fn gc_lists_table() -> &'static GcListsTable {
 /// # Safety
 /// Must only be called after fork() in the child process when no other
 /// threads exist. The calling thread must NOT hold any of these locks.
-#[cfg(all(unix, feature = "threading"))]
+#[cfg(all(unix, feature = "threading", feature = "fork"))]
 pub(crate) unsafe fn reinit_lists_after_fork() {
     unsafe { gc_lists_table().reinit_after_fork() };
 }
@@ -1394,7 +1394,7 @@ impl GcLists {
     /// # Safety
     /// Must only be called after fork() in the child process when no other
     /// threads exist. The calling thread must NOT hold any of these locks.
-    #[cfg(all(unix, feature = "threading"))]
+    #[cfg(all(unix, feature = "threading", feature = "fork"))]
     unsafe fn reinit_after_fork(&self) {
         use crate::common::lock::{reinit_mutex_after_fork, reinit_rwlock_after_fork};
 
@@ -1693,7 +1693,7 @@ impl GcInterpreterState {
     /// # Safety
     /// Must only be called after fork() in the child process when no other
     /// threads exist. The calling thread must NOT hold any of these locks.
-    #[cfg(all(unix, feature = "threading"))]
+    #[cfg(all(unix, feature = "threading", feature = "fork"))]
     pub unsafe fn reinit_after_fork(&self) {
         unsafe {
             self.lists.reinit_after_fork();

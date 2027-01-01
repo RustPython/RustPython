@@ -42,14 +42,14 @@ needed to prevent stack overflow on Windows):
 
 ```bash
 $ cd RustPython
-$ cargo run --release -- -c 'print("Hello, RustPython!")'
+$ cargo run --release --features fork -- -c 'print("Hello, RustPython!")'
 Hello, RustPython!
 ```
 
 Or use the interactive shell:
 
 ```bash
-$ cargo run --release
+$ cargo run --release --features fork
 Welcome to rustpython
 >>>>> 2+2
 4
@@ -61,10 +61,29 @@ NOTE: For windows users, please set `RUSTPYTHONPATH` environment variable as `Li
 You can also install and run RustPython with the following:
 
 ```bash
-$ cargo install --git https://github.com/RustPython/RustPython rustpython
+$ cargo install --git https://github.com/RustPython/RustPython --features fork rustpython
 $ rustpython
 Welcome to the magnificent Rust Python interpreter
 >>>>>
+```
+
+### Fork support on Unix
+
+The optional `fork` feature enables Python execution after a fork, including
+`os.fork()`, `os.forkpty()`, `os.register_at_fork()`, and subprocess
+`preexec_fn`. Official CLI builds enable it explicitly. Without this feature,
+ordinary subprocess execution (fork followed by exec with no Python callback)
+remains available.
+
+Threaded RustPython fork support requires the workspace's patched
+`parking_lot_core`. Cargo does not inherit a dependency's `[patch.crates-io]`
+section. Embedders that do not need Python execution in a fork child can omit
+`fork` and use the upstream registry dependency. Embedders opting into fork
+must add the same patch to their own root manifest:
+
+```toml
+[patch.crates-io]
+parking_lot_core = { git = "https://github.com/youknowone/parking_lot", branch = "rustpython" }
 ```
 
 ### venv
@@ -89,7 +108,7 @@ Once you've installed rustpython with SSL support, you can install pip by
 running:
 
 ```bash
-cargo install --git https://github.com/RustPython/RustPython
+cargo install --git https://github.com/RustPython/RustPython --features fork
 rustpython --install-pip
 ```
 

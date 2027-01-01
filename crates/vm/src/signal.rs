@@ -320,7 +320,7 @@ pub(crate) fn end_finalize_request() {
 
 /// Reset all signal trigger state after fork in child process.
 /// Stale triggers from the parent must not fire in the child.
-#[cfg(all(unix, feature = "host_env"))]
+#[cfg(all(unix, feature = "host_env", feature = "fork"))]
 pub(crate) fn clear_after_fork() {
     EVAL_BREAKER.remove(EvalBreakerFlag::Signal);
     for trigger in &TRIGGERS {

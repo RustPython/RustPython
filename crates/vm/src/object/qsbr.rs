@@ -243,6 +243,7 @@ mod threading {
         /// Only sound in the single-threaded post-fork child, before the
         /// surviving thread re-registers.
         #[cfg(unix)]
+        #[cfg(feature = "fork")]
         pub(crate) unsafe fn reset_after_fork(&self) {
             self.threads.lock().unwrap().clear();
             // SAFETY: single-threaded child, no concurrent reader exists.
