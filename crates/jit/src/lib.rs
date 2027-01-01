@@ -3,7 +3,7 @@ mod instructions;
 extern crate alloc;
 
 use alloc::fmt;
-use core::mem::ManuallyDrop;
+use core::{mem::ManuallyDrop, ptr::NonNull};
 use cranelift::prelude::*;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleError};
@@ -36,6 +36,98 @@ pub enum JitArgumentError {
     WrongNumberOfArguments,
 }
 
+/// Which Python object a number in compiled code is.
+///
+/// Compiled code works with plain numbers, but Python code can tell apart two
+/// objects that hold the same number. So each number has an id: the address of its
+/// object or, if compiled code has just computed the number and there is no object
+/// yet, an odd number that is used only once per call. `ObjectId::is_object` tells
+/// them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ObjectId(i64);
+
+impl ObjectId {
+    /// The id of an existing object. Compiled code never accesses the object, and
+    /// doesn't keep it alive.
+    ///
+    /// Used by the caller of compiled code, for arguments and `KnownObjects`.
+    #[must_use]
+    pub fn of_object<T>(object: NonNull<T>) -> Self {
+        let id = Self(object.as_ptr().expose_provenance() as i64);
+        assert!(id.is_object(), "objects must have even addresses");
+        id
+    }
+
+    /// Whether this is the id of an existing object, and so its address. Those are
+    /// even, because objects are aligned to more than one byte. The ids of numbers
+    /// without an object are odd, see `CallContext`.
+    ///
+    /// Everything that creates or reads an id relies on this rule.
+    const fn is_object(self) -> bool {
+        self.0 % 2 == 0
+    }
+
+    /// The object with this id, or `None` if it doesn't exist yet.
+    ///
+    /// Used by the caller of compiled code, to find out which object the result is.
+    #[must_use]
+    pub fn object<T>(self) -> Option<NonNull<T>> {
+        if !self.is_object() {
+            return None;
+        }
+        NonNull::new(core::ptr::with_exposed_provenance_mut(self.0 as usize))
+    }
+}
+
+/// The objects that compiled code can refer to without getting them as arguments.
+/// The caller passes them to [`compile`].
+pub struct KnownObjects<'a, C> {
+    /// Returns the id of a constant of the function.
+    pub constant_id: &'a dyn Fn(&C) -> ObjectId,
+    /// The ids of the ints that exist only once, in order. Compiled code reads from
+    /// this list.
+    pub small_ints: &'static [ObjectId],
+    /// The value of the first one.
+    pub min_small_int: i64,
+}
+
+impl<C> KnownObjects<'_, C> {
+    /// The id of `value`, if it is one of the small ints. Used for values that are
+    /// known at compile time.
+    fn small_int(&self, value: i64) -> Option<ObjectId> {
+        let index = value.checked_sub(self.min_small_int)?;
+        self.small_ints.get(usize::try_from(index).ok()?).copied()
+    }
+}
+
+/// What all compiled functions in one call from Rust share. Each passes the pointer
+/// to it on to the functions it calls.
+#[repr(C)]
+struct CallContext {
+    /// The id for the next number that is computed.
+    next_id: i64,
+}
+
+impl CallContext {
+    const NEXT_ID: i32 = core::mem::offset_of!(Self, next_id) as i32;
+    const FIRST_ID: i64 = 1;
+    const ID_STEP: i64 = 2;
+
+    /// The context for a new call from Rust. Used by both `invoke` methods.
+    const fn new() -> Self {
+        Self {
+            next_id: Self::FIRST_ID,
+        }
+    }
+}
+
+// No id from the counter may look like an object.
+const _: () = assert!(
+    !ObjectId(CallContext::FIRST_ID).is_object()
+        && !ObjectId(CallContext::FIRST_ID + CallContext::ID_STEP).is_object()
+);
+
 struct Jit {
     builder_context: FunctionBuilderContext,
     ctx: codegen::Context,
@@ -59,14 +151,23 @@ impl Jit {
         bytecode: &bytecode::CodeObject<C>,
         args: &[JitType],
         ret: Option<JitType>,
+        known_objects: &KnownObjects<'_, C>,
     ) -> Result<(FuncId, JitSig), JitCompileError> {
+        let ptr_ty = self.module.target_config().pointer_type();
+        let signature = &mut self.ctx.func.signature;
         for arg in args {
-            let arg = arg.to_cranelift().ok_or(JitCompileError::NotSupported)?;
-            self.ctx.func.signature.params.push(AbiParam::new(arg));
+            if *arg == JitType::None {
+                return Err(JitCompileError::NotSupported);
+            }
+            let params = arg.part_types().into_iter().flatten();
+            signature.params.extend(params.map(AbiParam::new));
         }
+        // The `CallContext`, after the arguments.
+        signature.params.push(AbiParam::new(ptr_ty));
 
-        if let Some(ret) = ret.as_ref().and_then(JitType::to_cranelift) {
-            self.ctx.func.signature.returns.push(AbiParam::new(ret));
+        if let Some(ret) = &ret {
+            let returns = ret.part_types().into_iter().flatten();
+            signature.returns.extend(returns.map(AbiParam::new));
         }
 
         let id = self.module.declare_function(
@@ -85,6 +186,7 @@ impl Jit {
         let sig = {
             let mut compiler = FunctionCompiler::new(
                 &mut builder,
+                known_objects,
                 bytecode.varnames.len(),
                 args,
                 ret,
@@ -112,9 +214,10 @@ impl Jit {
         Ok((entry, sig))
     }
 
-    /// Builds the function Rust calls, `entry(args, out)`: it loads each
-    /// argument from its slot in `args`, calls the body with its native
-    /// signature, and stores each result in its slot in `out`.
+    /// Builds the function Rust calls, `entry(args, out, context)`: it loads each
+    /// argument from its `Slots` in `args`, calls the body with its native
+    /// signature, and stores the result in `out`. `context` is passed on to the
+    /// body.
     fn build_entry(
         &mut self,
         name: &str,
@@ -124,8 +227,10 @@ impl Jit {
     ) -> Result<FuncId, JitCompileError> {
         let ptr_ty = self.module.target_config().pointer_type();
         let mut entry_sig = self.module.make_signature();
-        entry_sig.params.push(AbiParam::new(ptr_ty));
-        entry_sig.params.push(AbiParam::new(ptr_ty));
+        // The three parameters of `JitEntry`: `args`, `out` and `context`. All are pointers.
+        for _ in 0..3 {
+            entry_sig.params.push(AbiParam::new(ptr_ty));
+        }
 
         let id = self.module.declare_function(
             &format!("jit_{name}_entry"),
@@ -140,32 +245,33 @@ impl Jit {
         let block = builder.create_block();
         builder.append_block_params_for_function_params(block);
         builder.switch_to_block(block);
-        let (args_ptr, out_ptr) = match *builder.block_params(block) {
-            [args_ptr, out_ptr] => (args_ptr, out_ptr),
-            _ => unreachable!("the entry signature must have two parameters"),
+        let (args_ptr, out_ptr, context) = match *builder.block_params(block) {
+            [args_ptr, out_ptr, context] => (args_ptr, out_ptr, context),
+            _ => unreachable!("the entry signature must have three parameters"),
         };
 
-        let mut args = Vec::with_capacity(sig.args.len());
+        let mut args = Vec::with_capacity(body_sig.params.len());
         for (i, ty) in sig.args.iter().enumerate() {
-            let ty = ty.to_cranelift().ok_or(JitCompileError::NotSupported)?;
-            let offset = slot_offset(i)?;
-            args.push(
-                builder
-                    .ins()
-                    .load(ty, MemFlagsData::trusted(), args_ptr, offset),
-            );
+            let types = ty.part_types().ok_or(JitCompileError::NotSupported)?;
+            let start = Slots::offset(i)?;
+            args.extend(types.zip(Slots::OFFSETS).map(|(ty, offset)| {
+                let flags = MemFlagsData::trusted();
+                builder.ins().load(ty, flags, args_ptr, start + offset)
+            }));
         }
+        args.push(context);
 
         let body_sig_ref = builder.import_signature(body_sig.clone());
         let callee = builder.ins().func_addr(ptr_ty, body_ref);
         let call = builder.ins().call_indirect(body_sig_ref, callee, &args);
 
-        let results = builder.inst_results(call).to_vec();
-        for (j, result) in results.into_iter().enumerate() {
-            let offset = slot_offset(j)?;
-            builder
-                .ins()
-                .store(MemFlagsData::trusted(), result, out_ptr, offset);
+        let mut results = builder.inst_results(call).iter().copied();
+        let types = sig.ret.as_ref().and_then(JitType::part_types);
+        if let Some(result) = types.and_then(|types| types.take_from(&mut results)) {
+            for (value, offset) in result.zip(Slots::OFFSETS) {
+                let flags = MemFlagsData::trusted();
+                builder.ins().store(flags, value, out_ptr, offset);
+            }
         }
         builder.ins().return_(&[]);
 
@@ -179,22 +285,17 @@ impl Jit {
     }
 }
 
-/// The byte offset of slot `idx` in an argument or result array.
-fn slot_offset(idx: usize) -> Result<i32, JitCompileError> {
-    i32::try_from(idx)
-        .ok()
-        .and_then(|idx| idx.checked_mul(SLOT_SIZE))
-        .ok_or(JitCompileError::NotSupported)
-}
-
+/// Compiles a function with arguments of the types `args`. The result must not be
+/// called after one of the `known_objects` was freed.
 pub fn compile<C: bytecode::Constant>(
     bytecode: &bytecode::CodeObject<C>,
     args: &[JitType],
     ret: Option<JitType>,
+    known_objects: &KnownObjects<'_, C>,
 ) -> Result<CompiledCode, JitCompileError> {
     let mut jit = Jit::new();
 
-    let (id, sig) = jit.build_function(bytecode, args, ret)?;
+    let (id, sig) = jit.build_function(bytecode, args, ret, known_objects)?;
 
     jit.module.finalize_definitions()?;
 
@@ -206,13 +307,39 @@ pub fn compile<C: bytecode::Constant>(
     })
 }
 
-/// How compiled code is entered: `args` points at one slot per argument, in
-/// order, and `out` at one slot per result.
-type JitEntry = unsafe extern "C" fn(args: *const UnTypedAbiValue, out: *mut UnTypedAbiValue);
+/// How compiled code is entered: `args` points at the arguments, in order, and
+/// `out` at the place for the result.
+type JitEntry =
+    unsafe extern "C" fn(args: *const Slots, out: *mut Slots, context: *mut CallContext);
 
-/// The size of one argument or result slot, a `UnTypedAbiValue`.
-const SLOT_SIZE: i32 = 8;
-const _: () = assert!(core::mem::size_of::<UnTypedAbiValue>() == SLOT_SIZE as usize);
+/// An argument or result in memory, where Rust and the entry wrapper pass it to
+/// each other.
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct Slots {
+    value: UnTypedAbiValue,
+    /// Not used by compiled code for types that need no id.
+    object_id: i64,
+}
+
+impl Slots {
+    /// Where each part is, in bytes. Used by the entry wrapper.
+    const OFFSETS: JitValueParts<i32> = JitValueParts {
+        value: core::mem::offset_of!(Self, value) as i32,
+        object_id: Some(core::mem::offset_of!(Self, object_id) as i32),
+    };
+
+    /// The byte offset of argument `idx` in the array of arguments. Used to build
+    /// the entry wrapper.
+    fn offset(idx: usize) -> Result<i32, JitCompileError> {
+        let size = core::mem::size_of::<Self>();
+        // The end has to fit as well, because the offset of a part is added.
+        let end = idx.checked_add(1).and_then(|n| n.checked_mul(size));
+        end.and_then(|end| i32::try_from(end).ok())
+            .map(|end| end - size as i32)
+            .ok_or(JitCompileError::NotSupported)
+    }
+}
 
 pub struct CompiledCode {
     sig: JitSig,
@@ -226,38 +353,58 @@ impl CompiledCode {
         ArgsBuilder::new(self)
     }
 
+    /// Runs the compiled code with arguments that are all different objects, and
+    /// returns only the value of the result. [`Args::invoke`] also handles objects.
     pub fn invoke(&self, args: &[AbiValue]) -> Result<Option<AbiValue>, JitArgumentError> {
         if self.sig.args.len() != args.len() {
             return Err(JitArgumentError::WrongNumberOfArguments);
         }
 
-        let slots = self
-            .sig
-            .args
-            .iter()
-            .zip(args.iter())
-            .map(|(ty, val)| type_check(ty, val).map(|_| UnTypedAbiValue::from_typed(val)))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(unsafe { self.invoke_raw(&slots) })
+        let mut context = CallContext::new();
+        let mut builder = self.args_builder();
+        for (i, arg) in args.iter().enumerate() {
+            builder.set(i, arg.clone(), ObjectId(context.next_id))?;
+            context.next_id += CallContext::ID_STEP;
+        }
+        let args = builder.into_args().expect("all arguments are set");
+        // SAFETY: `ArgsBuilder::set` has checked the arguments.
+        Ok(unsafe { self.invoke_raw(&args.values, context) }.map(|(value, _)| value))
     }
 
+    /// Runs the entry wrapper. Used by both `invoke` methods.
+    ///
     /// # Safety
     ///
-    /// `args` must hold one slot per argument, each of the argument's type.
-    unsafe fn invoke_raw(&self, args: &[UnTypedAbiValue]) -> Option<AbiValue> {
+    /// `args` must hold one value per argument, each of the argument's type.
+    unsafe fn invoke_raw(
+        &self,
+        args: &[(AbiValue, ObjectId)],
+        mut context: CallContext,
+    ) -> Option<(AbiValue, Option<ObjectId>)> {
         debug_assert_eq!(args.len(), self.sig.args.len());
+        let args: Vec<_> = args
+            .iter()
+            .map(|(value, id)| Slots {
+                value: UnTypedAbiValue::from_typed(value),
+                object_id: id.0,
+            })
+            .collect();
         // SAFETY: `code` is the entry wrapper `build_entry` generated, which has
         // the `JitEntry` signature.
         let entry = unsafe { core::mem::transmute::<*const u8, JitEntry>(self.code) };
-        let mut out = [UnTypedAbiValue { int: 0 }];
-        // SAFETY: the entry reads one slot per argument, which the caller
-        // provides, and writes at most one result, for which `out` has room.
-        unsafe { entry(args.as_ptr(), out.as_mut_ptr()) };
-        match self.sig.ret.as_ref() {
-            Some(JitType::None) | None => None,
-            // SAFETY: the entry stored a value of the return type in `out[0]`.
-            Some(ty) => Some(unsafe { out[0].to_typed(ty) }),
-        }
+        let mut out = Slots {
+            value: UnTypedAbiValue { int: 0 },
+            object_id: 0,
+        };
+        // SAFETY: the entry reads the slots of each argument, which were filled
+        // above, and writes at most one result, for which `out` has room.
+        unsafe { entry(args.as_ptr(), &raw mut out, &raw mut context) };
+        let ty = self.sig.ret.as_ref()?;
+        let types = ty.part_types()?;
+        // SAFETY: the entry stored a value of the return type.
+        let value = unsafe { out.value.to_typed(ty) };
+        // The entry stored an id if the type has one.
+        Some((value, types.object_id.map(|_| ObjectId(out.object_id))))
     }
 }
 
@@ -276,13 +423,83 @@ pub enum JitType {
 }
 
 impl JitType {
-    fn to_cranelift(&self) -> Option<types::Type> {
-        match self {
-            Self::Int => Some(types::I64),
-            Self::Float => Some(types::F64),
-            Self::Bool => Some(types::I8),
-            Self::None => None,
+    /// The parts that compiled code has for a value of this type, and their native
+    /// types. None has no parts.
+    ///
+    /// This is the only place that says which types need an `ObjectId`. The
+    /// signatures of compiled functions, the variables of locals, the parameters of
+    /// blocks, the use of `Slots` and the ids of new values are derived from it.
+    const fn part_types(&self) -> Option<JitValueParts<types::Type>> {
+        let (value, object_id) = match self {
+            Self::Int => (types::I64, Some(types::I64)),
+            Self::Float => (types::F64, Some(types::I64)),
+            Self::Bool => (types::I8, None),
+            Self::None => return None,
+        };
+        Some(JitValueParts { value, object_id })
+    }
+}
+
+/// What compiled code has for one Python value. `T` says what about each part: its
+/// Cranelift type, the value itself, the variable that holds it or its place in
+/// memory.
+///
+/// As an iterator, it gives the parts that exist. That is their order as parameters
+/// and results of functions and blocks, and `take_from` reads them in the same
+/// order.
+#[derive(Debug, Clone, Copy)]
+struct JitValueParts<T> {
+    value: T,
+    /// For the `ObjectId` of the value. Only for types where the value alone doesn't
+    /// tell which object it is, because several objects can have the same one. The
+    /// id goes wherever the value goes, so that two numbers have the same id exactly
+    /// when they are the same Python object.
+    object_id: Option<T>,
+}
+
+impl<T> JitValueParts<T> {
+    /// The part that differs between any two objects of the same type: the id, or the
+    /// value if it has none. Used for `is`.
+    fn identity(self) -> T {
+        self.object_id.unwrap_or(self.value)
+    }
+
+    /// Applies `f` to each part. Used to create a variable or a block parameter for
+    /// each type.
+    fn map<U>(self, mut f: impl FnMut(T) -> U) -> JitValueParts<U> {
+        JitValueParts {
+            value: f(self.value),
+            object_id: self.object_id.map(f),
         }
+    }
+
+    /// Pairs each part with the same part of `other`, if both have it. Used to
+    /// assign values to variables, and to find the parts in `Slots`.
+    fn zip<U>(self, other: JitValueParts<U>) -> JitValueParts<(T, U)> {
+        JitValueParts {
+            value: (self.value, other.value),
+            object_id: self.object_id.zip(other.object_id),
+        }
+    }
+
+    /// Takes as many items from `items` as this has parts, the reverse of iterating.
+    /// `None` if there are too few. Used to read parameters and results.
+    fn take_from<U>(self, items: &mut impl Iterator<Item = U>) -> Option<JitValueParts<U>> {
+        let value = items.next()?;
+        let object_id = match self.object_id {
+            Some(_) => Some(items.next()?),
+            None => None,
+        };
+        Some(JitValueParts { value, object_id })
+    }
+}
+
+impl<T> IntoIterator for JitValueParts<T> {
+    type Item = T;
+    type IntoIter = core::iter::Chain<core::iter::Once<T>, core::option::IntoIter<T>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        core::iter::once(self.value).chain(self.object_id)
     }
 }
 
@@ -354,8 +571,8 @@ fn type_check(ty: &JitType, val: &AbiValue) -> Result<(), JitArgumentError> {
     }
 }
 
-/// One argument or result slot. A `bool` occupies byte 0 of its slot, which is
-/// where compiled code loads and stores it as an `i8`.
+/// The value of an argument or result in its `Slots`. A `bool` occupies byte 0,
+/// which is where compiled code loads and stores it as an `i8`.
 #[derive(Copy, Clone)]
 #[repr(C)]
 union UnTypedAbiValue {
@@ -406,7 +623,7 @@ impl fmt::Debug for CompiledCode {
 }
 
 pub struct ArgsBuilder<'a> {
-    values: Vec<Option<AbiValue>>,
+    values: Vec<Option<(AbiValue, ObjectId)>>,
     code: &'a CompiledCode,
 }
 
@@ -419,9 +636,15 @@ impl<'a> ArgsBuilder<'a> {
         }
     }
 
-    pub fn set(&mut self, idx: usize, value: AbiValue) -> Result<(), JitArgumentError> {
+    /// Sets an argument to `value`, which is the value of the object `id`.
+    pub fn set(
+        &mut self,
+        idx: usize,
+        value: AbiValue,
+        id: ObjectId,
+    ) -> Result<(), JitArgumentError> {
         type_check(&self.code.sig.args[idx], &value).map(|_| {
-            self.values[idx] = Some(value);
+            self.values[idx] = Some((value, id));
         })
     }
 
@@ -444,20 +667,17 @@ impl<'a> ArgsBuilder<'a> {
 }
 
 pub struct Args<'a> {
-    values: Vec<AbiValue>,
+    values: Vec<(AbiValue, ObjectId)>,
     code: &'a CompiledCode,
 }
 
 impl Args<'_> {
+    /// Runs the compiled code. Returns the result, and for numbers also which
+    /// object it is.
     #[must_use]
-    pub fn invoke(&self) -> Option<AbiValue> {
-        let slots: Vec<_> = self
-            .values
-            .iter()
-            .map(UnTypedAbiValue::from_typed)
-            .collect();
+    pub fn invoke(&self) -> Option<(AbiValue, Option<ObjectId>)> {
         // SAFETY: `ArgsBuilder::set` checked every value against its argument's
         // type, and `into_args` that all of them are set.
-        unsafe { self.code.invoke_raw(&slots) }
+        unsafe { self.code.invoke_raw(&self.values, CallContext::new()) }
     }
 }
