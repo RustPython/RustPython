@@ -6304,3 +6304,24 @@ def test_textio_write_after_caught_reinitialization():
 
 
 test_textio_write_after_caught_reinitialization()
+
+
+def test_textio_translated_input_lifetime():
+    for encoding in ("utf-8", "cp1252"):
+        for newline in ("\r", "\r\n"):
+            for write_through in (False, True):
+                raw = io.BytesIO()
+                stream = io.TextIOWrapper(
+                    raw, encoding=encoding, newline=newline, write_through=write_through
+                )
+
+                class Text(str):
+                    def __del__(self):
+                        stream.write("in")
+
+                assert stream.write(Text("out\n")) == 4
+                stream.flush()
+                assert raw.getvalue() == ("out" + newline + "in").encode(encoding)
+
+
+test_textio_translated_input_lifetime()
