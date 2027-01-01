@@ -8235,6 +8235,33 @@ mod fileio {
     #[cfg(not(native_host_io))]
     type BorrowedFileHandle<'a> = crt_fd::Borrowed<'a>;
 
+    // CPython checks once that the platform honors the atomic open flag,
+    // but always checks descriptors returned by a custom opener.
+    #[cfg(all(
+        feature = "host_io",
+        not(native_host_io),
+        any(unix, target_os = "wasi")
+    ))]
+    fn ensure_open_noninheritable(fd: i32, custom_opener: bool) -> std::io::Result<()> {
+        use rustpython_host_env::fcntl::{get_inheritable_raw, set_inheritable_raw};
+
+        static OPEN_CLOEXEC_WORKS: AtomicCell<Option<bool>> = AtomicCell::new(None);
+        if !custom_opener {
+            let works = match OPEN_CLOEXEC_WORKS.load() {
+                Some(works) => works,
+                None => {
+                    let works = !get_inheritable_raw(fd)?;
+                    OPEN_CLOEXEC_WORKS.store(Some(works));
+                    works
+                }
+            };
+            if works {
+                return Ok(());
+            }
+        }
+        set_inheritable_raw(fd, false)
+    }
+
     #[pyattr]
     #[pyclass(module = "_io", name, base = _RawIOBase)]
     #[derive(Debug)]
@@ -8482,7 +8509,8 @@ mod fileio {
             } else {
                 zelf.forget_fd();
             }
-            // TODO: let atomic_flag_works
+            #[cfg(all(not(native_host_io), any(unix, target_os = "wasi")))]
+            let custom_opener = args.opener.is_some();
             #[cfg(native_host_io)]
             let owner = vm.state.host_io.clone();
             let name = args.file;
@@ -8573,6 +8601,16 @@ mod fileio {
             zelf.fd
                 .bind(owner, fd, args.closefd.into_bool())
                 .map_err(|e| e.to_pyexception(vm))?;
+            #[cfg(all(not(native_host_io), any(unix, target_os = "wasi")))]
+            if fd_is_own && let Err(err) = ensure_open_noninheritable(fd, custom_opener) {
+                // A custom opener may return an already closed descriptor.
+                // Do not construct an owning or borrowed Rust fd from it.
+                if err.posix_errno() == EBADF {
+                    zelf.forget_fd();
+                    return Err(err.to_pyexception(vm));
+                }
+                return Err(zelf.cleanup_init_error(err.to_pyexception(vm), fd_is_own, vm));
+            }
             let fd = match zelf.get_fd(vm) {
                 Ok(fd) => fd,
                 Err(error) => {
@@ -8580,7 +8618,6 @@ mod fileio {
                     return Err(error);
                 }
             };
-            // TODO: _Py_set_inheritable
 
             #[cfg(native_host_io)]
             let fd = &fd;
