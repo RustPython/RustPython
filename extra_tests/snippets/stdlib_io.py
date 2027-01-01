@@ -339,6 +339,56 @@ def test_bytesio_buffer_exporter():
 test_bytesio_buffer_exporter()
 
 
+def test_bytesio_storage_allocation_and_reuse():
+    # The logical size can be smaller than the retained native allocation.
+    # A full read reuses the backing bytes only once both sizes agree.
+    initial = bytes(range(8))
+    for mode in ("chunks", "truncate", "init", "setstate", "export"):
+        stream = BytesIO(initial if mode != "chunks" else b"")
+        if mode == "chunks":
+            stream.write(b"ab")
+            stream.write(b"c")
+            expected = b"abc"
+        elif mode == "truncate":
+            stream.truncate(5)
+            stream.write(b"12345")
+            expected = b"12345"
+        elif mode == "init":
+            stream.__init__()
+            stream.write(b"abc")
+            expected = b"abc"
+        elif mode == "setstate":
+            stream.__setstate__((b"abc", 0, None))
+            expected = b"abc"
+        else:
+            stream.truncate(5)
+            view = stream.getbuffer()
+            assert bytes(view) == initial[:5]
+            view.release()
+            expected = initial[:5]
+        for read in ("read", "read1", "readline"):
+            stream.seek(0)
+            result = getattr(stream, read)()
+            assert result == expected
+            assert stream.getvalue() is result, mode
+        assert initial == bytes(range(8))
+
+    # Reset and moderate shrink preserve the original bytes reference until
+    # an operation actually needs a writable or exact-length allocation.
+    stream = BytesIO(initial)
+    count = sys.getrefcount(initial)
+    stream.__init__()
+    assert sys.getrefcount(initial) == count
+    assert stream.getvalue() == b""
+    stream.__init__(initial)
+    stream.truncate(5)
+    assert sys.getrefcount(initial) == count
+    assert stream.getvalue() == initial[:5]
+
+
+test_bytesio_storage_allocation_and_reuse()
+
+
 def test_bytesio_readinto_overlapping_exports():
     class Buffer:
         def __init__(self, stream, view):
