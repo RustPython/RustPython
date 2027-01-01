@@ -336,25 +336,29 @@ pub(crate) fn end_finalize_request() {
 }
 
 #[cfg(all(test, feature = "threading"))]
-#[test]
-fn overlapping_finalize_spans_preserve_other_eval_breaker_flags() {
-    let breaker = EvalBreaker::new();
-    breaker.begin_finalize();
-    breaker.begin_finalize();
-    breaker.insert(EvalBreakerFlag::Signal);
-    breaker.end_finalize();
-    assert!(!breaker.is_empty());
-    assert!(breaker.remove(EvalBreakerFlag::Signal));
-    assert!(!breaker.is_empty());
-    breaker.end_finalize();
-    assert!(breaker.is_empty());
+mod tests {
+    use super::*;
 
-    breaker.insert(EvalBreakerFlag::Qsbr);
-    breaker.begin_finalize();
-    breaker.end_finalize();
-    assert!(breaker.contains(&EvalBreakerFlag::Qsbr));
-    assert!(breaker.remove(EvalBreakerFlag::Qsbr));
-    assert!(breaker.is_empty());
+    #[test]
+    fn overlapping_finalize_spans_preserve_other_eval_breaker_flags() {
+        let breaker = EvalBreaker::new();
+        breaker.begin_finalize();
+        breaker.begin_finalize();
+        breaker.insert(EvalBreakerFlag::Signal);
+        breaker.end_finalize();
+        assert!(!breaker.is_empty());
+        assert!(breaker.remove(EvalBreakerFlag::Signal));
+        assert!(!breaker.is_empty());
+        breaker.end_finalize();
+        assert!(breaker.is_empty());
+
+        breaker.insert(EvalBreakerFlag::Qsbr);
+        breaker.begin_finalize();
+        breaker.end_finalize();
+        assert!(breaker.contains(&EvalBreakerFlag::Qsbr));
+        assert!(breaker.remove(EvalBreakerFlag::Qsbr));
+        assert!(breaker.is_empty());
+    }
 }
 
 /// Reset all signal trigger state after fork in child process.
