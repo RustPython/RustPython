@@ -65,6 +65,7 @@ impl PyCoroutine {
     with(Py))]
 impl PyCoroutine {
     #[pymethod]
+    #[inline(never)]
     fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
         if zelf.inner.closed() || zelf.inner.running() {
             return Ok(());
