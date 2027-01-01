@@ -318,3 +318,31 @@ class _(metaclass=meta): pass
 # check that non-callables don't fail on an absent prepare:
 with assert_raises(TypeError, _msg="'int' object not callable"):
     class _(metaclass=20): pass
+
+def test_comprehension_local_class_cell():
+    import types
+
+    source = """
+class C:
+    methods = [lambda: __class__ for __class__ in (1, 2, 3)]
+"""
+    module = compile(source, "<classcell>", "exec")
+    class_body = next(
+        value for value in module.co_consts if isinstance(value, types.CodeType)
+    )
+    assert "__classcell__" not in class_body.co_names
+    namespace = {}
+    exec(module, namespace)
+    assert [method() for method in namespace["C"].methods] == [3, 3, 3]
+
+    class Both:
+        methods = [lambda: __class__ for __class__ in (1, 2, 3)]
+
+        def actual(self):
+            return __class__
+
+    assert [method() for method in Both.methods] == [3, 3, 3]
+    assert Both().actual() is Both
+
+
+test_comprehension_local_class_cell()
