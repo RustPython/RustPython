@@ -1712,9 +1712,7 @@ impl SymbolTableBuilder<'_> {
             ast::Stmt::Import(node) if node.is_lazy => ("import", false),
             ast::Stmt::ImportFrom(node) if node.is_lazy => (
                 "from ... import",
-                node.names
-                    .first()
-                    .is_some_and(|name| name.name.as_str() == "*"),
+                node.names.iter().any(|name| name.name.as_str() == "*"),
             ),
             _ => return Ok(()),
         };
