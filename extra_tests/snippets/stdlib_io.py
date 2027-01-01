@@ -3609,6 +3609,51 @@ if sys.platform in ("linux", "darwin"):
         check_fileio_directory_initialization_failure(directory)
 
 
+def check_fileio_open_inheritance(directory):
+    path = os.path.join(directory, "opener")
+    with open(path, "wb") as stream:
+        stream.write(b"abc")
+
+    for open_file in (io.FileIO, lambda file, **kw: io.open(file, "rb", **kw)):
+        with open_file(path) as stream:
+            assert not os.get_inheritable(stream.fileno())
+
+        for inheritable in (False, True):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.set_inheritable(fd, inheritable)
+                # WASI descriptors cannot be inherited, including when asked
+                # to clear FD_CLOEXEC.
+                expected = os.get_inheritable(fd)
+                with open_file(fd, closefd=False) as stream:
+                    assert os.get_inheritable(stream.fileno()) == expected
+                assert os.get_inheritable(fd) == expected
+            finally:
+                os.close(fd)
+
+            def opener(name, flags):
+                fd = os.open(name, flags)
+                try:
+                    os.set_inheritable(fd, inheritable)
+                    return fd
+                except BaseException:
+                    os.close(fd)
+                    raise
+
+            with open_file(path, opener=opener) as stream:
+                # CPython explicitly resets custom-opener fds on POSIX;
+                # Windows uses the opener's own HANDLE_FLAG_INHERIT.
+                assert os.get_inheritable(stream.fileno()) == (
+                    expected if os.name == "nt" else False
+                )
+                assert stream.read(1) == b"a"
+
+
+if hasattr(os, "get_inheritable") and hasattr(os, "set_inheritable"):
+    with TemporaryDirectory() as directory:
+        check_fileio_open_inheritance(directory)
+
+
 def check_buffered_pair_argument_forwarding():
     for method in ("read", "read1", "peek", "readinto", "readinto1", "write"):
         # Track raw writes without consulting the disposed child after reinitialization.
