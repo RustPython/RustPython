@@ -7051,17 +7051,22 @@ mod _io {
 
         #[pymethod]
         fn readinto(zelf: &Self, buffer: ArgMemoryBuffer, vm: &VirtualMachine) -> PyResult<usize> {
-            // Reading locks this object, and a destination that views it locks
-            // it too, so such a destination is filled after the read is done.
+            // A writable export of this stream addresses its owned storage.
+            // Forwarding buffers preserve the backing object's byte range, so
+            // like CPython's memmove, copy within that storage under one lock.
             if buffer.source_object().is(zelf.as_object()) {
-                let mut data = vm.new_zeroed_bytes(buffer.len())?;
-                let ret = zelf
-                    .buffer(vm)?
-                    .cursor
-                    .read(&mut data)
-                    .map_err(|_| vm.new_value_error("Error readinto from Take"))?;
-                buffer.borrow_buf_mut()[..ret].copy_from_slice(&data[..ret]);
-                return Ok(ret);
+                let buffer: PyBuffer = buffer.into();
+                let destination = buffer.desc.contiguous_range();
+                let mut buf = zelf.buffer(vm)?;
+                let position = buf.cursor.position();
+                let start = usize::try_from(position).unwrap_or(usize::MAX);
+                let data = buf.cursor.get_mut().exported_bytes_mut();
+                let count = destination.len().min(data.len().saturating_sub(start));
+                if count != 0 {
+                    data.copy_within(start..start + count, destination.start);
+                    buf.cursor.set_position(position + count as u64);
+                }
+                return Ok(count);
             }
             let mut buf = zelf.buffer(vm)?;
             let ret = buf
