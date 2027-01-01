@@ -8354,7 +8354,7 @@ mod fileio {
         fn __init__(zelf: &Self, args: FileIOArgs, vm: &VirtualMachine) -> PyResult<()> {
             #[cfg(feature = "host_io")]
             {
-                zelf.init_host(args, vm)
+                Self::init_host(zelf, args, vm)
             }
             #[cfg(not(feature = "host_io"))]
             {
