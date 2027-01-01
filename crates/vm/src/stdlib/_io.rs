@@ -189,10 +189,7 @@ mod _io {
             BufferDescriptor, BufferMethods, BufferResizeGuard, PyBuffer, PyIterReturn, VecBuffer,
         },
         recursion::ReprGuard,
-        types::{
-            AsBuffer, Callable, Constructor, DefaultConstructor, Destructor, IterNext, Iterable,
-            SelfIter,
-        },
+        types::{AsBuffer, Callable, Constructor, Destructor, IterNext, Iterable, SelfIter},
         vm::VirtualMachine,
     };
     use alloc::{borrow::Cow, collections::TryReserveError};
