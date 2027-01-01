@@ -965,6 +965,7 @@ mod decl {
         #[pyclass(with(Constructor))]
         impl PyKqueue {
             #[pymethod]
+            #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
             fn __del__(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
                 let cell = zelf.kqfd.write().take();
                 if let Some(cell) = cell {

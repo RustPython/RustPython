@@ -1300,6 +1300,7 @@ mod _sqlite3 {
     )]
     impl Connection {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
         fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
             let teardown = vm.state.finalizing.load(Ordering::Acquire);
             if teardown {

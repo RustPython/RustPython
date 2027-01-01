@@ -1987,6 +1987,7 @@ mod _socket {
     #[pyclass(with(Constructor), flags(BASETYPE, HEAPTYPE))]
     impl PySocket {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
         fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
             // Emit ResourceWarning if socket is still open
             if zelf.sock.read().is_some() {

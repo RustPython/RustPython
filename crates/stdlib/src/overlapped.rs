@@ -306,6 +306,7 @@ mod _overlapped {
     #[pyclass(with(Constructor))]
     impl Overlapped {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
         fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
             use host_winapi::{ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, ERROR_SUCCESS};
 
