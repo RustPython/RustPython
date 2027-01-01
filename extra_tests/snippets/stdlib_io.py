@@ -3407,6 +3407,90 @@ def test_open_clinic_conversion_order():
 test_open_clinic_conversion_order()
 
 
+def test_open_code_path_and_dispatch():
+    import _io
+    import builtins
+
+    class PathLike:
+        def __fspath__(self):
+            raise AssertionError("open_code must not use the path protocol")
+
+    class StrSubclass(str):
+        pass
+
+    original = _io.open
+    sentinel = object()
+    calls = []
+
+    def open_file(path, mode):
+        calls.append((path, mode))
+        return sentinel
+
+    try:
+        _io.open = open_file
+        for value, name in (
+            (None, "None"),
+            (0, "int"),
+            (b"x", "bytes"),
+            (PathLike(), "PathLike"),
+        ):
+            for call in (lambda: io.open_code(value), lambda: io.open_code(path=value)):
+                with assert_raises(TypeError) as caught:
+                    call()
+                assert (
+                    str(caught.exception)
+                    == f"open_code() argument 'path' must be str, not {name}"
+                )
+        assert calls == []
+        for value in ("x", StrSubclass("x")):
+            assert io.open_code(value) is sentinel
+            assert io.open_code(path=value) is sentinel
+            assert calls[-2][0] is value and calls[-1][0] is value
+            assert calls[-2][1] == calls[-1][1] == "rb"
+
+        original_import = builtins.__import__
+        imports = []
+
+        class ImportFailure(Exception):
+            pass
+
+        def importer(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "_io":
+                imports.append((globals is locals, type(fromlist), fromlist, level))
+                # PyImport_Import selects the exact module in sys.modules,
+                # not the return value of the import callback.
+                return object()
+            return original_import(name, globals, locals, fromlist, level)
+
+        def failing_import(name, *args):
+            if name == "_io":
+                raise ImportFailure("import callback")
+            return original_import(name, *args)
+
+        try:
+            builtins.__import__ = importer
+            assert io.open_code("x") is sentinel
+            assert imports == [(True, list, [], 0)]
+            builtins.__import__ = failing_import
+            with assert_raises(ImportFailure) as caught:
+                io.open_code("x")
+            assert str(caught.exception) == "import callback"
+        finally:
+            builtins.__import__ = original_import
+    finally:
+        _io.open = original
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "source.py")
+        with original(path, "wb") as stream:
+            stream.write(b"print('hello')")
+        with io.open_code(path) as stream:
+            assert stream.read() == b"print('hello')"
+
+
+test_open_code_path_and_dispatch()
+
+
 def test_textio_native_wide_encoder_bom():
     import codecs
 

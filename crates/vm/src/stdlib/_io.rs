@@ -7504,13 +7504,15 @@ mod _io {
     #[derive(FromArgs)]
     struct OpenCodeArgs {
         #[pyarg(any)]
-        path: PyObjectRef,
+        path: PyStrRef,
     }
 
     #[pyfunction]
     fn open_code(args: OpenCodeArgs, vm: &VirtualMachine) -> PyResult {
-        // TODO: lifecycle hooks or something?
-        io_open(args.path, Some("rb"), OpenArgs::default(), vm)
+        // PyFile_OpenCodeObject delegates to _io.open in the absence of a hook.
+        crate::import::import_module(vm, vm.ctx.intern_str("_io"))?
+            .get_attr("open", vm)?
+            .call((args.path, vm.ctx.new_str("rb")), vm)
     }
 
     #[derive(FromArgs)]
