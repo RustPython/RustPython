@@ -215,6 +215,58 @@ assert_raises(
     FileNotFoundError, lambda: os.rename("DOES_NOT_EXIST", "DOES_NOT_EXIST 2")
 )
 
+
+def posix_file_advice_and_allocation():
+    import errno
+
+    class Index:
+        def __init__(self, value):
+            self.value = value
+
+        def __index__(self):
+            return self.value
+
+    with tempfile.TemporaryFile() as file:
+        file.write(b"abc")
+        file.flush()
+        fd = file.fileno()
+        cursor = file.tell()
+        advice = (
+            os.POSIX_FADV_NORMAL,
+            os.POSIX_FADV_SEQUENTIAL,
+            os.POSIX_FADV_RANDOM,
+            os.POSIX_FADV_WILLNEED,
+            os.POSIX_FADV_DONTNEED,
+            os.POSIX_FADV_NOREUSE,
+        )
+        for mode in advice:
+            assert os.posix_fadvise(Index(fd), Index(0), Index(0), Index(mode)) is None
+            assert file.tell() == cursor
+        assert os.fstat(fd).st_size == 3
+        with assert_raises(OverflowError):
+            os.posix_fadvise(fd, 1 << 80, 0, advice[0])
+        with assert_raises(TypeError):
+            os.posix_fadvise(fd, 0, 1.5, advice[0])
+        if sys.platform.startswith("linux"):
+            assert os.posix_fallocate(Index(fd), Index(4), Index(8)) is None
+            assert os.fstat(fd).st_size == 12
+            assert file.tell() == cursor
+            file.seek(0)
+            assert file.read() == b"abc" + b"\0" * 9
+            with assert_raises(OverflowError):
+                os.posix_fallocate(fd, 1 << 80, 1)
+            with assert_raises(TypeError):
+                os.posix_fallocate(fd, 0, 1.5)
+
+    with assert_raises(OSError) as caught:
+        os.posix_fadvise(fd, 0, 0, advice[0])
+    assert caught.exception.errno == errno.EBADF
+
+
+if sys.platform.startswith("linux") or sys.platform == "wasi":
+    posix_file_advice_and_allocation()
+
+
 # sendfile only supports in_fd as non-socket on linux and solaris
 if hasattr(os, "sendfile") and sys.platform.startswith("linux"):
     src_fd = os.open("README.md", os.O_RDONLY)

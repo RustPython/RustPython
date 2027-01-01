@@ -120,6 +120,36 @@ pub fn unlinkat(dir_fd: Option<crt_fd::Borrowed<'_>>, path: impl AsRef<Path>) ->
     fs::unlinkat(dir_fd, path.as_ref(), AtFlags::empty()).map_err(Into::into)
 }
 
+// POSIX file advice and allocation return an error number directly, unlike
+// ordinary syscalls. Retain CPython's errno fallback for a -1 return.
+#[cfg(any(target_os = "linux", target_os = "wasi"))]
+fn posix_file_result(result: libc::c_int) -> io::Result<()> {
+    match result {
+        0 => Ok(()),
+        -1 => Err(io::Error::last_os_error()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "wasi"))]
+pub fn posix_fadvise(
+    fd: libc::c_int,
+    offset: libc::off_t,
+    length: libc::off_t,
+    advice: libc::c_int,
+) -> io::Result<()> {
+    posix_file_result(unsafe { libc::posix_fadvise(fd, offset, length, advice) })
+}
+
+#[cfg(target_os = "linux")]
+pub fn posix_fallocate(
+    fd: libc::c_int,
+    offset: libc::off_t,
+    length: libc::off_t,
+) -> io::Result<()> {
+    posix_file_result(unsafe { libc::posix_fallocate(fd, offset, length) })
+}
+
 pub fn pread(fd: i32, buf: &mut [u8], offset: libc::off_t) -> std::io::Result<usize> {
     let ret = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), offset) };
     if ret == -1 {

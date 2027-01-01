@@ -126,4 +126,77 @@ pub(crate) mod _posix_unix_like {
             }
         }
     }
+
+    #[cfg(target_os = "wasi")]
+    #[pyattr]
+    use rustpython_host_env::posix::{
+        POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_NORMAL, POSIX_FADV_RANDOM,
+        POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
+    };
+
+    // Clinic's Py_off_t_converter uses PyLong_AsLong or PyLong_AsLongLong.
+    #[cfg(any(target_os = "linux", target_os = "wasi"))]
+    struct ArgFileOffset(libc::off_t);
+
+    #[cfg(any(target_os = "linux", target_os = "wasi"))]
+    impl crate::convert::TryFromObject for ArgFileOffset {
+        fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
+            let index = obj.try_index(vm)?;
+            let value = libc::off_t::try_from(index.as_bigint()).map_err(|_| {
+                let message = if size_of::<core::ffi::c_long>() < size_of::<libc::off_t>() {
+                    "int too big to convert"
+                } else {
+                    "Python int too large to convert to C long"
+                };
+                vm.new_overflow_error(message)
+            })?;
+            Ok(Self(value))
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "wasi"))]
+    fn retry_posix_file_operation(
+        vm: &VirtualMachine,
+        mut operation: impl FnMut() -> io::Result<()>,
+    ) -> PyResult<()> {
+        loop {
+            match vm.allow_threads(&mut operation) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.raw_os_error() == Some(libc::EINTR) => vm.check_signals()?,
+                Err(err) => return Err(err.into_pyexception(vm)),
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "wasi"))]
+    #[pyfunction]
+    fn posix_fadvise(
+        fd: ArgCInt,
+        offset: ArgFileOffset,
+        length: ArgFileOffset,
+        advice: ArgCInt,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        retry_posix_file_operation(vm, || {
+            rustpython_host_env::posix::posix_fadvise(
+                fd.into_primitive(),
+                offset.0,
+                length.0,
+                advice.into_primitive(),
+            )
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[pyfunction]
+    fn posix_fallocate(
+        fd: ArgCInt,
+        offset: ArgFileOffset,
+        length: ArgFileOffset,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        retry_posix_file_operation(vm, || {
+            rustpython_host_env::posix::posix_fallocate(fd.into_primitive(), offset.0, length.0)
+        })
+    }
 }
