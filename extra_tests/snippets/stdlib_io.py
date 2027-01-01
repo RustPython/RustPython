@@ -4604,6 +4604,101 @@ def test_concrete_io_clinic_argument_counts():
 test_concrete_io_clinic_argument_counts()
 
 
+def test_writable_io_buffer_conversion():
+    import _io
+
+    class Abstract(io.BufferedIOBase):
+        def read(self, size):
+            return b"abcdef"[:size]
+
+        read1 = read
+
+    class Exporter:
+        def __init__(self, fail=False):
+            self.fail = fail
+            self.events = []
+            self.data = bytearray(6)
+
+        def __buffer__(self, flags):
+            self.events.append(flags)
+            if self.fail:
+                raise ArithmeticError("buffer callback failed")
+            return memoryview(self.data)
+
+        def __release_buffer__(self, view):
+            self.events.append("release")
+
+    released = memoryview(bytearray(1))
+    released.release()
+
+    def check_invalid(method, argument="argument"):
+        bad = Exporter(fail=True)
+        for value in (
+            None,
+            "text",
+            3,
+            b"bytes",
+            memoryview(b"bytes"),
+            memoryview(bytearray(6))[::2],
+            released,
+            bad,
+        ):
+            name = "None" if value is None else type(value).__name__
+            with assert_raises(TypeError) as caught:
+                method(value)
+            assert str(caught.exception) == (
+                f"{method.__name__}() {argument} must be read-write bytes-like object, not {name}"
+            )
+        assert bad.events == [1]
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "writable-buffer")
+        with FileIO(path, "w+b") as stream:
+            assert stream.write(b"abcdef") == 6
+        streams = (
+            (BytesIO(b"abcdef"), "argument", ("readinto",)),
+            (Abstract(), "argument", ("readinto", "readinto1")),
+            (BufferedReader(BytesIO(b"abcdef")), "argument", ("readinto", "readinto1")),
+            (BufferedRandom(BytesIO(b"abcdef")), "argument", ("readinto", "readinto1")),
+            (
+                BufferedRWPair(BytesIO(b"abcdef"), BytesIO()),
+                "argument",
+                ("readinto", "readinto1"),
+            ),
+            (FileIO(path), "argument 1", ("readinto",)),
+        )
+        for stream, argument, methods in streams:
+            for method in methods:
+                check_invalid(getattr(stream, method), argument)
+            exporter = Exporter()
+            assert stream.readinto(exporter) == 6
+            assert exporter.data == b"abcdef"
+            assert exporter.events == [1, "release"]
+            stream.close()
+            for method in methods:
+                check_invalid(getattr(stream, method), argument)
+
+        if hasattr(os, "readinto"):
+            with FileIO(path) as stream:
+                with assert_raises(TypeError) as caught:
+                    os.readinto(stream.fileno(), b"")
+                assert str(caught.exception) == (
+                    "readinto() argument 2 must be read-write bytes-like object, not bytes"
+                )
+                exporter = Exporter()
+                assert os.readinto(stream.fileno(), exporter) == 6
+                assert exporter.data == b"abcdef"
+                assert exporter.events == [1, "release"]
+
+    if hasattr(_io, "_WindowsConsoleIO"):
+        console_type = _io._WindowsConsoleIO
+        console = console_type.__new__(console_type)
+        check_invalid(console.readinto, "argument 1")
+
+
+test_writable_io_buffer_conversion()
+
+
 def test_textio_reconfigure_reacquires_buffer():
     for stage in ("lookup", "readable", "decoder", "writable", "encoder"):
         wrapper = None

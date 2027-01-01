@@ -1041,11 +1041,10 @@ mod _io {
 
         fn _readinto(
             zelf: &PyObject,
-            buf_obj: &PyObject,
+            b: ArgMemoryBuffer,
             method: &str,
             vm: &VirtualMachine,
         ) -> PyResult<usize> {
-            let b = ArgMemoryBuffer::try_from_borrowed_object(vm, buf_obj)?;
             let requested = b.len();
             let data = read_result_as_bytes(vm.call_method(zelf, method, (requested,))?, vm)?;
             let data = data.as_bytes();
@@ -1061,19 +1060,19 @@ mod _io {
         #[pymethod]
         fn readinto(
             zelf: PyObjectRef,
-            buffer: PyObjectRef,
+            buffer: ArgMemoryBuffer,
             vm: &VirtualMachine,
         ) -> PyResult<usize> {
-            Self::_readinto(&zelf, &buffer, "read", vm)
+            Self::_readinto(&zelf, buffer, "read", vm)
         }
 
         #[pymethod]
         fn readinto1(
             zelf: PyObjectRef,
-            buffer: PyObjectRef,
+            buffer: ArgMemoryBuffer,
             vm: &VirtualMachine,
         ) -> PyResult<usize> {
-            Self::_readinto(&zelf, &buffer, "read1", vm)
+            Self::_readinto(&zelf, buffer, "read1", vm)
         }
 
         #[pymethod]
@@ -8809,7 +8808,9 @@ mod winconsoleio {
         builtins::PyBaseExceptionRef,
         common::{lock::PyMutex, wtf8::Wtf8Buf},
         convert::{IntoPyException, ToPyException},
-        function::{ArgBytesLike, ArgMemoryBuffer, ArgNulFreeStr, FsPath, OptionalArg},
+        function::{
+            ArgBytesLike, ArgMemoryBuffer, ArgNulFreeStr, FsPath, OptionalArg, UnpackKeywords,
+        },
         types::{Constructor, DefaultConstructor, Destructor},
     };
     use crossbeam_utils::atomic::AtomicCell;
@@ -9214,7 +9215,11 @@ mod winconsoleio {
         }
 
         #[pymethod]
-        fn readinto(&self, buffer: ArgMemoryBuffer, vm: &VirtualMachine) -> PyResult<usize> {
+        fn readinto(
+            &self,
+            UnpackKeywords(buffer): UnpackKeywords<ArgMemoryBuffer>,
+            vm: &VirtualMachine,
+        ) -> PyResult<usize> {
             let fd = self.get_fd(vm)?;
             if !self.readable.load() {
                 return Err(new_unsupported_operation(

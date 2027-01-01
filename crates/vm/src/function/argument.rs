@@ -550,16 +550,15 @@ impl Callee {
     fn bad_argument(
         self,
         displayname: &str,
-        expected: &'static Py<PyType>,
+        expected: &str,
         or_none: bool,
         found: &PyObject,
         vm: &VirtualMachine,
     ) -> PyBaseExceptionRef {
-        let expected_ty = expected.slot_name();
         let expected = if or_none {
-            Cow::Owned(format!("{expected_ty} or None"))
+            Cow::Owned(format!("{expected} or None"))
         } else {
-            Cow::Borrowed(&*expected_ty)
+            Cow::Borrowed(expected)
         };
         let class = found.class();
         let found_ty = class.slot_name();
@@ -1080,6 +1079,15 @@ pub enum ArgumentError {
         found: PyObjectRef,
         name: Option<&'static str>,
     },
+    /// A Clinic converter's expected description need not name a Python type.
+    /// The original conversion error remains available to unnamed callers.
+    BadArgumentDescription {
+        expected: &'static str,
+        or_none: bool,
+        found: PyObjectRef,
+        name: Option<&'static str>,
+        fallback: PyBaseExceptionRef,
+    },
     /// An exception was raised while binding arguments to the function
     /// parameters.
     Exception(PyBaseExceptionRef),
@@ -1094,40 +1102,26 @@ impl From<PyBaseExceptionRef> for ArgumentError {
 impl ArgumentError {
     /// Attach the parameter name for get_displayname (`argument 'name'`).
     #[must_use]
-    pub fn with_argument_name(self, name: &'static str) -> Self {
-        match self {
-            Self::BadArgument {
-                expected,
-                or_none,
-                found,
-                ..
-            } => Self::BadArgument {
-                expected,
-                or_none,
-                found,
-                name: Some(name),
-            },
-            other => other,
+    pub fn with_argument_name(mut self, argument_name: &'static str) -> Self {
+        match &mut self {
+            Self::BadArgument { name, .. } | Self::BadArgumentDescription { name, .. } => {
+                *name = Some(argument_name);
+            }
+            _ => {}
         }
+        self
     }
 
     /// Mark `{expected}` as `X or None`.
     #[must_use]
-    pub(crate) fn with_or_none(self) -> Self {
-        match self {
-            Self::BadArgument {
-                expected,
-                found,
-                name,
-                ..
-            } => Self::BadArgument {
-                expected,
-                or_none: true,
-                found,
-                name,
-            },
-            other => other,
+    pub(crate) fn with_or_none(mut self) -> Self {
+        match &mut self {
+            Self::BadArgument { or_none, .. } | Self::BadArgumentDescription { or_none, .. } => {
+                *or_none = true
+            }
+            _ => {}
         }
+        self
     }
 
     pub fn into_exception(
@@ -1150,6 +1144,12 @@ impl ArgumentError {
         vm: &VirtualMachine,
         force_unpack_keywords: bool,
     ) -> PyBaseExceptionRef {
+        // An explicitly selected UnpackKeywords wrapper is not METH_O,
+        // even with only one positional argument.
+        let displayname = |name| {
+            let meth_o = !force_unpack_keywords && *arity.start() == 1 && *arity.end() == 1;
+            get_displayname(name, pos, meth_o)
+        };
         match self {
             Self::TooFewArgs => callee.wrong_arity(arity, true, num_given, vm),
             Self::TooManyArgs => callee.wrong_arity(arity, false, num_given, vm),
@@ -1164,11 +1164,26 @@ impl ArgumentError {
                 if callee.name.is_none() || (name.is_none() && pos == 0) {
                     vm.new_downcast_type_error(expected, &found)
                 } else {
-                    // An explicitly selected UnpackKeywords wrapper is
-                    // not METH_O, even with only one positional argument.
-                    let meth_o = !force_unpack_keywords && *arity.start() == 1 && *arity.end() == 1;
-                    let displayname = get_displayname(name, pos, meth_o);
-                    callee.bad_argument(&displayname, expected, or_none, &found, vm)
+                    callee.bad_argument(
+                        &displayname(name),
+                        &expected.slot_name(),
+                        or_none,
+                        &found,
+                        vm,
+                    )
+                }
+            }
+            Self::BadArgumentDescription {
+                expected,
+                or_none,
+                found,
+                name,
+                fallback,
+            } => {
+                if callee.name.is_none() || (name.is_none() && pos == 0) {
+                    fallback
+                } else {
+                    callee.bad_argument(&displayname(name), expected, or_none, &found, vm)
                 }
             }
             Self::Exception(ex) => ex,

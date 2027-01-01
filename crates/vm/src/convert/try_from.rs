@@ -38,6 +38,10 @@ impl<T: for<'a> TryFromBorrowedObject<'a>> TryFromObject for T {
     fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
         TryFromBorrowedObject::try_from_borrowed_object(vm, &obj)
     }
+
+    fn try_from_argument(vm: &VirtualMachine, obj: PyObjectRef) -> Result<Self, ArgumentError> {
+        TryFromBorrowedObject::try_from_borrowed_argument(vm, &obj)
+    }
 }
 
 impl PyObjectRef {
