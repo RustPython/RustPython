@@ -4393,7 +4393,7 @@ mod _io {
         // Keep the callback's receiver alive, then update the current state.
         fn read_chunk(&self, size_hint: usize, vm: &VirtualMachine) -> PyResult<bool> {
             let (decoder, telling) = {
-                let data = self.lock(vm)?;
+                let data = self.lock_data(vm)?;
                 let decoder = data
                     .decoder
                     .clone()
@@ -4407,8 +4407,8 @@ mod _io {
             } else {
                 None
             };
-            let (method, chunk_size, buffer) = {
-                let data = self.lock(vm)?;
+            let (method, chunk_size) = {
+                let data = self.lock_data(vm)?;
                 let size_hint = if size_hint > 0 {
                     (data.b2cratio.max(1.0) * size_hint as f64) as usize
                 } else {
@@ -4417,9 +4417,9 @@ mod _io {
                 (
                     if data.has_read1 { "read1" } else { "read" },
                     core::cmp::max(data.chunk_size, size_hint),
-                    text_buffer(&self.buffer, vm)?,
                 )
             };
+            let buffer = self.buffer_access_safe(vm)?;
             let input_chunk = vm.call_method(&buffer, method, (chunk_size,))?;
             let buf = ArgBytesLike::try_from_borrowed_object(vm, &input_chunk).map_err(|_| {
                 vm.new_type_error(format!(
@@ -4430,7 +4430,7 @@ mod _io {
             })?;
             let nbytes = buf.len();
             let decoder = self
-                .lock(vm)?
+                .lock_data(vm)?
                 .decoder
                 .clone()
                 .ok_or_else(|| new_unsupported_operation("not readable", vm))?;
@@ -4444,7 +4444,7 @@ mod _io {
             let char_len = decoded.char_len();
             self.set_decoded_chars(Some(decoded), vm)?;
             let telling = {
-                let mut data = self.lock(vm)?;
+                let mut data = self.lock_data(vm)?;
                 data.b2cratio = if char_len > 0 {
                     nbytes as f64 / char_len as f64
                 } else {
@@ -5284,7 +5284,7 @@ mod _io {
                 let pending = core::mem::take(&mut textio.pending);
                 drop(textio);
                 self.write_pending_bytes(pending, vm)?;
-                textio = self.lock(vm)?;
+                textio = self.lock_data(vm)?;
             }
 
             let s = if let Some(mut remaining) = size.to_usize() {
@@ -5305,7 +5305,7 @@ mod _io {
                     } else {
                         drop(result);
                     }
-                    result = self.lock(vm)?.get_decoded_chars(remaining, vm);
+                    result = self.lock_data(vm)?.get_decoded_chars(remaining, vm);
                     remaining -= result.char_len();
                 }
                 if let Some(mut chunks) = chunks {
@@ -5317,7 +5317,7 @@ mod _io {
                 }
             } else {
                 drop(textio);
-                let buffer = text_buffer(&self.buffer, vm)?;
+                let buffer = self.buffer_access_safe(vm)?;
                 let bytes = vm.call_method(&buffer, "read", ())?;
                 if vm.is_none(&bytes) {
                     return Err(vm
@@ -5329,15 +5329,15 @@ mod _io {
                         .upcast());
                 }
                 let decoder = self
-                    .lock(vm)?
+                    .lock_data(vm)?
                     .decoder
                     .clone()
                     .ok_or_else(|| new_unsupported_operation("not readable", vm))?;
                 let decoded = vm.call_method(&decoder, "decode", (bytes, true))?;
                 let decoded = check_decoded(decoded, vm)?;
-                let prefix = self.lock(vm)?.get_decoded_chars(usize::MAX, vm);
+                let prefix = self.lock_data(vm)?.get_decoded_chars(usize::MAX, vm);
                 let ret = TextIOWrapper::append_decoded_chars(prefix, decoded, vm)?;
-                let has_snapshot = self.lock(vm)?.snapshot.is_some();
+                let has_snapshot = self.lock_data(vm)?.snapshot.is_some();
                 if has_snapshot {
                     self.set_decoded_chars(None, vm)?;
                     self.set_snapshot(None, vm)?;
@@ -5521,7 +5521,7 @@ mod _io {
                 let pending = core::mem::take(&mut textio.pending);
                 drop(textio);
                 self.write_pending_bytes(pending, vm)?;
-                textio = self.lock(vm)?;
+                textio = self.lock_data(vm)?;
             }
 
             #[derive(Clone)]
@@ -5613,12 +5613,12 @@ mod _io {
                     }
                     drop(textio);
                     let eof = self.read_chunk_retry(0, vm)?;
-                    textio = self.lock(vm)?;
+                    textio = self.lock_data(vm)?;
                     if eof {
                         drop(textio);
                         self.set_decoded_chars(None, vm)?;
                         self.set_snapshot(None, vm)?;
-                        textio = self.lock(vm)?;
+                        textio = self.lock_data(vm)?;
                         start = Utf8size::default();
                         end_pos = Utf8size::default();
                         offset_to_buffer = Utf8size::default();
@@ -5637,7 +5637,7 @@ mod _io {
                         let decoded_chars = decoded_chars.clone();
                         drop(textio);
                         let line = remaining.join(decoded_chars, vm);
-                        textio = self.lock(vm)?;
+                        textio = self.lock_data(vm)?;
                         start = Utf8size::default();
                         line
                     }
@@ -5681,7 +5681,7 @@ mod _io {
                 // subclass must not be kept alive by a deferred slice.
                 drop(line);
                 self.set_decoded_chars(None, vm)?;
-                textio = self.lock(vm)?;
+                textio = self.lock_data(vm)?;
             };
 
             let cur_line = cur_line.map(|line| {
@@ -5950,7 +5950,7 @@ mod _io {
             if line.is_empty() {
                 // Restore telling on StopIteration
                 textio_ref.set_snapshot(None, vm)?;
-                let mut textio = textio_ref.lock(vm)?;
+                let mut textio = textio_ref.lock_data(vm)?;
                 textio.telling = textio.seekable;
                 Ok(PyIterReturn::StopIteration(None))
             } else {

@@ -6008,3 +6008,59 @@ def test_textio_lifecycle_after_caught_reinitialization():
 
 
 test_textio_lifecycle_after_caught_reinitialization()
+
+
+def test_textio_read_after_caught_reinitialization():
+    class Raw(BytesIO):
+        def __init__(self, data, callback):
+            super().__init__(data)
+            self.callback = callback
+            self.stream = None
+            self.caught = 0
+
+        def retry_init(self, callback):
+            if (
+                callback == self.callback
+                and self.stream is not None
+                and not self.caught
+            ):
+                with assert_raises(TypeError):
+                    self.stream.__init__(self, errors=42)
+                self.caught += 1
+
+        def read(self, *args):
+            data = super().read(*args)
+            self.retry_init("read")
+            return data
+
+        def read1(self, *args):
+            data = super().read1(*args)
+            self.retry_init("read1")
+            return data
+
+    for initial in (b"abc\n", b""):
+        for operation, callback in (
+            ("read", "read1"),
+            ("readall", "read"),
+            ("readline", "read1"),
+            ("next", "read1"),
+        ):
+            raw = Raw(initial, callback)
+            stream = TextIOWrapper(raw, encoding="utf-8")
+            raw.stream = stream
+            if operation == "read":
+                assert stream.read(1) == initial[:1].decode()
+            elif operation == "readall":
+                assert stream.read() == initial.decode()
+            elif operation == "readline":
+                assert stream.readline() == initial.decode()
+            elif initial:
+                assert next(stream) == initial.decode()
+            else:
+                with assert_raises(StopIteration):
+                    next(stream)
+            assert raw.caught == 1
+            raw.stream = None
+
+
+test_textio_read_after_caught_reinitialization()
