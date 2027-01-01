@@ -1538,6 +1538,7 @@ fn cpython_unsupported_syntax_error(
     error: &parser::UnsupportedSyntaxError,
     source: &str,
     source_file: &SourceFile,
+    type_action: Option<TextSize>,
 ) -> Option<CompileError> {
     let message = cpython_unsupported_syntax_message(error)?;
     let start = match error.kind {
@@ -1550,21 +1551,10 @@ fn cpython_unsupported_syntax_error(
         parser::UnsupportedSyntaxErrorKind::Walrus
         | parser::UnsupportedSyntaxErrorKind::PositionalOnlyParameter
         | parser::UnsupportedSyntaxErrorKind::TypeParamDefault => error.range.end().to_usize(),
-        parser::UnsupportedSyntaxErrorKind::TypeAliasStatement => {
-            let (line_start, line) =
-                find_line_containing_offset(source, error.range.start().to_usize())?;
-            line_start + trimmed_line_end(line)
-        }
+        parser::UnsupportedSyntaxErrorKind::TypeAliasStatement => type_action?.to_usize(),
         parser::UnsupportedSyntaxErrorKind::TypeParameterList => {
-            let (line_start, line) =
-                find_line_containing_offset(source, error.range.start().to_usize())?;
-            let code = &line[..trimmed_line_end(line)];
-            line_start
-                + code
-                    .as_bytes()
-                    .iter()
-                    .rposition(|byte| *byte == b']')
-                    .unwrap_or_else(|| error.range.end().to_usize() - line_start)
+            // The check is attached to the closing bracket of type_params.
+            type_action?.to_usize().checked_sub(1)?
         }
         parser::UnsupportedSyntaxErrorKind::TemplateStrings => {
             let (line_start, line) =
@@ -1795,6 +1785,7 @@ impl ParserAstValidator {
                 },
                 source,
                 source_file,
+                None,
             )
             .map(Into::into),
             ParserAstError::EscapeCommand => {
@@ -1996,13 +1987,36 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
             .or_else(|| {
                 rustpython_compiler::normalize_starred_named_assignment_parse_error(&parsed)
             })
-            .or_else(|| {
-                rustpython_compiler::normalize_starred_annotation_parse_error(
-                    &parsed,
-                    target_version,
-                )
-            })
         {
+            let compile_mode = match mode {
+                parser::Mode::Expression => rustpython_compiler::Mode::Eval,
+                _ if interactive => rustpython_compiler::Mode::Single,
+                _ => rustpython_compiler::Mode::Exec,
+            };
+            return Err(
+                CompileError::from_ruff_parse_error(error, &source_file, compile_mode).into(),
+            );
+        }
+        if let Some(error) = rustpython_compiler::normalize_starred_annotation_parse_error(&parsed)
+        {
+            // A preceding, complete type grammar rule can raise CHECK_VERSION
+            // before the starred annotation's invalid token is reached. Hints
+            // for subsequent syntax must not suppress that first diagnostic.
+            let preceding = parsed
+                .unsupported_syntax_errors()
+                .iter()
+                .filter(|hint| hint.target_version == target_version)
+                .filter_map(|hint| {
+                    let action = rustpython_compiler::type_version_check_action(&parsed, hint)?;
+                    (action <= error.location.start()).then_some((hint, action))
+                })
+                .min_by_key(|(_, action)| *action);
+            if let Some((hint, action)) = preceding
+                && let Some(error) =
+                    cpython_unsupported_syntax_error(hint, source, &source_file, Some(action))
+            {
+                return Err(error.into());
+            }
             let compile_mode = match mode {
                 parser::Mode::Expression => rustpython_compiler::Mode::Eval,
                 _ if interactive => rustpython_compiler::Mode::Single,
@@ -2095,7 +2109,12 @@ pub(crate) fn parse<E: From<CompileError> + From<crate::builtins::PyBaseExceptio
         return Err(error);
     }
     if let Some(error) = unsupported {
-        if let Some(error) = cpython_unsupported_syntax_error(error, source, &source_file) {
+        if let Some(error) = cpython_unsupported_syntax_error(
+            error,
+            source,
+            &source_file,
+            rustpython_compiler::type_version_check_action(&parsed, error),
+        ) {
             return Err(error.into());
         }
         let range = text_range_to_source_range(&source_file, error.range());

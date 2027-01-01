@@ -1466,7 +1466,7 @@ fn first_parse_error(
     .or_else(|| normalize_raise_parse_error(&parsed))
     .or_else(|| normalize_starred_slice_parse_error(&parsed))
     .or_else(|| normalize_starred_named_assignment_parse_error(&parsed))
-    .or_else(|| normalize_starred_annotation_parse_error(&parsed, ast::PythonVersion::PY315))
+    .or_else(|| normalize_starred_annotation_parse_error(&parsed))
     .unwrap_or_else(|| first.clone());
     let mut error = CompileError::from_ruff_parse_error(normalized, source_file, mode);
     if after_syntax_error && let CompileError::Parse(error) = &mut error {
@@ -1702,10 +1702,28 @@ fn find_recovered_statement<'a, T>(
     None
 }
 
+/// CPython's type grammar checks its version only after completing the
+/// corresponding rule. Ruff's type-alias hint instead identifies the `type`
+/// token, so recover the end of the complete statement from the parsed AST.
+pub fn type_version_check_action(
+    parsed: &parser::Parsed<ast::Mod>,
+    error: &parser::UnsupportedSyntaxError,
+) -> Option<TextSize> {
+    match error.kind {
+        parser::UnsupportedSyntaxErrorKind::TypeAliasStatement => {
+            find_recovered_statement(parsed.syntax(), error.range, |stmt| {
+                matches!(stmt, ast::Stmt::TypeAlias(_)).then_some(stmt.range().end())
+            })
+        }
+        parser::UnsupportedSyntaxErrorKind::TypeParameterList
+        | parser::UnsupportedSyntaxErrorKind::TypeParamDefault => Some(error.range.end()),
+        _ => None,
+    }
+}
+
 /// Report the first token excluded by CPython's grammar for starred annotations.
 pub fn normalize_starred_annotation_parse_error(
     parsed: &parser::Parsed<ast::Mod>,
-    target_version: ast::PythonVersion,
 ) -> Option<parser::ParseError> {
     let (error, following) = parsed.errors().split_first()?;
     let includes_star = match &error.error {
@@ -1724,17 +1742,6 @@ pub fn normalize_starred_annotation_parse_error(
         }
         _ => return None,
     };
-    // The compiler's default Ruff dialect may record hints about features
-    // supported in 3.15. Respect those for an explicitly requested older AST
-    // dialect, but do not let advisory hints hide a real syntax error.
-    if parsed
-        .unsupported_syntax_errors()
-        .iter()
-        .any(|unsupported| unsupported.target_version == target_version)
-    {
-        return None;
-    }
-
     let (annotation, is_vararg) =
         find_recovered_statement(parsed.syntax(), error.location, |stmt| {
             let ast::Stmt::FunctionDef(function) = stmt else {

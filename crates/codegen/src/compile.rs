@@ -2247,7 +2247,7 @@ impl<'warnings> Compiler<'warnings> {
     fn emit_anonymous_scope_prefix(&mut self, mode: Mode) -> CompileResult<()> {
         let is_coroutine = self.current_symbol_table().is_coroutine;
         let resume = self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine)?;
-        if !matches!(mode, Mode::BlockExpr) {
+        if !matches!(mode, Mode::BlockExpr) || self.current_symbol_table().annotations_used {
             self.cpython_cfg_builder_addop(ir::InstructionInfo {
                 instr: PseudoInstruction::AnnotationsPlaceholder.into(),
                 arg: OpArg::NULL,
@@ -2942,12 +2942,11 @@ impl<'warnings> Compiler<'warnings> {
         }
     }
 
-    fn compile_program(
+    fn prepare_module_codegen(
         &mut self,
-        body: &ast::ModModule,
         symbol_table: SymbolTable,
+        mode: Mode,
     ) -> CompileResult<()> {
-        let size_before = self.code_stack.len();
         // Set future_annotations from symbol table (detected during symbol table scan)
         self.future_annotations = symbol_table.future_annotations;
         let future_features = self.future_features;
@@ -2966,8 +2965,7 @@ impl<'warnings> Compiler<'warnings> {
         }
 
         // Module-level __conditional_annotations__ cell
-        let has_module_cond_ann = Self::scope_needs_conditional_annotations_cell(&symbol_table);
-        if has_module_cond_ann {
+        if Self::scope_needs_conditional_annotations_cell(&symbol_table) {
             self.current_code_info()
                 .metadata
                 .cellvars
@@ -2980,11 +2978,13 @@ impl<'warnings> Compiler<'warnings> {
 
         self.symbol_table_stack.push(symbol_table);
 
-        self.emit_anonymous_scope_prefix(Mode::Exec)?;
+        self.emit_anonymous_scope_prefix(mode)
+    }
 
-        let doc_span = self.docstring_span(&body.body);
-        let (doc, statements) = self.split_doc_with_range(&body.body)?;
-        let module_start_loc = self.module_start_location(&body.body);
+    fn emit_module_annotation_prologue(
+        &mut self,
+        module_start_loc: CompilerSourceSpan,
+    ) -> CompileResult<bool> {
         let annotations_used = self.current_symbol_table().annotations_used;
         // Handle annotation bookkeeping before the docstring assignment, as
         // codegen_body() does after _PyCodegen_Module() inserts the prefix set.
@@ -2998,6 +2998,22 @@ impl<'warnings> Compiler<'warnings> {
             self.restore_source_span(module_start_loc);
             emit!(self, Instruction::SetupAnnotations)?;
         }
+
+        Ok(annotations_used)
+    }
+
+    fn compile_program(
+        &mut self,
+        body: &ast::ModModule,
+        symbol_table: SymbolTable,
+    ) -> CompileResult<()> {
+        let size_before = self.code_stack.len();
+        self.prepare_module_codegen(symbol_table, Mode::Exec)?;
+
+        let doc_span = self.docstring_span(&body.body);
+        let (doc, statements) = self.split_doc_with_range(&body.body)?;
+        let module_start_loc = self.module_start_location(&body.body);
+        let annotations_used = self.emit_module_annotation_prologue(module_start_loc)?;
 
         if let Some(Docstring { text: value, range }) = doc {
             let saved_range = self.current_source_span;
@@ -3032,53 +3048,9 @@ impl<'warnings> Compiler<'warnings> {
         symbol_table: SymbolTable,
     ) -> CompileResult<()> {
         self.interactive = true;
-        // Set future_annotations from symbol table (detected during symbol table scan)
-        self.future_annotations = symbol_table.future_annotations;
-        let future_features = self.future_features;
-        self.current_code_info().flags |= future_features;
-        if self.future_annotations {
-            self.future_features
-                .insert(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-            self.current_code_info()
-                .flags
-                .insert(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-        }
-        if symbol_table.is_coroutine {
-            self.current_code_info()
-                .flags
-                .insert(bytecode::CodeFlags::COROUTINE);
-        }
-
-        // Module-level __conditional_annotations__ cell
-        if Self::scope_needs_conditional_annotations_cell(&symbol_table) {
-            self.current_code_info()
-                .metadata
-                .cellvars
-                .insert("__conditional_annotations__".to_string());
-        }
-
-        self.symbol_table_stack
-            .try_reserve(1)
-            .map_err(|_| memory_error())?;
-
-        self.symbol_table_stack.push(symbol_table);
+        self.prepare_module_codegen(symbol_table, Mode::Single)?;
         let module_start_loc = self.module_start_location(body);
-
-        self.emit_anonymous_scope_prefix(Mode::Single)?;
-
-        let annotations_used = self.current_symbol_table().annotations_used;
-        // Handle annotations based on future_annotations flag
-        if self.current_symbol_table().has_conditional_annotations {
-            self.restore_source_span(module_start_loc);
-            emit!(self, Instruction::BuildSet { count: 0 })?;
-            self.store_name(&"__conditional_annotations__".into())?;
-        }
-
-        if self.future_annotations && annotations_used {
-            self.restore_source_span(module_start_loc);
-            // PEP 563: Initialize __annotations__ dict
-            emit!(self, Instruction::SetupAnnotations)?;
-        }
+        let annotations_used = self.emit_module_annotation_prologue(module_start_loc)?;
 
         self.compile_statements(body)?;
 
@@ -3095,18 +3067,9 @@ impl<'warnings> Compiler<'warnings> {
         body: &[ast::Stmt],
         symbol_table: SymbolTable,
     ) -> CompileResult<()> {
-        let future_features = self.future_features;
-        self.current_code_info().flags |= future_features;
-        if symbol_table.is_coroutine {
-            self.current_code_info()
-                .flags
-                .insert(bytecode::CodeFlags::COROUTINE);
-        }
-        self.symbol_table_stack
-            .try_reserve(1)
-            .map_err(|_| memory_error())?;
-        self.symbol_table_stack.push(symbol_table);
-        self.emit_anonymous_scope_prefix(Mode::BlockExpr)?;
+        self.prepare_module_codegen(symbol_table, Mode::BlockExpr)?;
+        let module_start_loc = self.module_start_location(body);
+        let annotations_used = self.emit_module_annotation_prologue(module_start_loc)?;
 
         if let Some((last_statement, statements)) = body.split_last() {
             self.compile_statements(statements)?;
@@ -3159,6 +3122,9 @@ impl<'warnings> Compiler<'warnings> {
             }
         } else {
             self.emit_load_const(ConstantData::None)?;
+        }
+        if annotations_used && !self.future_annotations {
+            self.compile_module_annotation_setup_sequence(body, module_start_loc)?;
         }
         self.emit_return_value()
     }

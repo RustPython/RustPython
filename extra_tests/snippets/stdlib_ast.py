@@ -733,6 +733,80 @@ for source, offset in [
         raise AssertionError(source)
 
 
+# The type grammar's version checks occur when its rule completes, rather
+# than when the first token is seen. They cannot mask an earlier invalid
+# starred parameter annotation.
+for source, version, message, location in [
+    (
+        "def f(*args: *A and B): pass\ntype X = int",
+        (3, 11),
+        "invalid syntax",
+        (1, 17, 1, 20),
+    ),
+    (
+        "def f(*args: *A and B): pass\ndef g[T](): pass",
+        (3, 11),
+        "invalid syntax",
+        (1, 17, 1, 20),
+    ),
+    (
+        "type X = int\ndef f(*args: *A and B): pass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "type X = (\n int\n)\ndef f(*args: *A and B): pass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (3, 2, 3, 3),
+    ),
+    (
+        "type X = int; y=1\ndef f(*args: *A and B): pass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "def f[T](*args: *A[B] and C): pass",
+        (3, 11),
+        "Type parameter lists are only supported in Python 3.12 and greater",
+        (1, 8, 1, 9),
+    ),
+    (
+        "def f[T: A[B]](*args: *A and B): pass",
+        (3, 11),
+        "Type parameter lists are only supported in Python 3.12 and greater",
+        (1, 14, 1, 15),
+    ),
+    (
+        "def f[T=int](*args: *A and B): pass",
+        (3, 11),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (1, 12, 1, 13),
+    ),
+    (
+        "def f[T=int](*args: *A and B): pass",
+        (3, 12),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (1, 12, 1, 13),
+    ),
+    ("def f[T](*args: *A[B] and C): pass", (3, 12), "invalid syntax", (1, 23, 1, 26)),
+]:
+    try:
+        ast.parse(source, feature_version=version)
+    except SyntaxError as error:
+        assert error.msg == message, (source, error.msg)
+        assert (
+            error.lineno,
+            error.offset,
+            error.end_lineno,
+            error.end_offset,
+        ) == location, (source, error)
+    else:
+        raise AssertionError(source)
+
+
 def match_values(tree):
     value, mapping = tree.body[0].cases
     return value.pattern.value, mapping.pattern.keys[0]

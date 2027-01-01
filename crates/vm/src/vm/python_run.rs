@@ -676,6 +676,46 @@ mod tests {
     }
 
     #[test]
+    fn block_expr_preserves_future_function_annotations() {
+        interpreter().enter(|vm| {
+            let scope = vm.new_scope_with_builtins();
+            let value = vm.unwrap_pyresult(vm.run_block_expr(
+                scope.clone(),
+                "from __future__ import annotations\ndef f(x: Missing) -> Missing: pass",
+            ));
+            vm.unwrap_pyresult(scope.globals.set_item("returned", value, vm));
+            let value = vm.unwrap_pyresult(vm.run_block_expr(
+                scope,
+                "returned is f and f.__annotations__ == {'x': 'Missing', 'return': 'Missing'}",
+            ));
+            assert!(value.is(&vm.ctx.true_value));
+        })
+    }
+
+    #[test]
+    fn block_expr_preserves_module_annotations_and_result() {
+        for (future, expected) in [
+            ("", "__annotate__(1) == {'x': int, 'y': str}"),
+            (
+                "from __future__ import annotations\n",
+                "__annotations__ == {'x': 'int', 'y': 'str'}",
+            ),
+        ] {
+            interpreter().enter(|vm| {
+                let scope = vm.new_scope_with_builtins();
+                let source =
+                    format!("{future}x: int = 5\nif True:\n y: str\nif False:\n z: float\nx + 1");
+                let value = vm.unwrap_pyresult(vm.run_block_expr(scope.clone(), &source));
+                let value = vm.unwrap_pyresult(value.try_int(vm));
+                let value: u32 = vm.unwrap_pyresult(value.try_to_primitive(vm));
+                assert_eq!(value, 6);
+                let value = vm.unwrap_pyresult(vm.run_block_expr(scope, expected));
+                assert!(value.is(&vm.ctx.true_value));
+            });
+        }
+    }
+
+    #[test]
     fn block_expr_return_class_def() {
         interpreter().enter(|vm| {
             let scope = vm.new_scope_with_builtins();
