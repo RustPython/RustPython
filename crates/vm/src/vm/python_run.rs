@@ -640,6 +640,23 @@ mod tests {
         Interpreter::without_stdlib(Default::default())
     }
 
+    fn interpreter_with_future() -> Interpreter {
+        // The unit-test interpreter intentionally has no standard-library
+        // search path. Load the actual module so the future import can execute.
+        Interpreter::with_init(Default::default(), |vm| {
+            let source = include_str!("../../../../Lib/__future__.py");
+            let code = vm
+                .compile(source, crate::compiler::Mode::Exec, "__future__.py")
+                .unwrap();
+            vm.unwrap_pyresult(crate::import::import_code_obj(
+                vm,
+                "__future__",
+                code,
+                false,
+            ));
+        })
+    }
+
     #[test]
     fn block_expr_return_const() {
         interpreter().enter(|vm| {
@@ -677,7 +694,7 @@ mod tests {
 
     #[test]
     fn block_expr_preserves_future_function_annotations() {
-        interpreter().enter(|vm| {
+        interpreter_with_future().enter(|vm| {
             let scope = vm.new_scope_with_builtins();
             let value = vm.unwrap_pyresult(vm.run_block_expr(
                 scope.clone(),
@@ -701,7 +718,7 @@ mod tests {
                 "__annotations__ == {'x': 'int', 'y': 'str'}",
             ),
         ] {
-            interpreter().enter(|vm| {
+            interpreter_with_future().enter(|vm| {
                 let scope = vm.new_scope_with_builtins();
                 let source =
                     format!("{future}x: int = 5\nif True:\n y: str\nif False:\n z: float\nx + 1");
