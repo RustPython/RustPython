@@ -56,6 +56,7 @@ impl PyGenerator {
     with(Py, IterNext, Iterable))]
 impl PyGenerator {
     #[pymethod]
+    #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
     fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
         // _PyGen_Finalize: close the generator if it's still suspended
         if zelf.inner.closed() || zelf.inner.running() {

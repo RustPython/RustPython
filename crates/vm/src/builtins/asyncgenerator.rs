@@ -127,6 +127,7 @@ impl PyAsyncGen {
     with(PyRef))]
 impl Py<PyAsyncGen> {
     #[pymethod]
+    #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
     fn __del__(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
         if zelf.inner.closed() {
             return Ok(());
@@ -375,6 +376,7 @@ impl PyAsyncGenASend {
 #[pyclass(with(IterNext, Iterable))]
 impl Py<PyAsyncGenASend> {
     #[pymethod]
+    #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
     fn __del__(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
         if matches!(zelf.state.load(), AwaitableState::Init) {
             warn_unawaited_asyncgen_method(&zelf.ag, "asend", vm);
@@ -549,6 +551,7 @@ impl PyAsyncGenAThrow {
 #[pyclass(with(IterNext, Iterable))]
 impl Py<PyAsyncGenAThrow> {
     #[pymethod]
+    #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
     fn __del__(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
         if matches!(zelf.state.load(), AwaitableState::Init) {
             let method = if zelf.aclose { "aclose" } else { "athrow" };
@@ -844,7 +847,6 @@ impl IterNext for PyAnextAwaitable {
 }
 
 /// _PyGen_Finalize for async generators
-
 impl Drop for PyAsyncGen {
     fn drop(&mut self) {
         if let Some(frame) = self.inner.frame_opt() {

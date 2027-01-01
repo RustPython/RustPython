@@ -66,6 +66,7 @@ impl PyCoroutine {
 impl PyCoroutine {
     #[pymethod]
     #[inline(never)]
+    #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
     fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
         if zelf.inner.closed() || zelf.inner.running() {
             return Ok(());

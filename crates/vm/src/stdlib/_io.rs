@@ -602,6 +602,7 @@ mod _io {
     )]
     impl _IOBase {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
         fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
             iobase_finalize(zelf, vm);
             Ok(())
@@ -2839,6 +2840,7 @@ mod _io {
     )]
     impl BufferedReader {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
         fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
             if let Some(buf) = zelf.downcast_ref::<Self>() {
                 buf.finalizing.store(true, Ordering::Relaxed);
@@ -2974,6 +2976,7 @@ mod _io {
     )]
     impl BufferedWriter {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
         fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
             if let Some(buf) = zelf.downcast_ref::<Self>() {
                 buf.finalizing.store(true, Ordering::Relaxed);
@@ -3075,6 +3078,7 @@ mod _io {
     )]
     impl BufferedRandom {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
         fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
             if let Some(buf) = zelf.downcast_ref::<Self>() {
                 buf.finalizing.store(true, Ordering::Relaxed);
@@ -3199,6 +3203,7 @@ mod _io {
     #[pyclass(flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE))]
     impl Py<BufferedRWPair> {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
         fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
             iobase_finalize(zelf, vm);
             Ok(())
@@ -4656,6 +4661,7 @@ mod _io {
     #[pyclass(with(Iterable, IterNext), flags(BASETYPE, HAS_WEAKREF, HEAPTYPE))]
     impl Py<TextIOWrapper> {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
         fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
             if let Some(wrapper) = zelf.downcast_ref::<TextIOWrapper>() {
                 wrapper._finalizing.store(true, Ordering::Relaxed);
@@ -8338,6 +8344,7 @@ mod fileio {
     #[pyclass(with(Constructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
     impl Py<FileIO> {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
         fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
             if let Some(fileio) = zelf.downcast_ref::<FileIO>() {
                 fileio.finalizing.store(true, Ordering::Relaxed);
@@ -9150,6 +9157,7 @@ mod winconsoleio {
     #[pyclass(with(Constructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
     impl Py<WindowsConsoleIO> {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
         fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
             if let Some(cio) = zelf.downcast_ref::<WindowsConsoleIO>() {
                 cio.finalizing.store(true);

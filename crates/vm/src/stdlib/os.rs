@@ -1167,6 +1167,7 @@ pub(super) mod _os {
     #[pyclass(flags(DISALLOW_INSTANTIATION), with(IterNext, Iterable))]
     impl Py<ScandirIterator> {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
         fn __del__(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
             // Emit ResourceWarning if the iterator is not yet exhausted/closed
             let resource = zelf.entries.write().take();
@@ -1320,6 +1321,7 @@ pub(super) mod _os {
     #[pyclass(flags(DISALLOW_INSTANTIATION), with(IterNext, Iterable))]
     impl Py<ScandirIteratorFd> {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
         fn __del__(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
             let resource = zelf.dir.lock().take();
             if let Some(resource) = resource {

@@ -25,6 +25,7 @@ impl PyPayload for PyCapsule {
 #[pyclass(flags(DISALLOW_INSTANTIATION))]
 impl PyCapsule {
     #[pymethod]
+    #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
     fn __del__(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
         if zelf.pointer().is_null() {
             return Ok(());
