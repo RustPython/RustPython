@@ -2562,6 +2562,40 @@ def test_fileio_native_readall_and_mode_precedence():
 test_fileio_native_readall_and_mode_precedence()
 
 
+def test_fileio_readall_cached_size():
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "readall-size")
+        data = b"0123456789abcdef" * 8192
+        for size in (0, 1, 8191, 8192, 65535, 65536, len(data)):
+            with FileIO(path, "w") as writer:
+                writer.write(data[:size])
+            for offset in (0, size // 2, size, size + 1):
+                with FileIO(path, "r") as raw:
+                    raw.seek(offset)
+                    assert raw.readall() == data[offset:size]
+                    assert raw.tell() == max(offset, size)
+                    assert raw.read() == b""
+
+        # Size is an allocation hint, not an EOF boundary.
+        with FileIO(path, "r+") as raw:
+            with FileIO(path, "r+") as writer:
+                writer.seek(0, os.SEEK_END)
+                writer.write(b"tail")
+            assert raw.readall() == data + b"tail"
+            raw.seek(0)
+            with FileIO(path, "r+") as writer:
+                writer.truncate(3)
+            assert raw.readall() == b"012"
+            raw.truncate(2)
+            raw.seek(0)
+            assert raw.readall() == b"01"
+            raw.__init__(path, "r")
+            assert raw.readall() == b"01"
+
+
+test_fileio_readall_cached_size()
+
+
 def test_fileio_truncate_size_identity_and_mode():
     class Size:
         def __index__(self):

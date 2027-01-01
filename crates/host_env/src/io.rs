@@ -16,6 +16,8 @@ pub use crate::file_mode::{
 #[derive(Clone, Copy, Debug)]
 pub struct FileTargetInfo {
     pub blksize: Option<i64>,
+    /// Size at open, or zero when unavailable.
+    pub size: usize,
     /// True only for a target known not to be a character device.
     pub known_non_character_device: bool,
 }
@@ -30,6 +32,7 @@ pub fn inspect_file_target(fd: crt_fd::Borrowed<'_>) -> io::Result<FileTargetInf
         Err(err) if err.raw_os_error() != Some(libc::EBADF) => {
             return Ok(FileTargetInfo {
                 blksize: None,
+                size: 0,
                 known_non_character_device: false,
             });
         }
@@ -43,6 +46,7 @@ pub fn inspect_file_target(fd: crt_fd::Borrowed<'_>) -> io::Result<FileTargetInf
     let blksize = (status.st_blksize > 1).then(|| i64::from(status.st_blksize));
     Ok(FileTargetInfo {
         blksize,
+        size: usize::try_from(status.st_size).unwrap_or_default(),
         known_non_character_device: !file_type.is_char_device(),
     })
 }
@@ -56,6 +60,7 @@ pub fn inspect_file_target(fd: crt_fd::Borrowed<'_>) -> io::Result<FileTargetInf
     }
     Ok(FileTargetInfo {
         blksize: None,
+        size: 0,
         known_non_character_device: false,
     })
 }
