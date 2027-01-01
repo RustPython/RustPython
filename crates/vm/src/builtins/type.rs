@@ -517,6 +517,9 @@ pub struct HeapTypeExt {
     /// The interpreter this type was created in, or `None` for the types the
     /// shared context builds before any interpreter exists.
     pub interpreter_id: Option<i64>,
+    /// A successful __bases__ assignment has published links to the current
+    /// bases. Consulted only when completing custom-MRO type construction.
+    bases_assigned: AtomicBool,
 }
 
 impl HeapTypeExt {
@@ -1252,6 +1255,7 @@ impl PyType {
             c_slots: PyRwLock::new(None),
             specialization_cache: TypeSpecializationCache::new(),
             interpreter_id: HeapTypeExt::creating_interpreter_id(),
+            bases_assigned: AtomicBool::new(false),
         };
         let bases = PyTuple::new_ref_typed(bases, ctx);
         let base = bases.as_slice()[0].clone();
@@ -2789,6 +2793,7 @@ impl Constructor for PyType {
                 c_slots: PyRwLock::new(None),
                 specialization_cache: TypeSpecializationCache::new(),
                 interpreter_id: HeapTypeExt::creating_interpreter_id(),
+                bases_assigned: AtomicBool::new(false),
             };
             (slots, heaptype_ext)
         };
@@ -2948,16 +2953,21 @@ impl Constructor for PyType {
             // its MRO and slots are initialized. A failed custom mro() may
             // leave the incomplete type alive through a user reference.
             Self::with_type_lock(vm, || {
-                let weak = typ
-                    .as_object()
-                    .downgrade_with_weakref_typ_opt(None, super::PyWeak::static_type().to_owned())
-                    .unwrap();
-                for base in typ.bases.read().as_slice() {
-                    let mut subclasses = base.subclass_list(vm).write();
-                    // A reentrant __bases__ assignment may have registered
-                    // this type already. Callback-free weakrefs are cached.
-                    if !subclasses.iter().any(|existing| existing.is(&weak)) {
-                        Self::push_subclass(&mut subclasses, weak.clone());
+                let bases_assigned = &typ.heaptype_ext.as_ref().unwrap().bases_assigned;
+                // A successful reentrant __bases__ assignment has already
+                // published every current base link. Otherwise this is the
+                // first publication; no membership scan of peer subclasses
+                // is needed.
+                if !bases_assigned.load(Ordering::Relaxed) {
+                    let weak = typ
+                        .as_object()
+                        .downgrade_with_weakref_typ_opt(
+                            None,
+                            super::PyWeak::static_type().to_owned(),
+                        )
+                        .unwrap();
+                    for base in typ.bases.read().as_slice() {
+                        Self::push_subclass(&mut base.subclass_list(vm).write(), weak.clone());
                     }
                 }
             });
@@ -3409,6 +3419,11 @@ impl Py<PyType> {
             if core::ptr::eq(&**zelf.bases.read(), &*bases) {
                 remove_as_subclass(old_bases.as_slice(), &mut retired);
                 add_as_subclass(bases.as_slice());
+                zelf.heaptype_ext
+                    .as_ref()
+                    .unwrap()
+                    .bases_assigned
+                    .store(true, Ordering::Relaxed);
                 zelf.update_subclass_flags_recursive(&vm.ctx);
                 zelf.update_all_slots(vm);
             }

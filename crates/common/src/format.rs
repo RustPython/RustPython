@@ -1166,6 +1166,10 @@ impl FormatSpec {
         Ok(())
     }
 
+    pub fn precision(&self) -> Option<usize> {
+        self.precision
+    }
+
     /// The number of source code points, left and right padding, and fill.
     pub fn string_layout(
         &self,
