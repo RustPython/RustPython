@@ -26,6 +26,8 @@ type Patches = dict[str, dict[str, list["PatchSpec"]]]
 DEFAULT_INDENT = " " * 4
 COMMENT = "TODO: RUSTPYTHON"
 UT = "unittest"
+HELPER = "rustpython_helper"
+HELPER_IMPORT = "from test.support import rustpython_helper  # TODO: RUSTPYTHON; conditional test markers"
 
 
 @enum.unique
@@ -42,6 +44,15 @@ class UtMethod(enum.StrEnum):
 
     def has_cond(self) -> bool:
         return self.endswith(("If", "Unless"))
+
+    def owner(self) -> str:
+        if self in (
+            self.ExpectedFailureIf,
+            self.ExpectedFailureIfWindows,
+            self.ExpectedSuccess,
+        ):
+            return HELPER
+        return UT
 
     ExpectedFailure = enum.auto()
     ExpectedFailureIf = enum.auto()
@@ -74,7 +85,9 @@ class PatchSpec(typing.NamedTuple):
 
     @property
     def _attr_node(self) -> ast.Attribute:
-        return ast.Attribute(value=ast.Name(id=UT), attr=self.ut_method)
+        return ast.Attribute(
+            value=ast.Name(id=self.ut_method.owner()), attr=self.ut_method
+        )
 
     def as_ast_node(self) -> ast.Attribute | ast.Call:
         if not self.ut_method.has_args():
@@ -108,16 +121,16 @@ class PatchSpec(typing.NamedTuple):
         else:
             return
 
-        if (
-            isinstance(attr_node, ast.Name)
-            or getattr(attr_node.value, "id", None) != UT
-        ):
+        if not isinstance(attr_node, ast.Attribute):
             return
 
         cond = None
         try:
             ut_method = UtMethod(attr_node.attr)
         except ValueError:
+            return
+        # Read legacy unittest.* markers too, but only emit test-only helpers.
+        if getattr(attr_node.value, "id", None) not in (UT, ut_method.owner()):
             return
 
         # If our ut_method has args then,
@@ -414,6 +427,59 @@ def _has_unittest_import(tree: ast.Module) -> bool:
     return False
 
 
+def _has_helper_import(tree: ast.Module) -> bool:
+    return any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "test.support"
+        and node.level == 0
+        and any(alias.name == HELPER and alias.asname is None for alias in node.names)
+        for node in tree.body
+    )
+
+
+def relocate_test_markers(contents: str) -> str:
+    """Move old unittest helper decorators, preserving every marker and test body."""
+    tree = ast.parse(contents)
+    lines = contents.splitlines(keepends=True)
+    marker_lines = contents.splitlines()
+    edits = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        for decorator in node.decorator_list:
+            attr = decorator.func if isinstance(decorator, ast.Call) else decorator
+            if (
+                not isinstance(attr, ast.Attribute)
+                or not isinstance(attr.value, ast.Name)
+                or attr.value.id != UT
+            ):
+                continue
+            marker = PatchSpec.try_from_ast_node(decorator, marker_lines)
+            if marker is None or marker.ut_method.owner() != HELPER:
+                continue
+            edits.add(
+                (
+                    attr.value.lineno - 1,
+                    attr.value.col_offset,
+                    attr.value.end_col_offset,
+                )
+            )
+    if not edits:
+        return contents
+    for line_no, start, end in sorted(edits, reverse=True):
+        line = lines[line_no].encode("utf-8")
+        assert line[start:end] == UT.encode()
+        lines[line_no] = (line[:start] + HELPER.encode() + line[end:]).decode("utf-8")
+    if not _has_helper_import(tree):
+        lines.insert(_find_import_insert_line(tree), HELPER_IMPORT + "\n")
+    result = "".join(lines)
+    ast.parse(result)
+    # Ensure no expected-failure/skip metadata or class/method targets changed.
+    if extract_patches(contents) != extract_patches(result):
+        raise ValueError("Relocating conditional markers changed test metadata")
+    return result
+
+
 def _find_import_insert_line(tree: ast.Module) -> int:
     """Find the line number after the last import statement."""
     last_import_line = None
@@ -466,7 +532,15 @@ def apply_patches(contents: str, patches: Patches) -> str:
     tree = ast.parse(contents)
     lines = contents.splitlines()
 
+    needs_helper = any(
+        marker.ut_method.owner() == HELPER
+        for methods in patches.values()
+        for markers in methods.values()
+        for marker in markers
+    )
     modifications = list(_iter_patch_lines(tree, patches))
+    if modifications and needs_helper and not _has_helper_import(tree):
+        modifications.append((_find_import_insert_line(tree), "\n" + HELPER_IMPORT))
 
     # If we have modifications and unittest is not imported, add it
     if modifications and not _has_unittest_import(tree):

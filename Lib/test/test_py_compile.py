@@ -11,6 +11,7 @@ import unittest
 from test import support
 from test.support import os_helper, script_helper
 from test.support.os_helper import SourceDateEpochTestMeta
+from test.support import rustpython_helper  # TODO: RUSTPYTHON; conditional test markers
 
 
 class PyCompileTestsBase:
@@ -98,7 +99,7 @@ class PyCompileTestsBase:
         self.assertTrue(os.path.exists(self.pyc_path))
         self.assert_cache_path_exists(False)
 
-    @unittest.expectedFailureIf(sys.platform == "darwin" and int(__import__("platform").release().split(".")[0]) < 20, "TODO: RUSTPYTHON")
+    @rustpython_helper.expectedFailureIf(sys.platform == "darwin" and int(__import__("platform").release().split(".")[0]) < 20, "TODO: RUSTPYTHON")
     def test_relative_path(self):
         py_compile.compile(os.path.relpath(self.source_path),
                            os.path.relpath(self.pyc_path))

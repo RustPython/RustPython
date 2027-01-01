@@ -20,6 +20,7 @@ from test.support.script_helper import (
     interpreter_requires_environment
 )
 from textwrap import dedent
+from test.support import rustpython_helper  # TODO: RUSTPYTHON; conditional test markers
 
 
 if not support.has_subprocess_support:
@@ -236,7 +237,7 @@ class CmdLineTest(unittest.TestCase):
         # All good if module is located and run successfully
         assert_python_ok('-m', 'timeit', '-n', '1')
 
-    @unittest.expectedFailureIf(support.is_android, "TODO: RUSTPYTHON")
+    @rustpython_helper.expectedFailureIf(support.is_android, "TODO: RUSTPYTHON")
     def test_run_module_bug1764407(self):
         # -m and -i need to play well together
         # Runs the timeit module and checks the __main__
@@ -614,19 +615,19 @@ class CmdLineTest(unittest.TestCase):
         self.assertEqual(err, b'')
         self.assertEqual(p.returncode, 42)
 
-    @unittest.expectedFailureIf(sys.platform not in ("linux", "darwin"), "TODO: RUSTPYTHON; pre-runtime stdio snapshot unsupported")
+    @rustpython_helper.expectedFailureIf(sys.platform not in ("linux", "darwin"), "TODO: RUSTPYTHON; pre-runtime stdio snapshot unsupported")
     def test_no_stdin(self):
         self._test_no_stdio(['stdin'])
 
-    @unittest.expectedFailureIf(sys.platform not in ("linux", "darwin"), "TODO: RUSTPYTHON; pre-runtime stdio snapshot unsupported")
+    @rustpython_helper.expectedFailureIf(sys.platform not in ("linux", "darwin"), "TODO: RUSTPYTHON; pre-runtime stdio snapshot unsupported")
     def test_no_stdout(self):
         self._test_no_stdio(['stdout'])
 
-    @unittest.expectedFailureIf(sys.platform not in ("linux", "darwin"), "TODO: RUSTPYTHON; pre-runtime stdio snapshot unsupported")
+    @rustpython_helper.expectedFailureIf(sys.platform not in ("linux", "darwin"), "TODO: RUSTPYTHON; pre-runtime stdio snapshot unsupported")
     def test_no_stderr(self):
         self._test_no_stdio(['stderr'])
 
-    @unittest.expectedFailureIf(sys.platform not in ("linux", "darwin"), "TODO: RUSTPYTHON; pre-runtime stdio snapshot unsupported")
+    @rustpython_helper.expectedFailureIf(sys.platform not in ("linux", "darwin"), "TODO: RUSTPYTHON; pre-runtime stdio snapshot unsupported")
     def test_no_std_streams(self):
         self._test_no_stdio(['stdin', 'stdout', 'stderr'])
 

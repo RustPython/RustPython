@@ -5,6 +5,7 @@ import sys
 import unittest
 
 from test.support import swap_item, swap_attr, skip_wasi_stack_overflow
+from test.support import rustpython_helper  # TODO: RUSTPYTHON; conditional test markers
 
 
 class RebindBuiltinsTests(unittest.TestCase):
@@ -135,7 +136,7 @@ class RebindBuiltinsTests(unittest.TestCase):
         self.assertEqual(foo(), 7)
 
 
-    @unittest.expectedFailureIf(sys.getrecursionlimit() == 256, "TODO: RUSTPYTHON; default debug recursion limit is 256")
+    @rustpython_helper.expectedFailureIf(sys.getrecursionlimit() == 256, "TODO: RUSTPYTHON; default debug recursion limit is 256")
     @skip_wasi_stack_overflow()
     def test_load_global_specialization_failure_keeps_oparg(self):
         # https://github.com/python/cpython/issues/91625

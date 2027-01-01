@@ -17,6 +17,7 @@ from copy import deepcopy
 from contextlib import redirect_stdout
 from test import support
 from test.support.script_helper import assert_python_ok
+from test.support import rustpython_helper  # TODO: RUSTPYTHON; conditional test markers
 
 try:
     import _testcapi
@@ -1947,7 +1948,7 @@ class ClassPropertiesAndMethods(unittest.TestCase):
         self.assertEqual(b.foo, 3)
         self.assertEqual(b.__class__, D)
 
-    @unittest.expectedSuccess  # TODO: RUSTPYTHON; The `expectedFailure` here is from CPython, so this test must fail
+    @rustpython_helper.expectedSuccess  # TODO: RUSTPYTHON; The `expectedFailure` here is from CPython, so this test must fail
     @unittest.expectedFailure
     def test_bad_new(self):
         self.assertRaises(TypeError, object.__new__)
@@ -1995,7 +1996,7 @@ class ClassPropertiesAndMethods(unittest.TestCase):
         object.__init__(A(3))
         self.assertRaises(TypeError, object.__init__, A(3), 5)
 
-    @unittest.expectedSuccess  # TODO: RUSTPYTHON; The `expectedFailure` here is from CPython, so this test must fail
+    @rustpython_helper.expectedSuccess  # TODO: RUSTPYTHON; The `expectedFailure` here is from CPython, so this test must fail
     @unittest.expectedFailure
     def test_restored_object_new(self):
         class A(object):
