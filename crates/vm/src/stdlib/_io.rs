@@ -5155,7 +5155,7 @@ mod _io {
                 if let Some(mut chunks) = chunks {
                     chunks.try_reserve(1).map_err(|_| vm.no_memory_error())?;
                     chunks.push(result.into_object());
-                    PyStr::join_items(&vm.ctx.empty_str, &chunks, vm)?
+                    PyStr::join_items(vm.ctx.empty_str, &chunks, vm)?
                 } else {
                     result
                 }
