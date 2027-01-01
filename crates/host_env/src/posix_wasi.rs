@@ -2,6 +2,7 @@ use core::ffi::CStr;
 use std::io;
 
 pub use super::posix_unix_like::*;
+use crate::os::CheckLibcResult;
 pub use libc::{
     POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_NORMAL, POSIX_FADV_RANDOM,
     POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
