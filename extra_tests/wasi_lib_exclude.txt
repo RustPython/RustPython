@@ -20,10 +20,9 @@ test_importlib # InspectLoader failure cases do not raise ImportError.
 test_io.test_bufferedio # Intermittent failures in the isolated Wasmer suite.
 test_io.test_fileio # Wasmer reports /dev/tty as seekable.
 test_io.test_general # Wasmer can report an incorrect end offset after sparse-file writes.
-test_io.test_largefile # Socket construction is not available in the CI WASI build.
+test_io.test_largefile # Wasmer returns an incorrect initial byte after sparse-file writes.
 test_io.test_textio # Wasmer append can use a stale file size after reopening a truncated file.
 test_logging # Socket construction is not available in the CI WASI build.
-test_mailbox # Socket construction is not available in the CI WASI build.
 test_marshal # Wasmer traps on guest stack exhaustion.
 test_multiprocessing_fork.test_manager # Socket construction is not available in the CI WASI build.
 test_multiprocessing_fork.test_misc # Socket construction is not available in the CI WASI build.
@@ -41,10 +40,8 @@ test_platform # os.uname is not available.
 test_poplib # Socket construction is not available in the CI WASI build.
 test_posixpath # POSIX path assertions fail on this WASI build.
 test_profiling # Socket construction is not available in the CI WASI build.
-test_robotparser # Socket construction is not available in the CI WASI build.
 test_selectors # Socket construction is not available in the CI WASI build.
 test_signal # POSIX signal constants including SIGHUP are missing.
-test_site # Socket construction is not available in the CI WASI build.
 test_smtplib # Socket construction is not available in the CI WASI build.
 test_smtpnet # Socket construction is not available in the CI WASI build.
 test_socket # Socket construction is not available in the CI WASI build.
