@@ -8091,9 +8091,12 @@ mod _io {
 mod fileio_host {
     pub(super) use rustpython_host_env::crt_fd::ftruncate as truncate;
     pub(super) use rustpython_host_env::io::{
-        FileMode, inspect_file_target, is_interrupted_error, is_seekable, is_would_block_error,
-        parse_fileio_mode, read_once, reads_without_waiting, seek, seek_to_end,
-        should_forget_fd_after_inspect_error, tell, write_once,
+        FileMode, is_interrupted_error, is_seekable, is_would_block_error, read_once,
+        reads_without_waiting, seek, tell, write_once,
+    };
+    #[cfg(feature = "host_io")]
+    pub(super) use rustpython_host_env::io::{
+        inspect_file_target, parse_fileio_mode, seek_to_end, should_forget_fd_after_inspect_error,
     };
 }
 
@@ -8357,6 +8360,7 @@ mod fileio {
             {
                 // The API type is available without host descriptor access.
                 // Do not compile the host constructor into this configuration.
+                debug_assert!(zelf.closed());
                 let FileIOArgs {
                     file: _file,
                     mode: _mode,
