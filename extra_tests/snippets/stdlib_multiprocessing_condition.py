@@ -4,6 +4,8 @@ import multiprocessing
 import threading
 from _multiprocessing import SemLock
 
+from testutils import assert_raises
+
 
 def wait_on_condition(cond, started, woken):
     cond.acquire()
@@ -81,6 +83,9 @@ def notify_one_then_the_other(ctx):
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    for unlink in (False, True):
+        assert_raises(ValueError, SemLock, 1, 1, 1, "/invalid\0name", unlink)
+
     # Low-level callers can supply every constructor parameter by name.
     name = f"/rustpython_kw_{multiprocessing.current_process().pid}"
     for args, kwargs in (

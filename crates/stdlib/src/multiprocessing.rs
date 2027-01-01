@@ -68,7 +68,7 @@ mod _multiprocessing {
         Context, FromArgs, Py, PyPayload, PyRef, PyResult, VirtualMachine,
         builtins::{PyDict, PyType, PyTypeRef},
         convert::ToPyException,
-        function::ArgBytesLike,
+        function::{ArgBytesLike, ArgNulFreeStr},
         types::Constructor,
     };
     use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
@@ -115,7 +115,7 @@ mod _multiprocessing {
         #[pyarg(any)]
         maxvalue: i32,
         #[pyarg(any)]
-        name: String,
+        name: ArgNulFreeStr,
         #[pyarg(any)]
         unlink: bool,
     }
@@ -368,9 +368,8 @@ mod _multiprocessing {
             let handle = super::SemHandleWord(
                 SemHandle::create(args.value, args.maxvalue).map_err(|e| e.to_pyexception(vm))?,
             );
-            let (name_owner, name) =
-                super::semlock_name(if args.unlink { None } else { Some(args.name) })
-                    .map_err(|e| e.to_pyexception(vm))?;
+            let name = (!args.unlink).then(|| args.name.as_str().to_owned());
+            let (name_owner, name) = super::semlock_name(name).map_err(|e| e.to_pyexception(vm))?;
 
             Ok(Self {
                 handle,
