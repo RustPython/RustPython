@@ -36,7 +36,6 @@ test_os.test_os # Socket construction is not available in the CI WASI build.
 test_os.test_posix # os.sched_getscheduler is not available.
 test_pathlib # gethostname is missing and POSIX device and mount checks fail.
 test_pickle # Pickle tests fail on this WASI build.
-test_platform # os.uname is not available.
 test_poplib # Socket construction is not available in the CI WASI build.
 test_posixpath # POSIX path assertions fail on this WASI build.
 test_profiling # Socket construction is not available in the CI WASI build.
