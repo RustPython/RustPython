@@ -5904,16 +5904,6 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_module_annotate(body, Some(class_body_prefix_span))?;
         }
 
-        // 4. Handle __classcell__ if needed
-        let classcell_idx = self
-            .code_stack
-            .last_mut()
-            .unwrap()
-            .metadata
-            .cellvars
-            .iter()
-            .position(|var| *var == "__class__");
-
         // Emit __static_attributes__ tuple
         {
             let mut attrs: Vec<String> = self
@@ -5944,13 +5934,11 @@ impl<'warnings> Compiler<'warnings> {
             self.set_no_location();
         }
 
-        if let Some(classcell_idx) = classcell_idx {
-            emit!(
-                self,
-                PseudoInstruction::LoadClosure {
-                    i: oparg::VarNum::from_u32(classcell_idx.to_u32())
-                }
-            )?;
+        // codegen_class_body exports the class cell only when a child
+        // needs the implicit class closure, not for a comprehension-local cell.
+        if self.current_symbol_table().needs_class_closure {
+            let classcell_idx = self.get_cell_var_index("__class__")?;
+            emit!(self, PseudoInstruction::LoadClosure { i: classcell_idx })?;
             self.set_no_location();
             emit!(self, Instruction::Copy { i: 1 })?;
             self.set_no_location();

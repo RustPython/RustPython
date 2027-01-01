@@ -672,9 +672,6 @@ mod stack {
         pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &T> + '_ {
             self.as_ref().iter().copied()
         }
-        pub(super) fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut T> + '_ {
-            self.as_mut().iter_mut().map(|x| &mut **x)
-        }
         pub(super) fn len(&self) -> usize {
             self.v.len()
         }
@@ -684,10 +681,6 @@ mod stack {
 
         pub(super) fn as_ref(&self) -> &[&T] {
             unsafe { &*(self.v.as_slice() as *const [NonNull<T>] as *const [&T]) }
-        }
-
-        pub(super) fn as_mut(&mut self) -> &mut [&mut T] {
-            unsafe { &mut *(self.v.as_mut_slice() as *mut [NonNull<T>] as *mut [&mut T]) }
         }
     }
 }
@@ -704,7 +697,7 @@ struct SymbolTableAnalyzer {
 
 enum OuterBinding {
     Global,
-    Local(usize),
+    Local,
 }
 
 impl SymbolTableAnalyzer {
@@ -910,22 +903,21 @@ impl SymbolTableAnalyzer {
             drop_class_free(symbol_table, &mut newfree);
         }
 
-        // update_symbols(..., classflag): after class implicit frees
-        // are dropped, a class block, or an annotation/type-params block that
-        // can see a class scope, records existing child-free names with
-        // DEF_FREE_CLASS. This preserves the current scope's own lookup kind
-        // (for example GLOBAL_IMPLICIT via __classdict__) while still making
-        // the name available as a closure cell for nested children such as
-        // generator expressions.
-        if symbol_table.typ == CompilerScope::Class || symbol_table.can_see_class_scope {
-            for name in &newfree {
-                if let Some(symbol) = symbol_table.symbols.get_mut(name)
-                    // Forwarding-only entries do not exist until update_symbols()
-                    // inserts them as FREE; they do not get DEF_FREE_CLASS.
-                    && !symbol.flags.is_empty()
-                {
+        // update_symbols(): after inlining comprehensions and consuming local
+        // cells, forward child free variables into this block. Inserting them
+        // while visiting a descendant changes the symbol order and can make a
+        // forwarding-only entry look like a local symbol during inlining.
+        let classflag =
+            symbol_table.typ == CompilerScope::Class || symbol_table.can_see_class_scope;
+        for name in &newfree {
+            if let Some(symbol) = symbol_table.symbols.get_mut(name) {
+                if classflag {
                     symbol.flags.insert(SymbolFlags::DEF_FREE_CLASS);
                 }
+            } else if matches!(self.find_outer_binding(name), Some(OuterBinding::Local)) {
+                let mut symbol = Symbol::new(name.clone());
+                symbol.scope = SymbolScope::Free;
+                symbol_table.symbols.insert(name.clone(), symbol);
             }
         }
 
@@ -948,7 +940,7 @@ impl SymbolTableAnalyzer {
         } else if self.tables.len() < 2
             || !matches!(
                 self.find_outer_binding(&symbol.name),
-                Some(OuterBinding::Local(_))
+                Some(OuterBinding::Local)
             )
         {
             format!("no binding for nonlocal '{}' found", symbol.name)
@@ -996,9 +988,6 @@ impl SymbolTableAnalyzer {
             self.validate_nonlocal(symbol, None)?;
         }
         match symbol.scope {
-            SymbolScope::Free if symbol.flags.contains(SymbolFlags::DEF_NONLOCAL) => {
-                self.found_in_outer_scope(&symbol.name);
-            }
             SymbolScope::Free => {}
             SymbolScope::GlobalExplicit | SymbolScope::GlobalImplicit => {}
             SymbolScope::Local | SymbolScope::Cell => {}
@@ -1054,8 +1043,7 @@ impl SymbolTableAnalyzer {
     }
 
     fn find_outer_binding(&self, name: &Name) -> Option<OuterBinding> {
-        let mut decl_depth = None;
-        for (i, (symbols, typ)) in self.tables.iter().rev().enumerate() {
+        for (symbols, typ) in self.tables.iter().rev() {
             if matches!(typ, CompilerScope::Module)
                 || matches!(typ, CompilerScope::Class if name != "__class__" && name != "__classdict__" && name != "__conditional_annotations__")
             {
@@ -1067,15 +1055,13 @@ impl SymbolTableAnalyzer {
             if (name == "__class__" || name == "__classdict__")
                 && matches!(typ, CompilerScope::Class)
             {
-                decl_depth = Some(i);
-                break;
+                return Some(OuterBinding::Local);
             }
 
             // __conditional_annotations__ is implicitly declared in class scope
             // for classes with conditional annotations
             if name == "__conditional_annotations__" && matches!(typ, CompilerScope::Class) {
-                decl_depth = Some(i);
-                break;
+                return Some(OuterBinding::Local);
             }
 
             if let Some(sym) = symbols.get(name) {
@@ -1086,45 +1072,21 @@ impl SymbolTableAnalyzer {
                     SymbolScope::GlobalImplicit => {}
                     _ => {
                         if sym.is_bound() {
-                            decl_depth = Some(i);
-                            break;
+                            return Some(OuterBinding::Local);
                         }
                     }
                 }
             }
         }
 
-        decl_depth.map(OuterBinding::Local)
+        None
     }
 
-    fn found_in_outer_scope(&mut self, name: &Name) -> Option<SymbolScope> {
-        let decl_depth = match self.find_outer_binding(name)? {
-            OuterBinding::Global => return Some(SymbolScope::GlobalImplicit),
-            OuterBinding::Local(depth) => depth,
-        };
-        // decl_depth is the number of tables between the current one and
-        // the one that declared the cell var
-        // For implicit class scope variables (__classdict__, __conditional_annotations__),
-        // only propagate free to annotation/type-param scopes, not regular functions.
-        // Regular method functions don't need these in their freevars.
-        let is_class_implicit = name == "__classdict__" || name == "__conditional_annotations__";
-
-        for (table, typ) in self.tables.iter_mut().rev().take(decl_depth) {
-            if is_class_implicit
-                && matches!(
-                    typ,
-                    CompilerScope::Function | CompilerScope::AsyncFunction | CompilerScope::Lambda
-                )
-            {
-                // Skip: don't add __classdict__/__conditional_annotations__
-                // as free vars in regular functions — only annotation/type scopes need them
-            } else if !table.contains_key(name) {
-                let mut symbol = Symbol::new(name.clone());
-                symbol.scope = SymbolScope::Free;
-                table.insert(name.to_owned(), symbol);
-            }
+    fn found_in_outer_scope(&self, name: &Name) -> Option<SymbolScope> {
+        match self.find_outer_binding(name)? {
+            OuterBinding::Global => Some(SymbolScope::GlobalImplicit),
+            OuterBinding::Local => Some(SymbolScope::Free),
         }
-        Some(SymbolScope::Free)
     }
 
     fn found_in_inner_scope(
@@ -3821,6 +3783,32 @@ mod tests {
                 .unwrap();
             assert_eq!(outer.lookup(&"x".into()).unwrap().scope, outer_scope);
             assert_eq!(inner.lookup(&"x".into()).unwrap().scope, SymbolScope::Cell);
+        }
+    }
+
+    #[test]
+    fn inlined_comprehension_symbols_precede_forwarded_free_names() {
+        for name in [
+            "x",
+            "__class__",
+            "__classdict__",
+            "__conditional_annotations__",
+        ] {
+            let source = format!(
+                "def outer():\n    {name} = 1\n    class C:\n        def f(self): return [{name} for a in values]\n    return C\n"
+            );
+            let top = scan_source(&source);
+            let outer = top.sub_tables.iter().find(|st| st.name == "outer").unwrap();
+            let class = outer.sub_tables.iter().find(|st| st.name == "C").unwrap();
+            let method = class.sub_tables.iter().find(|st| st.name == "f").unwrap();
+            assert_eq!(
+                method
+                    .symbols
+                    .keys()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>(),
+                ["self", "values", "a", name],
+            );
         }
     }
 

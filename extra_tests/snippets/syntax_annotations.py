@@ -318,3 +318,30 @@ for form in ("lambda x=marker: marker", "f'{marker}'", "list[marker, marker]"):
     else:
         expected = r"list['\ud800', '\ud800']"
     assert namespace["__annotations__"]["x"] == expected
+
+
+# Explicit references to the implicit class cells must pass through an
+# intermediate method, just like any other closure binding.
+def test_class_implicit_cells_in_nested_function():
+    __classdict__ = 'outer'
+    __conditional_annotations__ = 'outer'
+
+    class C:
+        marker = 42
+
+        def method(self):
+            def nested():
+                return __classdict__, __conditional_annotations__
+
+            return nested
+
+    nested = C().method()
+    classdict, annotations = nested()
+    assert classdict['marker'] == 42
+    assert annotations == set()
+    assert type(classdict) is dict and type(annotations) is set
+    expected = ('__classdict__', '__conditional_annotations__')
+    assert C.method.__code__.co_freevars == nested.__code__.co_freevars == expected
+
+
+test_class_implicit_cells_in_nested_function()
