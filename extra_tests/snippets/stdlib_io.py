@@ -4943,6 +4943,47 @@ def test_iobase_readlines_uses_stream_length_hint():
         BrokenHint().readlines()
     assert events == ["iter", "hint"]
 
+    # On a positive hint, an iterator failure releases collected lines in
+    # the result list's normal destruction order.
+    class Line:
+        def __init__(self, number):
+            self.number = number
+
+        def __len__(self):
+            # The result list already owns this line while its length is
+            # evaluated, not merely after the callback returns.
+            assert any(
+                isinstance(owner, list) and any(item is self for item in owner)
+                for owner in gc.get_referrers(self)
+            )
+            events.append(("len", self.number))
+            return 1
+
+        def __del__(self):
+            events.append(("del", self.number))
+
+    class FailingLines:
+        def __init__(self):
+            self.number = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.number += 1
+            if self.number == 3:
+                raise ValueError("iterator failed")
+            return Line(self.number)
+
+    class FailingStream(Stream):
+        def __iter__(self):
+            return FailingLines()
+
+    events.clear()
+    with assert_raises(ValueError):
+        FailingStream().readlines(10)
+    assert events == [("len", 1), ("len", 2), ("del", 2), ("del", 1)]
+
 
 test_iobase_readlines_uses_stream_length_hint()
 
