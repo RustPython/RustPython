@@ -1805,6 +1805,12 @@ impl PyCell {
         // that reads this cell wait on a lock this call still holds.
         let _replaced = core::mem::replace(&mut *self.contents.lock(), x);
     }
+
+    /// Replace the cell contents and transfer the old reference to the caller.
+    /// Like CPython's PyCell_SwapTakeRef, this checks and clears atomically.
+    pub(crate) fn swap(&self, x: Option<PyObjectRef>) -> Option<PyObjectRef> {
+        core::mem::replace(&mut *self.contents.lock(), x)
+    }
 }
 
 #[pyclass(with(Constructor), flags(IMMUTABLETYPE))]

@@ -4781,7 +4781,7 @@ impl ExecutingFrame<'_> {
         } else {
             // Both merged cells (LOCAL|CELL) and non-merged cells get unbound local error
             vm.new_unbound_local_error(format!(
-                "local variable '{name}' referenced before assignment"
+                "cannot access local variable '{name}' where it is not associated with a value"
             ))
         }
     }
@@ -5101,10 +5101,7 @@ impl ExecutingFrame<'_> {
                 Ok(None)
             }
             Instruction::DeleteAttr { namei: idx } => self.delete_attr(vm, idx.get(arg)),
-            Instruction::DeleteDeref { i } => {
-                self.cell_ref(i.get(arg).as_usize(), vm)?.set(None);
-                Ok(None)
-            }
+            Instruction::DeleteDeref { i } => self.delete_deref(vm, i.get(arg).as_usize()),
             Instruction::DeleteFast { var_num } => {
                 self.localsplus
                     .debug_audit_local_release(var_num.get(arg).as_usize());
@@ -5112,7 +5109,7 @@ impl ExecutingFrame<'_> {
                 let idx = var_num.get(arg);
                 if fastlocals[idx].is_none() {
                     return Err(vm.new_unbound_local_error(format!(
-                        "local variable '{}' referenced before assignment",
+                        "cannot access local variable '{}' where it is not associated with a value",
                         self.localsplus_name(idx.as_usize())
                     )));
                 }
@@ -5637,7 +5634,7 @@ impl ExecutingFrame<'_> {
                     vm: &VirtualMachine,
                 ) -> PyBaseExceptionRef {
                     vm.new_unbound_local_error(format!(
-                        "local variable '{varname}' referenced before assignment"
+                        "cannot access local variable '{varname}' where it is not associated with a value"
                     ))
                 }
                 let idx = var_num.get(arg);
@@ -5662,7 +5659,7 @@ impl ExecutingFrame<'_> {
                 let idx = var_num.get(arg);
                 let x = self.localsplus.fastlocals()[idx].clone().ok_or_else(|| {
                     vm.new_unbound_local_error(format!(
-                        "local variable '{}' referenced before assignment",
+                        "cannot access local variable '{}' where it is not associated with a value",
                         self.localsplus_name(idx.as_usize())
                     ))
                 })?;
@@ -5677,13 +5674,13 @@ impl ExecutingFrame<'_> {
                 let fastlocals = self.localsplus.fastlocals();
                 let x1 = fastlocals[idx1].clone().ok_or_else(|| {
                     vm.new_unbound_local_error(format!(
-                        "local variable '{}' referenced before assignment",
+                        "cannot access local variable '{}' where it is not associated with a value",
                         self.localsplus_name(idx1.as_usize())
                     ))
                 })?;
                 let x2 = fastlocals[idx2].clone().ok_or_else(|| {
                     vm.new_unbound_local_error(format!(
-                        "local variable '{}' referenced before assignment",
+                        "cannot access local variable '{}' where it is not associated with a value",
                         self.localsplus_name(idx2.as_usize())
                     ))
                 })?;
@@ -12650,6 +12647,16 @@ impl ExecutingFrame<'_> {
         Ok(None)
     }
 
+    // Keep cell ownership transfer and error construction in the deletion helper.
+    #[inline(never)]
+    fn delete_deref(&self, vm: &VirtualMachine, idx: usize) -> FrameResult {
+        let _old = self
+            .cell_ref(idx, vm)?
+            .swap(None)
+            .ok_or_else(|| self.unbound_cell_exception(idx, vm))?;
+        Ok(None)
+    }
+
     fn delete_attr(&mut self, vm: &VirtualMachine, attr: bytecode::NameIdx) -> FrameResult {
         let attr_name = self.code.names[attr];
         let parent = self.pop_stackref();
@@ -12704,7 +12711,7 @@ impl ExecutingFrame<'_> {
         #[inline(never)]
         fn unbound(varname: &'static PyStrInterned, vm: &VirtualMachine) -> PyBaseExceptionRef {
             vm.new_unbound_local_error(format!(
-                "local variable '{varname}' referenced before assignment"
+                "cannot access local variable '{varname}' where it is not associated with a value"
             ))
         }
         if BORROW_LOCAL_LOADS {
