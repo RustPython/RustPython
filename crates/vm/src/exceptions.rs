@@ -1755,9 +1755,8 @@ impl ToOSErrorBuilder for std::io::Error {
 }
 
 #[cfg(test)]
+#[cfg(any(unix, target_os = "wasi"))]
 mod tests {
-    #![cfg(any(unix, target_os = "wasi"))]
-
     use super::*;
 
     #[test]
