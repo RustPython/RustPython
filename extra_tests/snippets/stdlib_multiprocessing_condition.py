@@ -79,7 +79,34 @@ def notify_one_then_the_other(ctx):
     join_workers([proc, thread])
 
 
+def validate_semaphore_names():
+    # Argument Clinic validates the name before SemLock examines kind or
+    # decides whether to retain the name.  In particular, Windows unlink=True
+    # must not bypass the argument conversion.
+    for unlink in (False, True):
+        for kind in (1, 9):
+            for keyword in (False, True):
+                try:
+                    if keyword:
+                        SemLock(kind, 1, 1, name="/rustpython\0invalid", unlink=unlink)
+                    else:
+                        SemLock(kind, 1, 1, "/rustpython\0invalid", unlink)
+                except ValueError as exc:
+                    assert str(exc) == "embedded null character", repr(exc)
+                else:
+                    raise AssertionError("SemLock accepted an embedded NUL")
+    from _multiprocessing import sem_unlink
+
+    try:
+        sem_unlink("/rustpython\0invalid")
+    except ValueError as exc:
+        assert str(exc) == "embedded null character", repr(exc)
+    else:
+        raise AssertionError("sem_unlink accepted an embedded NUL")
+
+
 if __name__ == "__main__":
+    validate_semaphore_names()
     multiprocessing.freeze_support()
     # Low-level callers can supply every constructor parameter by name.
     name = f"/rustpython_kw_{multiprocessing.current_process().pid}"

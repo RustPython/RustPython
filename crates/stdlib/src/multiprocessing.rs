@@ -68,7 +68,7 @@ mod _multiprocessing {
         Context, FromArgs, Py, PyPayload, PyRef, PyResult, VirtualMachine,
         builtins::{PyDict, PyType, PyTypeRef},
         convert::ToPyException,
-        function::ArgBytesLike,
+        function::{ArgBytesLike, ArgNulFreeStr},
         types::Constructor,
     };
     use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
@@ -115,7 +115,7 @@ mod _multiprocessing {
         #[pyarg(any)]
         maxvalue: i32,
         #[pyarg(any)]
-        name: String,
+        name: ArgNulFreeStr,
         #[pyarg(any)]
         unlink: bool,
     }
@@ -282,12 +282,13 @@ mod _multiprocessing {
             handle: isize,
             kind: i32,
             maxvalue: i32,
-            name: Option<String>,
+            name: Option<ArgNulFreeStr>,
             vm: &VirtualMachine,
         ) -> PyResult {
             // On Windows, _rebuild receives the handle directly (no sem_open)
             let (name_owner, name_member) =
-                super::semlock_name(name).map_err(|e| e.to_pyexception(vm))?;
+                super::semlock_name(name.map(|n| n.as_str().to_owned()))
+                    .map_err(|e| e.to_pyexception(vm))?;
             let zelf = Self {
                 handle: super::SemHandleWord(SemHandle::from_raw(
                     handle as host_multiprocessing::RawHandle,
@@ -369,7 +370,7 @@ mod _multiprocessing {
                 SemHandle::create(args.value, args.maxvalue).map_err(|e| e.to_pyexception(vm))?,
             );
             let (name_owner, name) =
-                super::semlock_name(if args.unlink { None } else { Some(args.name) })
+                super::semlock_name((!args.unlink).then(|| args.name.as_str().to_owned()))
                     .map_err(|e| e.to_pyexception(vm))?;
 
             Ok(Self {
@@ -387,7 +388,7 @@ mod _multiprocessing {
 
     // On Windows, sem_unlink is a no-op
     #[pyfunction]
-    fn sem_unlink(_name: String) {}
+    fn sem_unlink(_name: ArgNulFreeStr) {}
 
     #[pyattr]
     fn flags(vm: &VirtualMachine) -> PyRef<PyDict> {
@@ -431,6 +432,7 @@ mod _multiprocessing {
         Context, FromArgs, Py, PyPayload, PyRef, PyResult, VirtualMachine,
         builtins::{PyBaseExceptionRef, PyDict, PyType, PyTypeRef},
         convert::ToPyException,
+        function::ArgNulFreeStr,
         types::Constructor,
     };
     use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -517,7 +519,7 @@ mod _multiprocessing {
         #[pyarg(any)]
         maxvalue: i32,
         #[pyarg(any)]
-        name: String,
+        name: ArgNulFreeStr,
         #[pyarg(any)]
         unlink: bool,
     }
@@ -747,17 +749,18 @@ mod _multiprocessing {
             _handle: isize,
             kind: i32,
             maxvalue: i32,
-            name: Option<String>,
+            name: Option<ArgNulFreeStr>,
             vm: &VirtualMachine,
         ) -> PyResult {
             let Some(ref name_str) = name else {
                 return Err(vm.new_value_error("cannot rebuild SemLock without name"));
             };
             let handle = super::SemHandleWord(
-                SemHandle::open_existing(name_str).map_err(|err| os_error(vm, err))?,
+                SemHandle::open_existing(name_str.as_str()).map_err(|err| os_error(vm, err))?,
             );
             // return newsemlockobject(type, handle, kind, maxvalue, name_copy);
-            let (name_owner, name) = super::semlock_name(name).map_err(|e| e.to_pyexception(vm))?;
+            let (name_owner, name) = super::semlock_name(name.map(|n| n.as_str().to_owned()))
+                .map_err(|e| e.to_pyexception(vm))?;
             let zelf = Self {
                 handle,
                 kind,
@@ -876,8 +879,8 @@ mod _multiprocessing {
             }
 
             let value = args.value as u32;
-            let (handle, name) =
-                SemHandle::create(&args.name, value, args.unlink).map_err(|err| {
+            let (handle, name) = SemHandle::create(args.name.as_str(), value, args.unlink)
+                .map_err(|err| {
                     if err == SemError::InteriorNul {
                         exceptions::nul_char_error(vm)
                     } else {
@@ -903,8 +906,8 @@ mod _multiprocessing {
     // Function to unlink semaphore names.
     // _PyMp_sem_unlink.
     #[pyfunction]
-    fn sem_unlink(name: String, vm: &VirtualMachine) -> PyResult<()> {
-        host_multiprocessing::sem_unlink(&name).map_err(|err| {
+    fn sem_unlink(name: ArgNulFreeStr, vm: &VirtualMachine) -> PyResult<()> {
+        host_multiprocessing::sem_unlink(name.as_str()).map_err(|err| {
             if err == SemError::InteriorNul {
                 exceptions::nul_char_error(vm)
             } else {
