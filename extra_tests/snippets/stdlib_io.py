@@ -6391,3 +6391,57 @@ def test_textio_empty_write_finalizers():
 
 
 test_textio_empty_write_finalizers()
+
+
+def test_textio_replacement_finalizer_order():
+    import codecs
+
+    callbacks = []
+
+    def error_handler(exc):
+        callbacks.append("error")
+        return "?", exc.end
+
+    codecs.register_error("textio_replacement_order", error_handler)
+    for encoding, errors, prefix in (
+        ("utf-8", "strict", "in"),
+        ("utf-16", "strict", "in\ufeff"),
+        ("ascii", "textio_replacement_order", "in"),
+    ):
+        for same in (False, True):
+            raw = io.BytesIO()
+            stream = io.TextIOWrapper(
+                raw,
+                encoding=encoding,
+                errors=errors,
+                newline="\r\n",
+                write_through=True,
+            )
+            events = []
+
+            class Replacement(str):
+                def __del__(self):
+                    events.append("replacement")
+                    stream.write("in")
+
+            class Original(str):
+                def replace(self, old, new):
+                    return self if same else Replacement("é\r\n")
+
+                def __del__(self):
+                    events.append("original")
+
+            value = Original("é\n")
+            assert stream.write(value) == 2
+            char = "?" if encoding == "ascii" else "é"
+            expected = char + "\n" if same else prefix + char + "\r\n"
+            assert raw.getvalue().decode(encoding) == expected
+            assert events == ([] if same else ["replacement"])
+            assert callbacks == (["error"] if encoding == "ascii" else [])
+            del value
+            assert events == (["original"] if same else ["replacement", "original"])
+            stream.close()
+            callbacks.clear()
+
+
+test_textio_replacement_finalizer_order()

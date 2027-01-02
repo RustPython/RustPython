@@ -5361,6 +5361,7 @@ mod _io {
             // queued and the stream lock has been released, including on error.
             let native_input;
             let _original_arg;
+            let mut release_replacement = false;
             let mut textio = self.lock(vm)?;
 
             if textio.encoder.is_none() {
@@ -5391,8 +5392,11 @@ mod _io {
                             obj.class().name()
                         ))
                     })?;
-                    // The original argument remains alive until write returns,
-                    // so a subclass finalizer cannot run before its output is queued.
+                    // The call owns the original argument through write. A
+                    // distinct replacement belongs only to this encoding
+                    // operation, and may have a finalizer of its own.
+                    release_replacement =
+                        !translated.is(&text) && !translated.class().is(vm.ctx.types.str_type);
                     textio = self.lock_data(vm)?;
                     translated
                 }
@@ -5432,7 +5436,17 @@ mod _io {
                         vm,
                     );
                     textio.encoding_start_of_stream = false;
-                    encoded?
+                    if release_replacement {
+                        // CPython releases a distinct text temporary after
+                        // encoding, before queuing the encoded bytes.
+                        drop(textio);
+                        drop(native_input);
+                        let encoded = encoded?;
+                        textio = self.lock_data(vm)?;
+                        encoded
+                    } else {
+                        encoded?
+                    }
                 } else {
                     let encoded = {
                         let errors = textio.errors.clone();
@@ -5448,9 +5462,17 @@ mod _io {
                     if let Ok(data) = &mut current {
                         data.encoding_start_of_stream = false;
                     }
-                    let encoded = encoded?;
-                    textio = current?;
-                    encoded
+                    if release_replacement {
+                        drop(current);
+                        drop(native_input);
+                        let encoded = encoded?;
+                        textio = self.lock_data(vm)?;
+                        encoded
+                    } else {
+                        let encoded = encoded?;
+                        textio = current?;
+                        encoded
+                    }
                 }
             } else {
                 let encoded = {
