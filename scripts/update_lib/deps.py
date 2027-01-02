@@ -27,6 +27,7 @@ from update_lib.file_utils import (
     safe_parse_ast,
     safe_read_text,
 )
+from update_lib.patch_spec import HELPER_IMPORT
 
 # === Import parsing utilities ===
 
@@ -146,8 +147,12 @@ def filter_rustpython_todo(content: str) -> str:
 
 
 def count_rustpython_todo(content: str) -> int:
-    """Count lines containing RustPython TODO markers."""
-    return content.count(TODO_MARKER)
+    """Count RustPython TODOs, excluding the generated marker-helper import."""
+    return sum(
+        line.count(TODO_MARKER)
+        for line in content.splitlines()
+        if line.strip() != HELPER_IMPORT
+    )
 
 
 def count_todo_in_path(path: pathlib.Path) -> int:
