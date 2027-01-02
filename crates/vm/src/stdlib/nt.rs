@@ -9,7 +9,7 @@ pub(crate) mod module {
         AsObject, Py, PyObjectRef, PyResult, VirtualMachine,
         builtins::{PyBytes, PyCapsule, PyDictRef, PyListRef, PyStr, PyStrRef, PyTupleRef},
         convert::ToPyException,
-        exceptions::OSErrorBuilder,
+        exceptions::{self, OSErrorBuilder},
         function::{ArgCInt, ArgIntoBool, OptionalArg},
         host_env::crt_fd,
         ospath::{OsPath, OsPathOrFd, PathConverter},
@@ -17,7 +17,7 @@ pub(crate) mod module {
     };
     #[cfg(target_env = "msvc")]
     use crate::{
-        TryFromObject, exceptions,
+        TryFromObject,
         function::{ArgMapping, Either, FsPath},
     };
     #[cfg(target_env = "msvc")]
@@ -1140,7 +1140,7 @@ pub(crate) mod module {
 
     fn pystr_to_wide(s: &Py<PyStr>, vm: &VirtualMachine) -> PyResult<widestring::WideCString> {
         widestring::WideCString::from_vec(s.as_wtf8().encode_wide().collect::<Vec<_>>())
-            .map_err(|_| vm.new_value_error("embedded null character"))
+            .map_err(|_| exceptions::nul_char_error(vm))
     }
 
     #[pyfunction]
