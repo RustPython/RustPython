@@ -478,6 +478,13 @@ mod _io {
         Ok(copy)
     }
 
+    // Keep allocation-error construction out of the hot buffered-copy path.
+    #[cold]
+    #[inline(never)]
+    fn buffered_no_memory_error(vm: &VirtualMachine) -> PyBaseExceptionRef {
+        vm.no_memory_error()
+    }
+
     impl BufferedIO {
         fn getvalue(&self) -> Result<Vec<u8>, TryReserveError> {
             try_copy_memory_bytes(self.cursor.get_ref())
@@ -1658,11 +1665,11 @@ mod _io {
             &self.buffer[self.pos as usize..][..self.readahead() as usize]
         }
 
-        fn read_fast(&mut self, n: usize, vm: &VirtualMachine) -> PyResult<Option<Vec<u8>>> {
+        fn read_fast(&mut self, n: usize) -> Result<Option<Vec<u8>>, TryReserveError> {
             let Some(bytes) = self.active_read_slice().get(..n) else {
                 return Ok(None);
             };
-            let ret = try_copy_memory_bytes(bytes).map_err(|_| vm.no_memory_error())?;
+            let ret = try_copy_memory_bytes(bytes)?;
             self.pos += n as Offset;
             Ok(Some(ret))
         }
@@ -1673,7 +1680,10 @@ mod _io {
             n: usize,
             vm: &VirtualMachine,
         ) -> PyResult<Option<Vec<u8>>> {
-            if let Some(fast) = self.read_fast(n, vm)? {
+            if let Some(fast) = self
+                .read_fast(n)
+                .map_err(|_| buffered_no_memory_error(vm))?
+            {
                 return Ok(Some(fast));
             }
 
@@ -1834,7 +1844,7 @@ mod _io {
             let data = if buf.is_empty() {
                 None
             } else {
-                let b = try_copy_memory_bytes(buf).map_err(|_| vm.no_memory_error())?;
+                let b = try_copy_memory_bytes(buf).map_err(|_| buffered_no_memory_error(vm))?;
                 self.pos += buf.len() as Offset;
                 Some(b)
             };
@@ -1952,7 +1962,7 @@ mod _io {
                 self.pos = 0;
                 &self.buffer[..r]
             };
-            try_copy_memory_bytes(slice).map_err(|_| vm.no_memory_error())
+            try_copy_memory_bytes(slice).map_err(|_| buffered_no_memory_error(vm))
         }
 
         /// Read up to and including the next newline, at most `limit` bytes.
@@ -1964,7 +1974,10 @@ mod _io {
         ) -> PyResult<Vec<u8>> {
             let mut line = Vec::new();
             let start = self.pos;
-            if self.take_line(&mut line, limit, vm)? {
+            if self
+                .take_line(&mut line, limit)
+                .map_err(|_| buffered_no_memory_error(vm))?
+            {
                 return Ok(line);
             }
             if self.writable() {
@@ -1978,7 +1991,9 @@ mod _io {
                 self.reset_read();
                 self.pos = 0;
                 if self.fill_buffer(raw, vm)?.unwrap_or(0) == 0
-                    || self.take_line(&mut line, limit, vm)?
+                    || self
+                        .take_line(&mut line, limit)
+                        .map_err(|_| buffered_no_memory_error(vm))?
                 {
                     return Ok(line);
                 }
@@ -1991,8 +2006,7 @@ mod _io {
             &mut self,
             line: &mut Vec<u8>,
             limit: Option<usize>,
-            vm: &VirtualMachine,
-        ) -> PyResult<bool> {
+        ) -> Result<bool, TryReserveError> {
             let ahead = self.readahead() as usize;
             let wanted = limit.map_or(ahead, |limit| ahead.min(limit - line.len()));
             // Without readahead `pos` may lie past the end of the buffer.
@@ -2003,7 +2017,7 @@ mod _io {
             };
             let newline = memchr::memchr(b'\n', bytes);
             let count = newline.map_or(wanted, |index| index + 1);
-            line.try_reserve(count).map_err(|_| vm.no_memory_error())?;
+            line.try_reserve(count)?;
             line.extend_from_slice(&bytes[..count]);
             self.pos += count as Offset;
             Ok(newline.is_some() || limit == Some(line.len()))
@@ -2669,7 +2683,10 @@ mod _io {
             let have = data.readahead();
             if have > 0 {
                 let n = core::cmp::min(have as usize, n);
-                return Ok(data.read_fast(n, vm)?.unwrap());
+                return Ok(data
+                    .read_fast(n)
+                    .map_err(|_| buffered_no_memory_error(vm))?
+                    .unwrap());
             }
             // Flush write buffer before reading
             if data.writable() {
