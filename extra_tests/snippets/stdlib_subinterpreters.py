@@ -68,6 +68,39 @@ assert completed == [True]
 )
 
 
+# Concurrent close requests share the process-wide eval breaker.
+subprocess.run(
+    [
+        sys.executable,
+        "-c",
+        """
+from concurrent import interpreters
+import threading
+a, b = interpreters.create(), interpreters.create()
+barrier = threading.Barrier(3)
+errors = []
+def close(interp):
+    try:
+        barrier.wait(10)
+        interp.close()
+    except BaseException as exc:
+        errors.append(exc)
+threads = [threading.Thread(target=close, args=(interp,), daemon=True) for interp in (a,b)]
+for t in threads:t.start()
+barrier.wait(10)
+for t in threads:
+    t.join(15)
+    assert not t.is_alive(), 'interpreter close did not return'
+assert not errors, errors
+assert a.id not in [i.id for i in interpreters.list_all()]
+assert b.id not in [i.id for i in interpreters.list_all()]
+""",
+    ],
+    check=True,
+    timeout=30,
+)
+
+
 # Script globals persist in the isolated copy, without replacing worker __main__.
 with tempfile.TemporaryDirectory() as directory:
     script = Path(directory) / "pool_main.py"
