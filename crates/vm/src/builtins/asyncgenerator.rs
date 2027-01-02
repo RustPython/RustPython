@@ -12,7 +12,7 @@ use crate::{
     function::OptionalArg,
     object::{Traverse, TraverseFn},
     protocol::PyIterReturn,
-    types::{Destructor, IterNext, Iterable, SelfIter},
+    types::{IterNext, Iterable, SelfIter},
 };
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -122,12 +122,26 @@ impl PyAsyncGen {
     }
 }
 
-#[pyclass(
-    itemsize = core::mem::size_of::<crate::PyObjectRef>(),
+#[pyclass(itemsize = core::mem::size_of::<crate::PyObjectRef>(),
     flags(DISALLOW_INSTANTIATION, HAS_WEAKREF),
-    with(PyRef , Destructor)
-)]
+    with(PyRef))]
 impl Py<PyAsyncGen> {
+    #[pymethod]
+    #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+    fn __del__(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
+        if zelf.inner.closed() {
+            return Ok(());
+        }
+        if zelf.ag_finalizer.lock().clone().is_some() && !zelf.ag_closed.load() {
+            PyAsyncGen::call_finalizer(zelf, vm);
+            return Ok(());
+        }
+        if let Err(e) = zelf.inner.close(zelf.as_object(), vm) {
+            crate::coroutine::unraisable_while_closing(zelf.as_object(), &zelf.inner, e, vm);
+        }
+        Ok(())
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyStrRef> {
@@ -359,8 +373,17 @@ impl PyAsyncGenASend {
     }
 }
 
-#[pyclass(with(IterNext, Iterable, Destructor))]
+#[pyclass(with(IterNext, Iterable))]
 impl Py<PyAsyncGenASend> {
+    #[pymethod]
+    #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+    fn __del__(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
+        if matches!(zelf.state.load(), AwaitableState::Init) {
+            warn_unawaited_asyncgen_method(&zelf.ag, "asend", vm);
+        }
+        Ok(())
+    }
+
     #[pymethod]
     const fn __await__(
         zelf: PyRef<PyAsyncGenASend>,
@@ -476,15 +499,6 @@ impl IterNext for PyAsyncGenASend {
     }
 }
 
-impl Destructor for PyAsyncGenASend {
-    fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-        if matches!(zelf.state.load(), AwaitableState::Init) {
-            warn_unawaited_asyncgen_method(&zelf.ag, "asend", vm);
-        }
-        Ok(())
-    }
-}
-
 #[pyclass(module = false, name = "async_generator_athrow", traverse = "manual")]
 #[derive(Debug)]
 pub(crate) struct PyAsyncGenAThrow {
@@ -534,8 +548,18 @@ impl PyAsyncGenAThrow {
     }
 }
 
-#[pyclass(with(IterNext, Iterable, Destructor))]
+#[pyclass(with(IterNext, Iterable))]
 impl Py<PyAsyncGenAThrow> {
+    #[pymethod]
+    #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+    fn __del__(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
+        if matches!(zelf.state.load(), AwaitableState::Init) {
+            let method = if zelf.aclose { "aclose" } else { "athrow" };
+            warn_unawaited_asyncgen_method(&zelf.ag, method, vm);
+        }
+        Ok(())
+    }
+
     #[pymethod]
     const fn __await__(
         zelf: PyRef<PyAsyncGenAThrow>,
@@ -691,16 +715,6 @@ impl IterNext for PyAsyncGenAThrow {
     }
 }
 
-impl Destructor for PyAsyncGenAThrow {
-    fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-        if matches!(zelf.state.load(), AwaitableState::Init) {
-            let method = if zelf.aclose { "aclose" } else { "athrow" };
-            warn_unawaited_asyncgen_method(&zelf.ag, method, vm);
-        }
-        Ok(())
-    }
-}
-
 // Awaitable wrapper for anext() builtin with default value.
 // When StopAsyncIteration is raised, it converts it to StopIteration(default).
 #[pyclass(module = false, name = "anext_awaitable", traverse = "manual")]
@@ -833,22 +847,6 @@ impl IterNext for PyAnextAwaitable {
 }
 
 /// _PyGen_Finalize for async generators
-impl Destructor for PyAsyncGen {
-    fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-        if zelf.inner.closed() {
-            return Ok(());
-        }
-        if zelf.ag_finalizer.lock().clone().is_some() && !zelf.ag_closed.load() {
-            Self::call_finalizer(zelf, vm);
-            return Ok(());
-        }
-        if let Err(e) = zelf.inner.close(zelf.as_object(), vm) {
-            crate::coroutine::unraisable_while_closing(zelf.as_object(), &zelf.inner, e, vm);
-        }
-        Ok(())
-    }
-}
-
 impl Drop for PyAsyncGen {
     fn drop(&mut self) {
         if let Some(frame) = self.inner.frame_opt() {
@@ -857,7 +855,7 @@ impl Drop for PyAsyncGen {
     }
 }
 
-/// Fast, VM-free check mirroring `<PyAsyncGen as Destructor>::del` (which in
+/// Fast, VM-free check mirroring `Py<PyAsyncGen>::__del__` (which in
 /// turn mirrors `call_finalizer`): closed, or no finalizer hook installed
 /// (the common case — `sys.set_asyncgen_hooks` is rarely used), means `del`
 /// is a no-op. Skipping the call avoids attaching to a VM (`with_vm`) on
