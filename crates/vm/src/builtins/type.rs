@@ -2963,16 +2963,18 @@ impl Constructor for PyType {
             // its MRO and slots are initialized. A failed custom mro() may
             // leave the incomplete type alive through a user reference.
             Self::with_type_lock(vm, || {
+                let weak = typ
+                    .as_object()
+                    .downgrade_with_weakref_typ_opt(None, super::PyWeak::static_type().to_owned())
+                    .unwrap();
+                // Tracking a new weakref may run GC inline in a build without
+                // threading; a finalizer can reenter and assign __bases__.
                 let bases_assigned = typ
                     .heaptype_ext
                     .as_ref()
                     .unwrap()
                     .bases_assigned
                     .load(Ordering::Relaxed);
-                let weak = typ
-                    .as_object()
-                    .downgrade_with_weakref_typ_opt(None, super::PyWeak::static_type().to_owned())
-                    .unwrap();
                 for base in Self::unique_direct_bases(typ.bases.read().as_slice()) {
                     let mut subclasses = base.subclass_list(vm).write();
                     // Only reentrant assignments may already have registered
