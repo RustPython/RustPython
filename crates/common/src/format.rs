@@ -1166,6 +1166,7 @@ impl FormatSpec {
         Ok(())
     }
 
+    #[must_use]
     pub fn precision(&self) -> Option<usize> {
         self.precision
     }
