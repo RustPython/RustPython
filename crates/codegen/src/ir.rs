@@ -235,11 +235,13 @@ impl ConstantPool {
         hash.finish()
     }
 
-    fn ensure_index(&mut self) -> crate::InternalResult<()> {
-        if self.index.is_some() || self.constants.len() < CONSTANT_INDEX_THRESHOLD {
-            return Ok(());
-        }
-
+    // Building the index happens once per pool (or after compaction), not
+    // on the usual insertion into a small pool. Keep allocation and initial
+    // population out of the common insertion path.
+    #[cold]
+    fn build_index(&mut self) -> crate::InternalResult<()> {
+        debug_assert!(self.index.is_none());
+        debug_assert!(self.constants.len() >= CONSTANT_INDEX_THRESHOLD);
         let mut index = IndexMap::default();
         index
             .try_reserve(self.constants.len())
@@ -296,7 +298,9 @@ impl ConstantPool {
         constant: ConstantData,
     ) -> crate::InternalResult<(usize, bool)> {
         let constant = Self::canonicalize_constant_key(constant)?;
-        self.ensure_index()?;
+        if self.index.is_none() && self.constants.len() >= CONSTANT_INDEX_THRESHOLD {
+            self.build_index()?;
+        }
         let hash = if Self::constant_contains_nan(&constant) {
             None
         } else {
