@@ -219,13 +219,27 @@ if os.name == 'nt':
 if "_PYTHON_PROJECT_BASE" in os.environ:
     _PROJECT_BASE = _safe_realpath(os.environ["_PYTHON_PROJECT_BASE"])
 
-def is_python_build():
+# TODO: RUSTPYTHON; CPython's C build layout is separate from a Cargo source build.
+def _has_cpython_build_layout():
     for fn in ("Setup", "Setup.local"):
         if os.path.isfile(os.path.join(_PROJECT_BASE, "Modules", fn)):
             return True
     return False
 
-_PYTHON_BUILD = is_python_build()
+# TODO: RUSTPYTHON; a cross-build override selects the target project rather
+# than the running VM, and is evaluated once with _PROJECT_BASE.
+_RUSTPYTHON_SOURCE_BUILD = (
+    sys.implementation.name == 'rustpython'
+    and getattr(sys, '_is_python_build', False)
+    and '_PYTHON_PROJECT_BASE' not in os.environ
+)
+
+
+def is_python_build():
+    return _has_cpython_build_layout() or _RUSTPYTHON_SOURCE_BUILD
+
+
+_PYTHON_BUILD = _has_cpython_build_layout()
 
 if _PYTHON_BUILD:
     for scheme in ('posix_prefix', 'posix_home'):
@@ -563,6 +577,10 @@ def _init_config_vars():
     # e.g., 't' for free-threaded or '' for default build
     _CONFIG_VARS['abi_thread'] = 't' if _CONFIG_VARS.get('Py_GIL_DISABLED') else ''
 
+    # TODO: RUSTPYTHON; Cargo permits an executable outside the source checkout.
+    if _RUSTPYTHON_SOURCE_BUILD:
+        _CONFIG_VARS.setdefault('abs_builddir', _PROJECT_BASE)
+
     # Always convert srcdir to an absolute path
     srcdir = _CONFIG_VARS.get('srcdir', _PROJECT_BASE)
     if os.name == 'posix':
@@ -572,7 +590,7 @@ def _init_config_vars():
             # containing Makefile.
             base = os.path.dirname(get_makefile_filename())
             srcdir = os.path.join(base, srcdir)
-        else:
+        elif not _RUSTPYTHON_SOURCE_BUILD:  # TODO: RUSTPYTHON; preserve native srcdir
             # srcdir is not meaningful since the installation is
             # spread about the filesystem.  We choose the
             # directory containing the Makefile since we know it

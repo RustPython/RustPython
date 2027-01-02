@@ -17,6 +17,12 @@ src_base = dirname(dirname(dirname(__file__)))
 parser_dir = os.path.join(src_base, 'Parser')
 
 
+@unittest.skipIf(
+    sys.implementation.name == 'rustpython'
+    and not all(os.path.isfile(os.path.join(parser_dir, name))
+                for name in ('asdl.py', 'Python.asdl')),
+    "TODO: RUSTPYTHON; CPython's ASDL source files are not shipped",
+)
 class TestAsdlParser(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
