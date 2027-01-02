@@ -108,6 +108,8 @@ pub(crate) mod _ctypes {
     use crate::convert::ToPyException;
     use crate::convert::ToPyObject;
     #[cfg(windows)]
+    use crate::exceptions::nul_char_error;
+    #[cfg(windows)]
     use crate::function::PosArgs;
     use crate::function::{ArgStrictInt, Either, OptionalArg};
     #[cfg(windows)]
@@ -426,8 +428,7 @@ pub(crate) mod _ctypes {
         load_flags: OptionalArg<i32>,
         vm: &VirtualMachine,
     ) -> PyResult<usize> {
-        let wide = widestring::WideCString::from_str(&name)
-            .map_err(|_| vm.new_value_error("embedded null character"))?;
+        let wide = widestring::WideCString::from_str(&name).map_err(|_| nul_char_error(vm))?;
         let flags = load_flags.unwrap_or(0) as u32;
         rustpython_host_env::ctypes::load_library_ex_w(&wide, flags)
             .map(|module| module as usize)

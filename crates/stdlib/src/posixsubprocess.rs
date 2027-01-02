@@ -10,7 +10,9 @@ use crate::vm::{
     function::{ArgIntoBool, FsPath},
     stdlib::posix::module::{RawGid, RawUid},
 };
+use memchr::memchr;
 use rustpython_host_env::posix as host_posix;
+use rustpython_vm::exceptions::nul_byte_error;
 use std::io::prelude::*;
 
 use alloc::ffi::CString;
@@ -235,9 +237,7 @@ fn bytes_sequence(obj: &PyObject, vm: &VirtualMachine) -> PyResult<Vec<CString>>
         let bytes = item.downcast_ref::<PyBytes>().ok_or_else(|| {
             vm.new_type_error(format!("expected bytes, {} found", item.class().name()))
         })?;
-        strings.push(
-            CString::new(bytes.as_bytes()).map_err(|_| vm.new_value_error("embedded null byte"))?,
-        );
+        strings.push(CString::new(bytes.as_bytes()).map_err(|_| nul_byte_error(vm))?);
     }
     Ok(strings)
 }
@@ -251,8 +251,8 @@ fn filesystem_bytes(obj: &PyObjectRef, vm: &VirtualMachine) -> PyResult<PyBytesR
             .ctx
             .new_bytes(vm.fsencode(&value)?.as_encoded_bytes().to_vec()),
     };
-    if bytes.as_bytes().contains(&0) {
-        return Err(vm.new_value_error("embedded null byte"));
+    if memchr(0, bytes.as_bytes()).is_some() {
+        return Err(nul_byte_error(vm));
     }
     Ok(bytes)
 }

@@ -284,8 +284,8 @@ mod _imp {
                 .encode_text(name.clone(), "ascii", None, vm)?;
         }
         let name_str = name.as_utf8().expect("ASCII module name").as_str();
-        if name_str.contains('\0') {
-            return Err(vm.new_value_error("embedded null character"));
+        if memchr(0, name_str.as_bytes()).is_some() {
+            return Err(nul_char_error(vm));
         }
         if !matches!(name_str, "sys" | "builtins") && !vm.state.module_defs.contains_key(name_str) {
             let exc = vm.new_payload_exception::<PyImportError>(

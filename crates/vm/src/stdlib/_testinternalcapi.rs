@@ -27,6 +27,7 @@ pub(crate) fn note_func_modification() {
 #[pymodule]
 mod _testinternalcapi {
     use super::*;
+    use crate::exceptions::nul_char_error;
     use crate::vm::crossinterp::test_support::CrossinterpData;
     use crate::{
         AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
@@ -48,6 +49,7 @@ mod _testinternalcapi {
         },
     };
     use alloc::borrow::Cow;
+    use memchr::memchr;
     use std::collections::HashMap;
 
     // ADAPTIVE_WARMUP_VALUE + 1
@@ -382,8 +384,8 @@ mod _testinternalcapi {
     impl TryFromObject for InterpreterSource {
         fn try_from_object(vm: &VirtualMachine, obj: PyObjectRef) -> PyResult<Self> {
             let source = PyUtf8StrRef::try_from_object(vm, obj)?;
-            if source.as_str().contains('\0') {
-                return Err(vm.new_value_error("embedded null character"));
+            if memchr(0, source.as_bytes()).is_some() {
+                return Err(nul_char_error(vm));
             }
             Ok(Self(source))
         }
