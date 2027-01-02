@@ -2977,8 +2977,9 @@ impl Constructor for PyType {
                     .load(Ordering::Relaxed);
                 for base in Self::unique_direct_bases(typ.bases.read().as_slice()) {
                     let mut subclasses = base.subclass_list(vm).write();
-                    // Only reentrant assignments may already have registered
-                    // a link. Check the actual current bases in that case:
+                    // A reentrant __bases__ assignment may have registered
+                    // this type already. Callback-free weakrefs are cached.
+                    // Check the actual current bases in that case:
                     // an enclosing failure can have restored old bases.
                     if !bases_assigned || !subclasses.iter().any(|existing| existing.is(&weak)) {
                         Self::push_subclass(&mut subclasses, weak.clone());
