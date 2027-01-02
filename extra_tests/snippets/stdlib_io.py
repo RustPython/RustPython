@@ -6445,3 +6445,112 @@ def test_textio_replacement_finalizer_order():
 
 
 test_textio_replacement_finalizer_order()
+
+
+def test_textio_write_after_encoder_loses_data():
+    import codecs
+
+    modes = (
+        ("buffered", {}, None),
+        ("write_through", {"write_through": True}, None),
+        ("line_buffering", {"line_buffering": True}, None),
+        ("small_chunk", {}, 1),
+    )
+
+    def fail_reinit():
+        with assert_raises(LookupError):
+            stream.__init__(raw, encoding="not-a-real-codec")
+        events.append("caught")
+
+    class Replacement(str):
+        def __del__(self):
+            fail_reinit()
+
+    class Original(str):
+        def replace(self, old, new):
+            return Replacement("é\r\n")
+
+    def error_handler(exc):
+        if reinit_in_handler:
+            fail_reinit()
+        return "?", exc.end
+
+    codecs.register_error("textio_reinit_during_write", error_handler)
+    for encoding, reinit_in_handler in (
+        ("utf-8", False),
+        ("ascii", False),
+        ("ascii", True),
+    ):
+        for mode, options, chunk_size in modes:
+            raw = io.BytesIO()
+            stream = io.TextIOWrapper(
+                raw,
+                encoding=encoding,
+                errors="textio_reinit_during_write",
+                newline="\r\n",
+                **options,
+            )
+            if chunk_size is not None:
+                stream._CHUNK_SIZE = chunk_size
+            events = []
+            value = "é\n" if reinit_in_handler else Original("é\n")
+            if mode == "buffered":
+                assert stream.write(value) == 2
+            else:
+                with assert_raises(ValueError):
+                    stream.write(value)
+            assert events == ["caught"]
+            assert raw.getvalue() == b""
+
+    class Encoded(bytes):
+        def __del__(self):
+            events.append("encoded released")
+
+    class Encoder(codecs.IncrementalEncoder):
+        def encode(self, text, final=False):
+            fail_reinit()
+            return Encoded(b"" if empty else b"x")
+
+    def search(name):
+        if name == "test_write_encoder_loses_data":
+            return codecs.CodecInfo(
+                name=name,
+                encode=codecs.ascii_encode,
+                decode=codecs.ascii_decode,
+                incrementalencoder=Encoder,
+                incrementaldecoder=codecs.getincrementaldecoder("ascii"),
+            )
+
+    codecs.register(search)
+    try:
+        for mode, options, chunk_size in modes:
+            for empty in (False, True):
+                raw = io.BytesIO()
+                stream = io.TextIOWrapper(
+                    raw,
+                    encoding="test_write_encoder_loses_data",
+                    newline="\r\n",
+                    **options,
+                )
+                if chunk_size is not None:
+                    stream._CHUNK_SIZE = chunk_size
+                events = []
+                if mode == "line_buffering" or (not empty and mode != "buffered"):
+                    with assert_raises(ValueError):
+                        stream.write("x\n")
+                else:
+                    assert stream.write("x\n") == 2
+                # A small nonempty encoded result survives inside the
+                # cleared wrapper until the next successful initialization.
+                if mode == "buffered" and not empty:
+                    assert events == ["caught"]
+                else:
+                    assert events == ["caught", "encoded released"]
+                stream.__init__(raw, encoding="utf-8")
+                assert events == ["caught", "encoded released"]
+                assert raw.getvalue() == b""
+    finally:
+        codecs.unregister(search)
+
+
+test_textio_write_after_encoder_loses_data()

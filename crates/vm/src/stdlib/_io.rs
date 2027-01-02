@@ -3820,6 +3820,25 @@ mod _io {
             }
         }
 
+        fn trace_entries(&self, tracer: &mut TraverseFn<'_>) {
+            for write in self.entries() {
+                match write {
+                    PendingWrite::Utf8(s) => s.traverse(tracer),
+                    PendingWrite::Bytes(b) => b.traverse(tracer),
+                }
+            }
+        }
+
+        fn into_gc_objects(self, out: &mut Vec<PyObjectRef>) {
+            match self.data {
+                PendingWritesData::None => {}
+                PendingWritesData::One(write) => out.push(write.into_object()),
+                PendingWritesData::Many(writes) => {
+                    out.extend(writes.into_iter().map(PendingWrite::into_object));
+                }
+            }
+        }
+
         fn push(&mut self, write: PendingWrite) {
             self.num_bytes += write.as_bytes().len();
             self.data = match core::mem::take(&mut self.data) {
@@ -3833,16 +3852,18 @@ mod _io {
         }
         fn into_bytes(self, vm: &VirtualMachine) -> PyBytesRef {
             let Self { num_bytes, data } = self;
-            if let PendingWritesData::One(PendingWrite::Bytes(b)) = data {
-                return b;
-            }
-            let writes_iter = match data {
-                PendingWritesData::None => itertools::Either::Left(vec![].into_iter()),
-                PendingWritesData::One(write) => itertools::Either::Right(core::iter::once(write)),
-                PendingWritesData::Many(writes) => itertools::Either::Left(writes.into_iter()),
+            let buf = match data {
+                PendingWritesData::None => Vec::new(),
+                PendingWritesData::One(PendingWrite::Bytes(b)) => return b,
+                PendingWritesData::One(write) => write.as_bytes().to_vec(),
+                PendingWritesData::Many(writes) => {
+                    let mut buf = Vec::with_capacity(num_bytes);
+                    for chunk in writes {
+                        buf.extend_from_slice(chunk.as_bytes());
+                    }
+                    buf
+                }
             };
-            let mut buf = Vec::with_capacity(num_bytes);
-            writes_iter.for_each(|chunk| buf.extend_from_slice(chunk.as_bytes()));
             PyBytes::from(buf).into_ref(&vm.ctx)
         }
     }
@@ -3940,16 +3961,22 @@ mod _io {
     enum TextIOState {
         Partial {
             buffer: Option<PyObjectRef>,
-            data: Option<TextIOData>,
+            data: TextIOData,
+        },
+        // Initialization has cleared the old Python references, but the
+        // chunk size and newly queued output still exist independently.
+        Cleared {
+            pending: PendingWrites,
+            chunk_size: usize,
         },
         Ready(TextIOData),
     }
 
     impl Default for TextIOState {
         fn default() -> Self {
-            Self::Partial {
-                buffer: None,
-                data: None,
+            Self::Cleared {
+                pending: PendingWrites::default(),
+                chunk_size: 0,
             }
         }
     }
@@ -3957,14 +3984,16 @@ mod _io {
     impl TextIOState {
         fn data(&self) -> Option<&TextIOData> {
             match self {
-                Self::Partial { data, .. } => data.as_ref(),
+                Self::Partial { data, .. } => Some(data),
+                Self::Cleared { .. } => None,
                 Self::Ready(data) => Some(data),
             }
         }
 
         fn data_mut(&mut self) -> Option<&mut TextIOData> {
             match self {
-                Self::Partial { data, .. } => data.as_mut(),
+                Self::Partial { data, .. } => Some(data),
+                Self::Cleared { .. } => None,
                 Self::Ready(data) => Some(data),
             }
         }
@@ -3997,6 +4026,9 @@ mod _io {
                 if let TextIOState::Partial { buffer, .. } = &*state {
                     buffer.traverse(tracer);
                 }
+                if let TextIOState::Cleared { pending, .. } = &*state {
+                    pending.trace_entries(tracer);
+                }
                 if let Some(data) = state.data() {
                     if let Some((encoder, _)) = &data.encoder {
                         encoder.traverse(tracer);
@@ -4008,12 +4040,7 @@ mod _io {
                         flags.traverse(tracer);
                         input.traverse(tracer);
                     }
-                    for write in data.pending.entries() {
-                        match write {
-                            PendingWrite::Utf8(s) => s.traverse(tracer),
-                            PendingWrite::Bytes(b) => b.traverse(tracer),
-                        }
-                    }
+                    data.pending.trace_entries(tracer);
                 }
             }
         }
@@ -4023,7 +4050,11 @@ mod _io {
             let data = match core::mem::take(&mut self.data).into_inner() {
                 TextIOState::Partial { buffer, data } => {
                     out.extend(buffer);
-                    data
+                    Some(data)
+                }
+                TextIOState::Cleared { pending, .. } => {
+                    pending.into_gc_objects(out);
+                    None
                 }
                 TextIOState::Ready(data) => Some(data),
             };
@@ -4032,13 +4063,7 @@ mod _io {
                 out.extend(data.encoder.map(|(encoder, _)| encoder));
                 out.extend(data.decoder);
                 out.extend(data.decoded_chars.map(PyRef::into_object));
-                match data.pending.data {
-                    PendingWritesData::None => {}
-                    PendingWritesData::One(write) => out.push(write.into_object()),
-                    PendingWritesData::Many(writes) => {
-                        out.extend(writes.into_iter().map(PendingWrite::into_object));
-                    }
-                }
+                data.pending.into_gc_objects(out);
                 if let Some((flags, input)) = data.snapshot {
                     out.push(flags);
                     out.push(input.into_object());
@@ -4149,7 +4174,7 @@ mod _io {
                     &mut *state,
                     TextIOState::Partial {
                         buffer: Some(buffer.clone()),
-                        data: Some(new_data),
+                        data: new_data,
                     },
                 );
                 let old_buffer = zelf.buffer.store(None);
@@ -4185,18 +4210,29 @@ mod _io {
             {
                 *state = TextIOState::Partial {
                     buffer: self.buffer.store(None),
-                    data: Some(data),
+                    data,
                 };
             }
             Ok(())
         }
 
         fn clear_for_init(&self, vm: &VirtualMachine) -> PyResult<()> {
-            let (buffer, data) = {
+            let (buffer, data, pending) = {
                 let mut state = self.lock_opt(vm)?;
-                match core::mem::take(&mut *state) {
-                    TextIOState::Partial { buffer, data } => (buffer, data),
-                    TextIOState::Ready(data) => (self.buffer.store(None), Some(data)),
+                let chunk_size = match &*state {
+                    TextIOState::Cleared { chunk_size, .. } => *chunk_size,
+                    _ => state.data().map_or(0, |data| data.chunk_size),
+                };
+                match core::mem::replace(
+                    &mut *state,
+                    TextIOState::Cleared {
+                        pending: PendingWrites::default(),
+                        chunk_size,
+                    },
+                ) {
+                    TextIOState::Partial { buffer, data } => (buffer, Some(data), None),
+                    TextIOState::Cleared { pending, .. } => (None, None, Some(pending)),
+                    TextIOState::Ready(data) => (self.buffer.store(None), Some(data), None),
                 }
             };
             drop(buffer);
@@ -4204,19 +4240,20 @@ mod _io {
             if let Some(data) = data {
                 data.clear();
             }
+            drop(pending);
             Ok(())
         }
 
         fn finish_init(&self, vm: &VirtualMachine) -> PyResult<()> {
             let mut state = self.lock_opt(vm)?;
-            if let TextIOState::Partial { buffer, data } = &mut *state {
-                let data = data
-                    .take()
-                    .ok_or_else(|| vm.new_value_error("I/O operation on uninitialized object"))?;
-                let buffer = buffer.take();
+            if matches!(&*state, TextIOState::Partial { .. })
+                && let TextIOState::Partial { buffer, data } = core::mem::take(&mut *state)
+            {
                 *state = TextIOState::Ready(data);
                 // The buffer is published last, under the same data guard.
                 self.buffer.store(buffer);
+            } else if matches!(&*state, TextIOState::Cleared { .. }) {
+                return Err(vm.new_value_error("I/O operation on uninitialized object"));
             }
             Ok(())
         }
@@ -4230,6 +4267,9 @@ mod _io {
                 TextIOState::Partial { buffer, .. } => buffer
                     .clone()
                     .ok_or_else(|| vm.new_value_error("I/O operation on uninitialized object")),
+                TextIOState::Cleared { .. } => {
+                    Err(vm.new_value_error("I/O operation on uninitialized object"))
+                }
                 TextIOState::Ready(_) => text_buffer(&self.buffer, vm),
             }
         }
@@ -4272,7 +4312,7 @@ mod _io {
             let lock = self.lock_opt(vm)?;
             PyThreadMutexGuard::try_map(lock, |state| match state {
                 TextIOState::Ready(data) => Some(data),
-                TextIOState::Partial { .. } => None,
+                TextIOState::Partial { .. } | TextIOState::Cleared { .. } => None,
             })
             .map_err(|_| vm.new_value_error("I/O operation on uninitialized object"))
         }
@@ -4373,7 +4413,7 @@ mod _io {
         }
 
         fn write_pending_bytes(&self, pending: PendingWrites, vm: &VirtualMachine) -> PyResult<()> {
-            let bytes = pending.into_bytes(vm);
+            let bytes: PyObjectRef = pending.into_bytes(vm).into();
             // Retain only the in-flight bytes across retries: buffer.write()
             // can reenter the wrapper and queue separate pending writes.
             loop {
@@ -4385,6 +4425,106 @@ mod _io {
                     return Ok(());
                 }
             }
+        }
+
+        // A callback can catch an initialization failure after the old state
+        // has been cleared. CPython still returns the character count for a
+        // small buffered write, but an actual flush must report buffer errors.
+        #[cold]
+        fn finish_write_without_data(
+            &self,
+            chunk: Option<PendingWrite>,
+            flush: bool,
+            write_through: bool,
+            char_len: usize,
+            vm: &VirtualMachine,
+        ) -> PyResult<usize> {
+            let bytes_len = chunk.as_ref().map_or(0, |chunk| chunk.as_bytes().len());
+            let mut state = self.lock_opt(vm)?;
+            // If a write callback leaves a cleared wrapper, CPython retains
+            // newly queued bytes until another initialization or finalization.
+            // Consult the current state again after every lock-free flush.
+            fn pending_and_size(state: &mut TextIOState) -> (&mut PendingWrites, usize) {
+                match state {
+                    TextIOState::Cleared {
+                        pending,
+                        chunk_size,
+                    } => (pending, *chunk_size),
+                    TextIOState::Ready(data) | TextIOState::Partial { data, .. } => {
+                        (&mut data.pending, data.chunk_size)
+                    }
+                }
+            }
+            while {
+                let (pending, chunk_size) = pending_and_size(&mut state);
+                bytes_len >= chunk_size && pending.num_bytes > 0
+            } {
+                let pending = core::mem::take(pending_and_size(&mut state).0);
+                drop(state);
+                self.write_pending_bytes(pending, vm)?;
+                state = self.lock_opt(vm)?;
+            }
+            if bytes_len != 0 {
+                pending_and_size(&mut state).0.push(chunk.unwrap());
+            } else {
+                drop(state);
+                drop(chunk);
+                state = self.lock_opt(vm)?;
+            }
+            let (pending, chunk_size) = pending_and_size(&mut state);
+            let pending = if pending.num_bytes != 0
+                && (pending.num_bytes >= chunk_size || flush || write_through)
+            {
+                Some(core::mem::take(pending))
+            } else {
+                None
+            };
+            drop(state);
+            if let Some(pending) = pending {
+                self.write_pending_bytes(pending, vm)?;
+            }
+            if flush {
+                let buffer = self.buffer_access_safe(vm)?;
+                vm.call_method(&buffer, "flush", ())?;
+            }
+            if let Some(data) = self.lock_existing_data(vm)? {
+                self.reset_after_write(data, vm)?;
+            }
+            Ok(char_len)
+        }
+
+        #[inline(always)]
+        fn reset_after_write<'a>(
+            &'a self,
+            mut textio: PyMappedThreadMutexGuard<'a, TextIOData>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            // Only a seekable/telling read creates a snapshot. A write
+            // invalidates that logical position and, independently, resets
+            // the decoder even when no snapshot was present. Preserve the
+            // release order because decoded chars may have a finalizer.
+            if textio.snapshot.is_some() {
+                let chars = textio.decoded_chars.take();
+                drop(textio);
+                drop(chars);
+                let Some(mut data) = self.lock_existing_data(vm)? else {
+                    return Ok(());
+                };
+                data.decoded_chars_used = Utf8size::default();
+                let snapshot = data.snapshot.take();
+                drop(data);
+                drop(snapshot);
+                let Some(data) = self.lock_existing_data(vm)? else {
+                    return Ok(());
+                };
+                textio = data;
+            }
+            let decoder = textio.decoder.clone();
+            drop(textio);
+            if let Some(decoder) = decoder {
+                vm.call_method(&decoder, "reset", ())?;
+            }
+            Ok(())
         }
 
         fn read_chunk_retry(&self, size_hint: usize, vm: &VirtualMachine) -> PyResult<bool> {
@@ -4850,6 +4990,9 @@ mod _io {
                 TextIOState::Partial { buffer, .. } => buffer
                     .take()
                     .ok_or_else(|| vm.new_value_error("I/O operation on uninitialized object")),
+                TextIOState::Cleared { .. } => {
+                    Err(vm.new_value_error("I/O operation on uninitialized object"))
+                }
             }
         }
 
@@ -5442,7 +5585,16 @@ mod _io {
                         drop(textio);
                         drop(native_input);
                         let encoded = encoded?;
-                        textio = self.lock_data(vm)?;
+                        let Some(data) = self.lock_existing_data(vm)? else {
+                            return self.finish_write_without_data(
+                                Some(encoded),
+                                flush,
+                                write_through,
+                                char_len,
+                                vm,
+                            );
+                        };
+                        textio = data;
                         encoded
                     } else {
                         encoded?
@@ -5457,20 +5609,39 @@ mod _io {
                         drop(textio);
                         encode_func.encode(&native_input, &errors, start, vm)
                     };
-                    let mut current = self.lock_data(vm);
+                    let mut current = self.lock_existing_data(vm);
                     // CPython consumes the native BOM state even when encode fails.
-                    if let Ok(data) = &mut current {
+                    if let Ok(Some(data)) = &mut current {
                         data.encoding_start_of_stream = false;
                     }
                     if release_replacement {
                         drop(current);
                         drop(native_input);
                         let encoded = encoded?;
-                        textio = self.lock_data(vm)?;
+                        current = self.lock_existing_data(vm);
+                        let Some(data) = current? else {
+                            return self.finish_write_without_data(
+                                Some(encoded),
+                                flush,
+                                write_through,
+                                char_len,
+                                vm,
+                            );
+                        };
+                        textio = data;
                         encoded
                     } else {
                         let encoded = encoded?;
-                        textio = current?;
+                        let Some(data) = current? else {
+                            return self.finish_write_without_data(
+                                Some(encoded),
+                                flush,
+                                write_through,
+                                char_len,
+                                vm,
+                            );
+                        };
+                        textio = data;
                         encoded
                     }
                 }
@@ -5494,7 +5665,16 @@ mod _io {
                             }
                         })?
                 };
-                textio = self.lock_data(vm)?;
+                let Some(data) = self.lock_existing_data(vm)? else {
+                    return self.finish_write_without_data(
+                        Some(encoded),
+                        flush,
+                        write_through,
+                        char_len,
+                        vm,
+                    );
+                };
+                textio = data;
                 encoded
             };
             let bytes_len = chunk.as_bytes().len();
@@ -5521,11 +5701,13 @@ mod _io {
                 // remain in that case, but line buffering still flushes the
                 // underlying buffer (and reports its error when unavailable).
                 let Some(data) = self.lock_existing_data(vm)? else {
-                    if flush {
-                        let buffer = self.buffer_access_safe(vm)?;
-                        vm.call_method(&buffer, "flush", ())?;
-                    }
-                    return Ok(char_len);
+                    return self.finish_write_without_data(
+                        None,
+                        flush,
+                        write_through,
+                        char_len,
+                        vm,
+                    );
                 };
                 textio = data;
             }
@@ -5557,32 +5739,7 @@ mod _io {
                 textio = data;
             }
 
-            // Only a seekable/telling read creates a snapshot. A write
-            // invalidates that logical position and, independently, resets
-            // the decoder even when no snapshot was present. Preserve the
-            // release order because decoded chars may have a finalizer.
-            if textio.snapshot.is_some() {
-                let chars = textio.decoded_chars.take();
-                drop(textio);
-                drop(chars);
-                let Some(mut data) = self.lock_existing_data(vm)? else {
-                    return Ok(char_len);
-                };
-                data.decoded_chars_used = Utf8size::default();
-                let snapshot = data.snapshot.take();
-                drop(data);
-                drop(snapshot);
-                let Some(data) = self.lock_existing_data(vm)? else {
-                    return Ok(char_len);
-                };
-                textio = data;
-            }
-            let decoder = textio.decoder.clone();
-            drop(textio);
-            if let Some(decoder) = decoder {
-                vm.call_method(&decoder, "reset", ())?;
-            }
-
+            self.reset_after_write(textio, vm)?;
             Ok(char_len)
         }
 
@@ -5856,7 +6013,7 @@ mod _io {
         fn closed(&self, vm: &VirtualMachine) -> PyResult {
             let buffer = {
                 let data = self.lock_opt(vm)?;
-                if matches!(&*data, TextIOState::Partial { .. }) {
+                if !matches!(&*data, TextIOState::Ready(_)) {
                     // A partially initialized or cleared wrapper is closed.
                     return Ok(vm.ctx.new_bool(true).into());
                 }
@@ -5985,7 +6142,7 @@ mod _io {
                 let Some(data) = zelf.data.lock_wrapped(|do_lock| vm.allow_threads(do_lock)) else {
                     return Ok(vm.ctx.new_str(Wtf8Buf::from(format!("<{type_name}>"))));
                 };
-                if matches!(&*data, TextIOState::Partial { .. }) {
+                if !matches!(&*data, TextIOState::Ready(_)) {
                     return Err(vm.new_value_error("I/O operation on uninitialized object"));
                 }
             }
@@ -7941,6 +8098,7 @@ mod _io {
                 }
                 let buffer = match &*state {
                     TextIOState::Partial { buffer, .. } => buffer.clone(),
+                    TextIOState::Cleared { .. } => None,
                     TextIOState::Ready(_) => tio.buffer.load_owned(),
                 };
                 if let Some(buffer) = buffer {
