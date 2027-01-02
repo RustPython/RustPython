@@ -942,8 +942,6 @@ impl PyType {
         table.iter().filter_map(|record| record.typ).for_each(f);
     }
 
-    // Entries are exact, callback-free weakrefs; checking death must not
-    // upgrade a referent and release its last strong reference under the lock.
     // A custom MRO may accept repeated direct bases. CPython's subclass
     // dictionaries publish one link per identity, irrespective of repeats.
     fn unique_direct_bases(bases: &[PyTypeRef]) -> impl Iterator<Item = &PyTypeRef> {
@@ -953,6 +951,8 @@ impl PyType {
             .filter(move |base| seen.as_mut().is_none_or(|seen| seen.insert(base.get_id())))
     }
 
+    // Entries are exact, callback-free weakrefs; checking death must not
+    // upgrade a referent and release its last strong reference under the lock.
     fn push_subclass(subclasses: &mut Vec<PyRef<PyWeak>>, weak: PyRef<PyWeak>) {
         if subclasses.len() == subclasses.capacity() {
             subclasses.retain(|entry| !entry.is_dead());
