@@ -330,14 +330,6 @@ pub use libc::{
 #[cfg(target_os = "redox")]
 pub use libc::{_SC_HOST_NAME_MAX, _SC_SYMLOOP_MAX};
 
-pub struct UnameInfo {
-    pub sysname: String,
-    pub nodename: String,
-    pub release: String,
-    pub version: String,
-    pub machine: String,
-}
-
 #[derive(Debug)]
 pub struct UnameDecodeError {
     pub bytes: Vec<u8>,

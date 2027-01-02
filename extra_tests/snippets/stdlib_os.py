@@ -1552,3 +1552,25 @@ if os.name == "posix":
                 assert (exc.errno, exc.filename) == (errno.EBADF, fd)
             else:
                 raise AssertionError((function, "accepted a closed descriptor"))
+
+
+def test_wasi_uname():
+    import platform
+
+    info = os.uname()
+    assert type(info) is os.uname_result
+    assert len(info) == 5
+    assert tuple(info) == (
+        info.sysname,
+        info.nodename,
+        info.release,
+        info.version,
+        info.machine,
+    )
+    assert all(isinstance(field, str) for field in info)
+    assert info.sysname.lower() == sys.platform
+    assert platform.uname()[:5] == tuple(info)
+
+
+if sys.platform == "wasi":
+    test_wasi_uname()
