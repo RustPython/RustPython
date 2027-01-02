@@ -472,7 +472,7 @@ pub(crate) fn instrument_code(code: &Py<PyCode>, events: u32) {
         let mut is_line_start = vec![false; len];
         let line_locations = rustpython_compiler_core::marshal::linetable_to_locations(
             &code.code.linetable,
-            code.code.first_line_number.map_or(-1, |x| x.get() as i32),
+            code.code.first_line_number,
             len,
         );
 

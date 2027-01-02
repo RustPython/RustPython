@@ -1330,3 +1330,55 @@ def f(flag):
 
 
 check_finally_scope_identity()
+
+
+def check_signed_scope_firstlineno():
+    import dis
+    import marshal
+    import types
+
+    source = """
+def f[T](x: T) -> T:
+    return x
+
+class C[T]:
+    value: T
+    def f(self):
+        return self.value
+
+type Alias[T: int = int] = list[T]
+g = lambda: (yield 1)
+"""
+
+    def child_codes(code):
+        for const in code.co_consts:
+            if isinstance(const, types.CodeType):
+                yield const
+                yield from child_codes(const)
+
+    for line in (-3, -1, 0, 5):
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if hasattr(node, "lineno"):
+                node.lineno = node.end_lineno = line
+                node.col_offset = 0
+                node.end_col_offset = 20
+
+        code = compile(tree, "<signed scope>", "exec")
+        assert code.co_firstlineno == 1
+        restored = marshal.loads(marshal.dumps(code))
+
+        def inspect_scope(code):
+            assert code.co_firstlineno == line, (code.co_name, code.co_firstlineno)
+            resume = next(i for i in dis.get_instructions(code) if i.opname == "RESUME")
+            expected = (None, None, None, None) if line == -1 else (line, line, 0, 0)
+            assert tuple(resume.positions) == expected, (code.co_name, resume.positions)
+            return code.co_name, list(code.co_positions()), list(code.co_lines())
+
+        assert [inspect_scope(c) for c in child_codes(code)] == [
+            inspect_scope(c) for c in child_codes(restored)
+        ]
+        assert any(c.co_name == "C" for c in child_codes(code))
+
+
+check_signed_scope_firstlineno()

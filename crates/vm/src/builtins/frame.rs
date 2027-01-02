@@ -864,11 +864,7 @@ impl Py<FrameObject> {
             }
         }
 
-        let first_line = self
-            .iframe()
-            .code()
-            .first_line_number
-            .map_or(1, |n| n.get() as i32);
+        let first_line = self.iframe().code().first_line_number;
 
         if l_new_lineno < first_line {
             return Err(vm.new_value_error(format!(

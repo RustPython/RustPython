@@ -466,7 +466,7 @@ mod decl {
             ] {
                 write_field(buf, field)?;
             }
-            buf.write_u32(code.first_line_number.map_or(0, |n| n.get() as u32));
+            buf.write_u32(code.first_line_number as u32);
             write_field(buf, co.co_linetable.as_object())?;
             write_field(buf, co.co_exceptiontable.as_object())?;
         } else if let Some(sl) = obj.downcast_ref::<crate::builtins::PySlice>() {

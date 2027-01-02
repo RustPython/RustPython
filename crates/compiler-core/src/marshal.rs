@@ -279,11 +279,7 @@ fn deserialize_code_inner<R: Read, Bag: ConstantBag>(
 
     // 14: co_firstlineno
     let first_line_raw = rdr.read_u32()? as i32;
-    let first_line_number = if first_line_raw > 0 {
-        OneIndexed::new(first_line_raw as usize)
-    } else {
-        None
-    };
+    let first_line_number = first_line_raw;
 
     // 15–16: linetable, exceptiontable
     let linetable = read_marshal_bytes(rdr, &bag, refs)?.into_boxed_slice();
@@ -990,11 +986,7 @@ fn deserialize_code_value_inner<R: Read, Bag: MarshalBag>(
         .ok_or(MarshalError::BadType)?;
 
     let first_line_raw = rdr.read_u32()? as i32;
-    let first_line_number = if first_line_raw > 0 {
-        OneIndexed::new(first_line_raw as usize)
-    } else {
-        None
-    };
+    let first_line_number = first_line_raw;
     let linetable_value = deserialize_value_depth(rdr, bag, child_depth, refs)?;
     let linetable = bag
         .bytes_from_value(&linetable_value)
@@ -1568,7 +1560,7 @@ pub fn serialize_code_with<W: Write, C: Constant, E>(
     // 13: co_qualname
     write_marshal_str(buf, code.qualname.as_ref());
     // 14: co_firstlineno
-    buf.write_u32(code.first_line_number.map_or(0, |x| x.get() as _));
+    buf.write_u32(code.first_line_number as u32);
     // 15: co_linetable
     buf.write_u8(Type::Bytes as u8);
     write_vec(buf, &code.linetable);
@@ -2184,7 +2176,7 @@ mod tests {
             arg_count: 0,
             kwonlyarg_count: 0,
             source_path: alloc::string::String::from("<test>"),
-            first_line_number: Some(OneIndexed::MIN),
+            first_line_number: 1,
             max_stackdepth,
             obj_name: alloc::string::String::from("<test>"),
             qualname: alloc::string::String::from("<test>"),

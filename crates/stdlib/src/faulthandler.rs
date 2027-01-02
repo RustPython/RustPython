@@ -201,20 +201,24 @@ mod decl {
         let funcname = code.obj_name.as_wtf8();
         let lasti = iframe.get_lasti();
         let lineno = if lasti == 0 {
-            code.first_line_number.map_or(1, |n| n.get()) as u32
+            code.first_line_number
         } else {
             let idx = (lasti as usize).saturating_sub(1);
             if idx < code.locations.len() {
-                code.locations[idx].0.line.get() as u32
+                code.locations[idx].0.line.get() as i32
             } else {
-                code.first_line_number.map_or(0, |n| n.get()) as u32
+                code.first_line_number
             }
         };
 
         puts(fd, "  File \"");
         dump_ascii(fd, filename);
         puts(fd, "\", line ");
-        dump_decimal(fd, lineno as usize);
+        if lineno >= 0 {
+            dump_decimal(fd, lineno as usize);
+        } else {
+            puts(fd, "???");
+        }
         puts(fd, " in ");
         dump_ascii(fd, funcname);
         puts(fd, "\n");

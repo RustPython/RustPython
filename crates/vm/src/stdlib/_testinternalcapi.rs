@@ -2284,10 +2284,7 @@ fn metadata_to_code_unit(
         argcount: dict_nonneg_int(metadata, "argcount", vm)?,
         posonlyargcount: dict_nonneg_int(metadata, "posonlyargcount", vm)?,
         kwonlyargcount: dict_nonneg_int(metadata, "kwonlyargcount", vm)?,
-        firstlineno: rustpython_compiler_core::OneIndexed::new(
-            dict_nonneg_int(metadata, "firstlineno", vm)?.max(1) as usize,
-        )
-        .unwrap_or(rustpython_compiler_core::OneIndexed::MIN),
+        firstlineno: dict_nonneg_int(metadata, "firstlineno", vm)? as i32,
     };
     if let Some(value) = metadata.get_item_opt("fasthidden", vm)?
         && let Ok(dict) = value.downcast::<PyDict>()

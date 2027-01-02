@@ -405,7 +405,7 @@ pub struct CodeUnitMetadata {
     pub argcount: u32,                       // u_argcount
     pub posonlyargcount: u32,                // u_posonlyargcount
     pub kwonlyargcount: u32,                 // u_kwonlyargcount
-    pub firstlineno: OneIndexed,             // u_firstlineno
+    pub firstlineno: i32,                    // u_firstlineno
 }
 // use rustpython_parser_core::source_code::{LineNumber, SourceLocation};
 
@@ -971,10 +971,10 @@ fn instruction_info_from_python(
     loc: [i32; 4],
 ) -> InstructionInfo {
     let [lineno, col_offset, end_lineno, end_col_offset] = loc;
-    let lineno_override = match lineno.cmp(&0) {
-        core::cmp::Ordering::Less => Some(NO_LOCATION_OVERRIDE),
-        core::cmp::Ordering::Equal => Some(0),
-        core::cmp::Ordering::Greater => None,
+    let lineno_override = match lineno {
+        -1 => Some(NO_LOCATION_OVERRIDE),
+        0 => Some(0),
+        _ => None,
     };
     let line = if lineno > 0 {
         OneIndexed::new(lineno as usize).unwrap_or(OneIndexed::MIN)
@@ -2118,7 +2118,7 @@ impl Blocks {
         Ok(())
     }
 
-    fn resolve_line_numbers(&mut self, _firstlineno: OneIndexed) -> crate::InternalResult<()> {
+    fn resolve_line_numbers(&mut self, _firstlineno: i32) -> crate::InternalResult<()> {
         self.duplicate_exits_without_lineno()?;
         self.propagate_line_numbers();
         Ok(())
@@ -4200,7 +4200,7 @@ fn optimize_code_unit(
 fn optimize_cfg(
     metadata: &mut CodeUnitMetadata,
     blocks: &mut Blocks,
-    firstlineno: OneIndexed,
+    firstlineno: i32,
 ) -> crate::InternalResult<()> {
     // flowgraph.c optimize_cfg
     // optimize_cfg() starts with check_cfg() and raises
@@ -4279,7 +4279,7 @@ pub fn optimize_cfg_for_tests(
         argcount: 0,
         posonlyargcount: 0,
         kwonlyargcount: 0,
-        firstlineno: OneIndexed::MIN,
+        firstlineno: 1,
     };
     let mut blocks = Blocks::from([Block::default()]);
     optimize_code_unit(&mut metadata, &mut blocks, seq, None, nlocals, 0)?;
@@ -4348,12 +4348,12 @@ fn assemble_code_object(
     let assembled = assemble_emit(
         &mut instr_sequence,
         instruction_units,
-        first_line_number.get() as i32,
+        first_line_number,
         debug_ranges,
     )?;
     let locations = rustpython_compiler_core::marshal::try_linetable_to_locations(
         &assembled.linetable,
-        first_line_number.get() as i32,
+        first_line_number,
         assembled.instructions.len(),
     )
     .map_err(|_| InternalError::AllocationFailed)?;
@@ -4380,7 +4380,7 @@ fn assemble_code_object(
             arg_count: code_arg_count,
             kwonlyarg_count,
             source_path,
-            first_line_number: Some(first_line_number),
+            first_line_number,
             // Room for one value is always reserved, even where nothing is pushed.
             max_stackdepth: max_stackdepth.max(1),
             obj_name,
@@ -4444,8 +4444,6 @@ fn insert_prefix_instructions(
     debug_assert!(!blocks.is_empty());
     let entry = &mut blocks[0];
     let ncellvars = metadata.cellvars.len();
-    let firstlineno = metadata.firstlineno;
-    debug_assert!(firstlineno.get() > 0);
 
     if ncellvars > 0 {
         let nvars = metadata.varnames.len() + ncellvars;
@@ -6388,7 +6386,10 @@ fn write_location_info_long_form(
     write_location_first_byte(linetable, PyCodeLocationInfoKind::Long as u8, length);
     write_location_signed_varint(linetable, line_delta);
     debug_assert!(loc.end_line >= loc.line);
-    write_location_varint(linetable, (loc.end_line - loc.line) as u32);
+    write_location_varint(
+        linetable,
+        (i64::from(loc.end_line) - i64::from(loc.line)) as u32,
+    );
     write_location_varint(
         linetable,
         if loc.col < 0 { 0 } else { (loc.col as u32) + 1 },
@@ -6437,7 +6438,8 @@ fn write_location_info_entry(
         return Ok(());
     }
 
-    let line_delta = loc.line - *prev_line;
+    // Readers accumulate deltas with the same wrapping arithmetic.
+    let line_delta = loc.line.wrapping_sub(*prev_line);
     let column = loc.col;
     let end_column = loc.end_col;
     if !debug_ranges
@@ -7353,6 +7355,55 @@ mod tests {
     use rustpython_compiler_core::bytecode::Arg;
 
     #[test]
+    fn location_encoder_wraps_signed_line_deltas() {
+        for debug_ranges in [false, true] {
+            for (previous, next) in [
+                (-i32::MAX, 0),
+                (i32::MAX, 0),
+                (-i32::MAX, 2),
+                (i32::MIN, 2),
+                (i32::MAX, -2),
+                (5, -i32::MAX),
+                (-i32::MAX, i32::MAX),
+            ] {
+                let mut table = Vec::with_capacity(64);
+                let mut line = previous;
+                let location = LineTableLocation {
+                    line: next,
+                    end_line: next,
+                    col: 0,
+                    end_col: 0,
+                };
+                write_location_info_entry(&mut table, location, 1, &mut line, debug_ranges)
+                    .unwrap();
+                assert_eq!(line, next);
+
+                let mut expected = Vec::new();
+                write_signed_varint(&mut expected, next.wrapping_sub(previous));
+                assert_eq!(table[1..=expected.len()], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn location_encoder_preserves_unsigned_end_line_delta() {
+        let mut table = Vec::with_capacity(64);
+        let mut line = -i32::MAX;
+        let location = LineTableLocation {
+            line,
+            end_line: i32::MAX,
+            col: 0,
+            end_col: 0,
+        };
+        write_location_info_entry(&mut table, location, 1, &mut line, true).unwrap();
+        let mut expected = vec![(PyCodeLocationInfoKind::Long as u8) << 3 | 0x80, 0];
+        write_varint(&mut expected, u32::MAX - 1);
+        expected.extend([1, 1]);
+        assert_eq!(table, expected);
+        assert_eq!(line, location.line);
+    }
+
+    #[test]
     fn assembler_counts_jump_widening_extended_args_and_inline_caches() {
         let mut seq = InstructionSequence::new();
         // The target index fits in one byte, but the actual jump distance
@@ -7808,7 +7859,7 @@ mod tests {
                 argcount: 0,
                 posonlyargcount: 0,
                 kwonlyargcount: 0,
-                firstlineno: OneIndexed::MIN,
+                firstlineno: 1,
             },
             static_attributes: None,
             in_inlined_comp: false,
@@ -8901,7 +8952,7 @@ mod tests {
             .remove_unreachable()
             .expect("remove_unreachable succeeds");
         blocks
-            .resolve_line_numbers(OneIndexed::MIN)
+            .resolve_line_numbers(1)
             .expect("resolve_line_numbers succeeds");
 
         // CPython `duplicate_exits_without_lineno()` copies a shared exit block
