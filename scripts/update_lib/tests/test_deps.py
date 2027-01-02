@@ -5,6 +5,9 @@ import tempfile
 import unittest
 
 from update_lib.deps import (
+    count_rustpython_todo,
+    count_todo_in_path,
+    filter_rustpython_todo,
     get_lib_paths,
     get_soft_deps,
     get_test_dependencies,
@@ -12,6 +15,32 @@ from update_lib.deps import (
     parse_lib_imports,
     parse_test_imports,
 )
+from update_lib.patch_spec import HELPER_IMPORT
+
+
+class TestTodoMarkers(unittest.TestCase):
+    def test_generated_import_is_not_a_todo(self):
+        content = (
+            f"{HELPER_IMPORT}\n"
+            "@rustpython_helper.expectedFailureIf(True, 'TODO: RUSTPYTHON; reason')\n"
+            "def test_example():\n"
+            "    pass\n"
+        )
+        self.assertEqual(count_rustpython_todo(content), 1)
+        self.assertEqual(
+            filter_rustpython_todo(content), "def test_example():\n    pass\n"
+        )
+
+    def test_directory_count_keeps_real_todos(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            (root / "first.py").write_text(
+                f"{HELPER_IMPORT}\n"
+                "@rustpython_helper.expectedSuccess  # TODO: RUSTPYTHON\n"
+            )
+            (root / "second.py").write_text("# TODO: RUSTPYTHON; actual adaptation\n")
+            (root / "third.py").write_text(f"{HELPER_IMPORT}\n")
+            self.assertEqual(count_todo_in_path(root), 2)
 
 
 class TestParseTestImports(unittest.TestCase):

@@ -532,18 +532,22 @@ def apply_patches(contents: str, patches: Patches) -> str:
     tree = ast.parse(contents)
     lines = contents.splitlines()
 
-    needs_helper = any(
-        marker.ut_method.owner() == HELPER
+    # The helper owns conditional markers, but a condition can also refer
+    # to unittest. Add only the imports needed by the generated decorators.
+    required_names = {
+        node.id
         for methods in patches.values()
         for markers in methods.values()
         for marker in markers
-    )
+        for node in ast.walk(marker.as_ast_node())
+        if isinstance(node, ast.Name)
+    }
     modifications = list(_iter_patch_lines(tree, patches))
-    if modifications and needs_helper and not _has_helper_import(tree):
+    if modifications and HELPER in required_names and not _has_helper_import(tree):
         modifications.append((_find_import_insert_line(tree), "\n" + HELPER_IMPORT))
 
-    # If we have modifications and unittest is not imported, add it
-    if modifications and not _has_unittest_import(tree):
+    # If a generated decorator uses unittest and it is not imported, add it.
+    if modifications and UT in required_names and not _has_unittest_import(tree):
         import_line = _find_import_insert_line(tree)
         modifications.append(
             (

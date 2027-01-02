@@ -246,6 +246,36 @@ class TestFoo(unittest.TestCase):
 
 
 class TestApplyPatches(unittest.TestCase):
+    def test_helper_marker_does_not_add_unused_unittest_import(self):
+        source = "from unittest import TestCase\nclass T(TestCase):\n    def test_example(self): pass\n"
+        for condition, needs_unittest in (("True", False), ("unittest.case", True)):
+            with self.subTest(condition=condition):
+                result = apply_patches(
+                    source,
+                    {
+                        "T": {
+                            "test_example": [
+                                PatchSpec(UtMethod.ExpectedFailureIf, condition)
+                            ]
+                        }
+                    },
+                )
+                imports = [
+                    node
+                    for node in ast.parse(result).body
+                    if isinstance(node, ast.Import)
+                ]
+                self.assertEqual(
+                    any(
+                        alias.name == "unittest"
+                        for node in imports
+                        for alias in node.names
+                    ),
+                    needs_unittest,
+                )
+                self.assertIn("from test.support import rustpython_helper", result)
+                self.assertIn("@rustpython_helper.expectedFailureIf", result)
+
     """Tests for apply_patches function."""
 
     def test_conditional_class_existing_method(self):
