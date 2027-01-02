@@ -416,6 +416,30 @@ impl StrData {
         len
     }
 
+    /// Obtain a bounded prefix's code point count and ending byte offset
+    /// without constructing a random-access index or measuring the unused tail.
+    #[inline(never)]
+    pub fn prefix_at_most(&self, limit: usize) -> (usize, usize) {
+        if self.kind.is_ascii() {
+            let kept = limit.min(self.data.len());
+            return (kept, kept);
+        }
+        if self.index.0.get().is_some() {
+            let kept = limit.min(self.char_len());
+            return (kept, self.char_index_to_byte(kept));
+        }
+        let mut points = self.data.code_point_indices();
+        let mut kept = 0;
+        while kept < limit {
+            if points.next().is_none() {
+                return (kept, self.data.len());
+            }
+            kept += 1;
+        }
+        let end = points.next().map_or(self.data.len(), |(byte, _)| byte);
+        (kept, end)
+    }
+
     /// The byte offset the `index`-th code point starts at.
     ///
     /// An `index` at or past the end answers the buffer's byte length, so a
@@ -927,6 +951,33 @@ mod tests {
         assert_eq!(transform_decimal_and_space_to_ascii("½가"), "?");
         assert_eq!(transform_decimal_and_space_to_ascii("١٢가٣"), "12?");
         assert_eq!(transform_decimal_and_space_to_ascii("١\u{7f}"), "1?");
+    }
+
+    #[test]
+    fn bounded_prefix_does_not_build_a_unicode_index() {
+        let mut data = Wtf8Buf::from("é🙂");
+        data.push(CodePoint::from_u32(0xd800).unwrap());
+        data.push_str(&"é🙂 abc ".repeat(100));
+        let data = StrData::from(data.into_box());
+        for limit in [0, 1, 2, 3, 4, 16, 64] {
+            let expected = data.data.code_point_indices().nth(limit).unwrap().0;
+            assert_eq!(data.prefix_at_most(limit), (limit, expected));
+            assert!(data.index.0.get().is_none());
+        }
+        assert_eq!(
+            data.prefix_at_most(usize::MAX),
+            (data.data.code_points().count(), data.len()),
+        );
+        assert!(data.index.0.get().is_none());
+        let _ = data.char_index_to_byte(100);
+        assert!(data.index.0.get().is_some());
+        for limit in [0, 3, 64, 100, usize::MAX] {
+            let kept = limit.min(data.char_len());
+            assert_eq!(
+                data.prefix_at_most(limit),
+                (kept, data.char_index_to_byte(kept)),
+            );
+        }
     }
 
     #[test]
