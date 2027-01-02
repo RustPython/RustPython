@@ -361,7 +361,9 @@ class SimpleQueue(object):
         self._rlock = ctx.Lock()
         self._poll = self._reader.poll
         if sys.platform == 'win32':
-            self._wlock = None
+            # XXX: RUSTPYTHON; Windows PipeConnection tracks one pending write
+            # per object. Serialize local threads, not separate processes.
+            self._wlock = threading.Lock()
         else:
             self._wlock = ctx.Lock()
 
@@ -374,10 +376,14 @@ class SimpleQueue(object):
 
     def __getstate__(self):
         context.assert_spawning(self)
-        return (self._reader, self._writer, self._rlock, self._wlock)
+        # XXX: RUSTPYTHON; the Windows writer lock is local to each process.
+        wlock = None if sys.platform == 'win32' else self._wlock
+        return (self._reader, self._writer, self._rlock, wlock)
 
     def __setstate__(self, state):
         (self._reader, self._writer, self._rlock, self._wlock) = state
+        if self._wlock is None:  # XXX: RUSTPYTHON; recreate the Windows lock.
+            self._wlock = threading.Lock()
         self._poll = self._reader.poll
 
     def get(self):
@@ -389,11 +395,7 @@ class SimpleQueue(object):
     def put(self, obj):
         # serialize the data before acquiring the lock
         obj = _ForkingPickler.dumps(obj)
-        if self._wlock is None:
-            # writes to a message oriented win32 pipe are atomic
+        with self._wlock:  # XXX: RUSTPYTHON; also serialize Windows threads.
             self._writer.send_bytes(obj)
-        else:
-            with self._wlock:
-                self._writer.send_bytes(obj)
 
     __class_getitem__ = classmethod(types.GenericAlias)
