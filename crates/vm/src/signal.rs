@@ -335,33 +335,6 @@ pub(crate) fn end_finalize_request() {
     EVAL_BREAKER.end_finalize();
 }
 
-#[cfg(test)]
-#[cfg(feature = "threading")]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn overlapping_finalize_spans_preserve_other_eval_breaker_flags() {
-        let breaker = EvalBreaker::new();
-        breaker.begin_finalize();
-        breaker.begin_finalize();
-        breaker.insert(EvalBreakerFlag::Signal);
-        breaker.end_finalize();
-        assert!(!breaker.is_empty());
-        assert!(breaker.remove(EvalBreakerFlag::Signal));
-        assert!(!breaker.is_empty());
-        breaker.end_finalize();
-        assert!(breaker.is_empty());
-
-        breaker.insert(EvalBreakerFlag::Qsbr);
-        breaker.begin_finalize();
-        breaker.end_finalize();
-        assert!(breaker.contains(&EvalBreakerFlag::Qsbr));
-        assert!(breaker.remove(EvalBreakerFlag::Qsbr));
-        assert!(breaker.is_empty());
-    }
-}
-
 /// Reset all signal trigger state after fork in child process.
 /// Stale triggers from the parent must not fire in the child.
 #[cfg(all(unix, feature = "host_env"))]
@@ -575,5 +548,32 @@ impl Deref for SignalHandlers {
 impl DerefMut for SignalHandlers {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "threading")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_finalize_spans_preserve_other_eval_breaker_flags() {
+        let breaker = EvalBreaker::new();
+        breaker.begin_finalize();
+        breaker.begin_finalize();
+        breaker.insert(EvalBreakerFlag::Signal);
+        breaker.end_finalize();
+        assert!(!breaker.is_empty());
+        assert!(breaker.remove(EvalBreakerFlag::Signal));
+        assert!(!breaker.is_empty());
+        breaker.end_finalize();
+        assert!(breaker.is_empty());
+
+        breaker.insert(EvalBreakerFlag::Qsbr);
+        breaker.begin_finalize();
+        breaker.end_finalize();
+        assert!(breaker.contains(&EvalBreakerFlag::Qsbr));
+        assert!(breaker.remove(EvalBreakerFlag::Qsbr));
+        assert!(breaker.is_empty());
     }
 }
