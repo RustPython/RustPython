@@ -1134,6 +1134,7 @@ class TestCopy(BaseTest, unittest.TestCase):
 
     ### shutil.copymode
 
+    @os_helper.skip_unless_working_chmod
     @os_helper.skip_unless_symlink
     def test_copymode_follow_symlinks(self):
         tmp_dir = self.mkdtemp()
