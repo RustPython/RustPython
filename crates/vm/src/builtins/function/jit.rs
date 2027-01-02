@@ -69,7 +69,12 @@ pub(super) fn compile(
             .collect()
     });
     let known_objects = KnownObjects {
-        constant_id: &|constant: &Literal| object_id(constant.as_object()),
+        constant_id: &|constant: &Literal| {
+            let object = constant.as_object();
+            let cls = object.class();
+            let exact = cls.is(vm.ctx.types.int_type) || cls.is(vm.ctx.types.float_type);
+            exact.then(|| object_id(object))
+        },
         small_ints,
         min_small_int: i64::from(*Context::INT_CACHE_POOL_RANGE.start()),
     };

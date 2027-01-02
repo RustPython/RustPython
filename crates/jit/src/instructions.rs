@@ -530,18 +530,19 @@ impl<'a, 'b, C: bytecode::Constant> FunctionCompiler<'a, 'b, C> {
     }
 
     fn prepare_const(&mut self, constant: &C) -> Result<JitValue, JitCompileError> {
-        let id = (self.known_objects.constant_id)(constant);
+        let number_id =
+            || (self.known_objects.constant_id)(constant).ok_or(JitCompileError::NotSupported);
         let value = match constant.borrow_constant() {
             BorrowedConstant::Integer { value } => {
                 let val = self.builder.ins().iconst(
                     types::I64,
                     value.to_i64().ok_or(JitCompileError::NotSupported)?,
                 );
-                self.known_value(JitType::Int, val, Some(id))?
+                self.known_value(JitType::Int, val, Some(number_id()?))?
             }
             BorrowedConstant::Float { value } => {
                 let val = self.builder.ins().f64const(value);
-                self.known_value(JitType::Float, val, Some(id))?
+                self.known_value(JitType::Float, val, Some(number_id()?))?
             }
             BorrowedConstant::Boolean { value } => {
                 let val = self.builder.ins().iconst(types::I8, value as i64);

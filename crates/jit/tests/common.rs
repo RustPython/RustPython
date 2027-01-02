@@ -55,7 +55,9 @@ impl Function {
         };
 
         let known_objects = KnownObjects {
-            constant_id: &|constant: &ConstantData| ObjectId::of_object(NonNull::from(constant)),
+            constant_id: &|constant: &ConstantData| {
+                Some(ObjectId::of_object(NonNull::from(constant)))
+            },
             small_ints: small_ints(),
             min_small_int: -5,
         };

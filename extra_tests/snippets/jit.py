@@ -219,6 +219,48 @@ def test_identity_of_constants():
         assert func(0.0, 0.0, 0) is expected
 
 
+# A subclass can define its own operators, so functions with such a constant are
+# not compiled.
+def test_constants_of_subclasses():
+    class Int(int):
+        def __add__(self, other):
+            return "Int.__add__"
+
+    class Float(float):
+        def __add__(self, other):
+            return "Float.__add__"
+
+    def positive():
+        x = 1000
+        return +x
+
+    def add_int(a: int):
+        x = 1000
+        return x + a
+
+    def add_float(a: float):
+        x = 1.5
+        return x + a
+
+    cases = [
+        (positive, Int(1000), (), 1000),
+        (add_int, Int(1000), (1,), "Int.__add__"),
+        (add_float, Float(1.5), (1.0,), "Float.__add__"),
+    ]
+    for func, number, args, expected in cases:
+        constants = [number if c == number else c for c in func.__code__.co_consts]
+        func.__code__ = func.__code__.replace(co_consts=tuple(constants))
+        try:
+            func.__jit__()
+        except Exception as error:
+            assert type(error).__name__ == "JitError"
+        else:
+            assert False, f"{func.__name__} was compiled"
+        result = func(*args)
+        assert result == expected
+        assert type(result) is type(expected)
+
+
 # Compiled code doesn't count references, so that is up to its caller.
 def test_reference_counts():
     func = identity_function(identity_bodies[0], "float")
@@ -235,4 +277,5 @@ if hasattr(foo, "__jit__"):
     test_identity()
     test_identity_of_defaults()
     test_identity_of_constants()
+    test_constants_of_subclasses()
     test_reference_counts()

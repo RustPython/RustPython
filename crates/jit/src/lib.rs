@@ -83,8 +83,10 @@ impl ObjectId {
 /// The objects that compiled code can refer to without getting them as arguments.
 /// The caller passes them to [`compile`].
 pub struct KnownObjects<'a, C> {
-    /// Returns the id of a constant of the function.
-    pub constant_id: &'a dyn Fn(&C) -> ObjectId,
+    /// Returns the id of an int or float constant of the function, or `None` if it is
+    /// an instance of a subclass. Such a constant can't be compiled, because the
+    /// subclass can define its own operators.
+    pub constant_id: &'a dyn Fn(&C) -> Option<ObjectId>,
     /// The ids of the ints that exist only once, in order. Compiled code reads from
     /// this list.
     pub small_ints: &'static [ObjectId],
