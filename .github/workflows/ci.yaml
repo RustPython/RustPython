@@ -1216,8 +1216,9 @@ jobs:
         if: env.RUN_WASM_WASI == 'true'
         timeout-minutes: 4
         run: |
-          # Wasmer's preopened filesystem does not preserve the timestamps
-          # and hard-link behavior these suites exercise. Reuse the same WASM.
+          # Wasmer's preopened filesystem does not preserve the timestamps,
+          # hard links, or all file offsets these suites exercise. Reuse the
+          # same WASM and keep an independent filesystem coverage lane.
           release=wasmtime-v52.0.0-x86_64-linux
           tools=$(mktemp -d "$RUNNER_TEMP/wasmtime.XXXXXX")
           work=$(mktemp -d "$PWD/.wasi-wasmtime-test.XXXXXX")
@@ -1233,15 +1234,10 @@ jobs:
             --env "PWD=$PWD" --env "RUSTPYTHONPATH=$PWD/Lib" \
             target/wasm32-wasip1/wasm-release/rustpython.wasm \
             -X frozen_modules=off -m test -u none --tempdir "$work" \
-            test_filecmp test_compileall
-          # Wasmer can append at a stale offset after open(O_TRUNC) on a
-          # mapped directory; see wasmerio/wasmer#6551. Keep these canonical
-          # append cases running without enabling the whole text I/O suite.
-          "$tools/$release/wasmtime" run --dir "$PWD" \
-            --env "PWD=$PWD" --env "RUSTPYTHONPATH=$PWD/Lib" \
-            target/wasm32-wasip1/wasm-release/rustpython.wasm \
-            -X frozen_modules=off -m test -u none --tempdir "$work" \
-            -v -m test_append_bom test_io.test_textio
+            test_filecmp test_compileall \
+            test_io.test_bufferedio test_io.test_file test_io.test_fileio \
+            test_io.test_general test_io.test_largefile test_io.test_memoryio \
+            test_io.test_signals test_io.test_textio test_io.test_univnewlines
       - name: Setup Python for the snippet harness
         if: env.RUN_WASM_WASI == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
