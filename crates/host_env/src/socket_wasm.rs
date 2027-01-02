@@ -55,3 +55,25 @@ pub const INADDR_NONE: u32 = 0xffff_ffff;
 pub const IPPORT_RESERVED: i32 = 1024;
 pub const IPPORT_USERRESERVED: i32 = 5000;
 pub const TCP_NODELAY: i32 = 1;
+
+/// Return the WASI libc hostname, without requiring a socket engine.
+#[cfg(target_os = "wasi")]
+pub fn hostname() -> std::io::Result<std::ffi::OsString> {
+    use crate::os::ffi::OsStringExt;
+    use core::ffi::{CStr, c_char, c_int};
+
+    // wasi-libc declares gethostname in unistd.h, but libc's WASI
+    // Rust bindings do not currently expose the function.
+    unsafe extern "C" {
+        fn gethostname(name: *mut c_char, len: usize) -> c_int;
+    }
+
+    // Match CPython's POSIX buffer and forced final terminator.
+    let mut buffer = [0u8; 1024];
+    // SAFETY: buffer is writable for the supplied length.
+    if unsafe { gethostname(buffer.as_mut_ptr().cast(), buffer.len() - 1) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let name = CStr::from_bytes_until_nul(&buffer).expect("final byte is zero");
+    Ok(std::ffi::OsString::from_vec(name.to_bytes().to_vec()))
+}

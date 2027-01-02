@@ -306,19 +306,51 @@ pub(crate) fn leading_future_imports(
 pub fn checked_future_features_in_body(
     body: &[ast::Stmt],
 ) -> Result<bytecode::CodeFlags, FutureFeatureError> {
+    checked_future_features_in_body_located(body).map_err(|(error, _)| error)
+}
+
+/// Preserve the failing alias identity for synthetic AST diagnostics, without
+/// changing the public FutureFeatureError range API.
+fn checked_future_features_in_body_located(
+    body: &[ast::Stmt],
+) -> Result<bytecode::CodeFlags, (FutureFeatureError, &ast::Alias)> {
     let mut future_features = bytecode::CodeFlags::empty();
     for import in leading_future_imports(body) {
         for alias in &import.names {
-            let flags =
-                future_alias_flags(alias.name.as_str()).map_err(|kind| FutureFeatureError {
-                    features: future_features,
-                    range: alias.range,
-                    kind,
-                })?;
+            let flags = future_alias_flags(alias.name.as_str()).map_err(|kind| {
+                (
+                    FutureFeatureError {
+                        features: future_features,
+                        range: alias.range,
+                        kind,
+                    },
+                    alias,
+                )
+            })?;
             future_features |= flags;
         }
     }
     Ok(future_features)
+}
+
+pub(crate) fn checked_future_features_with_ast_locations(
+    module: &ast::Mod,
+    source_file: &SourceFile,
+    locations: &AstLocations,
+) -> Result<bytecode::CodeFlags, CodegenError> {
+    let ast::Mod::Module(module) = module else {
+        return Ok(bytecode::CodeFlags::empty());
+    };
+    checked_future_features_in_body_located(&module.body).map_err(|(error, alias)| {
+        let mut error = error.into_codegen_error(source_file);
+        if let Some(location) = crate::source_location::node_location(locations, alias) {
+            error.error = CodegenErrorType::AstAttributeDiagnostic {
+                error: Box::new(error.error),
+                location,
+            };
+        }
+        error
+    })
 }
 
 pub fn preprocess_statements(

@@ -258,3 +258,48 @@ except TypeError:
 else:
     raise AssertionError("staticmethod.__init__ accepted a positional-only keyword")
 assert _static_method.__func__ is _static_updated
+
+
+# Finalizers remain native slot wrappers, with the same callable identity and
+# ownership semantics when called directly or inherited.
+def test_native_finalizer_slots():
+    import _io
+    import types
+
+    events = []
+
+    def generator():
+        try:
+            yield 1
+        finally:
+            events.append("generator")
+
+    gen = generator()
+    assert next(gen) == 1
+    finalizer = types.GeneratorType.__dict__["__del__"]
+    assert type(finalizer) is WrapperDescriptorType
+    assert type(gen.__del__) is MethodWrapperType
+    assert finalizer.__objclass__ is types.GeneratorType
+    assert finalizer(gen) is None
+    assert gen.__del__() is None
+    assert events == ["generator"]
+    with assert_raises(TypeError):
+        finalizer(object())
+
+    class Stream(_io.BytesIO):
+        def close(self):
+            events.append("stream")
+            return super().close()
+
+    stream = Stream()
+    base_del = _io._IOBase.__dict__["__del__"]
+    assert type(base_del) is WrapperDescriptorType
+    assert base_del(stream) is None
+    assert stream.closed
+    base_del(stream)
+    assert events == ["generator", "stream"]
+    with assert_raises(TypeError):
+        base_del(object())
+
+
+test_native_finalizer_slots()

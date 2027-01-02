@@ -948,6 +948,20 @@ impl VirtualMachine {
             .upcast();
 
         if !location_argument {
+            // PyErr_RangedSyntaxLocationObject sets the signed line number,
+            // but handles the other three coordinates independently: negative
+            // values (after adding one to a column) become None.
+            let optional_coordinate = |value: i64| -> PyObjectRef {
+                if value < 0 {
+                    self.ctx.none()
+                } else {
+                    self.ctx.new_int(value).into()
+                }
+            };
+            let offset = ast_syntax_location.map_or_else(
+                || offset.into(),
+                |location| optional_coordinate(i64::from(location.col) + 1),
+            );
             set_attrs!(
                 syntax_error.as_object(), self, unwrap,
                 "lineno" => lineno,
@@ -955,7 +969,13 @@ impl VirtualMachine {
                 "text" => text,
                 "filename" => filename,
             );
-            if let Some((end_lineno, end_offset)) = end {
+            if let Some(location) = ast_syntax_location {
+                set_attrs!(
+                    syntax_error.as_object(), self, unwrap,
+                    "end_lineno" => optional_coordinate(i64::from(location.end_line)),
+                    "end_offset" => optional_coordinate(i64::from(location.end_col) + 1),
+                );
+            } else if let Some((end_lineno, end_offset)) = end {
                 set_attrs!(
                     syntax_error.as_object(), self, unwrap,
                     "end_lineno" => end_lineno,

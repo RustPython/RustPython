@@ -15,7 +15,7 @@ use crate::{
     interpolated_string_literal_value, interpolation_debug_text,
     ir::{self, Block, BlockIdx, Blocks},
     preprocess,
-    source_location::{CompilerSourceSpan, node_location},
+    source_location::{AstNodeKey, CompilerSourceSpan, node_location},
     string_literal_part_value, string_literal_value,
     symboltable::{self, CompilerScope, Symbol, SymbolFlags, SymbolScope, SymbolTable},
     unparse::UnparseExpr,
@@ -272,23 +272,6 @@ enum ComprehensionSymbolSource {
     Inlined,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct DeferredAnnotationKey {
-    range: TextRange,
-    node_index: Option<u32>,
-}
-
-impl From<&ast::StmtAnnAssign> for DeferredAnnotationKey {
-    fn from(stmt: &ast::StmtAnnAssign) -> Self {
-        // Parsed statements have distinct ranges. Python AST input may put
-        // different statements at the same location, but has distinct IDs.
-        Self {
-            range: stmt.range,
-            node_index: stmt.node_index.load().as_u32(),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct SymbolTableCursors {
     sub_table: usize,
@@ -443,7 +426,12 @@ fn lower_ast<'a>(
         source_file,
         mut locations,
     } = input;
-    opts.future_features |= checked_future_features(&ast, &source_file)?;
+    opts.future_features |= match locations.as_ref() {
+        Some(locations) => {
+            preprocess::checked_future_features_with_ast_locations(&ast, &source_file, locations)?
+        }
+        None => checked_future_features(&ast, &source_file)?,
+    };
     let future_location = match &ast {
         ast::Mod::Module(module) => Some(crate::symboltable::leading_future_location(
             &module.body,
@@ -2259,7 +2247,7 @@ impl<'warnings> Compiler<'warnings> {
     fn emit_anonymous_scope_prefix(&mut self, mode: Mode) -> CompileResult<()> {
         let is_coroutine = self.current_symbol_table().is_coroutine;
         let resume = self.emit_scope_prefix(CompilerScope::Module, 1, is_coroutine)?;
-        if !matches!(mode, Mode::BlockExpr) {
+        if !matches!(mode, Mode::BlockExpr) || self.current_symbol_table().annotations_used {
             self.cpython_cfg_builder_addop(ir::InstructionInfo {
                 instr: PseudoInstruction::AnnotationsPlaceholder.into(),
                 arg: OpArg::NULL,
@@ -2618,22 +2606,12 @@ impl<'warnings> Compiler<'warnings> {
                 }
 
                 if let FBlockDatum::FinallyBody(ref body) = info.fb_datum {
-                    // This is an extra copy of the finally body, emitted for the
-                    // path that leaves the try block early. Nested scopes are
-                    // handed out by position, and the cursors are still inside
-                    // the try block's own run of scopes here, so seek them to the
-                    // ones this body opened before compiling it. The try
-                    // statement emits its own copies from the same place
-                    // afterwards, so put the cursors back when the copy is done.
+                    // Reuse the scopes registered for this finally body,
+                    // rather than assuming distinct source lines identify
+                    // preceding clauses (which is false for synthetic ASTs).
                     let symbol_table_cursors = self.current_symbol_table_cursors();
                     if let Some(first) = body.first() {
-                        let line = self
-                            .source_file
-                            .to_source_code()
-                            .line_index(first.range().start())
-                            .get()
-                            .to_u32();
-                        self.seek_symbol_table_cursors_to_line(line);
+                        self.seek_symbol_table_cursors_to_finally(AstNodeKey::new(first));
                     }
                     self.compile_statements(body)?;
                     self.set_symbol_table_cursors(symbol_table_cursors);
@@ -2964,12 +2942,11 @@ impl<'warnings> Compiler<'warnings> {
         }
     }
 
-    fn compile_program(
+    fn prepare_module_codegen(
         &mut self,
-        body: &ast::ModModule,
         symbol_table: SymbolTable,
+        mode: Mode,
     ) -> CompileResult<()> {
-        let size_before = self.code_stack.len();
         // Set future_annotations from symbol table (detected during symbol table scan)
         self.future_annotations = symbol_table.future_annotations;
         let future_features = self.future_features;
@@ -2988,8 +2965,7 @@ impl<'warnings> Compiler<'warnings> {
         }
 
         // Module-level __conditional_annotations__ cell
-        let has_module_cond_ann = Self::scope_needs_conditional_annotations_cell(&symbol_table);
-        if has_module_cond_ann {
+        if Self::scope_needs_conditional_annotations_cell(&symbol_table) {
             self.current_code_info()
                 .metadata
                 .cellvars
@@ -3002,11 +2978,13 @@ impl<'warnings> Compiler<'warnings> {
 
         self.symbol_table_stack.push(symbol_table);
 
-        self.emit_anonymous_scope_prefix(Mode::Exec)?;
+        self.emit_anonymous_scope_prefix(mode)
+    }
 
-        let doc_span = self.docstring_span(&body.body);
-        let (doc, statements) = self.split_doc_with_range(&body.body)?;
-        let module_start_loc = self.module_start_location(&body.body);
+    fn emit_module_annotation_prologue(
+        &mut self,
+        module_start_loc: CompilerSourceSpan,
+    ) -> CompileResult<bool> {
         let annotations_used = self.current_symbol_table().annotations_used;
         // Handle annotation bookkeeping before the docstring assignment, as
         // codegen_body() does after _PyCodegen_Module() inserts the prefix set.
@@ -3016,10 +2994,28 @@ impl<'warnings> Compiler<'warnings> {
             self.store_name(&"__conditional_annotations__".into())?;
         }
 
+        // Handle annotations based on future_annotations flag
+        // PEP 563: Initialize __annotations__ dict
         if self.future_annotations && annotations_used {
             self.restore_source_span(module_start_loc);
             emit!(self, Instruction::SetupAnnotations)?;
         }
+
+        Ok(annotations_used)
+    }
+
+    fn compile_program(
+        &mut self,
+        body: &ast::ModModule,
+        symbol_table: SymbolTable,
+    ) -> CompileResult<()> {
+        let size_before = self.code_stack.len();
+        self.prepare_module_codegen(symbol_table, Mode::Exec)?;
+
+        let doc_span = self.docstring_span(&body.body);
+        let (doc, statements) = self.split_doc_with_range(&body.body)?;
+        let module_start_loc = self.module_start_location(&body.body);
+        let annotations_used = self.emit_module_annotation_prologue(module_start_loc)?;
 
         if let Some(Docstring { text: value, range }) = doc {
             let saved_range = self.current_source_span;
@@ -3054,53 +3050,9 @@ impl<'warnings> Compiler<'warnings> {
         symbol_table: SymbolTable,
     ) -> CompileResult<()> {
         self.interactive = true;
-        // Set future_annotations from symbol table (detected during symbol table scan)
-        self.future_annotations = symbol_table.future_annotations;
-        let future_features = self.future_features;
-        self.current_code_info().flags |= future_features;
-        if self.future_annotations {
-            self.future_features
-                .insert(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-            self.current_code_info()
-                .flags
-                .insert(bytecode::CodeFlags::FUTURE_ANNOTATIONS);
-        }
-        if symbol_table.is_coroutine {
-            self.current_code_info()
-                .flags
-                .insert(bytecode::CodeFlags::COROUTINE);
-        }
-
-        // Module-level __conditional_annotations__ cell
-        if Self::scope_needs_conditional_annotations_cell(&symbol_table) {
-            self.current_code_info()
-                .metadata
-                .cellvars
-                .insert("__conditional_annotations__".to_string());
-        }
-
-        self.symbol_table_stack
-            .try_reserve(1)
-            .map_err(|_| memory_error())?;
-
-        self.symbol_table_stack.push(symbol_table);
+        self.prepare_module_codegen(symbol_table, Mode::Single)?;
         let module_start_loc = self.module_start_location(body);
-
-        self.emit_anonymous_scope_prefix(Mode::Single)?;
-
-        let annotations_used = self.current_symbol_table().annotations_used;
-        // Handle annotations based on future_annotations flag
-        if self.current_symbol_table().has_conditional_annotations {
-            self.restore_source_span(module_start_loc);
-            emit!(self, Instruction::BuildSet { count: 0 })?;
-            self.store_name(&"__conditional_annotations__".into())?;
-        }
-
-        if self.future_annotations && annotations_used {
-            self.restore_source_span(module_start_loc);
-            // PEP 563: Initialize __annotations__ dict
-            emit!(self, Instruction::SetupAnnotations)?;
-        }
+        let annotations_used = self.emit_module_annotation_prologue(module_start_loc)?;
 
         self.compile_statements(body)?;
 
@@ -3117,18 +3069,9 @@ impl<'warnings> Compiler<'warnings> {
         body: &[ast::Stmt],
         symbol_table: SymbolTable,
     ) -> CompileResult<()> {
-        let future_features = self.future_features;
-        self.current_code_info().flags |= future_features;
-        if symbol_table.is_coroutine {
-            self.current_code_info()
-                .flags
-                .insert(bytecode::CodeFlags::COROUTINE);
-        }
-        self.symbol_table_stack
-            .try_reserve(1)
-            .map_err(|_| memory_error())?;
-        self.symbol_table_stack.push(symbol_table);
-        self.emit_anonymous_scope_prefix(Mode::BlockExpr)?;
+        self.prepare_module_codegen(symbol_table, Mode::BlockExpr)?;
+        let module_start_loc = self.module_start_location(body);
+        let annotations_used = self.emit_module_annotation_prologue(module_start_loc)?;
 
         if let Some((last_statement, statements)) = body.split_last() {
             self.compile_statements(statements)?;
@@ -3181,6 +3124,11 @@ impl<'warnings> Compiler<'warnings> {
             }
         } else {
             self.emit_load_const(ConstantData::None)?;
+        }
+        if annotations_used && !self.future_annotations {
+            let result_span = self.current_source_span;
+            self.compile_module_annotation_setup_sequence(body, module_start_loc)?;
+            self.restore_source_span(result_span);
         }
         self.emit_return_value()
     }
@@ -3340,7 +3288,7 @@ impl<'warnings> Compiler<'warnings> {
         let is_function_like = self.ctx.in_func();
 
         // Look up the symbol, handling ast::TypeParams and Annotation scopes specially
-        let (symbol_scope, can_see_class_scope, class_declared_global) = {
+        let (symbol_scope, can_see_class_scope) = {
             let current_idx = self.symbol_table_stack.len() - 1;
             let current_table = &self.symbol_table_stack[current_idx];
             let is_typeparams = current_table.typ == CompilerScope::TypeParams;
@@ -3362,19 +3310,7 @@ impl<'warnings> Compiler<'warnings> {
             } else {
                 symbol
             };
-            let class_declared_global = can_see_class
-                && self.symbol_table_stack[..current_idx]
-                    .iter()
-                    .rev()
-                    .find(|table| table.typ == CompilerScope::Class)
-                    .and_then(|table| table.lookup(&name))
-                    .is_some_and(|symbol| symbol.flags.contains(SymbolFlags::DEF_GLOBAL));
-
-            (
-                symbol.map(|s| s.scope),
-                can_see_class,
-                class_declared_global,
-            )
+            (symbol.map(|s| s.scope), can_see_class)
         };
 
         // In annotation or type params scope, missing symbols are treated as global implicit
@@ -3435,9 +3371,7 @@ impl<'warnings> Compiler<'warnings> {
             SymbolScope::GlobalImplicit => {
                 // PEP 649: In annotation scope with class visibility, use DictOrGlobals
                 // to check classdict first before globals
-                if class_declared_global {
-                    NameOp::Global
-                } else if can_see_class_scope && usage == NameUsage::Load {
+                if can_see_class_scope && usage == NameUsage::Load {
                     NameOp::DictOrGlobals
                 } else if is_function_like {
                     NameOp::Global
@@ -3445,16 +3379,10 @@ impl<'warnings> Compiler<'warnings> {
                     NameOp::Name
                 }
             }
-            SymbolScope::GlobalExplicit => {
-                // A global declared in the owning class body must bypass the
-                // classdict, but an explicit global inherited from an outer
-                // function still participates in DictOrGlobals lookup.
-                if can_see_class_scope && !class_declared_global && usage == NameUsage::Load {
-                    NameOp::DictOrGlobals
-                } else {
-                    NameOp::Global
-                }
-            }
+            // As in CPython codegen_nameop, class-visible implicit globals
+            // consult the class namespace; explicit globals never do.
+            // analyze_name is responsible for assigning that scope.
+            SymbolScope::GlobalExplicit => NameOp::Global,
             SymbolScope::Unknown => NameOp::Name,
         };
 
@@ -5348,7 +5276,7 @@ impl<'warnings> Compiler<'warnings> {
                 && let ast::Expr::Name(ast::ExprName { id, .. }) = stmt.target.as_ref()
             {
                 lexical_annotations.insert(
-                    DeferredAnnotationKey::from(stmt),
+                    AstNodeKey::new(stmt),
                     (stmt, id, self.current_symbol_table_cursors()),
                 );
             }
@@ -5926,16 +5854,6 @@ impl<'warnings> Compiler<'warnings> {
             self.compile_module_annotate(body, Some(class_body_prefix_span))?;
         }
 
-        // 4. Handle __classcell__ if needed
-        let classcell_idx = self
-            .code_stack
-            .last_mut()
-            .unwrap()
-            .metadata
-            .cellvars
-            .iter()
-            .position(|var| *var == "__class__");
-
         // Emit __static_attributes__ tuple
         {
             let mut attrs: Vec<String> = self
@@ -5966,13 +5884,11 @@ impl<'warnings> Compiler<'warnings> {
             self.set_no_location();
         }
 
-        if let Some(classcell_idx) = classcell_idx {
-            emit!(
-                self,
-                PseudoInstruction::LoadClosure {
-                    i: oparg::VarNum::from_u32(classcell_idx.to_u32())
-                }
-            )?;
+        // codegen_class_body exports the class cell only when a child
+        // needs the implicit class closure, not for a comprehension-local cell.
+        if self.current_symbol_table().needs_class_closure {
+            let classcell_idx = self.get_cell_var_index("__class__")?;
+            emit!(self, PseudoInstruction::LoadClosure { i: classcell_idx })?;
             self.set_no_location();
             emit!(self, Instruction::Copy { i: 1 })?;
             self.set_no_location();
@@ -8092,7 +8008,7 @@ impl<'warnings> Compiler<'warnings> {
                     index
                 });
                 code.deferred_annotations
-                    .push((DeferredAnnotationKey::from(stmt), conditional_index));
+                    .push((AstNodeKey::new(stmt), conditional_index));
 
                 if let Some(index) = conditional_index {
                     self.restore_source_span(loc);
@@ -10239,21 +10155,14 @@ impl<'warnings> Compiler<'warnings> {
         table.next_inlined_comprehension_block = cursors.inlined_comprehension_block;
     }
 
-    /// Advance the nested-scope cursors to the first scope that begins on or
-    /// after `line_number`.
-    ///
-    /// A statement list can be compiled more than once — `finally` bodies are
-    /// re-emitted on every path that leaves the try block early — and each copy
-    /// has to be handed the same scopes as the last. Positioning by line works
-    /// because `finally` is the last clause of its statement: every scope the
-    /// preceding clauses opened begins on an earlier line than the body being
-    /// re-compiled, and every scope that body opens begins on its own line or
-    /// later.
-    fn seek_symbol_table_cursors_to_line(&mut self, line_number: u32) {
-        fn seek(tables: &[SymbolTable], cursor: &mut usize, line_number: u32) {
+    /// CPython looks up each scope by AST identity. For the cursor-based
+    /// representation, use the symbol scan's creation-order boundary for
+    /// this finally body, including scopes moved by comprehension inlining.
+    fn seek_symbol_table_cursors_to_finally(&mut self, key: AstNodeKey) {
+        fn seek(tables: &[SymbolTable], cursor: &mut usize, first_block: usize) {
             while tables
                 .get(*cursor)
-                .is_some_and(|table| table.line_number < line_number)
+                .is_some_and(|table| table.block_index < first_block)
             {
                 *cursor += 1;
             }
@@ -10263,16 +10172,24 @@ impl<'warnings> Compiler<'warnings> {
             .symbol_table_stack
             .last_mut()
             .expect("no current symbol table");
-        seek(&table.sub_tables, &mut table.next_sub_table, line_number);
+        let Some(first_block) = table
+            .finally_scope_starts
+            .as_ref()
+            .and_then(|starts| starts.get(&key))
+            .copied()
+        else {
+            return;
+        };
+        seek(&table.sub_tables, &mut table.next_sub_table, first_block);
         seek(
             &table.hidden_annotation_blocks,
             &mut table.next_hidden_annotation_block,
-            line_number,
+            first_block,
         );
         seek(
             &table.inlined_comprehension_blocks,
             &mut table.next_inlined_comprehension_block,
-            line_number,
+            first_block,
         );
     }
 
@@ -13334,6 +13251,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn block_expression_return_keeps_result_location() {
+        let source = "x: int = 1\nx + 1";
+        let source_file = SourceFileBuilder::new("source_path", source).finish();
+        let parsed = ruff_python_parser::parse(
+            source_file.source_text(),
+            ruff_python_parser::Mode::Module.into(),
+        )
+        .unwrap()
+        .into_syntax();
+        let code =
+            compile_top(parsed, source_file, Mode::BlockExpr, CompileOpts::default()).unwrap();
+        let (return_index, _) = code
+            .instructions
+            .iter()
+            .enumerate()
+            .find(|(_, unit)| matches!(unit.op, Instruction::ReturnValue))
+            .unwrap();
+        assert_eq!(code.locations[return_index].0.line.get(), 2);
     }
 
     #[test]

@@ -2,39 +2,14 @@ use core::ffi::CStr;
 use std::io;
 
 pub use super::posix_unix_like::*;
-
 use crate::os::CheckLibcResult;
+pub use libc::{
+    POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_NORMAL, POSIX_FADV_RANDOM,
+    POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
+};
 
 pub fn stat_fd(fd: crate::crt_fd::Borrowed<'_>) -> io::Result<crate::fileutils::StatStruct> {
     crate::fileutils::fstat(fd)
-}
-
-pub fn set_file_times_at(
-    dir_fd: i32,
-    path: &CStr,
-    access: crate::os::FileTime,
-    modified: crate::os::FileTime,
-    follow_symlinks: bool,
-) -> io::Result<()> {
-    let ts = |time: crate::os::FileTime| libc::timespec {
-        tv_sec: time.seconds,
-        tv_nsec: time.nanoseconds as _,
-    };
-    let times = [ts(access), ts(modified)];
-    unsafe {
-        libc::utimensat(
-            dir_fd,
-            path.as_ptr(),
-            times.as_ptr(),
-            if follow_symlinks {
-                0
-            } else {
-                libc::AT_SYMLINK_NOFOLLOW
-            },
-        )
-    }
-    .check_libc_neg()?;
-    Ok(())
 }
 
 pub fn check_access_raw(
@@ -60,4 +35,49 @@ pub fn check_access_raw(
         }
     };
     result == 0
+}
+
+/// Return the system identity exposed by wasi-libc.
+pub fn uname_info() -> io::Result<UnameInfo> {
+    // wasi-libc sys/utsname.h defines six fixed-size char arrays. The Rust
+    // libc bindings for WASI do not expose uname or its result type.
+    #[repr(C)]
+    struct UtsName {
+        sysname: [u8; 65],
+        nodename: [u8; 65],
+        release: [u8; 65],
+        version: [u8; 65],
+        machine: [u8; 65],
+        domainname: [u8; 65],
+    }
+
+    unsafe extern "C" {
+        fn uname(info: *mut UtsName) -> libc::c_int;
+    }
+
+    fn decode(field: &[u8]) -> io::Result<String> {
+        CStr::from_bytes_until_nul(field)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?
+            .to_str()
+            .map(str::to_owned)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    let mut info = UtsName {
+        sysname: [0; 65],
+        nodename: [0; 65],
+        release: [0; 65],
+        version: [0; 65],
+        machine: [0; 65],
+        domainname: [0; 65],
+    };
+    // SAFETY: info has the layout of wasi-libc's struct utsname and is writable.
+    unsafe { uname(&mut info) }.check_libc_neg()?;
+    Ok(UnameInfo {
+        sysname: decode(&info.sysname)?,
+        nodename: decode(&info.nodename)?,
+        release: decode(&info.release)?,
+        version: decode(&info.version)?,
+        machine: decode(&info.machine)?,
+    })
 }

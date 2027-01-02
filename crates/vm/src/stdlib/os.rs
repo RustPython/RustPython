@@ -10,12 +10,12 @@ use crate::{
     ospath::{OsPath, PathConverter},
 };
 use core::marker::PhantomData;
-use std::{io, path::Path};
 
-pub(crate) fn fs_metadata<P: AsRef<Path>>(
+#[cfg(not(target_os = "wasi"))]
+pub(crate) fn fs_metadata<P: AsRef<std::path::Path>>(
     path: P,
     follow_symlink: bool,
-) -> io::Result<std::fs::Metadata> {
+) -> std::io::Result<std::fs::Metadata> {
     if follow_symlink {
         crate::host_env::fs::metadata(path.as_ref())
     } else {
@@ -251,7 +251,7 @@ pub(super) mod _os {
         protocol::PyIterReturn,
         recursion::ReprGuard,
         stdlib::_io::Fildes,
-        types::{Destructor, IterNext, Iterable, PyStructSequence, PyStructSequenceData, SelfIter},
+        types::{IterNext, Iterable, PyStructSequence, PyStructSequenceData, SelfIter},
         vm::VirtualMachine,
     };
     use core::hint::cold_path;
@@ -287,7 +287,7 @@ pub(super) mod _os {
     const RMDIR_DIR_FD: bool = cfg!(not(windows));
     const SCANDIR_FD: bool = cfg!(all(unix, not(target_os = "redox")));
     const CHDIR_FD: bool = cfg!(all(unix, not(target_os = "redox")));
-    const UTIME_FD: bool = cfg!(all(unix, not(target_os = "redox")));
+    const UTIME_FD: bool = cfg!(all(any(unix, target_os = "wasi"), not(target_os = "redox")));
 
     #[pyattr]
     use crate::host_env::os::{O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
@@ -810,8 +810,8 @@ pub(super) mod _os {
         file_name: std::ffi::OsString,
         pathval: PathBuf,
         file_type: io::Result<fs::FileType>,
-        /// dirent d_type value, used when file_type is unavailable (fd-based scandir)
-        #[cfg(unix)]
+        /// dirent d_type value, used when file_type is unavailable
+        #[cfg(any(unix, target_os = "wasi"))]
         d_type: Option<u8>,
         /// Parent directory fd for fd-based scandir, used for fstatat
         #[cfg(not(any(windows, target_os = "redox")))]
@@ -819,11 +819,11 @@ pub(super) mod _os {
         mode: OutputMode,
         stat: OnceCell<PyObjectRef>,
         lstat: OnceCell<PyObjectRef>,
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         ino: AtomicCell<u64>,
         #[cfg(windows)]
         ino: AtomicCell<Option<u128>>,
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         ino: AtomicCell<Option<u64>>,
         /// `WIN32_FIND_DATAW` from `rposix_scandir.nextentry`.
         #[cfg(windows)]
@@ -852,7 +852,7 @@ pub(super) mod _os {
         }
 
         /// Stat-based mode test fallback. Uses fstatat when dir_fd is available.
-        #[cfg(any(unix, windows))]
+        #[cfg(any(unix, windows, target_os = "wasi"))]
         fn test_mode_via_stat(
             &self,
             follow_symlinks: bool,
@@ -886,15 +886,15 @@ pub(super) mod _os {
             if let Ok(file_type) = &self.file_type {
                 return Ok(file_type.is_symlink());
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             if let Some(dt) = self.d_type
                 && dt != libc::DT_UNKNOWN
             {
                 return Ok(dt == libc::DT_LNK);
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             return self.test_mode_via_stat(false, libc::S_IFLNK as _, vm);
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, target_os = "wasi")))]
             match &self.file_type {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
                 Err(e) => {
@@ -988,7 +988,7 @@ pub(super) mod _os {
             {
                 return Ok(file_type.is_dir());
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             if let Some(dt) = self.d_type {
                 let is_symlink = dt == libc::DT_LNK;
                 let need_stat = dt == libc::DT_UNKNOWN || (follow_symlinks && is_symlink);
@@ -996,9 +996,9 @@ pub(super) mod _os {
                     return Ok(dt == libc::DT_DIR);
                 }
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             return self.test_mode_via_stat(follow_symlinks, libc::S_IFDIR as _, vm);
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, target_os = "wasi")))]
             match super::fs_metadata(&self.pathval, follow_symlinks) {
                 Ok(meta) => Ok(meta.is_dir()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -1022,7 +1022,7 @@ pub(super) mod _os {
             {
                 return Ok(file_type.is_file());
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             if let Some(dt) = self.d_type {
                 let is_symlink = dt == libc::DT_LNK;
                 let need_stat = dt == libc::DT_UNKNOWN || (follow_symlinks && is_symlink);
@@ -1030,9 +1030,9 @@ pub(super) mod _os {
                     return Ok(dt == libc::DT_REG);
                 }
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "wasi"))]
             return self.test_mode_via_stat(follow_symlinks, libc::S_IFREG as _, vm);
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, target_os = "wasi")))]
             match super::fs_metadata(&self.pathval, follow_symlinks) {
                 Ok(meta) => Ok(meta.is_file()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -1076,13 +1076,13 @@ pub(super) mod _os {
             }
         }
 
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         #[pymethod]
         fn inode(&self, _vm: &VirtualMachine) -> u64 {
             self.ino.load()
         }
 
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         #[pymethod]
         fn inode(&self, _vm: &VirtualMachine) -> Option<u64> {
             self.ino.load()
@@ -1159,13 +1159,35 @@ pub(super) mod _os {
     struct ScandirIterator {
         #[cfg(windows)]
         entries: PyRwLock<Option<host_nt::Scandir>>,
-        #[cfg(not(windows))]
+        #[cfg(target_os = "wasi")]
+        entries: PyRwLock<Option<host_posix::FdDirStream>>,
+        #[cfg(target_os = "wasi")]
+        path: PathBuf,
+        #[cfg(not(any(windows, target_os = "wasi")))]
         entries: PyRwLock<Option<fs::ReadDir>>,
         mode: OutputMode,
     }
 
-    #[pyclass(flags(DISALLOW_INSTANTIATION), with(Destructor, IterNext, Iterable))]
+    #[pyclass(flags(DISALLOW_INSTANTIATION), with(IterNext, Iterable))]
     impl Py<ScandirIterator> {
+        #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        fn __del__(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
+            // Emit ResourceWarning if the iterator is not yet exhausted/closed
+            let resource = zelf.entries.write().take();
+            if let Some(resource) = resource {
+                // Close and release the lock before invoking the warning machinery.
+                drop(resource);
+                crate::warn::warn_unclosed_resource(
+                    "scandir iterator",
+                    zelf.as_object(),
+                    zelf.as_object(),
+                    vm,
+                );
+            }
+            Ok(())
+        }
+
         #[pymethod]
         fn close(&self) {
             let _dropped = self.entries.write().take();
@@ -1184,24 +1206,6 @@ pub(super) mod _os {
         #[pymethod]
         fn __reduce__(&self, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error("cannot pickle 'ScandirIterator' object"))
-        }
-    }
-
-    impl Destructor for ScandirIterator {
-        fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-            // Emit ResourceWarning if the iterator is not yet exhausted/closed
-            let resource = zelf.entries.write().take();
-            if let Some(resource) = resource {
-                // Close and release the lock before invoking the warning machinery.
-                drop(resource);
-                crate::warn::warn_unclosed_resource(
-                    "scandir iterator",
-                    zelf.as_object(),
-                    zelf.as_object(),
-                    vm,
-                );
-            }
-            Ok(())
         }
     }
 
@@ -1257,7 +1261,43 @@ pub(super) mod _os {
                     }
                 }
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "wasi")]
+            {
+                let mut entryref = zelf.entries.write();
+                let Some(inner) = entryref.as_mut() else {
+                    return Ok(PyIterReturn::StopIteration(None));
+                };
+                match inner.next_entry() {
+                    Ok(Some(entry)) => {
+                        let file_name = super::bytes_as_os_str(&entry.name, vm)?.to_owned();
+                        let pathval = zelf.path.join(&file_name);
+                        Ok(PyIterReturn::Return(
+                            DirEntry {
+                                file_name,
+                                pathval,
+                                file_type: Err(io::Error::other("file_type taken from dirent")),
+                                d_type: entry.d_type,
+                                dir_fd: None,
+                                mode: zelf.mode,
+                                stat: OnceCell::new(),
+                                lstat: OnceCell::new(),
+                                ino: AtomicCell::new(entry.ino),
+                            }
+                            .into_ref(&vm.ctx)
+                            .into(),
+                        ))
+                    }
+                    Ok(None) => {
+                        let _dropped = entryref.take();
+                        Ok(PyIterReturn::StopIteration(None))
+                    }
+                    Err(err) => {
+                        let _dropped = entryref.take();
+                        Err(err.into_pyexception(vm))
+                    }
+                }
+            }
+            #[cfg(not(any(windows, target_os = "wasi")))]
             {
                 let entryref: &mut Option<fs::ReadDir> = &mut zelf.entries.write();
 
@@ -1318,8 +1358,25 @@ pub(super) mod _os {
     }
 
     #[cfg(all(unix, not(target_os = "redox")))]
-    #[pyclass(flags(DISALLOW_INSTANTIATION), with(Destructor, IterNext, Iterable))]
+    #[pyclass(flags(DISALLOW_INSTANTIATION), with(IterNext, Iterable))]
     impl Py<ScandirIteratorFd> {
+        #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        fn __del__(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
+            let resource = zelf.dir.lock().take();
+            if let Some(resource) = resource {
+                // Close and release the lock before invoking the warning machinery.
+                drop(resource);
+                crate::warn::warn_unclosed_resource(
+                    "scandir iterator",
+                    zelf.as_object(),
+                    zelf.as_object(),
+                    vm,
+                );
+            }
+            Ok(())
+        }
+
         #[pymethod]
         fn close(&self) {
             let _dropped = self.dir.lock().take();
@@ -1342,23 +1399,6 @@ pub(super) mod _os {
     }
 
     #[cfg(all(unix, not(target_os = "redox")))]
-    impl Destructor for ScandirIteratorFd {
-        fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-            let resource = zelf.dir.lock().take();
-            if let Some(resource) = resource {
-                // Close and release the lock before invoking the warning machinery.
-                drop(resource);
-                crate::warn::warn_unclosed_resource(
-                    "scandir iterator",
-                    zelf.as_object(),
-                    zelf.as_object(),
-                    vm,
-                );
-            }
-            Ok(())
-        }
-    }
-
     #[cfg(all(unix, not(target_os = "redox")))]
     impl SelfIter for ScandirIteratorFd {}
 
@@ -1427,7 +1467,21 @@ pub(super) mod _os {
                     .into_ref(&vm.ctx)
                     .into())
                 }
-                #[cfg(not(windows))]
+                #[cfg(target_os = "wasi")]
+                {
+                    let cpath = path.clone().into_cstring(vm)?;
+                    let entries = host_posix::FdDirStream::from_path(&cpath)
+                        .map_err(|err| OSErrorBuilder::with_filename(&err, path.clone(), vm))?;
+                    let mode = path.mode();
+                    Ok(ScandirIterator {
+                        entries: PyRwLock::new(Some(entries)),
+                        path: PathBuf::from(path.path),
+                        mode,
+                    }
+                    .into_ref(&vm.ctx)
+                    .into())
+                }
+                #[cfg(not(any(windows, target_os = "wasi")))]
                 {
                     let entries = crate::host_env::fs::read_dir(&path.path)
                         .map_err(|err| OSErrorBuilder::with_filename(&err, path.clone(), vm))?;
@@ -2014,8 +2068,7 @@ pub(super) mod _os {
 
         let command = command.command;
         let cstr = command.to_cstring(vm)?;
-        let x = crate::host_env::os::system(cstr.as_c_str());
-        Ok(x)
+        Ok(vm.allow_threads(|| crate::host_env::os::system(cstr.as_c_str())))
     }
 
     #[derive(FromArgs)]
@@ -2179,9 +2232,9 @@ pub(super) mod _os {
     ) -> PyResult<()> {
         let path = match path {
             OsPathOrFd::Path(path) => path,
-            #[cfg(not(all(unix, not(target_os = "redox"))))]
+            #[cfg(not(all(any(unix, target_os = "wasi"), not(target_os = "redox"))))]
             OsPathOrFd::Fd(_) => unreachable!("descriptors are not converted here"),
-            #[cfg(all(unix, not(target_os = "redox")))]
+            #[cfg(all(any(unix, target_os = "wasi"), not(target_os = "redox")))]
             OsPathOrFd::Fd(fd) => {
                 if dir_fd.get_opt().is_some() {
                     return Err(
@@ -2687,12 +2740,7 @@ pub(super) mod _os {
             SupportFunc::new("truncate", Some(true), Some(false), Some(false)),
             SupportFunc::new("ftruncate", Some(true), Some(false), Some(false)),
             SupportFunc::new("fsync", Some(true), Some(false), Some(false)),
-            SupportFunc::new(
-                "utime",
-                Some(UTIME_FD),
-                Some(UTIME_DIR_FD),
-                Some(cfg!(all(unix, not(target_os = "redox")))),
-            ),
+            SupportFunc::new("utime", Some(UTIME_FD), Some(UTIME_DIR_FD), Some(UTIME_FD)),
         ]);
         supports
     }

@@ -29,6 +29,7 @@ from test.pickletester import AbstractPicklerUnpicklerObjectTests
 from test.pickletester import AbstractDispatchTableTests
 from test.pickletester import AbstractCustomPicklerClass
 from test.pickletester import BigmemPickleTests
+from test.support import rustpython_helper  # TODO: RUSTPYTHON; conditional test markers
 
 try:
     import _pickle
@@ -97,7 +98,7 @@ class PyPicklerTests(AbstractPickleTests, unittest.TestCase):
         u = self.unpickler(f, **kwds)
         return u.load()
 
-    @unittest.expectedFailureIf(sys.getrecursionlimit() == 256, "TODO: RUSTPYTHON; default debug recursion limit is 256")
+    @rustpython_helper.expectedFailureIf(sys.getrecursionlimit() == 256, "TODO: RUSTPYTHON; default debug recursion limit is 256")
     def test_deep_nested_struct_frozendict(self):
         return super().test_deep_nested_struct_frozendict()
 
@@ -444,7 +445,7 @@ if has_c_implementation:
                                         'attribute deletion is not supported'):
                 del unpickler.memo
 
-        @unittest.expectedSuccess  # TODO: RUSTPYTHON; native pickler passes at the default debug recursion limit
+        @rustpython_helper.expectedSuccess  # TODO: RUSTPYTHON; native pickler passes at the default debug recursion limit
         def test_deep_nested_struct_frozendict(self):
             return super().test_deep_nested_struct_frozendict()
 
@@ -461,7 +462,7 @@ if has_c_implementation:
         pickler = _pickle.Pickler
         unpickler = pickle._Unpickler
 
-        @unittest.expectedSuccess  # TODO: RUSTPYTHON; native pickler passes at the default debug recursion limit
+        @rustpython_helper.expectedSuccess  # TODO: RUSTPYTHON; native pickler passes at the default debug recursion limit
         def test_deep_nested_struct_frozendict(self):
             return super().test_deep_nested_struct_frozendict()
 

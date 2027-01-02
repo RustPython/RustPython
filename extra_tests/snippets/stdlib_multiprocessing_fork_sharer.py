@@ -15,9 +15,39 @@ def child():
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
-    if not hasattr(os, "fork") or "fork" not in multiprocessing.get_all_start_methods():
-        print("skipped (no fork)")
+    if not hasattr(os, "fork"):
+        if os.name == "posix":
+            assert multiprocessing.get_all_start_methods() == ["spawn"]
+            assert multiprocessing.get_start_method() == "spawn"
+            for method in ("fork", "forkserver"):
+                try:
+                    multiprocessing.get_context(method)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"unexpected {method} context")
+            proc = multiprocessing.Process(target=child)
+            proc.start()
+            try:
+                proc.join(timeout=8)
+                assert proc.exitcode == 0, proc.exitcode
+            finally:
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=8)
+            from concurrent.futures import ProcessPoolExecutor
+
+            executor = ProcessPoolExecutor(max_workers=1)
+            try:
+                assert executor.submit(abs, -42).result(timeout=8) == 42
+            except BaseException:
+                executor.kill_workers()
+                raise
+            else:
+                executor.shutdown()
         raise SystemExit(0)
+    if "fork" not in multiprocessing.get_all_start_methods():
+        raise AssertionError("fork available but not registered")
 
     from multiprocessing.resource_sharer import DupFd
 

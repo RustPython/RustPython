@@ -92,6 +92,7 @@ test_patma
 test_pep646_syntax
 test_pickletools
 test_pkgutil
+test_platform
 test_plistlib
 test_positional_only_arg
 test_pprint
@@ -103,12 +104,14 @@ test_range
 test_re
 test_reprlib
 test_richcmp
+test_robotparser
 test_runpy
 test_scope
 test_set
 test_setcomps
 test_shlex
 test_shutil
+test_site
 test_slice
 test_statistics
 test_str

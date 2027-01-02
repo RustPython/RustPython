@@ -89,7 +89,7 @@ jobs:
       # `run_all.py` forwards through pyperf into the venv it builds.
       - name: Build head
         run: |
-          cargo build --release --locked
+          cargo build --release --locked --features fork
           mkdir -p "${RUNNER_TEMP}/head"
           cp target/release/rustpython "${RUNNER_TEMP}/head/rustpython"
           cp -r Lib "${RUNNER_TEMP}/head/Lib"
@@ -100,7 +100,12 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           git checkout --quiet "${BASE_SHA}" --
-          cargo build --release --locked
+          # Older bases have unconditional fork support and no Cargo feature.
+          fork_args=()
+          if python -c 'import tomllib; exit("fork" not in tomllib.load(open("Cargo.toml", "rb")).get("features", {}))'; then
+            fork_args=(--features fork)
+          fi
+          cargo build --release --locked "${fork_args[@]}"
           mkdir -p "${RUNNER_TEMP}/base"
           cp target/release/rustpython "${RUNNER_TEMP}/base/rustpython"
           cp -r Lib "${RUNNER_TEMP}/base/Lib"

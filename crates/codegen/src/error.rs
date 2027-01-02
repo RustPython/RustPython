@@ -18,10 +18,10 @@ impl CodegenError {
     /// Signed coordinates from an AST object when OneIndexed cannot represent them.
     #[must_use]
     pub fn ast_syntax_location(&self) -> Option<SourceLocationRange> {
-        if let CodegenErrorType::AstSyntaxDiagnostic { location, .. } = &self.error {
-            Some(*location)
-        } else {
-            None
+        match &self.error {
+            CodegenErrorType::AstSyntaxDiagnostic { location, .. }
+            | CodegenErrorType::AstAttributeDiagnostic { location, .. } => Some(*location),
+            _ => None,
         }
     }
 
@@ -34,6 +34,7 @@ impl CodegenError {
             && !matches!(
                 self.error,
                 CodegenErrorType::SymbolTable(_)
+                    | CodegenErrorType::AstAttributeDiagnostic { .. }
                     | CodegenErrorType::InvalidFutureFeature(_)
                     | CodegenErrorType::InvalidFutureBraces
             )
@@ -90,6 +91,12 @@ pub enum CodegenErrorType {
     Delete(&'static str),
     SyntaxError(String),
     AstSyntaxDiagnostic {
+        error: Box<Self>,
+        location: SourceLocationRange,
+    },
+    /// Signed AST coordinates applied with PyErr_RangedSyntaxLocationObject,
+    /// rather than passed in the SyntaxError constructor's location tuple.
+    AstAttributeDiagnostic {
         error: Box<Self>,
         location: SourceLocationRange,
     },
@@ -158,7 +165,8 @@ impl fmt::Display for CodegenErrorType {
             Self::Assign(target) => write!(f, "cannot assign to {target}"),
             Self::Delete(target) => write!(f, "cannot delete {target}"),
             Self::SyntaxError(err) | Self::SymbolTable(err) => write!(f, "{}", err.as_str()),
-            Self::AstSyntaxDiagnostic { error, .. } => error.fmt(f),
+            Self::AstSyntaxDiagnostic { error, .. }
+            | Self::AstAttributeDiagnostic { error, .. } => error.fmt(f),
             Self::MultipleStarArgs => {
                 write!(f, "multiple starred expressions in assignment")
             }

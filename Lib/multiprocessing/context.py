@@ -339,11 +339,16 @@ if sys.platform != 'win32':
         'forkserver': ForkServerContext(),
     }
 
+    # TODO: RUSTPYTHON; Python execution after fork is an optional feature.
+    if not hasattr(os, 'fork'):
+        del _concrete_contexts['fork'], _concrete_contexts['forkserver']
+
     def _get_platform_default_context():
         # bpo-33725: running arbitrary code after fork() is no longer reliable
         # on macOS since macOS 10.14 (Mojave). Use spawn by default instead.
         # gh-84559: We changed everyones default to a thread safeish one in 3.14.
-        if reduction.HAVE_SEND_HANDLE and sys.platform != 'darwin':
+        if ('forkserver' in _concrete_contexts and reduction.HAVE_SEND_HANDLE
+                and sys.platform != 'darwin'):
             # gh-155717: forkserver requires to write temporary files.
             #
             # Imported here rather than at the top level as util is costly

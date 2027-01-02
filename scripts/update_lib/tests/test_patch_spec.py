@@ -246,6 +246,36 @@ class TestFoo(unittest.TestCase):
 
 
 class TestApplyPatches(unittest.TestCase):
+    def test_helper_marker_does_not_add_unused_unittest_import(self):
+        source = "from unittest import TestCase\nclass T(TestCase):\n    def test_example(self): pass\n"
+        for condition, needs_unittest in (("True", False), ("unittest.case", True)):
+            with self.subTest(condition=condition):
+                result = apply_patches(
+                    source,
+                    {
+                        "T": {
+                            "test_example": [
+                                PatchSpec(UtMethod.ExpectedFailureIf, condition)
+                            ]
+                        }
+                    },
+                )
+                imports = [
+                    node
+                    for node in ast.parse(result).body
+                    if isinstance(node, ast.Import)
+                ]
+                self.assertEqual(
+                    any(
+                        alias.name == "unittest"
+                        for node in imports
+                        for alias in node.names
+                    ),
+                    needs_unittest,
+                )
+                self.assertIn("from test.support import rustpython_helper", result)
+                self.assertIn("@rustpython_helper.expectedFailureIf", result)
+
     """Tests for apply_patches function."""
 
     def test_conditional_class_existing_method(self):
@@ -271,7 +301,7 @@ if enabled:
         updated = list(iter_tests(ast.parse(result)))[0][1]
         self.assertEqual(ast.dump(original.body[0]), ast.dump(updated.body[0]))
         self.assertEqual(updated.col_offset, 8)
-        self.assertIn("        @unittest.expectedFailureIf", result)
+        self.assertIn("        @rustpython_helper.expectedFailureIf", result)
 
     def test_conditional_class_inherited_override(self):
         code = """import unittest
@@ -289,7 +319,7 @@ if enabled:
         self.assertEqual([cls.name for cls, _ in methods], ["Parent", "Child"])
         self.assertIsInstance(methods[1][1], ast.AsyncFunctionDef)
         self.assertIn("        return await super().test_value()", result)
-        self.assertIn("        @unittest.expectedSuccess", result)
+        self.assertIn("        @rustpython_helper.expectedSuccess", result)
 
     def test_duplicate_conditional_class_names_are_rejected(self):
         code = """if enabled:
@@ -732,6 +762,57 @@ class ExactDoctestTests(unittest.TestCase):
             apply_doctest_metadata(
                 DOCTEST_CANONICAL, DOCTEST_CANONICAL, DOCTEST_METADATA
             )
+
+
+class TestRelocateTestMarkers(unittest.TestCase):
+    def test_preserves_markers_and_bodies(self):
+        from update_lib.patch_spec import relocate_test_markers
+
+        source = """import unittest
+
+class T(unittest.TestCase):
+    @unittest.expectedFailureIf(
+        condition, "TODO: RUSTPYTHON; platform-specific mismatch"
+    )
+    def test_conditional(self):
+        self.assertEqual("한글", "한글")
+
+    @unittest.expectedFailure  # TODO: RUSTPYTHON; pre-existing
+    def test_failure(self):
+        self.fail("expected")
+
+    @unittest.expectedSuccess  # TODO: RUSTPYTHON; child passes
+    def test_child(self):
+        self.assertTrue(True)
+"""
+        result = relocate_test_markers(source)
+        self.assertEqual(
+            result,
+            source.replace(
+                "import unittest\n",
+                "import unittest\nfrom test.support import rustpython_helper  # TODO: RUSTPYTHON; conditional test markers\n",
+                1,
+            )
+            .replace(
+                "@unittest.expectedFailureIf", "@rustpython_helper.expectedFailureIf"
+            )
+            .replace("@unittest.expectedSuccess", "@rustpython_helper.expectedSuccess"),
+        )
+        self.assertEqual(extract_patches(source), extract_patches(result))
+        self.assertEqual(relocate_test_markers(result), result)
+
+    def test_preserves_existing_helper_import(self):
+        from update_lib.patch_spec import relocate_test_markers
+
+        source = (
+            "import unittest\nfrom test.support import rustpython_helper\n"
+            "class T(unittest.TestCase):\n"
+            '    @unittest.expectedFailureIfWindows("TODO: RUSTPYTHON")\n'
+            "    def test_value(self): pass\n"
+        )
+        result = relocate_test_markers(source)
+        self.assertEqual(result.count("from test.support import rustpython_helper"), 1)
+        self.assertIn("@rustpython_helper.expectedFailureIfWindows", result)
 
 
 if __name__ == "__main__":

@@ -643,8 +643,16 @@ impl PyStr {
             // This only works for `str` itself, not its subclasses.
             return Ok(zelf);
         }
-        repeat_byte_slice(zelf.as_wtf8().as_bytes(), value, vm)
-            .map(|x| Self::from(unsafe { Wtf8Buf::from_bytes_unchecked(x) }).into_ref(&vm.ctx))
+        repeat_byte_slice(zelf.as_wtf8().as_bytes(), value, vm, || {
+            // The helper checks encoded length. CPython's overflow check
+            // uses characters; the actual WTF-8 allocation may be larger.
+            if zelf.char_len() > isize::MAX as usize / value as usize {
+                vm.new_overflow_error("repeated string is too long")
+            } else {
+                vm.no_memory_error()
+            }
+        })
+        .map(|x| Self::from(unsafe { Wtf8Buf::from_bytes_unchecked(x) }).into_ref(&vm.ctx))
     }
 
     pub fn as_utf8(&self) -> Option<&PyUtf8Str> {
@@ -812,7 +820,7 @@ impl PyStr {
     }
 
     /// `join` over already-materialized items: checks them and sizes the result before copying.
-    fn join_items(
+    pub(crate) fn join_items(
         zelf: &Py<Self>,
         items: &[PyObjectRef],
         vm: &VirtualMachine,
@@ -1233,18 +1241,28 @@ impl Py<PyStr> {
             };
         }
         let spec = format_spec.as_str();
-        let length = zelf.char_len();
-        let (kept, left, right, fill) =
-            crate::format::parse_format_spec(zelf.as_object(), spec, vm)?
-                .string_layout(length)
-                .map_err(|err| crate::format::format_spec_error(err, zelf.as_object(), spec, vm))?;
+        let parsed = crate::format::parse_format_spec(zelf.as_object(), spec, vm)?;
+        // A short, precision-limited format only needs its prefix and whether
+        // anything was truncated. Avoid indexing or counting the unused suffix.
+        // Keep the cached random-access path for larger precisions.
+        const SHORT_PREFIX: usize = 64;
+        let (length, prefix_end) =
+            if let Some(precision) = parsed.precision().filter(|&p| p <= SHORT_PREFIX) {
+                let (kept, end) = zelf.data.prefix_at_most(precision);
+                (kept + usize::from(end < zelf.data.len()), Some(end))
+            } else {
+                (zelf.char_len(), None)
+            };
+        let (kept, left, right, fill) = parsed
+            .string_layout(length)
+            .map_err(|err| crate::format::format_spec_error(err, zelf.as_object(), spec, vm))?;
         // The Unicode writer returns the original object when there is
         // neither truncation nor padding, including for a str subclass.
         if length != 0 && kept == length && left == 0 && right == 0 {
             return Ok(zelf);
         }
 
-        let end = zelf.char_index_to_byte(kept);
+        let end = prefix_end.unwrap_or_else(|| zelf.char_index_to_byte(kept));
         let capacity = (left + right)
             .checked_mul(fill.len_wtf8())
             .and_then(|padding| padding.checked_add(end))

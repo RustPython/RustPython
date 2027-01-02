@@ -1,7 +1,6 @@
 use super::PyType;
 use crate::{
     AsObject, Context, Py, PyObject, PyPayload, PyResult, VirtualMachine, class::PyClassImpl,
-    types::Destructor,
 };
 use core::ffi::{CStr, c_void};
 use core::sync::atomic::AtomicPtr;
@@ -23,8 +22,20 @@ impl PyPayload for PyCapsule {
     }
 }
 
-#[pyclass(with(Destructor), flags(DISALLOW_INSTANTIATION))]
+#[pyclass(flags(DISALLOW_INSTANTIATION))]
 impl PyCapsule {
+    #[pymethod]
+    #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+    fn __del__(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
+        if zelf.pointer().is_null() {
+            return Ok(());
+        }
+        if let Some(destructor) = zelf.destructor() {
+            unsafe { destructor(zelf.as_object().as_raw().cast_mut()) };
+        }
+        Ok(())
+    }
+
     #[pymethod]
     #[inline]
     fn __repr__(
@@ -81,18 +92,6 @@ impl PyCapsule {
     #[inline]
     fn repr_str(_zelf: &Py<Self>, _vm: &crate::VirtualMachine) -> String {
         "<capsule object>".to_string()
-    }
-}
-
-impl Destructor for PyCapsule {
-    fn del(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-        if zelf.pointer().is_null() {
-            return Ok(());
-        }
-        if let Some(destructor) = zelf.destructor() {
-            unsafe { destructor(zelf.as_object().as_raw().cast_mut()) };
-        }
-        Ok(())
     }
 }
 

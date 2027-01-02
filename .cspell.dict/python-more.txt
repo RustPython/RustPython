@@ -58,6 +58,8 @@ excepthook
 exceptiongroup
 exitfuncs
 extendleft
+fadv
+fallocate
 fastlocals
 fdel
 fedcba
@@ -176,6 +178,7 @@ nlocals
 NOARGS
 nonbytes
 Nonprintable
+noreuse
 onceregistry
 origname
 ospath

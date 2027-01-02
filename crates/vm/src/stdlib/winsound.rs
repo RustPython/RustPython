@@ -7,6 +7,7 @@ pub(crate) use winsound::module_def;
 mod winsound {
     use crate::builtins::{PyBaseExceptionRef, PyBytes, PyStr};
     use crate::convert::ToPyException;
+    use crate::exceptions::nul_char_error;
     use crate::protocol::{BufferFlags, PyBuffer};
     use crate::{AsObject, PyObjectRef, PyResult, VirtualMachine};
     use rustpython_host_env::winsound as host_winsound;
@@ -115,7 +116,7 @@ mod winsound {
 
         // Check for embedded null characters
         if path.contains(&0) {
-            return Err(vm.new_value_error("embedded null character"));
+            return Err(nul_char_error(vm));
         }
         let wide_cstr =
             widestring::WideCString::from_vec(path).map_err(|e| e.to_pyexception(vm))?;

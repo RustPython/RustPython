@@ -2,20 +2,24 @@
 //!
 //! There are no BSD sockets on wasm32-unknown-unknown, and WASI does not
 //! expose the host_env socket engine yet. Constants, address conversion,
-//! timeouts, and a constructible `socket` type are provided; connect-side
-//! operations raise `OSError`.
+//! timeouts, and the `socket` type are provided. WASI rejects socket
+//! construction when it has no socket engine; browser WASM retains its stub.
 
 pub(crate) use _socket::module_def;
 
 #[pymodule]
 mod _socket {
+    #[cfg(not(target_os = "wasi"))]
+    use rustpython_vm::builtins::PyType;
     use rustpython_vm::{
         Py, PyObjectRef, PyPayload, PyResult, VirtualMachine,
-        builtins::{PyType, PyTypeRef, PyUtf8StrRef},
+        builtins::{PyTypeRef, PyUtf8StrRef},
         common::lock::PyMutex,
         function::{ArgBytesLike, ArgIntoFloat, OptionalArg},
         types::Constructor,
     };
+    #[cfg(target_os = "wasi")]
+    use rustpython_vm::{convert::IntoPyException, types::DefaultConstructor};
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
@@ -30,7 +34,7 @@ mod _socket {
         SOL_TCP, TCP_NODELAY,
     };
     #[pyattr(name = "has_ipv6")]
-    const HAS_IPV6: bool = true;
+    const HAS_IPV6: bool = !cfg!(target_os = "wasi");
 
     static DEFAULT_TIMEOUT: AtomicU64 = AtomicU64::new(f64::to_bits(-1.0));
 
@@ -164,6 +168,16 @@ mod _socket {
         Ok(())
     }
 
+    #[cfg(target_os = "wasi")]
+    #[pyfunction(signature_from_flags)]
+    fn gethostname(vm: &VirtualMachine) -> PyResult<rustpython_vm::builtins::PyStrRef> {
+        vm.audit("socket.gethostname", || ())?;
+        let hostname =
+            rustpython_host_env::socket::hostname().map_err(|err| err.into_pyexception(vm))?;
+        vm.fsdecode(hostname)
+    }
+
+    #[cfg(not(target_os = "wasi"))]
     #[pyfunction(signature_from_flags)]
     fn gethostname(vm: &VirtualMachine) -> PyResult<String> {
         Err(unsupported(vm, "gethostname").into())
@@ -217,11 +231,15 @@ mod _socket {
     impl Default for PySocket {
         fn default() -> Self {
             Self {
-                family: AtomicI32::new(AF_INET),
-                kind: AtomicI32::new(SOCK_STREAM),
+                family: AtomicI32::new(if cfg!(target_os = "wasi") { 0 } else { AF_INET }),
+                kind: AtomicI32::new(if cfg!(target_os = "wasi") {
+                    0
+                } else {
+                    SOCK_STREAM
+                }),
                 proto: AtomicI32::new(0),
                 timeout: PyMutex::new(None),
-                closed: PyMutex::new(false),
+                closed: PyMutex::new(cfg!(target_os = "wasi")),
             }
         }
     }
@@ -230,17 +248,41 @@ mod _socket {
     impl PySocket {
         #[pymethod]
         fn __init__(zelf: &Py<Self>, args: SocketInitArgs, _vm: &VirtualMachine) -> PyResult<()> {
-            let family = args.family.unwrap_or(AF_INET);
-            let kind = args.r#type.unwrap_or(SOCK_STREAM);
-            let proto = args.proto.unwrap_or(0);
-            let _ = args.fileno;
-            zelf.family.store(family, Ordering::Relaxed);
-            zelf.kind.store(kind, Ordering::Relaxed);
-            zelf.proto.store(proto, Ordering::Relaxed);
-            *zelf.closed.lock() = false;
-            let default = f64::from_bits(DEFAULT_TIMEOUT.load(Ordering::Relaxed));
-            *zelf.timeout.lock() = (default >= 0.0).then_some(default);
-            Ok(())
+            #[cfg(target_os = "wasi")]
+            {
+                let vm = _vm;
+                let family = args.family.unwrap_or(-1);
+                let kind = args.r#type.unwrap_or(-1);
+                let proto = args.proto.unwrap_or(-1);
+                vm.audit("socket.__new__", || (zelf.to_owned(), family, kind, proto))?;
+                if let Some(fileno) = args.fileno {
+                    let fd = fileno.try_index(vm)?.try_to_primitive::<i32>(vm)?;
+                    if fd < 0 {
+                        return Err(vm.new_value_error("negative file descriptor"));
+                    }
+                }
+                // No socket engine: never create a fictitious descriptor or
+                // adopt an inherited descriptor as a socket. CPython's
+                // no-HAVE_SOCKET constructor also fails with ENOTSUP.
+                Err(
+                    std::io::Error::from_raw_os_error(rustpython_host_env::errno::errors::ENOTSUP)
+                        .into_pyexception(vm),
+                )
+            }
+            #[cfg(not(target_os = "wasi"))]
+            {
+                let family = args.family.unwrap_or(AF_INET);
+                let kind = args.r#type.unwrap_or(SOCK_STREAM);
+                let proto = args.proto.unwrap_or(0);
+                let _ = args.fileno;
+                zelf.family.store(family, Ordering::Relaxed);
+                zelf.kind.store(kind, Ordering::Relaxed);
+                zelf.proto.store(proto, Ordering::Relaxed);
+                *zelf.closed.lock() = false;
+                let default = f64::from_bits(DEFAULT_TIMEOUT.load(Ordering::Relaxed));
+                *zelf.timeout.lock() = (default >= 0.0).then_some(default);
+                Ok(())
+            }
         }
 
         fn ensure_open(&self, vm: &VirtualMachine) -> PyResult<()> {
@@ -391,6 +433,10 @@ mod _socket {
         }
     }
 
+    #[cfg(target_os = "wasi")]
+    impl DefaultConstructor for PySocket {}
+
+    #[cfg(not(target_os = "wasi"))]
     impl Constructor for PySocket {
         type Args = ();
 

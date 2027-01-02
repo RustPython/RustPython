@@ -25,6 +25,21 @@ pub(crate) mod module {
     use crate::{builtins::PyStrRef, ospath::OsPath, stdlib::os::DirFd};
 
     #[cfg(target_os = "wasi")]
+    #[pyfunction]
+    fn uname(vm: &VirtualMachine) -> PyResult<super::super::os::_os::UnameResultData> {
+        use crate::convert::IntoPyException;
+        let info =
+            rustpython_host_env::posix::uname_info().map_err(|err| err.into_pyexception(vm))?;
+        Ok(super::super::os::_os::UnameResultData {
+            sysname: info.sysname,
+            nodename: info.nodename,
+            release: info.release,
+            version: info.version,
+            machine: info.machine,
+        })
+    }
+
+    #[cfg(target_os = "wasi")]
     #[derive(FromArgs)]
     struct ChmodArgs {
         #[pyarg(any)]

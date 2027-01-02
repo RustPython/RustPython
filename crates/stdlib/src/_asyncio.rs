@@ -20,7 +20,7 @@ pub(crate) mod _asyncio {
             function::{FuncArgs, KwArgs, OptionalArg, PySetterValue},
             protocol::PyIterReturn,
             recursion::ReprGuard,
-            types::{Callable, Constructor, Destructor, IterNext, Iterable, SelfIter},
+            types::{Callable, Constructor, IterNext, Iterable, SelfIter},
             warn,
         },
     };
@@ -158,11 +158,50 @@ pub(crate) mod _asyncio {
         r#loop: Option<PyObjectRef>,
     }
 
-    #[pyclass(
-        flags(BASETYPE, HAS_DICT, HAS_WEAKREF),
-        with(Constructor, Destructor, Iterable)
-    )]
+    #[pyclass(flags(BASETYPE, HAS_DICT, HAS_WEAKREF), with(Constructor, Iterable))]
     impl PyFuture {
+        #[pymethod]
+        fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
+            // Check if we should log the traceback
+            // Don't log if log_tb is false or if the future was cancelled
+            if !zelf.fut_log_tb.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+
+            if zelf.fut_state.load() == FutureState::Cancelled {
+                return Ok(());
+            }
+
+            let Some(exc) = zelf.fut_exception.read().clone() else {
+                return Ok(());
+            };
+
+            let Some(loop_obj) = zelf.fut_loop.read().clone() else {
+                return Ok(());
+            };
+
+            // Create context dict for call_exception_handler
+            let context = PyDict::default().into_ref(&vm.ctx);
+            let class_name = zelf.class().name().to_string();
+            let message = format!("{class_name} exception was never retrieved");
+            context.set_item(
+                vm.ctx.intern_str("message"),
+                vm.ctx.new_str(message).into(),
+                vm,
+            )?;
+            context.set_item(vm.ctx.intern_str("exception"), exc, vm)?;
+            context.set_item(vm.ctx.intern_str("future"), zelf.to_owned().into(), vm)?;
+
+            let fut_source_tb = zelf.fut_source_tb.read().clone();
+            if let Some(tb) = fut_source_tb {
+                context.set_item(vm.ctx.intern_str("source_traceback"), tb, vm)?;
+            }
+
+            // Call loop.call_exception_handler(context)
+            let _ = vm.call_method(&loop_obj, "call_exception_handler", (context,));
+            Ok(())
+        }
+
         #[pymethod]
         fn __init__(zelf: &Py<Self>, args: FutureInitArgs, vm: &VirtualMachine) -> PyResult<()> {
             Self::py_init(zelf, args.r#loop, vm)
@@ -853,49 +892,6 @@ pub(crate) mod _asyncio {
         }
     }
 
-    impl Destructor for PyFuture {
-        fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-            // Check if we should log the traceback
-            // Don't log if log_tb is false or if the future was cancelled
-            if !zelf.fut_log_tb.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-
-            if zelf.fut_state.load() == FutureState::Cancelled {
-                return Ok(());
-            }
-
-            let Some(exc) = zelf.fut_exception.read().clone() else {
-                return Ok(());
-            };
-
-            let Some(loop_obj) = zelf.fut_loop.read().clone() else {
-                return Ok(());
-            };
-
-            // Create context dict for call_exception_handler
-            let context = PyDict::default().into_ref(&vm.ctx);
-            let class_name = zelf.class().name().to_string();
-            let message = format!("{class_name} exception was never retrieved");
-            context.set_item(
-                vm.ctx.intern_str("message"),
-                vm.ctx.new_str(message).into(),
-                vm,
-            )?;
-            context.set_item(vm.ctx.intern_str("exception"), exc, vm)?;
-            context.set_item(vm.ctx.intern_str("future"), zelf.to_owned().into(), vm)?;
-
-            let fut_source_tb = zelf.fut_source_tb.read().clone();
-            if let Some(tb) = fut_source_tb {
-                context.set_item(vm.ctx.intern_str("source_traceback"), tb, vm)?;
-            }
-
-            // Call loop.call_exception_handler(context)
-            let _ = vm.call_method(&loop_obj, "call_exception_handler", (context,));
-            Ok(())
-        }
-    }
-
     impl PyFuture {
         fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
             let class_name = zelf.class().name().to_string();
@@ -1228,11 +1224,75 @@ pub(crate) mod _asyncio {
         }
     }
 
-    #[pyclass(
-        flags(BASETYPE, HAS_DICT, HAS_WEAKREF),
-        with(Constructor, Destructor, Iterable)
-    )]
+    #[pyclass(flags(BASETYPE, HAS_DICT, HAS_WEAKREF), with(Constructor, Iterable))]
     impl PyTask {
+        #[pymethod]
+        fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
+            let loop_obj = zelf.base.fut_loop.read().clone();
+
+            // Check if task is pending and log_destroy_pending is True
+            if zelf.base.fut_state.load() == FutureState::Pending
+                && zelf.task_log_destroy_pending.load(Ordering::Relaxed)
+            {
+                if let Some(loop_obj) = loop_obj.clone() {
+                    let context = PyDict::default().into_ref(&vm.ctx);
+                    context.set_item(
+                        vm.ctx.intern_str("message"),
+                        vm.ctx
+                            .new_str("Task was destroyed but it is pending!")
+                            .into(),
+                        vm,
+                    )?;
+                    context.set_item(vm.ctx.intern_str("task"), zelf.to_owned().into(), vm)?;
+
+                    let fut_source_tb = zelf.base.fut_source_tb.read().clone();
+                    if let Some(tb) = fut_source_tb {
+                        context.set_item(vm.ctx.intern_str("source_traceback"), tb, vm)?;
+                    }
+
+                    let _ = vm.call_method(&loop_obj, "call_exception_handler", (context,));
+                }
+                return Ok(());
+            }
+
+            // Check if we should log the traceback for exception
+            if !zelf.base.fut_log_tb.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+
+            let exc = zelf.base.fut_exception.read().clone();
+            let exc = match exc {
+                Some(e) => e,
+                None => return Ok(()),
+            };
+
+            let loop_obj = match loop_obj {
+                Some(l) => l,
+                None => return Ok(()),
+            };
+
+            // Create context dict for call_exception_handler
+            let context = PyDict::default().into_ref(&vm.ctx);
+            let class_name = zelf.class().name().to_string();
+            let message = format!("{class_name} exception was never retrieved");
+            context.set_item(
+                vm.ctx.intern_str("message"),
+                vm.ctx.new_str(message).into(),
+                vm,
+            )?;
+            context.set_item(vm.ctx.intern_str("exception"), exc, vm)?;
+            context.set_item(vm.ctx.intern_str("future"), zelf.to_owned().into(), vm)?;
+
+            let fut_source_tb = zelf.base.fut_source_tb.read().clone();
+            if let Some(tb) = fut_source_tb {
+                context.set_item(vm.ctx.intern_str("source_traceback"), tb, vm)?;
+            }
+
+            // Call loop.call_exception_handler(context)
+            let _ = vm.call_method(&loop_obj, "call_exception_handler", (context,));
+            Ok(())
+        }
+
         #[pymethod]
         fn __init__(zelf: &Py<Self>, args: TaskInitArgs, vm: &VirtualMachine) -> PyResult<()> {
             Self::py_init(zelf, args, vm)
@@ -1800,74 +1860,6 @@ pub(crate) mod _asyncio {
             vm: &VirtualMachine,
         ) -> PyResult<PyGenericAlias> {
             PyGenericAlias::from_args(cls, object, vm)
-        }
-    }
-
-    impl Destructor for PyTask {
-        fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
-            let loop_obj = zelf.base.fut_loop.read().clone();
-
-            // Check if task is pending and log_destroy_pending is True
-            if zelf.base.fut_state.load() == FutureState::Pending
-                && zelf.task_log_destroy_pending.load(Ordering::Relaxed)
-            {
-                if let Some(loop_obj) = loop_obj.clone() {
-                    let context = PyDict::default().into_ref(&vm.ctx);
-                    context.set_item(
-                        vm.ctx.intern_str("message"),
-                        vm.ctx
-                            .new_str("Task was destroyed but it is pending!")
-                            .into(),
-                        vm,
-                    )?;
-                    context.set_item(vm.ctx.intern_str("task"), zelf.to_owned().into(), vm)?;
-
-                    let fut_source_tb = zelf.base.fut_source_tb.read().clone();
-                    if let Some(tb) = fut_source_tb {
-                        context.set_item(vm.ctx.intern_str("source_traceback"), tb, vm)?;
-                    }
-
-                    let _ = vm.call_method(&loop_obj, "call_exception_handler", (context,));
-                }
-                return Ok(());
-            }
-
-            // Check if we should log the traceback for exception
-            if !zelf.base.fut_log_tb.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-
-            let exc = zelf.base.fut_exception.read().clone();
-            let exc = match exc {
-                Some(e) => e,
-                None => return Ok(()),
-            };
-
-            let loop_obj = match loop_obj {
-                Some(l) => l,
-                None => return Ok(()),
-            };
-
-            // Create context dict for call_exception_handler
-            let context = PyDict::default().into_ref(&vm.ctx);
-            let class_name = zelf.class().name().to_string();
-            let message = format!("{class_name} exception was never retrieved");
-            context.set_item(
-                vm.ctx.intern_str("message"),
-                vm.ctx.new_str(message).into(),
-                vm,
-            )?;
-            context.set_item(vm.ctx.intern_str("exception"), exc, vm)?;
-            context.set_item(vm.ctx.intern_str("future"), zelf.to_owned().into(), vm)?;
-
-            let fut_source_tb = zelf.base.fut_source_tb.read().clone();
-            if let Some(tb) = fut_source_tb {
-                context.set_item(vm.ctx.intern_str("source_traceback"), tb, vm)?;
-            }
-
-            // Call loop.call_exception_handler(context)
-            let _ = vm.call_method(&loop_obj, "call_exception_handler", (context,));
-            Ok(())
         }
     }
 

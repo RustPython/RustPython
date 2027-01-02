@@ -6,8 +6,8 @@
     },
     "devDependencies": {
         "raw-loader": "4.0.2",
-        "webpack": "5.114.1",
-        "webpack-cli": "^7.2.3"
+        "webpack": "5.114.5",
+        "webpack-cli": "^8.0.0"
     },
     "scripts": {
         "build": "webpack",

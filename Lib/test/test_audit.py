@@ -7,6 +7,7 @@ import unittest
 from test import support
 from test.support import import_helper
 from test.support import os_helper
+from test.support import rustpython_helper  # TODO: RUSTPYTHON; conditional test markers
 
 
 if not hasattr(sys, "addaudithook") or not hasattr(sys, "audit"):
@@ -227,7 +228,7 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(actual, expected)
 
 
-    @unittest.expectedFailureIf(sys.platform != "win32", "TODO: RUSTPYTHON")
+    @rustpython_helper.expectedFailureIf(sys.platform != "win32", "TODO: RUSTPYTHON")
     def test_wmi_exec_query(self):
         import_helper.import_module("_wmi")
         returncode, events, stderr = self.run_python("test_wmi_exec_query")
@@ -332,15 +333,15 @@ class AuditTest(unittest.TestCase):
         if returncode:
             self.fail(stderr)
 
-    @unittest.expectedFailureIf(__import__("importlib.util", fromlist=["find_spec"]).find_spec("_testcapi") is None, "TODO: RUSTPYTHON; requires the absent _testcapi module for extension import audit events; recheck when discoverable")
+    @rustpython_helper.expectedFailureIf(__import__("importlib.util", fromlist=["find_spec"]).find_spec("_testcapi") is None, "TODO: RUSTPYTHON; requires the absent _testcapi module for extension import audit events; recheck when discoverable")
     def test_import_module(self):
         self.do_test("test_import_module")
 
-    @unittest.expectedFailureIf(__import__("importlib.util", fromlist=["find_spec"]).find_spec("_testcapi") is None, "TODO: RUSTPYTHON; requires the absent _testcapi module for extension import audit events; recheck when discoverable")
+    @rustpython_helper.expectedFailureIf(__import__("importlib.util", fromlist=["find_spec"]).find_spec("_testcapi") is None, "TODO: RUSTPYTHON; requires the absent _testcapi module for extension import audit events; recheck when discoverable")
     def test_builtin__import__(self):
         self.do_test("test_builtin__import__")
 
-    @unittest.expectedFailureIf(__import__("importlib.util", fromlist=["find_spec"]).find_spec("_testcapi") is None, "TODO: RUSTPYTHON; requires the absent _testcapi module for extension import audit events; recheck when discoverable")
+    @rustpython_helper.expectedFailureIf(__import__("importlib.util", fromlist=["find_spec"]).find_spec("_testcapi") is None, "TODO: RUSTPYTHON; requires the absent _testcapi module for extension import audit events; recheck when discoverable")
     def test_import_statement(self):
         self.do_test("test_import_statement")
 

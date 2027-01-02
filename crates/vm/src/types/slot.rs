@@ -2277,18 +2277,25 @@ pub fn invoke_typed_initializer<
     init(zelf, args, vm)
 }
 
-#[pyclass]
-pub trait Destructor: PyPayload {
-    #[inline] // for __del__
-    #[pyslot]
-    fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-        let zelf = zelf
-            .downcast_ref()
-            .ok_or_else(|| vm.new_type_error("unexpected payload for __del__"))?;
-        Self::del(zelf, vm)
-    }
+/// Legacy adapter for the Python __del__ slot. Define the special method
+/// directly instead; this trait is no longer used to register slots.
+#[deprecated(
+    note = "Define #[pymethod] fn __del__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> or #[pyslot] fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> instead"
+)]
+pub trait Destructor {}
 
-    fn del(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()>;
+/// Used by the typed #[pymethod] destructor slot wrapper.
+#[doc(hidden)]
+#[inline]
+pub fn invoke_typed_destructor<T: PyPayload>(
+    zelf: &PyObject,
+    vm: &VirtualMachine,
+    del: impl FnOnce(&Py<T>, &VirtualMachine) -> PyResult<()>,
+) -> PyResult<()> {
+    let zelf = zelf
+        .downcast_ref()
+        .ok_or_else(|| vm.new_type_error("unexpected payload for __del__"))?;
+    del(zelf, vm)
 }
 
 #[pyclass]

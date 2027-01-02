@@ -69,6 +69,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Show the patches and exit",
     )
 
+    group.add_argument(
+        "--relocate-test-markers",
+        action="store_true",
+        help="Move legacy unittest conditional test markers to the test-only helper",
+    )
+
     parser.add_argument(
         "-o",
         "--output",
@@ -79,10 +85,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     # Validate required arguments
-    if args.to is None and not args.show_patches:
-        parser.error("--to or --show-patches is required")
+    if args.to is None and not args.show_patches and not args.relocate_test_markers:
+        parser.error("--to, --show-patches or --relocate-test-markers is required")
+    if args.relocate_test_markers and args.gather_from is None:
+        parser.error("--relocate-test-markers requires --from")
 
     try:
+        if args.relocate_test_markers:
+            from update_lib.patch_spec import relocate_test_markers
+
+            write_output(
+                relocate_test_markers(args.gather_from.read_text()), args.output
+            )
+            return 0
         if args.patches:
             patches = patches_from_json(json.loads(args.patches.read_text()))
         else:

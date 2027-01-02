@@ -14,6 +14,9 @@ mod _locale {
         convert::ToPyException,
     };
 
+    #[cfg(any(target_os = "linux", target_os = "wasi", windows))]
+    use rustpython_vm::exceptions::nul_char_error;
+
     #[cfg(any(
         target_os = "wasi",
         all(
@@ -91,7 +94,7 @@ mod _locale {
     #[pyfunction]
     fn strcoll(os1: PyUtf8StrRef, os2: PyUtf8StrRef, vm: &VirtualMachine) -> PyResult {
         if os1.as_str().contains('\0') || os2.as_str().contains('\0') {
-            return Err(vm.new_value_error("embedded null character"));
+            return Err(nul_char_error(vm));
         }
         let w1: Vec<u16> = os1.as_str().encode_utf16().chain([0]).collect();
         let w2: Vec<u16> = os2.as_str().encode_utf16().chain([0]).collect();
@@ -103,8 +106,7 @@ mod _locale {
         string: &PyStr,
         vm: &VirtualMachine,
     ) -> PyResult<host_locale::CollationString> {
-        host_locale::CollationString::new(string.as_wtf8())
-            .ok_or_else(|| vm.new_value_error("embedded null character"))
+        host_locale::CollationString::new(string.as_wtf8()).ok_or_else(|| nul_char_error(vm))
     }
 
     #[cfg(any(target_os = "linux", target_os = "wasi"))]
@@ -128,7 +130,7 @@ mod _locale {
     #[pyfunction]
     fn strxfrm(string: PyUtf8StrRef, vm: &VirtualMachine) -> PyResult {
         if string.as_str().contains('\0') {
-            return Err(vm.new_value_error("embedded null character"));
+            return Err(nul_char_error(vm));
         }
         let wide: Vec<u16> = string.as_str().encode_utf16().chain([0]).collect();
         let transformed = host_locale::wcsxfrm(&wide);
@@ -295,31 +297,8 @@ mod _locale {
         Ok(pystr_from_bytes(vm, &bytes))
     }
 
-    #[cfg(windows)]
     #[pyfunction]
     fn getencoding() -> String {
-        let acp = host_locale::acp();
-        format!("cp{acp}")
-    }
-
-    #[cfg(not(windows))]
-    #[pyfunction]
-    fn getencoding() -> String {
-        #[cfg(any(
-            target_os = "wasi",
-            all(
-                unix,
-                not(any(target_os = "ios", target_os = "android", target_os = "redox"))
-            )
-        ))]
-        {
-            if let Some(codeset) = host_locale::nl_langinfo_codeset()
-                && let Ok(s) = core::str::from_utf8(&codeset)
-                && !s.is_empty()
-            {
-                return s.to_string();
-            }
-        }
-        "UTF-8".to_string()
+        host_locale::encoding_name()
     }
 }

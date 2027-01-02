@@ -61,7 +61,7 @@ mod lock {
         bump_depth();
     }
 
-    #[cfg(all(unix, feature = "host_env"))]
+    #[cfg(all(unix, feature = "host_env", feature = "fork"))]
     pub(super) fn release_lock_after_fork_parent() {
         if IMP_LOCK.is_locked() && IMP_LOCK.is_owned_by_current_thread() {
             unsafe { IMP_LOCK.unlock() };
@@ -78,7 +78,7 @@ mod lock {
     /// # Safety
     ///
     /// Must only be called from single-threaded child after fork().
-    #[cfg(all(unix, feature = "host_env"))]
+    #[cfg(all(unix, feature = "host_env", feature = "fork"))]
     pub(crate) unsafe fn reinit_after_fork() {
         let depth = IMP_LOCK_DEPTH.with(Cell::get);
         unsafe { rustpython_common::lock::zero_reinit_after_fork(&IMP_LOCK) };
@@ -90,7 +90,7 @@ mod lock {
     /// Restore the child's import lock, then drop the extra hold taken
     /// before `fork()`. Nested `imp.acquire_lock()` holds stay so the
     /// child's `release_lock()` can unwind them.
-    #[cfg(all(unix, feature = "host_env"))]
+    #[cfg(all(unix, feature = "host_env", feature = "fork"))]
     pub(super) unsafe fn after_fork_child_reinit_and_release() {
         unsafe { reinit_after_fork() };
         if IMP_LOCK.is_locked() && IMP_LOCK.is_owned_by_current_thread() {
@@ -106,22 +106,22 @@ mod lock {
 /// wait honors a concurrent stop-the-world request instead of pinning this
 /// thread attached on IMP_LOCK; re-attach completes before `stop_the_world`, so
 /// the fork requester protocol is unaffected.
-#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+#[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
 pub(crate) fn acquire_imp_lock_for_fork(vm: &VirtualMachine) {
     vm.allow_threads(lock::acquire_lock_for_fork);
 }
 
-#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+#[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
 pub(crate) fn release_imp_lock_after_fork_parent() {
     lock::release_lock_after_fork_parent();
 }
 
-#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+#[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
 pub(crate) unsafe fn reinit_imp_lock_after_fork() {
     unsafe { lock::reinit_after_fork() }
 }
 
-#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+#[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
 pub(crate) unsafe fn after_fork_child_imp_lock_release() {
     unsafe { lock::after_fork_child_reinit_and_release() }
 }
@@ -207,10 +207,13 @@ mod _imp {
             PyBytesRef, PyCode, PyDict, PyImportError, PyMemoryView, PyModule, PyStrRef,
             PyUtf8StrRef,
         },
+        exceptions::nul_char_error,
         import, version,
     };
 
     use super::FrozenError;
+
+    use memchr::memchr;
 
     // Private exact-dict relocation primitive for future import-cache ordering.
     #[pyfunction]
@@ -281,8 +284,8 @@ mod _imp {
                 .encode_text(name.clone(), "ascii", None, vm)?;
         }
         let name_str = name.as_utf8().expect("ASCII module name").as_str();
-        if name_str.contains('\0') {
-            return Err(vm.new_value_error("embedded null character"));
+        if memchr(0, name_str.as_bytes()).is_some() {
+            return Err(nul_char_error(vm));
         }
         if !matches!(name_str, "sys" | "builtins") && !vm.state.module_defs.contains_key(name_str) {
             let exc = vm.new_payload_exception::<PyImportError>(
@@ -366,17 +369,17 @@ mod _imp {
     fn create_dynamic(args: CreateDynamicArgs, vm: &VirtualMachine) -> PyResult {
         let name_obj = args.spec.get_attr("name", vm)?;
         let name: PyUtf8StrRef = name_obj.try_into_value(vm)?;
-        if name.as_str().contains('\0') {
-            return Err(vm.new_value_error("embedded null character".to_owned()));
+        if memchr(0, name.as_bytes()).is_some() {
+            return Err(nul_char_error(vm));
         }
 
         let origin_obj = args.spec.get_attr("origin", vm)?;
         if vm.is_none(&origin_obj) {
-            return Err(vm.new_value_error("origin must be set".to_owned()));
+            return Err(vm.new_value_error("origin must be set"));
         }
         let origin: PyUtf8StrRef = origin_obj.try_into_value(vm)?;
-        if origin.as_str().contains('\0') {
-            return Err(vm.new_value_error("embedded null character".to_owned()));
+        if memchr(0, origin.as_bytes()).is_some() {
+            return Err(nul_char_error(vm));
         }
 
         let sys_modules = vm.sys_modules();

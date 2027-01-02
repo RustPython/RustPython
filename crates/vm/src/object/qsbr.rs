@@ -223,7 +223,7 @@ mod threading {
         /// # Safety
         /// Only sound when no other thread can be mid-read: the post-fork
         /// child, or teardown after all threads exited.
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "fork"))]
         pub(crate) unsafe fn drain_all(&self) {
             let mut queue = self.queue.lock().unwrap();
             for item in queue.drain(..) {
@@ -243,6 +243,7 @@ mod threading {
         /// Only sound in the single-threaded post-fork child, before the
         /// surviving thread re-registers.
         #[cfg(unix)]
+        #[cfg(feature = "fork")]
         pub(crate) unsafe fn reset_after_fork(&self) {
             self.threads.lock().unwrap().clear();
             // SAFETY: single-threaded child, no concurrent reader exists.

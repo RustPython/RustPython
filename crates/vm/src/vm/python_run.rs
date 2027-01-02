@@ -640,6 +640,23 @@ mod tests {
         Interpreter::without_stdlib(Default::default())
     }
 
+    fn interpreter_with_future() -> Interpreter {
+        // The unit-test interpreter intentionally has no standard-library
+        // search path. Load the actual module so the future import can execute.
+        Interpreter::with_init(Default::default(), |vm| {
+            let source = include_str!("../../../../Lib/__future__.py");
+            let code = vm
+                .compile(source, crate::compiler::Mode::Exec, "__future__.py")
+                .unwrap();
+            vm.unwrap_pyresult(crate::import::import_code_obj(
+                vm,
+                "__future__",
+                code,
+                false,
+            ));
+        })
+    }
+
     #[test]
     fn block_expr_return_const() {
         interpreter().enter(|vm| {
@@ -673,6 +690,46 @@ mod tests {
             let value = vm.unwrap_pyresult(vm.run_block_expr(scope, "returned is f"));
             assert!(value.is(&vm.ctx.true_value));
         })
+    }
+
+    #[test]
+    fn block_expr_preserves_future_function_annotations() {
+        interpreter_with_future().enter(|vm| {
+            let scope = vm.new_scope_with_builtins();
+            let value = vm.unwrap_pyresult(vm.run_block_expr(
+                scope.clone(),
+                "from __future__ import annotations\ndef f(x: Missing) -> Missing: pass",
+            ));
+            vm.unwrap_pyresult(scope.globals.set_item("returned", value, vm));
+            let value = vm.unwrap_pyresult(vm.run_block_expr(
+                scope,
+                "returned is f and f.__annotations__ == {'x': 'Missing', 'return': 'Missing'}",
+            ));
+            assert!(value.is(&vm.ctx.true_value));
+        })
+    }
+
+    #[test]
+    fn block_expr_preserves_module_annotations_and_result() {
+        for (future, expected) in [
+            ("", "__annotate__(1) == {'x': int, 'y': str}"),
+            (
+                "from __future__ import annotations\n",
+                "__annotations__ == {'x': 'int', 'y': 'str'}",
+            ),
+        ] {
+            interpreter_with_future().enter(|vm| {
+                let scope = vm.new_scope_with_builtins();
+                let source =
+                    format!("{future}x: int = 5\nif True:\n y: str\nif False:\n z: float\nx + 1");
+                let value = vm.unwrap_pyresult(vm.run_block_expr(scope.clone(), &source));
+                let value = vm.unwrap_pyresult(value.try_int(vm));
+                let value: u32 = vm.unwrap_pyresult(value.try_to_primitive(vm));
+                assert_eq!(value, 6);
+                let value = vm.unwrap_pyresult(vm.run_block_expr(scope, expected));
+                assert!(value.is(&vm.ctx.true_value));
+            });
+        }
     }
 
     #[test]

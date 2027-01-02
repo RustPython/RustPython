@@ -429,7 +429,7 @@ impl TypeCache {
     }
 
     /// A vanished fork writer may have left its sequence odd.
-    #[cfg(all(feature = "host_env", unix))]
+    #[cfg(all(feature = "host_env", unix, feature = "fork"))]
     pub(crate) unsafe fn after_fork(&self) {
         for entry in &self.entries {
             if (entry.sequence.load(Ordering::Relaxed) & 1) == 0 {
@@ -517,6 +517,10 @@ pub struct HeapTypeExt {
     /// The interpreter this type was created in, or `None` for the types the
     /// shared context builds before any interpreter exists.
     pub interpreter_id: Option<i64>,
+    /// A successful __bases__ assignment may have published subclass links.
+    /// Consulted only when completing custom-MRO type construction: a
+    /// reentrant assignment can roll back to different bases afterward.
+    bases_assigned: AtomicBool,
 }
 
 impl HeapTypeExt {
@@ -938,6 +942,15 @@ impl PyType {
         table.iter().filter_map(|record| record.typ).for_each(f);
     }
 
+    // A custom MRO may accept repeated direct bases. CPython's subclass
+    // dictionaries publish one link per identity, irrespective of repeats.
+    fn unique_direct_bases(bases: &[PyTypeRef]) -> impl Iterator<Item = &PyTypeRef> {
+        let mut seen = (bases.len() > 1).then(HashSet::new);
+        bases
+            .iter()
+            .filter(move |base| seen.as_mut().is_none_or(|seen| seen.insert(base.get_id())))
+    }
+
     // Entries are exact, callback-free weakrefs; checking death must not
     // upgrade a referent and release its last strong reference under the lock.
     fn push_subclass(subclasses: &mut Vec<PyRef<PyWeak>>, weak: PyRef<PyWeak>) {
@@ -1252,6 +1265,7 @@ impl PyType {
             c_slots: PyRwLock::new(None),
             specialization_cache: TypeSpecializationCache::new(),
             interpreter_id: HeapTypeExt::creating_interpreter_id(),
+            bases_assigned: AtomicBool::new(false),
         };
         let bases = PyTuple::new_ref_typed(bases, ctx);
         let base = bases.as_slice()[0].clone();
@@ -2789,6 +2803,7 @@ impl Constructor for PyType {
                 c_slots: PyRwLock::new(None),
                 specialization_cache: TypeSpecializationCache::new(),
                 interpreter_id: HeapTypeExt::creating_interpreter_id(),
+                bases_assigned: AtomicBool::new(false),
             };
             (slots, heaptype_ext)
         };
@@ -2952,11 +2967,21 @@ impl Constructor for PyType {
                     .as_object()
                     .downgrade_with_weakref_typ_opt(None, super::PyWeak::static_type().to_owned())
                     .unwrap();
-                for base in typ.bases.read().as_slice() {
+                // Tracking a new weakref may run GC inline in a build without
+                // threading; a finalizer can reenter and assign __bases__.
+                let bases_assigned = typ
+                    .heaptype_ext
+                    .as_ref()
+                    .unwrap()
+                    .bases_assigned
+                    .load(Ordering::Relaxed);
+                for base in Self::unique_direct_bases(typ.bases.read().as_slice()) {
                     let mut subclasses = base.subclass_list(vm).write();
                     // A reentrant __bases__ assignment may have registered
                     // this type already. Callback-free weakrefs are cached.
-                    if !subclasses.iter().any(|existing| existing.is(&weak)) {
+                    // Check the actual current bases in that case:
+                    // an enclosing failure can have restored old bases.
+                    if !bases_assigned || !subclasses.iter().any(|existing| existing.is(&weak)) {
                         Self::push_subclass(&mut subclasses, weak.clone());
                     }
                 }
@@ -3309,7 +3334,7 @@ impl Py<PyType> {
 
         let add_as_subclass = |bases: &[PyTypeRef]| {
             let weakref_type = super::PyWeak::static_type();
-            for base in bases {
+            for base in PyType::unique_direct_bases(bases) {
                 PyType::push_subclass(
                     &mut base.subclass_list(vm).write(),
                     zelf.as_object()
@@ -3320,7 +3345,7 @@ impl Py<PyType> {
         };
 
         let remove_as_subclass = |bases: &[PyTypeRef], retired: &mut Vec<PyObjectRef>| {
-            for base in bases {
+            for base in PyType::unique_direct_bases(bases) {
                 let mut subclasses = base.subclass_list(vm).write();
                 let mut kept = Vec::with_capacity(subclasses.len());
                 for weak in subclasses.drain(..) {
@@ -3412,6 +3437,11 @@ impl Py<PyType> {
             if core::ptr::eq(&**zelf.bases.read(), &*bases) {
                 remove_as_subclass(old_bases.as_slice(), &mut retired);
                 add_as_subclass(bases.as_slice());
+                zelf.heaptype_ext
+                    .as_ref()
+                    .unwrap()
+                    .bases_assigned
+                    .store(true, Ordering::Relaxed);
                 zelf.update_subclass_flags_recursive(&vm.ctx);
                 zelf.update_all_slots(vm);
             }

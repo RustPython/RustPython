@@ -3,7 +3,6 @@
 use alloc::ffi::CString;
 use alloc::vec::Vec;
 use core::ffi::CStr;
-use core::ptr::NonNull;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::FromRawFd;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd};
@@ -331,14 +330,6 @@ pub use libc::{
 #[cfg(target_os = "redox")]
 pub use libc::{_SC_HOST_NAME_MAX, _SC_SYMLOOP_MAX};
 
-pub struct UnameInfo {
-    pub sysname: String,
-    pub nodename: String,
-    pub release: String,
-    pub version: String,
-    pub machine: String,
-}
-
 #[derive(Debug)]
 pub struct UnameDecodeError {
     pub bytes: Vec<u8>,
@@ -360,17 +351,6 @@ pub struct StatVfsInfo {
     pub f_namemax: libc::c_ulong,
     pub f_fsid: libc::c_ulong,
 }
-
-#[cfg(unix)]
-#[derive(Clone, Debug)]
-pub struct RawDirEntry {
-    pub name: Vec<u8>,
-    pub d_type: Option<u8>,
-    pub ino: u64,
-}
-
-#[cfg(unix)]
-pub struct FdDirStream(NonNull<libc::DIR>);
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub type PriorityWhichType = libc::__priority_which_t;
@@ -836,57 +816,6 @@ pub fn utimes(
         tv_usec: (time.nanoseconds / 1_000) as _,
     };
     nix::sys::stat::utimes(path, &tv(acc).into(), &tv(modif).into()).map_err(std::io::Error::from)
-}
-
-#[cfg(all(any(target_os = "wasi", unix), not(target_os = "redox")))]
-const fn timespec(time: crate::os::FileTime) -> libc::timespec {
-    libc::timespec {
-        tv_sec: time.seconds,
-        tv_nsec: time.nanoseconds as _,
-    }
-}
-
-#[cfg(all(any(target_os = "wasi", unix), not(target_os = "redox")))]
-pub fn set_file_times(
-    fd: i32,
-    access: crate::os::FileTime,
-    modified: crate::os::FileTime,
-) -> std::io::Result<()> {
-    let times = [timespec(access), timespec(modified)];
-    let ret = unsafe { libc::futimens(fd, times.as_ptr()) };
-    if ret < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(all(any(target_os = "wasi", unix), not(target_os = "redox")))]
-pub fn set_file_times_at(
-    dir_fd: i32,
-    path: &CStr,
-    access: crate::os::FileTime,
-    modified: crate::os::FileTime,
-    follow_symlinks: bool,
-) -> std::io::Result<()> {
-    let times = [timespec(access), timespec(modified)];
-    let ret = unsafe {
-        libc::utimensat(
-            dir_fd,
-            path.as_ptr(),
-            times.as_ptr(),
-            if follow_symlinks {
-                0
-            } else {
-                libc::AT_SYMLINK_NOFOLLOW
-            },
-        )
-    };
-    if ret < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1676,75 +1605,6 @@ pub fn dup2(fd: BorrowedFd<'_>, fd2: OwnedFd, inheritable: bool) -> std::io::Res
     Ok(fd2)
 }
 
-#[cfg(all(unix, not(target_os = "redox")))]
-impl FdDirStream {
-    pub fn from_fd(fd: BorrowedFd<'_>) -> std::io::Result<Self> {
-        let new_fd = dup_fd(fd)?;
-        let raw_fd = new_fd.into_raw_fd();
-        let ptr = unsafe { libc::fdopendir(raw_fd) };
-        match NonNull::new(ptr) {
-            Some(ptr) => Ok(Self(ptr)),
-            None => {
-                unsafe { libc::close(raw_fd) };
-                Err(std::io::Error::last_os_error())
-            }
-        }
-    }
-
-    pub fn next_entry(&mut self) -> std::io::Result<Option<RawDirEntry>> {
-        loop {
-            crate::os::clear_errno();
-            let ptr = unsafe { libc::readdir(self.0.as_ptr()) };
-            if ptr.is_null() {
-                let err = crate::os::get_errno();
-                return if err == 0 {
-                    Ok(None)
-                } else {
-                    Err(std::io::Error::from_raw_os_error(err))
-                };
-            }
-
-            let entry = unsafe { &*ptr };
-            let name = unsafe { CStr::from_ptr(entry.d_name.as_ptr()) }.to_bytes();
-            if name == b"." || name == b".." {
-                continue;
-            }
-            #[cfg(target_os = "freebsd")]
-            let ino = entry.d_fileno as u64;
-            #[cfg(not(target_os = "freebsd"))]
-            let ino = entry.d_ino as u64;
-
-            return Ok(Some(RawDirEntry {
-                name: name.to_vec(),
-                d_type: (entry.d_type != libc::DT_UNKNOWN).then_some(entry.d_type),
-                ino,
-            }));
-        }
-    }
-}
-
-#[cfg(all(unix, not(target_os = "redox")))]
-impl Drop for FdDirStream {
-    fn drop(&mut self) {
-        unsafe {
-            libc::rewinddir(self.0.as_ptr());
-            libc::closedir(self.0.as_ptr());
-        }
-    }
-}
-
-#[cfg(all(unix, not(target_os = "redox")))]
-impl core::fmt::Debug for FdDirStream {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("FdDirStream").field(&self.0).finish()
-    }
-}
-
-#[cfg(all(unix, not(target_os = "redox")))]
-unsafe impl Send for FdDirStream {}
-#[cfg(all(unix, not(target_os = "redox")))]
-unsafe impl Sync for FdDirStream {}
-
 pub fn get_terminal_size(fd: libc::c_int) -> std::io::Result<(u16, u16)> {
     let mut w = libc::winsize {
         ws_row: 0,
@@ -1810,6 +1670,98 @@ pub fn fpathconf(fd: i32, name: i32) -> std::io::Result<Option<libc::c_long>> {
     }
 }
 
+// Configuration-name additions from CPython's POSIX tables for glibc.
+// _SC_MINSIGSTKSZ is a fixed glibc ABI value in <unistd.h>, not yet
+// exported by the Rust libc crate.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub const GLIBC_SYSCONF_ADDITIONAL_NAMES: &[(&str, i32)] = &[
+    ("SC_2_C_VERSION", libc::_SC_2_C_VERSION),
+    ("SC_AVPHYS_PAGES", libc::_SC_AVPHYS_PAGES),
+    ("SC_CHARCLASS_NAME_MAX", libc::_SC_CHARCLASS_NAME_MAX),
+    ("SC_CHAR_BIT", libc::_SC_CHAR_BIT),
+    ("SC_CHAR_MAX", libc::_SC_CHAR_MAX),
+    ("SC_CHAR_MIN", libc::_SC_CHAR_MIN),
+    ("SC_EQUIV_CLASS_MAX", libc::_SC_EQUIV_CLASS_MAX),
+    ("SC_INT_MAX", libc::_SC_INT_MAX),
+    ("SC_INT_MIN", libc::_SC_INT_MIN),
+    ("SC_LONG_BIT", libc::_SC_LONG_BIT),
+    ("SC_MB_LEN_MAX", libc::_SC_MB_LEN_MAX),
+    ("SC_MINSIGSTKSZ", 249),
+    ("SC_NL_ARGMAX", libc::_SC_NL_ARGMAX),
+    ("SC_NL_LANGMAX", libc::_SC_NL_LANGMAX),
+    ("SC_NL_MSGMAX", libc::_SC_NL_MSGMAX),
+    ("SC_NL_NMAX", libc::_SC_NL_NMAX),
+    ("SC_NL_SETMAX", libc::_SC_NL_SETMAX),
+    ("SC_NL_TEXTMAX", libc::_SC_NL_TEXTMAX),
+    ("SC_NZERO", libc::_SC_NZERO),
+    ("SC_PII", libc::_SC_PII),
+    ("SC_PII_INTERNET", libc::_SC_PII_INTERNET),
+    ("SC_PII_INTERNET_DGRAM", libc::_SC_PII_INTERNET_DGRAM),
+    ("SC_PII_INTERNET_STREAM", libc::_SC_PII_INTERNET_STREAM),
+    ("SC_PII_OSI", libc::_SC_PII_OSI),
+    ("SC_PII_OSI_CLTS", libc::_SC_PII_OSI_CLTS),
+    ("SC_PII_OSI_COTS", libc::_SC_PII_OSI_COTS),
+    ("SC_PII_OSI_M", libc::_SC_PII_OSI_M),
+    ("SC_PII_SOCKET", libc::_SC_PII_SOCKET),
+    ("SC_PII_XTI", libc::_SC_PII_XTI),
+    ("SC_POLL", libc::_SC_POLL),
+    ("SC_SCHAR_MAX", libc::_SC_SCHAR_MAX),
+    ("SC_SCHAR_MIN", libc::_SC_SCHAR_MIN),
+    ("SC_SELECT", libc::_SC_SELECT),
+    ("SC_SHRT_MAX", libc::_SC_SHRT_MAX),
+    ("SC_SHRT_MIN", libc::_SC_SHRT_MIN),
+    ("SC_SSIZE_MAX", libc::_SC_SSIZE_MAX),
+    ("SC_T_IOV_MAX", libc::_SC_T_IOV_MAX),
+    ("SC_UCHAR_MAX", libc::_SC_UCHAR_MAX),
+    ("SC_UINT_MAX", libc::_SC_UINT_MAX),
+    ("SC_UIO_MAXIOV", libc::_SC_UIO_MAXIOV),
+    ("SC_ULONG_MAX", libc::_SC_ULONG_MAX),
+    ("SC_USHRT_MAX", libc::_SC_USHRT_MAX),
+    ("SC_WORD_BIT", libc::_SC_WORD_BIT),
+    ("SC_XOPEN_XPG2", libc::_SC_XOPEN_XPG2),
+    ("SC_XOPEN_XPG3", libc::_SC_XOPEN_XPG3),
+    ("SC_XOPEN_XPG4", libc::_SC_XOPEN_XPG4),
+];
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub use libc::_PC_SOCK_MAXBUF;
+
+// Glibc's <unistd.h> also defines legacy LFS and XBS5 names that the
+// Rust libc crate does not bind.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub const CONFSTR_NAMES: &[(&str, i32)] = &[
+    ("CS_GNU_LIBC_VERSION", libc::_CS_GNU_LIBC_VERSION),
+    (
+        "CS_GNU_LIBPTHREAD_VERSION",
+        libc::_CS_GNU_LIBPTHREAD_VERSION,
+    ),
+    ("CS_LFS64_CFLAGS", 1004),
+    ("CS_LFS64_LDFLAGS", 1005),
+    ("CS_LFS64_LIBS", 1006),
+    ("CS_LFS64_LINTFLAGS", 1007),
+    ("CS_LFS_CFLAGS", 1000),
+    ("CS_LFS_LDFLAGS", 1001),
+    ("CS_LFS_LIBS", 1002),
+    ("CS_LFS_LINTFLAGS", 1003),
+    ("CS_PATH", libc::_CS_PATH),
+    ("CS_XBS5_ILP32_OFF32_CFLAGS", 1100),
+    ("CS_XBS5_ILP32_OFF32_LDFLAGS", 1101),
+    ("CS_XBS5_ILP32_OFF32_LIBS", 1102),
+    ("CS_XBS5_ILP32_OFF32_LINTFLAGS", 1103),
+    ("CS_XBS5_ILP32_OFFBIG_CFLAGS", 1104),
+    ("CS_XBS5_ILP32_OFFBIG_LDFLAGS", 1105),
+    ("CS_XBS5_ILP32_OFFBIG_LIBS", 1106),
+    ("CS_XBS5_ILP32_OFFBIG_LINTFLAGS", 1107),
+    ("CS_XBS5_LP64_OFF64_CFLAGS", 1108),
+    ("CS_XBS5_LP64_OFF64_LDFLAGS", 1109),
+    ("CS_XBS5_LP64_OFF64_LIBS", 1110),
+    ("CS_XBS5_LP64_OFF64_LINTFLAGS", 1111),
+    ("CS_XBS5_LPBIG_OFFBIG_CFLAGS", 1112),
+    ("CS_XBS5_LPBIG_OFFBIG_LDFLAGS", 1113),
+    ("CS_XBS5_LPBIG_OFFBIG_LIBS", 1114),
+    ("CS_XBS5_LPBIG_OFFBIG_LINTFLAGS", 1115),
+];
+
 /// `confstr` names from `<unistd.h>`. The `libc` crate does not bind `_CS_XBS5_*`.
 #[cfg(target_os = "macos")]
 pub const CONFSTR_NAMES: &[(&str, i32)] = &[
@@ -1832,7 +1784,7 @@ pub const CONFSTR_NAMES: &[(&str, i32)] = &[
     ("CS_XBS5_LPBIG_OFFBIG_LINTFLAGS", 35),
 ];
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub fn confstr(name: i32) -> std::io::Result<Option<CString>> {
     crate::os::clear_errno();
     let len = unsafe { libc::confstr(name, core::ptr::null_mut(), 0) };

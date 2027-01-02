@@ -21,6 +21,7 @@ from test import support
 from test.support.os_helper import temp_cwd
 from test.support.script_helper import (
     assert_python_failure, assert_python_ok, spawn_python)
+from test.support import rustpython_helper  # TODO: RUSTPYTHON; conditional test markers
 
 a_global = 'global variable'
 
@@ -1313,7 +1314,7 @@ except Exception:
         self.assertEqual(f'{3:}', '3')
         self.assertEqual(f'{3!s:}', '3')
 
-    @unittest.expectedFailureIf(unittest.__spec__.origin == 'frozen', "TODO: RUSTPYTHON; frozen module repr has no 'from' path")
+    @rustpython_helper.expectedFailureIf(unittest.__spec__.origin == 'frozen', "TODO: RUSTPYTHON; frozen module repr has no 'from' path")
     def test_global(self):
         self.assertEqual(f'g:{a_global}', 'g:global variable')
         self.assertEqual(f'g:{a_global!r}', "g:'global variable'")

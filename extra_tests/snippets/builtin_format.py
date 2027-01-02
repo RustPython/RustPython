@@ -518,3 +518,24 @@ def test_complex_without_type_uses_repr():
 
 
 test_complex_without_type_uses_repr()
+
+
+def test_format_bounded_unicode_prefix():
+    class Text(str):
+        pass
+
+    for value in ("ab" * 100, "é🙂" * 100, "\ud800é🙂" * 100, ""):
+        for precision in (0, 1, 2, 16, 63, 64, 65, len(value), len(value) + 1):
+            source = Text(value)
+            expected = value[:precision]
+            assert str.__format__(source, f".{precision}s") == expected
+            assert str.__format__(source, f"*^70.{precision}s") == expected.center(
+                70, "*"
+            )
+            if value and precision >= len(value):
+                assert str.__format__(source, f".{precision}s") is source
+            else:
+                assert type(str.__format__(source, f".{precision}s")) is str
+
+
+test_format_bounded_unicode_prefix()

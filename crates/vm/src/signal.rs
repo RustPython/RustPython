@@ -3,7 +3,7 @@ use core::{
     cell::Cell,
     fmt,
     ops::{Deref, DerefMut, Index, IndexMut, Range},
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::sync::mpsc;
 
@@ -33,28 +33,45 @@ bitflagset::bitflag! {
         Signal = 0,
         Qsbr = 1,
         Stop = 3,
-        Finalizing = 4,
     }
 }
 
 bitflagset::bitflagset! {
     #[derive(Copy, Clone, PartialEq, Eq)]
-    struct EvalBreakerBits(u8): EvalBreakerFlag
+    struct EvalBreakerBits(usize): EvalBreakerFlag
 }
 
-bitflagset::atomic_bitflagset!(struct EvalBreaker(AtomicU8) on EvalBreakerBits);
+bitflagset::atomic_bitflagset!(struct EvalBreaker(AtomicUsize) on EvalBreakerBits);
 
 /// Signal handlers and QSBR set bits with fetch_or (async-signal-safe,
 /// lock-free); consumers clear only their own bit with fetch_and.
 static EVAL_BREAKER: EvalBreaker = EvalBreaker::new();
 
-/// Shutdowns currently in progress. A subinterpreter is finalized while the
-/// interpreter that owns it is finalizing, and the word is shared by every
-/// interpreter in the process, so a single bit could not be cleared safely.
-/// An interpreter that leaves the bit behind slows every one that outlives it
-/// down to the per-instruction slow path.
+/// The low four bits are ordinary flags; the remaining bits count active
+/// shutdown spans. A single RMW updates the count and the pending condition,
+/// so simultaneous interpreter shutdowns cannot lose or leave a stale bit.
+/// The frame hot path still reads just one word.
 #[cfg(feature = "threading")]
-static FINALIZE_REQUESTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+const FINALIZE_REQUEST_UNIT: usize = 1 << 4;
+
+#[cfg(feature = "threading")]
+impl EvalBreaker {
+    #[inline]
+    fn begin_finalize(&self) {
+        let old = self
+            .as_bits()
+            .fetch_add(FINALIZE_REQUEST_UNIT, Ordering::AcqRel);
+        debug_assert!(old <= usize::MAX - FINALIZE_REQUEST_UNIT);
+    }
+
+    #[inline]
+    fn end_finalize(&self) {
+        let old = self
+            .as_bits()
+            .fetch_sub(FINALIZE_REQUEST_UNIT, Ordering::AcqRel);
+        debug_assert!(old >= FINALIZE_REQUEST_UNIT);
+    }
+}
 
 #[expect(
     clippy::declare_interior_mutable_const,
@@ -284,13 +301,17 @@ mod mt {
         EVAL_BREAKER.remove(EvalBreakerFlag::Stop);
     }
 
-    /// Drop every process-wide eval-breaker bit. Tests that assert a single
+    /// Drop the ordinary process-wide eval-breaker flags without disturbing
+    /// an active shutdown span. Tests that assert a single
     /// thread's `stop_requested` must not trip `eval_breaker_pending` have to
     /// start from a clean word: cargo's Windows runner shares the process
     /// across `#[test]` functions, so a sibling can leave SIGNAL/QSBR/STOP.
     #[cfg(test)]
     pub(crate) fn clear_eval_breaker_for_test() {
-        EVAL_BREAKER.clear();
+        EVAL_BREAKER.as_bits().fetch_and(
+            !(super::FINALIZE_REQUEST_UNIT - 1),
+            core::sync::atomic::Ordering::AcqRel,
+        );
     }
 }
 
@@ -303,24 +324,20 @@ pub(crate) use mt::clear_eval_breaker_for_test;
 /// Open a shutdown span, so the word says a thread may have to stop.
 #[cfg(feature = "threading")]
 pub(crate) fn begin_finalize_request() {
-    if FINALIZE_REQUESTS.fetch_add(1, Ordering::Release) == 0 {
-        EVAL_BREAKER.insert(EvalBreakerFlag::Finalizing);
-    }
+    EVAL_BREAKER.begin_finalize();
 }
 
-/// Close one, clearing the bit once the last one is closed. The threads the
+/// Close one; the shutdown count becomes zero once the last one closes. The threads the
 /// span was opened for belong to an interpreter that no longer exists by the
 /// time this runs.
 #[cfg(feature = "threading")]
 pub(crate) fn end_finalize_request() {
-    if FINALIZE_REQUESTS.fetch_sub(1, Ordering::Release) == 1 {
-        EVAL_BREAKER.remove(EvalBreakerFlag::Finalizing);
-    }
+    EVAL_BREAKER.end_finalize();
 }
 
 /// Reset all signal trigger state after fork in child process.
 /// Stale triggers from the parent must not fire in the child.
-#[cfg(all(unix, feature = "host_env"))]
+#[cfg(all(unix, feature = "host_env", feature = "fork"))]
 pub(crate) fn clear_after_fork() {
     EVAL_BREAKER.remove(EvalBreakerFlag::Signal);
     for trigger in &TRIGGERS {
@@ -531,5 +548,32 @@ impl Deref for SignalHandlers {
 impl DerefMut for SignalHandlers {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "threading")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_finalize_spans_preserve_other_eval_breaker_flags() {
+        let breaker = EvalBreaker::new();
+        breaker.begin_finalize();
+        breaker.begin_finalize();
+        breaker.insert(EvalBreakerFlag::Signal);
+        breaker.end_finalize();
+        assert!(!breaker.is_empty());
+        assert!(breaker.remove(EvalBreakerFlag::Signal));
+        assert!(!breaker.is_empty());
+        breaker.end_finalize();
+        assert!(breaker.is_empty());
+
+        breaker.insert(EvalBreakerFlag::Qsbr);
+        breaker.begin_finalize();
+        breaker.end_finalize();
+        assert!(breaker.contains(&EvalBreakerFlag::Qsbr));
+        assert!(breaker.remove(EvalBreakerFlag::Qsbr));
+        assert!(breaker.is_empty());
     }
 }

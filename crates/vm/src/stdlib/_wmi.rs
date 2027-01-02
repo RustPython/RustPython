@@ -7,6 +7,7 @@ pub(crate) use _wmi::module_def;
 mod _wmi {
     use crate::builtins::PyStrRef;
     use crate::convert::ToPyException;
+    use crate::exceptions::nul_char_error;
     use crate::{PyResult, VirtualMachine};
     use rustpython_host_env::wmi as host_wmi;
 
@@ -24,8 +25,7 @@ mod _wmi {
         let mut code_units = query.as_wtf8().encode_wide().collect::<Vec<_>>();
         // Adding the terminator first makes even a trailing input NUL interior.
         code_units.push(0);
-        let wide = widestring::WideCString::from_vec(code_units)
-            .map_err(|_| vm.new_value_error("embedded null character"))?;
+        let wide = widestring::WideCString::from_vec(code_units).map_err(|_| nul_char_error(vm))?;
         if !query
             .as_wtf8()
             .as_bytes()

@@ -785,7 +785,7 @@ mod decl {
             common::lock::PyRwLock,
             convert::{IntoPyException, ToPyObject},
             function::PyComparisonValue,
-            types::{Comparable, Constructor, Destructor, PyComparisonOp},
+            types::{Comparable, Constructor, PyComparisonOp},
         };
         use alloc::sync::Arc;
         use core::sync::atomic::{
@@ -941,16 +941,6 @@ mod decl {
             }
         }
 
-        impl Destructor for PyKqueue {
-            fn del(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-                let cell = zelf.kqfd.write().take();
-                if let Some(cell) = cell {
-                    let _ = host_select::kqueue::close(&cell);
-                }
-                Ok(())
-            }
-        }
-
         #[derive(FromArgs)]
         struct KqueueControlArgs {
             #[pyarg(positional)]
@@ -972,8 +962,18 @@ mod decl {
             Ok(timeout_duration(timeout).map(host_select::kqueue::Timespec::from_duration))
         }
 
-        #[pyclass(with(Constructor, Destructor))]
+        #[pyclass(with(Constructor))]
         impl PyKqueue {
+            #[pymethod]
+            #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+            fn __del__(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
+                let cell = zelf.kqfd.write().take();
+                if let Some(cell) = cell {
+                    let _ = host_select::kqueue::close(&cell);
+                }
+                Ok(())
+            }
+
             #[pymethod]
             fn close(zelf: &Py<Self>) -> io::Result<()> {
                 let cell = zelf.kqfd.write().take();

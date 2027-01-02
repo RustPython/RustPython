@@ -75,8 +75,10 @@ def fork():
                 pass
         return pid, fd
 
+    # TODO: RUSTPYTHON; resolve the optional fork API before allocating fds.
+    fork_process = os.fork
     master_fd, slave_fd = openpty()
-    pid = os.fork()
+    pid = fork_process()
     if pid == CHILD:
         os.close(master_fd)
         os.login_tty(slave_fd)

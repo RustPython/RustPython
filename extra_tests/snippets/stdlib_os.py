@@ -215,6 +215,58 @@ assert_raises(
     FileNotFoundError, lambda: os.rename("DOES_NOT_EXIST", "DOES_NOT_EXIST 2")
 )
 
+
+def posix_file_advice_and_allocation():
+    import errno
+
+    class Index:
+        def __init__(self, value):
+            self.value = value
+
+        def __index__(self):
+            return self.value
+
+    with tempfile.TemporaryFile() as file:
+        file.write(b"abc")
+        file.flush()
+        fd = file.fileno()
+        cursor = file.tell()
+        advice = (
+            os.POSIX_FADV_NORMAL,
+            os.POSIX_FADV_SEQUENTIAL,
+            os.POSIX_FADV_RANDOM,
+            os.POSIX_FADV_WILLNEED,
+            os.POSIX_FADV_DONTNEED,
+            os.POSIX_FADV_NOREUSE,
+        )
+        for mode in advice:
+            assert os.posix_fadvise(Index(fd), Index(0), Index(0), Index(mode)) is None
+            assert file.tell() == cursor
+        assert os.fstat(fd).st_size == 3
+        with assert_raises(OverflowError):
+            os.posix_fadvise(fd, 1 << 80, 0, advice[0])
+        with assert_raises(TypeError):
+            os.posix_fadvise(fd, 0, 1.5, advice[0])
+        if sys.platform.startswith("linux"):
+            assert os.posix_fallocate(Index(fd), Index(4), Index(8)) is None
+            assert os.fstat(fd).st_size == 12
+            assert file.tell() == cursor
+            file.seek(0)
+            assert file.read() == b"abc" + b"\0" * 9
+            with assert_raises(OverflowError):
+                os.posix_fallocate(fd, 1 << 80, 1)
+            with assert_raises(TypeError):
+                os.posix_fallocate(fd, 0, 1.5)
+
+    with assert_raises(OSError) as caught:
+        os.posix_fadvise(fd, 0, 0, advice[0])
+    assert caught.exception.errno == errno.EBADF
+
+
+if sys.platform.startswith("linux") or sys.platform == "wasi":
+    posix_file_advice_and_allocation()
+
+
 # sendfile only supports in_fd as non-socket on linux and solaris
 if hasattr(os, "sendfile") and sys.platform.startswith("linux"):
     src_fd = os.open("README.md", os.O_RDONLY)
@@ -850,6 +902,62 @@ if os.name in ("posix", "nt"):
         assert_raises(TypeError, os.system, arg)
 
 
+def test_system_allows_gc():
+    import gc
+    import shlex
+    import textwrap
+    import threading
+
+    # The child succeeds only if GC finishes while os.system() is waiting.
+    # Its deadline lets os.system() return even if GC gets stuck waiting.
+    child = textwrap.dedent("""
+        import os
+        import sys
+        import time
+
+        started, collected = sys.argv[1:]
+        deadline = time.monotonic() + 10
+        with open(started, "w"):
+            pass
+        while time.monotonic() < deadline:
+            if os.path.exists(collected):
+                sys.exit(7)
+            time.sleep(0.01)
+        sys.exit(1)
+    """)
+    with tempfile.TemporaryDirectory() as directory:
+        started = os.path.join(directory, "started")
+        collected = os.path.join(directory, "collected")
+        command = "exec " + shlex.join(
+            [sys.executable, "-S", "-c", child, started, collected]
+        )
+        statuses = []
+        worker = threading.Thread(
+            target=lambda: statuses.append(os.system(command)), daemon=True
+        )
+        worker.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not os.path.exists(started):
+                assert time.monotonic() < deadline, "os.system() child did not start"
+                time.sleep(0.01)
+
+            collections = gc.get_stats()[2]["collections"]
+            gc.collect()
+            assert gc.get_stats()[2]["collections"] > collections
+            with open(collected, "w"):
+                pass
+        finally:
+            worker.join(timeout=15)
+
+        assert not worker.is_alive(), "os.system() did not return"
+        assert statuses == [7 << 8], ("child did not observe GC completion", statuses)
+
+
+if sys.platform.startswith("linux") and "_thread" in sys.builtin_module_names:
+    test_system_allows_gc()
+
+
 def test_link_argument_conversion():
     class Truth:
         def __init__(self, value):
@@ -910,6 +1018,27 @@ def test_link_argument_conversion():
 
 
 test_link_argument_conversion()
+
+
+# glibc POSIX configuration name tables (CPython posixmodule.c).
+if sys.platform == "linux" and "-linux-gnu" in getattr(
+    sys.implementation, "_multiarch", ""
+):
+    assert os.confstr("CS_GNU_LIBC_VERSION").startswith("glibc ")
+    assert os.confstr("CS_GNU_LIBPTHREAD_VERSION") == os.confstr(
+        os.confstr_names["CS_GNU_LIBPTHREAD_VERSION"]
+    )
+    assert os.confstr("CS_LFS_CFLAGS") == os.confstr(os.confstr_names["CS_LFS_CFLAGS"])
+    assert os.confstr("CS_XBS5_LP64_OFF64_CFLAGS") == os.confstr(
+        os.confstr_names["CS_XBS5_LP64_OFF64_CFLAGS"]
+    )
+    assert os.sysconf("SC_CHAR_BIT") == 8
+    assert os.sysconf("SC_UIO_MAXIOV") == os.sysconf("SC_IOV_MAX")
+    assert os.sysconf("SC_PII_SOCKET") == os.sysconf(os.sysconf_names["SC_PII_SOCKET"])
+    assert os.pathconf(".", "PC_SOCK_MAXBUF") == os.pathconf(
+        ".", os.pathconf_names["PC_SOCK_MAXBUF"]
+    )
+    assert "PC_2_SYMLINKS" not in os.pathconf_names
 
 
 # Testing for os.pathconf_names
@@ -1423,3 +1552,25 @@ if os.name == "posix":
                 assert (exc.errno, exc.filename) == (errno.EBADF, fd)
             else:
                 raise AssertionError((function, "accepted a closed descriptor"))
+
+
+def test_wasi_uname():
+    import platform
+
+    info = os.uname()
+    assert type(info) is os.uname_result
+    assert len(info) == 5
+    assert tuple(info) == (
+        info.sysname,
+        info.nodename,
+        info.release,
+        info.version,
+        info.machine,
+    )
+    assert all(isinstance(field, str) for field in info)
+    assert info.sysname.lower() == sys.platform
+    assert platform.uname()[:5] == tuple(info)
+
+
+if sys.platform == "wasi":
+    test_wasi_uname()

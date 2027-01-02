@@ -26,6 +26,8 @@ freeze-stdlib = ["stdlib", "rustpython-vm/freeze-stdlib", "rustpython-pylib?/fre
 jit = ["rustpython-vm/jit"]
 opcode-histogram = ["rustpython-vm/opcode-histogram"]
 threading = ["rustpython-vm/threading", "rustpython-stdlib/threading"]
+# Running Python in a fork child requires the patched parking_lot_core.
+fork = ["rustpython-vm/fork", "rustpython-stdlib?/fork"]
 sqlite = ["rustpython-stdlib/sqlite"]
 ssl = ["host_env", "rustpython-stdlib?/ssl"]
 ssl-rustls = ["ssl", "rustpython-stdlib/ssl-rustls"]
@@ -334,7 +336,7 @@ icu_normalizer = "2"
 uuid = "1.23.2"
 unicode_names2 = { version = "4", default-features = false, features = ["no_std"] }
 widestring = "1.2.0"
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 wasm-bindgen = "0.2.106"
 wasm-bindgen-futures = "0.4"
 web-sys = "0.3"

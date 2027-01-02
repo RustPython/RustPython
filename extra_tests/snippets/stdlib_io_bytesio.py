@@ -1,5 +1,7 @@
 from io import BytesIO
 
+from testutils import assert_raises
+
 
 def test_01():
     bytes_string = b"Test String 1"
@@ -307,3 +309,21 @@ def test_shared_bytes_snapshots():
 
 
 test_shared_bytes_snapshots()
+
+
+def test_bytesio_self_iter():
+    class Stream(BytesIO):
+        @property
+        def closed(self):
+            raise AssertionError("iter should use the native self iterator")
+
+    stream = Stream(b"a")
+    assert iter(stream) is stream
+    assert next(stream) == b"a"
+    stream = BytesIO()
+    stream.close()
+    assert iter(stream) is stream
+    assert_raises(ValueError, next, stream)
+
+
+test_bytesio_self_iter()

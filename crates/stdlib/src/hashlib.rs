@@ -14,10 +14,12 @@ pub(crate) mod _hashlib {
             PyValueError,
         },
         class::StaticType,
+        exceptions::nul_char_error,
         function::{ArgBytesLike, ArgCInt, ArgIntoBool, ArgStrOrBytesLike, FuncArgs, OptionalArg},
         types::Constructor,
     };
     use core::mem::MaybeUninit;
+    use memchr::memchr;
     use rustpython_common::hashlib as backend;
 
     const HASH_ALGORITHMS: &[&str] = &[
@@ -88,8 +90,8 @@ pub(crate) mod _hashlib {
                 )));
             }
             let name = PyUtf8StrRef::try_from_object(vm, obj)?;
-            if name.as_str().contains('\0') {
-                return Err(vm.new_value_error("embedded null character"));
+            if memchr(0, name.as_bytes()).is_some() {
+                return Err(nul_char_error(vm));
             }
             Ok(Self(name))
         }

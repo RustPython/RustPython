@@ -1616,7 +1616,8 @@ static BUFFER_WINDOW_METHODS: BufferMethods = BufferMethods {
 
 /// The object that ultimately owns the bytes a buffer reads, seen through the
 /// payloads that only forward to another export: a view, the wrapper holding what
-/// a `__buffer__` returned, and the window handed to `__release_buffer__`.
+/// a `__buffer__` returned, the window handed to `__release_buffer__`, and
+/// the intermediate BytesIO exporter.
 ///
 /// Two buffers that resolve to the same object address the same storage, so
 /// borrowing one for writing while the other is borrowed for reading would
@@ -1638,6 +1639,8 @@ pub(crate) fn buffer_owner(mut obj: &PyObject) -> &PyObject {
             &wrapper.view.obj
         } else if let Some(window) = obj.downcast_ref::<PyBufferWindow>() {
             &window.source.obj
+        } else if let Some(source) = crate::stdlib::_io::bytesio_buffer_owner(obj) {
+            source
         } else {
             return obj;
         };

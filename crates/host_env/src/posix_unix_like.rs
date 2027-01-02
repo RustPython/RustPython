@@ -11,6 +11,14 @@ pub use rustix::fs::RawMode;
 
 use crate::{crt_fd, fileutils::StatStruct};
 
+pub struct UnameInfo {
+    pub sysname: String,
+    pub nodename: String,
+    pub release: String,
+    pub version: String,
+    pub machine: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccessError {
     InvalidMode,
@@ -120,6 +128,36 @@ pub fn unlinkat(dir_fd: Option<crt_fd::Borrowed<'_>>, path: impl AsRef<Path>) ->
     fs::unlinkat(dir_fd, path.as_ref(), AtFlags::empty()).map_err(Into::into)
 }
 
+// POSIX file advice and allocation return an error number directly, unlike
+// ordinary syscalls. Retain CPython's errno fallback for a -1 return.
+#[cfg(any(target_os = "linux", target_os = "wasi"))]
+fn posix_file_result(result: libc::c_int) -> io::Result<()> {
+    match result {
+        0 => Ok(()),
+        -1 => Err(io::Error::last_os_error()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "wasi"))]
+pub fn posix_fadvise(
+    fd: libc::c_int,
+    offset: libc::off_t,
+    length: libc::off_t,
+    advice: libc::c_int,
+) -> io::Result<()> {
+    posix_file_result(unsafe { libc::posix_fadvise(fd, offset, length, advice) })
+}
+
+#[cfg(target_os = "linux")]
+pub fn posix_fallocate(
+    fd: libc::c_int,
+    offset: libc::off_t,
+    length: libc::off_t,
+) -> io::Result<()> {
+    posix_file_result(unsafe { libc::posix_fallocate(fd, offset, length) })
+}
+
 pub fn pread(fd: i32, buf: &mut [u8], offset: libc::off_t) -> std::io::Result<usize> {
     let ret = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), offset) };
     if ret == -1 {
@@ -137,3 +175,154 @@ pub fn pwrite(fd: i32, buf: &[u8], offset: libc::off_t) -> std::io::Result<usize
         Ok(ret as usize)
     }
 }
+
+#[cfg(not(target_os = "redox"))]
+const fn timespec(time: crate::os::FileTime) -> libc::timespec {
+    libc::timespec {
+        tv_sec: time.seconds,
+        tv_nsec: time.nanoseconds as _,
+    }
+}
+
+#[cfg(not(target_os = "redox"))]
+pub fn set_file_times(
+    fd: i32,
+    access: crate::os::FileTime,
+    modified: crate::os::FileTime,
+) -> std::io::Result<()> {
+    let times = [timespec(access), timespec(modified)];
+    let ret = unsafe { libc::futimens(fd, times.as_ptr()) };
+    if ret < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "redox"))]
+pub fn set_file_times_at(
+    dir_fd: i32,
+    path: &core::ffi::CStr,
+    access: crate::os::FileTime,
+    modified: crate::os::FileTime,
+    follow_symlinks: bool,
+) -> std::io::Result<()> {
+    let times = [timespec(access), timespec(modified)];
+    let ret = unsafe {
+        libc::utimensat(
+            dir_fd,
+            path.as_ptr(),
+            times.as_ptr(),
+            if follow_symlinks {
+                0
+            } else {
+                libc::AT_SYMLINK_NOFOLLOW
+            },
+        )
+    };
+    if ret < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+mod directory {
+    use core::ptr::NonNull;
+    #[derive(Clone, Debug)]
+    pub struct RawDirEntry {
+        pub name: Vec<u8>,
+        pub d_type: Option<u8>,
+        pub ino: u64,
+    }
+
+    pub struct FdDirStream(NonNull<libc::DIR>);
+
+    #[cfg(not(target_os = "redox"))]
+    impl FdDirStream {
+        #[cfg(unix)]
+        pub fn from_fd(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<Self> {
+            use std::os::fd::IntoRawFd;
+            let new_fd = crate::posix::dup_fd(fd)?;
+            let raw_fd = new_fd.into_raw_fd();
+            let ptr = unsafe { libc::fdopendir(raw_fd) };
+            match NonNull::new(ptr) {
+                Some(ptr) => Ok(Self(ptr)),
+                None => {
+                    unsafe { libc::close(raw_fd) };
+                    Err(std::io::Error::last_os_error())
+                }
+            }
+        }
+
+        #[cfg(target_os = "wasi")]
+        pub fn from_path(path: &core::ffi::CStr) -> std::io::Result<Self> {
+            let ptr = unsafe { libc::opendir(path.as_ptr()) };
+            NonNull::new(ptr)
+                .map(Self)
+                .ok_or_else(std::io::Error::last_os_error)
+        }
+
+        pub fn next_entry(&mut self) -> std::io::Result<Option<RawDirEntry>> {
+            loop {
+                crate::os::clear_errno();
+                let ptr = unsafe { libc::readdir(self.0.as_ptr()) };
+                if ptr.is_null() {
+                    let err = crate::os::get_errno();
+                    return if err == 0 {
+                        Ok(None)
+                    } else {
+                        Err(std::io::Error::from_raw_os_error(err))
+                    };
+                }
+
+                // SAFETY: readdir returned a live NUL-terminated name. On WASI
+                // d_name is a flexible array member; use the raw field address
+                // instead of borrowing the zero-length Rust array.
+                let name =
+                    unsafe { core::ffi::CStr::from_ptr(core::ptr::addr_of!((*ptr).d_name).cast()) }
+                        .to_bytes();
+                let d_type = unsafe { (*ptr).d_type };
+                if name == b"." || name == b".." {
+                    continue;
+                }
+                #[cfg(target_os = "freebsd")]
+                let ino = unsafe { (*ptr).d_fileno } as u64;
+                #[cfg(not(target_os = "freebsd"))]
+                let ino = unsafe { (*ptr).d_ino } as u64;
+
+                return Ok(Some(RawDirEntry {
+                    name: name.to_vec(),
+                    d_type: (d_type != libc::DT_UNKNOWN).then_some(d_type),
+                    ino,
+                }));
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "redox"))]
+    impl Drop for FdDirStream {
+        fn drop(&mut self) {
+            unsafe {
+                // fdopendir's duplicated descriptor shares the original offset.
+                #[cfg(unix)]
+                libc::rewinddir(self.0.as_ptr());
+                libc::closedir(self.0.as_ptr());
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "redox"))]
+    impl core::fmt::Debug for FdDirStream {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_tuple("FdDirStream").field(&self.0).finish()
+        }
+    }
+
+    #[cfg(not(target_os = "redox"))]
+    unsafe impl Send for FdDirStream {}
+    #[cfg(not(target_os = "redox"))]
+    unsafe impl Sync for FdDirStream {}
+}
+
+pub use directory::{FdDirStream, RawDirEntry};

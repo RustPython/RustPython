@@ -387,18 +387,18 @@ pub fn symlink(
     }
 
     let mut result = unsafe { CreateSymbolicLinkW(dst_wide.as_ptr(), src_wide.as_ptr(), flags) };
-    if !result
+    if result == 0
         && HAS_UNPRIVILEGED_FLAG.load(Ordering::Relaxed)
         && unsafe { GetLastError() } == ERROR_INVALID_PARAMETER
     {
         let flags = flags & !SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
         result = unsafe { CreateSymbolicLinkW(dst_wide.as_ptr(), src_wide.as_ptr(), flags) };
-        if result || unsafe { GetLastError() } != ERROR_INVALID_PARAMETER {
+        if result != 0 || unsafe { GetLastError() } != ERROR_INVALID_PARAMETER {
             HAS_UNPRIVILEGED_FLAG.store(false, Ordering::Relaxed);
         }
     }
 
-    if result {
+    if result != 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())

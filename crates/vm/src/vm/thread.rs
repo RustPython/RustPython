@@ -574,7 +574,7 @@ pub fn current_thread_slot() -> Option<CurrentFrameSlot> {
 }
 
 /// Keep cached/orphaned slots alive until child repair permits Python drops.
-#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+#[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
 pub(crate) fn retain_cached_slots_after_fork(retained: &mut Vec<CurrentFrameSlot>) {
     INTERP_THREAD_SLOTS.with(|slots| retained.extend(slots.borrow().values().cloned()));
     CURRENT_THREAD_SLOT.with(|slot| retained.extend(slot.borrow().iter().cloned()));

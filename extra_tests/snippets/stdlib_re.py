@@ -154,3 +154,63 @@ def test_backtracking_restores_repeat_state():
 
 
 test_backtracking_restores_repeat_state()
+
+
+def test_subject_type_errors():
+    # The subject has to match the type of the pattern. Mixing the two kinds
+    # and passing something that is neither are reported differently.
+    class NoBuffer:
+        pass
+
+    class FailingBuffer:
+        def __buffer__(self, flags):
+            raise ValueError("no buffer")
+
+    str_on_bytes = "cannot use a string pattern on a bytes-like object"
+    bytes_on_str = "cannot use a bytes pattern on a string-like object"
+    neither = "expected string or bytes-like object, got '{}'"
+    # A memoryview with a step cannot be exported as a simple buffer.
+    stepped = memoryview(b"abcd")[::2]
+
+    cases = [
+        ("a", b"a", str_on_bytes),
+        ("a", bytearray(b"a"), str_on_bytes),
+        ("a", memoryview(b"a"), str_on_bytes),
+        (b"a", "a", bytes_on_str),
+        (b"a", "\xe9", bytes_on_str),
+    ]
+    for pattern in ("a", b"a"):
+        cases += [
+            (pattern, None, neither.format("NoneType")),
+            (pattern, 5, neither.format("int")),
+            (pattern, NoBuffer(), neither.format("NoBuffer")),
+            (pattern, FailingBuffer(), neither.format("FailingBuffer")),
+            (pattern, stepped, neither.format("memoryview")),
+            # Long type names are cut off after 200 bytes.
+            (pattern, type("A" * 200, (), {})(), neither.format("A" * 200)),
+            (pattern, type("A" * 201, (), {})(), neither.format("A" * 200)),
+            (pattern, type("\u20ac" * 67, (), {})(), neither.format("\u20ac" * 66)),
+        ]
+
+    for pattern, subject, message in cases:
+        compiled = re.compile(pattern)
+        for call in (
+            compiled.match,
+            compiled.fullmatch,
+            compiled.search,
+            compiled.findall,
+            compiled.finditer,
+            compiled.scanner,
+            compiled.split,
+            lambda subject: compiled.sub(pattern, subject),
+            lambda subject: compiled.subn(pattern, subject),
+        ):
+            try:
+                call(subject)
+            except TypeError as e:
+                assert str(e) == message, (pattern, subject, str(e))
+            else:
+                assert False, (pattern, subject, "TypeError not raised")
+
+
+test_subject_type_errors()

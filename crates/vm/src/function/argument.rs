@@ -425,7 +425,14 @@ impl FuncArgs {
                 // take_positional has just removed the failed argument, so N is
                 // nargs - remaining. Native receivers never enter FuncArgs.
                 let pos = nargs.saturating_sub(self.args.len());
-                return Err(e.into_exception(&arity, num_given, pos, callee, vm));
+                return Err(e.into_exception_with_parser(
+                    &arity,
+                    num_given,
+                    pos,
+                    callee,
+                    vm,
+                    T::FORCE_UNPACK_KEYWORDS,
+                ));
             }
         };
 
@@ -543,16 +550,15 @@ impl Callee {
     fn bad_argument(
         self,
         displayname: &str,
-        expected: &'static Py<PyType>,
+        expected: &str,
         or_none: bool,
         found: &PyObject,
         vm: &VirtualMachine,
     ) -> PyBaseExceptionRef {
-        let expected_ty = expected.slot_name();
         let expected = if or_none {
-            Cow::Owned(format!("{expected_ty} or None"))
+            Cow::Owned(format!("{expected} or None"))
         } else {
-            Cow::Borrowed(&*expected_ty)
+            Cow::Borrowed(expected)
         };
         let class = found.class();
         let found_ty = class.slot_name();
@@ -842,6 +848,15 @@ impl BindingShape {
             ));
         }
         let (name, parens) = call_form(callee.name, "function");
+        // Argument Clinic's zero-argument METH_METHOD wrapper checks both
+        // positional and keyword counts without entering UnpackKeywords.
+        if self.fixed == 0
+            && !self.var_positional
+            && !self.var_keyword
+            && (nargs != 0 || nkwargs != 0)
+        {
+            return Some(vm.new_type_error(format!("{name}{parens} takes no arguments")));
+        }
         if !self.anonymous_positional
             && !self.var_positional
             && !self.var_keyword
@@ -1064,6 +1079,15 @@ pub enum ArgumentError {
         found: PyObjectRef,
         name: Option<&'static str>,
     },
+    /// A Clinic converter's expected description need not name a Python type.
+    /// The original conversion error remains available to unnamed callers.
+    BadArgumentDescription {
+        expected: &'static str,
+        or_none: bool,
+        found: PyObjectRef,
+        name: Option<&'static str>,
+        fallback: PyBaseExceptionRef,
+    },
     /// An exception was raised while binding arguments to the function
     /// parameters.
     Exception(PyBaseExceptionRef),
@@ -1078,40 +1102,26 @@ impl From<PyBaseExceptionRef> for ArgumentError {
 impl ArgumentError {
     /// Attach the parameter name for get_displayname (`argument 'name'`).
     #[must_use]
-    pub fn with_argument_name(self, name: &'static str) -> Self {
-        match self {
-            Self::BadArgument {
-                expected,
-                or_none,
-                found,
-                ..
-            } => Self::BadArgument {
-                expected,
-                or_none,
-                found,
-                name: Some(name),
-            },
-            other => other,
+    pub fn with_argument_name(mut self, argument_name: &'static str) -> Self {
+        match &mut self {
+            Self::BadArgument { name, .. } | Self::BadArgumentDescription { name, .. } => {
+                *name = Some(argument_name);
+            }
+            _ => {}
         }
+        self
     }
 
     /// Mark `{expected}` as `X or None`.
     #[must_use]
-    pub(crate) fn with_or_none(self) -> Self {
-        match self {
-            Self::BadArgument {
-                expected,
-                found,
-                name,
-                ..
-            } => Self::BadArgument {
-                expected,
-                or_none: true,
-                found,
-                name,
-            },
-            other => other,
+    pub(crate) fn with_or_none(mut self) -> Self {
+        match &mut self {
+            Self::BadArgument { or_none, .. } | Self::BadArgumentDescription { or_none, .. } => {
+                *or_none = true
+            }
+            _ => {}
         }
+        self
     }
 
     pub fn into_exception(
@@ -1122,6 +1132,24 @@ impl ArgumentError {
         callee: Callee,
         vm: &VirtualMachine,
     ) -> PyBaseExceptionRef {
+        self.into_exception_with_parser(arity, num_given, pos, callee, vm, false)
+    }
+
+    fn into_exception_with_parser(
+        self,
+        arity: &RangeInclusive<usize>,
+        num_given: usize,
+        pos: usize,
+        callee: Callee,
+        vm: &VirtualMachine,
+        force_unpack_keywords: bool,
+    ) -> PyBaseExceptionRef {
+        // An explicitly selected UnpackKeywords wrapper is not METH_O,
+        // even with only one positional argument.
+        let displayname = |name| {
+            let meth_o = !force_unpack_keywords && *arity.start() == 1 && *arity.end() == 1;
+            get_displayname(name, pos, meth_o)
+        };
         match self {
             Self::TooFewArgs => callee.wrong_arity(arity, true, num_given, vm),
             Self::TooManyArgs => callee.wrong_arity(arity, false, num_given, vm),
@@ -1136,9 +1164,26 @@ impl ArgumentError {
                 if callee.name.is_none() || (name.is_none() && pos == 0) {
                     vm.new_downcast_type_error(expected, &found)
                 } else {
-                    let meth_o = *arity.start() == 1 && *arity.end() == 1;
-                    let displayname = get_displayname(name, pos, meth_o);
-                    callee.bad_argument(&displayname, expected, or_none, &found, vm)
+                    callee.bad_argument(
+                        &displayname(name),
+                        &expected.slot_name(),
+                        or_none,
+                        &found,
+                        vm,
+                    )
+                }
+            }
+            Self::BadArgumentDescription {
+                expected,
+                or_none,
+                found,
+                name,
+                fallback,
+            } => {
+                if callee.name.is_none() || (name.is_none() && pos == 0) {
+                    fallback
+                } else {
+                    callee.bad_argument(&displayname(name), expected, or_none, &found, vm)
                 }
             }
             Self::Exception(ex) => ex,
@@ -2226,6 +2271,17 @@ mod tests {
                     expected,
                 );
             }
+            // Conversion errors also use the parser convention, not arity.
+            type Str = crate::builtins::PyStrRef;
+            type WrappedStr = super::UnpackKeywords<Str>;
+            assert_eq!(
+                binding_error::<Str>(1, &[], true, vm),
+                "example() argument must be str, not None",
+            );
+            assert_eq!(
+                binding_error::<(WrappedStr,)>(1, &[], true, vm),
+                "example() argument 1 must be str, not None",
+            );
             let args = FuncArgs::new(vec![vm.ctx.none()], KwArgs::default());
             assert!(args.bind_for::<Wrapped>(vm, "example").is_ok());
             assert_eq!(

@@ -5,7 +5,7 @@
 //! can produce the same normalized text range.
 
 use ruff_python_ast::HasNodeIndex;
-use ruff_text_size::TextRange;
+use ruff_text_size::{Ranged, TextRange};
 use rustpython_compiler_core::{AstLocations, PositionEncoding, SourceFile, SourceLocationRange};
 
 /// NONE is a shared placeholder and can never identify semantic coordinates.
@@ -14,6 +14,24 @@ pub(crate) fn node_location(
     node: &impl HasNodeIndex,
 ) -> Option<SourceLocationRange> {
     locations.get(node.node_index().load().as_u32()?)
+}
+
+/// Identity of a parsed or synthetic AST node. A source range alone is
+/// insufficient because Python AST input can assign identical coordinates
+/// to different nodes.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct AstNodeKey {
+    range: TextRange,
+    node_index: Option<u32>,
+}
+
+impl AstNodeKey {
+    pub(crate) fn new(node: &(impl Ranged + HasNodeIndex)) -> Self {
+        Self {
+            range: node.range(),
+            node_index: node.node_index().load().as_u32(),
+        }
+    }
 }
 
 /// Navigation range and semantic coordinates must be saved/restored together.
@@ -36,6 +54,12 @@ impl CompilerSourceSpan {
             range,
             location: None,
         }
+    }
+}
+
+impl From<TextRange> for CompilerSourceSpan {
+    fn from(range: TextRange) -> Self {
+        Self::parsed(range)
     }
 }
 

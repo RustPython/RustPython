@@ -50,18 +50,21 @@ me = sys._current_frames()[threading.get_ident()]
 assert me is sys._getframe(), me
 
 stop = threading.Event()
-threads = [threading.Thread(target=worker, args=(stop,)) for _ in range(4)]
+threads = [threading.Thread(target=worker, args=(stop,), daemon=True) for _ in range(4)]
 for t in threads:
     t.start()
 
-deadline = time.time() + DURATION
+deadline = time.monotonic() + DURATION
 calls = 0
-while time.time() < deadline:
-    frames_are_sane(sys._current_frames())
-    calls += 1
-stop.set()
-for t in threads:
-    t.join()
+try:
+    while time.monotonic() < deadline:
+        frames_are_sane(sys._current_frames())
+        calls += 1
+finally:
+    stop.set()
+    for t in threads:
+        t.join(30)
+        assert not t.is_alive(), "frame worker did not finish"
 
 assert calls > 0, calls
 
@@ -76,17 +79,17 @@ seen = []
 def g456():
     seen.append(threading.get_ident())
     entered.set()
-    leave.wait()
+    assert leave.wait(30), "worker was not released"
 
 
 def f123():
     g456()
 
 
-t = threading.Thread(target=f123)
+t = threading.Thread(target=f123, daemon=True)
 t.start()
-entered.wait()
 try:
+    assert entered.wait(30), "worker did not enter g456"
     chain = []
     frame = sys._current_frames()[seen[0]]
     while frame is not None:
@@ -97,7 +100,8 @@ try:
     assert chain.index("g456") < chain.index("f123"), chain
 finally:
     leave.set()
-    t.join()
+    t.join(30)
+    assert not t.is_alive(), "worker did not finish"
 
 
 def release_deep_snapshot():
@@ -113,7 +117,7 @@ def release_deep_snapshot():
             recurse(n - 1)
         else:
             ready.set()
-            release.wait()
+            assert release.wait(30), "worker was not released"
 
     def inspect():
         frame = sys._current_frames()[worker.ident]
@@ -150,7 +154,7 @@ def foreign_locals(source, name):
     ready = threading.Event()
     hold = threading.Event()
     namespace = {"ready": ready, "hold": hold}
-    t = threading.Thread(target=exec, args=(source, namespace))
+    t = threading.Thread(target=exec, args=(source, namespace), daemon=True)
     t.start()
     try:
         assert ready.wait(30), "worker did not start"
@@ -188,32 +192,36 @@ assert values["i"] == 7, values
 step = threading.Event()
 go = threading.Event()
 done = threading.Event()
+finish = threading.Event()
 owned = []
 
 
 def worker_live_lineno():
     owned.append(sys._getframe())
     step.set()
-    go.wait()
+    assert go.wait(30), "worker was not released"
     done.set()
-    time.sleep(0.5)
+    assert finish.wait(30), "worker was not released"
 
 
-t = threading.Thread(target=worker_live_lineno)
+t = threading.Thread(target=worker_live_lineno, daemon=True)
 t.start()
-step.wait()
-time.sleep(0.1)
-f = sys._current_frames()[t.ident]
-while f.f_code.co_name != "worker_live_lineno":
-    f = f.f_back
-assert f is owned[0], (f, owned[0])
-l1 = f.f_lineno
-go.set()
-done.wait()
-time.sleep(0.1)
-l2 = f.f_lineno
-assert l1 != l2, (l1, l2)
-t.join()
+try:
+    assert step.wait(30), "worker did not start"
+    f = sys._current_frames()[t.ident]
+    while f.f_code.co_name != "worker_live_lineno":
+        f = f.f_back
+    assert f is owned[0], (f, owned[0])
+    l1 = f.f_lineno
+    go.set()
+    assert done.wait(30), "worker did not advance"
+    l2 = f.f_lineno
+    assert l1 != l2, (l1, l2)
+finally:
+    go.set()
+    finish.set()
+    t.join(30)
+    assert not t.is_alive(), "worker did not finish"
 
 
 # A still-running thread's frame reports its fast locals to another thread.
@@ -224,19 +232,21 @@ hold = threading.Event()
 def worker_locals():
     secret = 123
     ready.set()
-    hold.wait()
+    assert hold.wait(30), "worker was not released"
 
 
-t = threading.Thread(target=worker_locals)
+t = threading.Thread(target=worker_locals, daemon=True)
 t.start()
-ready.wait()
-time.sleep(0.05)
-f = sys._current_frames()[t.ident]
-while f.f_code.co_name != "worker_locals":
-    f = f.f_back
-assert f.f_locals.get("secret") == 123, f.f_locals
-hold.set()
-t.join()
+try:
+    assert ready.wait(30), "worker did not start"
+    f = sys._current_frames()[t.ident]
+    while f.f_code.co_name != "worker_locals":
+        f = f.f_back
+    assert f.f_locals.get("secret") == 123, f.f_locals
+finally:
+    hold.set()
+    t.join(30)
+    assert not t.is_alive(), "worker did not finish"
 
 
 # Looking at a running generator from another thread must not tie the
@@ -264,7 +274,7 @@ ready = threading.Event()
 hold = threading.Event()
 tokens = []
 generators = []
-t = threading.Thread(target=resume_once)
+t = threading.Thread(target=resume_once, daemon=True)
 t.start()
 try:
     assert ready.wait(30), "generator did not start"

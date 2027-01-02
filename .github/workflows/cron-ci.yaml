@@ -14,7 +14,7 @@ on:
       - .github/workflows/cron-ci.yaml
 
 env:
-  CARGO_ARGS: --no-default-features --features stdlib,importlib,stdio,encodings,ssl-rustls-aws-lc,jit,host_env,doc,ucd_3_2_0
+  CARGO_ARGS: --no-default-features --features stdlib,importlib,stdio,encodings,ssl-rustls-aws-lc,jit,host_env,fork,doc,ucd_3_2_0
 
 jobs:
   # codecov collects code coverage data from the rust tests, python snippets and python test suite.
@@ -33,7 +33,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-llvm-cov
 
@@ -42,7 +42,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get -y install lcov
 
       - name: Run cargo-llvm-cov with Rust tests.
-        run: cargo llvm-cov --no-report --workspace --exclude rustpython_wasm --exclude rustpython-venvlauncher --exclude rustpython-capi --verbose --no-default-features --features stdlib,importlib,stdio,encodings,ssl-rustls-aws-lc,jit,host_env,doc,ucd_3_2_0
+        run: cargo llvm-cov --no-report --workspace --exclude rustpython_wasm --exclude rustpython-venvlauncher --exclude rustpython-capi --verbose --no-default-features --features stdlib,importlib,stdio,encodings,ssl-rustls-aws-lc,jit,host_env,fork,doc,ucd_3_2_0
 
       - name: Run cargo-llvm-cov with Python snippets.
         run: python scripts/cargo-llvm-cov.py
@@ -51,7 +51,7 @@ jobs:
       - name: Run cargo-llvm-cov with Python test suite.
         id: python-suite
         # One worker at a time, with a fresh process for each test module.
-        run: cargo llvm-cov --no-report run -- -m test -j 1 -u all --slowest --fail-env-changed
+        run: cargo llvm-cov --no-report run --features fork -- -m test -j 1 -u all --slowest --fail-env-changed
         continue-on-error: true
 
       - name: Prepare code coverage data
@@ -59,7 +59,7 @@ jobs:
 
       - name: Upload to Codecov
         if: ${{ github.event_name != 'pull_request' }}
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: ./codecov.lcov
 
@@ -80,7 +80,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: build rustpython
-        run: cargo build --release --verbose
+        run: cargo build --release --verbose --features fork
 
       - name: collect tests data
         run: target/release/rustpython extra_tests/jsontests.py
@@ -117,7 +117,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
 
       - name: build rustpython
-        run: cargo build --release --verbose --features sqlite
+        run: cargo build --release --verbose --features sqlite,fork
 
       - name: Collect what is left data
         run: python -I scripts/whats_left.py --rustpython target/release/rustpython > whats_left.temp

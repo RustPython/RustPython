@@ -488,7 +488,6 @@ pub fn warn_resource(
 /// Emit a ResourceWarning during finalization. Like the CPython fileio and
 /// scandir finalizers, report Warning failures as unraisable and discard other
 /// errors, which can occur while the warnings machinery is shutting down.
-#[cfg(feature = "host_io")]
 pub(crate) fn warn_unclosed_resource(
     kind: &str,
     source: &PyObject,

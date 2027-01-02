@@ -1,11 +1,11 @@
 /*
  * I/O core tools.
  */
-pub(crate) use _io::module_def;
 #[cfg(all(not(feature = "host_env"), feature = "stdio", not(native_host_io)))]
 pub(crate) use _io::new_sandbox_stdin_raw;
+pub(crate) use _io::{bytesio_buffer_owner, module_def};
 
-#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+#[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
 pub(crate) use _io::reinit_std_streams_after_fork;
 
 cfg_select! {
@@ -168,7 +168,9 @@ mod _io {
             PyMemoryView, PyStr, PyStrRef, PyTuple, PyTupleRef, PyType, PyTypeRef, PyUtf8Str,
             PyUtf8StrRef,
         },
+        bytes_inner::BytesJoin,
         class::StaticType,
+        codecs::PyCodec,
         common::lock::{
             PyMappedThreadMutexGuard, PyRwLock, PyRwLockReadGuard, PyRwLockWriteGuard,
             PyThreadMutex, PyThreadMutexGuard,
@@ -177,19 +179,20 @@ mod _io {
         convert::ToPyObject,
         exceptions::nul_char_error,
         function::{
-            ArgBytesLike, ArgCInt, ArgContiguousBytesLike, ArgIndex, ArgIntoBool, ArgIterable,
-            ArgMemoryBuffer, ArgNulFreeStr, ArgumentError, Either, FromArgs, FsPath, FuncArgs,
-            IntoFuncArgs, OptionalArg, OptionalOption, Param, PosArgs, PySetterValue, PySsize,
+            ArgBytesLike, ArgCInt, ArgContiguousBytesLike, ArgIndex, ArgIntoBool, ArgMemoryBuffer,
+            ArgNulFreeStr, ArgumentError, Either, FromArgs, FsPath, FuncArgs, IntoFuncArgs,
+            OptionalArg, OptionalOption, Param, PosArgs, PyMethodFlags, PySetterValue, PySsize,
+            UnpackKeywords,
         },
         object::{Traverse, TraverseFn},
         protocol::{
             BufferDescriptor, BufferMethods, BufferResizeGuard, PyBuffer, PyIterReturn, VecBuffer,
         },
         recursion::ReprGuard,
-        types::{Callable, Constructor, DefaultConstructor, Destructor, IterNext, Iterable},
+        types::{AsBuffer, Callable, Constructor, IterNext, Iterable, SelfIter},
         vm::VirtualMachine,
     };
-    use alloc::borrow::Cow;
+    use alloc::{borrow::Cow, collections::TryReserveError};
     use bstr::ByteSlice;
     use core::{
         hint::cold_path,
@@ -302,11 +305,8 @@ mod _io {
             .upcast()
     }
 
-    fn _unsupported<T>(vm: &VirtualMachine, zelf: &PyObject, operation: &str) -> PyResult<T> {
-        Err(new_unsupported_operation(
-            format!("{}.{}() not supported", zelf.class().name(), operation),
-            vm,
-        ))
+    fn _unsupported<T>(vm: &VirtualMachine, operation: &str) -> PyResult<T> {
+        Err(new_unsupported_operation(operation.to_owned(), vm))
     }
 
     #[derive(Clone, Copy, FromArgs)]
@@ -382,8 +382,17 @@ mod _io {
     // IOBase and TextIOWrapper spell the same zero default symbolically.
     #[derive(FromArgs)]
     struct SeekWhenceArg {
-        #[pyarg(positional, default, py_default = "os.SEEK_SET")]
-        whence: i32,
+        #[pyarg(positional, default = ArgCInt::from(0), py_default = "os.SEEK_SET")]
+        whence: ArgCInt,
+    }
+
+    #[derive(FromArgs)]
+    #[allow(dead_code)]
+    struct AbstractSeekArgs {
+        #[pyarg(positional)]
+        offset: ArgCInt,
+        #[pyarg(flatten)]
+        whence: SeekWhenceArg,
     }
 
     #[derive(FromArgs)]
@@ -413,7 +422,6 @@ mod _io {
         pos: Option<PyObjectRef>,
     }
 
-    #[cfg(feature = "host_io")]
     #[derive(FromArgs)]
     pub(super) struct ObjLen {
         #[pyarg(positional, optional)]
@@ -463,9 +471,16 @@ mod _io {
         cursor: Cursor<T>,
     }
 
+    fn try_copy_memory_bytes(bytes: &[u8]) -> Result<Vec<u8>, TryReserveError> {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(bytes.len())?;
+        copy.extend_from_slice(bytes);
+        Ok(copy)
+    }
+
     impl BufferedIO {
-        fn getvalue(&self) -> Vec<u8> {
-            self.cursor.clone().into_inner()
+        fn getvalue(&self) -> Result<Vec<u8>, TryReserveError> {
+            try_copy_memory_bytes(self.cursor.get_ref())
         }
 
         fn truncate(&mut self, pos: Option<usize>) -> usize {
@@ -484,15 +499,32 @@ mod _io {
             self.cursor.seek(seek)
         }
 
-        //Read k bytes from the object and return.
-        fn read(&mut self, bytes: Option<usize>) -> Option<Vec<u8>> {
-            let pos = self.cursor.position().to_usize()?;
-            let avail_slice = self.cursor.get_ref().as_ref().get(pos..)?;
-            // if we don't specify the number of bytes, or it's too big, give the whole rest of the slice
-            let n = bytes.map_or(avail_slice.len(), |n| core::cmp::min(n, avail_slice.len()));
-            let b = avail_slice[..n].to_vec();
+        fn available(&self, size: Option<usize>) -> &[u8] {
+            let Some(available) = self
+                .cursor
+                .position()
+                .to_usize()
+                .and_then(|pos| self.cursor.get_ref().as_ref().get(pos..))
+            else {
+                return &[];
+            };
+            &available[..size.map_or(available.len(), |n| n.min(available.len()))]
+        }
+
+        // CPython's memory streams advance the position before allocating the
+        // result. Never index beyond the buffer when the stream is overseeked.
+        fn read_slice(&mut self, size: Option<usize>) -> &[u8] {
+            let n = self.available(size).len();
+            if n == 0 {
+                return &[];
+            }
+            let pos = self.cursor.position() as usize;
             self.cursor.set_position((pos + n) as u64);
-            Some(b)
+            &self.cursor.get_ref().as_ref()[pos..pos + n]
+        }
+
+        fn read(&mut self, size: Option<usize>) -> Result<Vec<u8>, TryReserveError> {
+            try_copy_memory_bytes(self.read_slice(size))
         }
 
         const fn tell(&self) -> u64 {
@@ -509,38 +541,25 @@ mod _io {
             byte: u8,
             vm: &VirtualMachine,
         ) -> PyResult<Vec<u8>> {
-            let size = match size {
-                None => {
-                    let mut buf: Vec<u8> = Vec::new();
-                    self.cursor
-                        .read_until(byte, &mut buf)
-                        .map_err(|err| os_err(vm, err))?;
-                    return Ok(buf);
-                }
-                Some(0) => {
-                    return Ok(Vec::new());
-                }
-                Some(size) => size,
-            };
-
-            let available = {
-                // For Cursor, fill_buf returns all of the remaining data unlike other BufReads which have outer reading source.
-                // Unless we add other data by write, there will be no more data.
-                let buf = self.cursor.fill_buf().map_err(|err| os_err(vm, err))?;
-                if size < buf.len() { &buf[..size] } else { buf }
-            };
-            let buf = match available.find_byte(byte) {
-                Some(i) => available[..=i].to_vec(),
-                _ => available.to_vec(),
-            };
-            self.cursor.consume(buf.len());
-            Ok(buf)
+            let available = self.available(size);
+            let len = available.find_byte(byte).map_or(available.len(), |i| i + 1);
+            self.read(Some(len)).map_err(|_| vm.no_memory_error())
         }
     }
 
     fn check_closed(file: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-        if file_closed(file, vm)? {
-            Err(io_closed_error(vm))
+        // IOBase consults an optional derived closed attribute. Unlike the
+        // native buffered/raw checks, an absent attribute is not an error.
+        let closed = if let Some(closed) = native_file_closed(file, vm) {
+            closed
+        } else {
+            vm.get_attribute_opt(file, "closed")?
+                .map(|closed| closed.try_to_bool(vm))
+                .transpose()?
+                .unwrap_or(false)
+        };
+        if closed {
+            Err(vm.new_value_error("I/O operation on closed file."))
         } else {
             Ok(())
         }
@@ -578,18 +597,24 @@ mod _io {
     pub(super) struct _IOBase;
 
     #[pyclass(
-        with(IterNext, Iterable, Destructor),
+        with(IterNext, Iterable),
         flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE)
     )]
     impl _IOBase {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
+        #[pymethod]
         fn seek(
-            zelf: PyObjectRef,
-            _offset: PyObjectRef,
-            _whence: SeekWhenceArg,
+            _zelf: PyObjectRef,
+            _args: UnpackKeywords<AbstractSeekArgs>,
             vm: &VirtualMachine,
         ) -> PyResult {
-            _unsupported(vm, &zelf, "seek")
+            _unsupported(vm, "seek")
         }
 
         #[pymethod]
@@ -598,13 +623,17 @@ mod _io {
         }
 
         #[pymethod]
-        fn truncate(zelf: PyObjectRef, _pos: IgnoredPos, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "truncate")
+        fn truncate(
+            _zelf: PyObjectRef,
+            _pos: UnpackKeywords<IgnoredPos>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "truncate")
         }
 
         #[pymethod]
-        fn fileno(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "fileno")
+        fn fileno(_zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            _unsupported(vm, "fileno")
         }
 
         #[pymethod]
@@ -688,6 +717,8 @@ mod _io {
                 if bytes.is_empty() {
                     break;
                 }
+                res.try_reserve(bytes.len())
+                    .map_err(|_| vm.no_memory_error())?;
                 res.extend_from_slice(bytes);
                 if bytes.ends_with(b"\n") {
                     break;
@@ -703,27 +734,40 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<PyListRef> {
             let hint = hint.hint.unwrap_or(-1);
+            let lines = vm.ctx.new_list(Vec::new());
             if hint <= 0 {
                 // Like CPython, extend a list from the stream itself so
                 // that its length hint is consulted after obtaining the iterator.
-                let lines = vm.ctx.new_list(Vec::new());
                 lines.extend(instance, vm)?;
                 return Ok(lines);
             }
-            let hint = hint as usize;
-            let mut ret = Vec::new();
-            let it = ArgIterable::<PyObjectRef>::try_from_object(vm, instance)?;
-            let mut full_len = 0;
-            for line in it.iter(vm)? {
+            let mut remaining = hint as usize;
+            for line in instance.get_iter(vm)?.into_iter::<PyObjectRef>(vm) {
                 let line = line?;
-                let line_len = line.length(vm)?;
-                ret.push(line);
-                full_len += line_len;
-                if full_len > hint {
+                // Exact immutable line types need no Python length callback.
+                // Move their owned reference into the list without cloning it
+                // solely for the native length operation.
+                let native_len = if let Some(bytes) = line.downcast_ref_if_exact::<PyBytes>(vm) {
+                    Some(bytes.as_bytes().len())
+                } else {
+                    line.downcast_ref_if_exact::<PyStr>(vm)
+                        .map(|text| text.char_len())
+                };
+                let line_len = if let Some(len) = native_len {
+                    lines.append(line, vm)?;
+                    len
+                } else {
+                    // CPython appends before invoking an arbitrary __len__.
+                    // A Python callback must observe the real result list.
+                    lines.append(line.clone(), vm)?;
+                    line.length(vm)?
+                };
+                if line_len > remaining {
                     break;
                 }
+                remaining -= line_len;
             }
-            Ok(vm.ctx.new_list(ret))
+            Ok(lines)
         }
 
         #[pymethod]
@@ -773,23 +817,6 @@ mod _io {
         fn check_seekable(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
             check_stream_capability(&zelf, "seekable", vm)?;
             Ok(true)
-        }
-    }
-
-    impl Destructor for _IOBase {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            // C-level IO types (FileIO, Buffered*, TextIOWrapper) have their own
-            // slot_del that calls iobase_finalize with proper _finalizing flag
-            // and _dealloc_warn chain. This base fallback is only reached by
-            // Python-level subclasses, where we silently discard close() errors
-            // to avoid surfacing unraisable from partially initialized objects.
-            let _ = vm.call_method(zelf, "close", ());
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
         }
     }
 
@@ -933,7 +960,7 @@ mod _io {
     }
 
     // Restricted stdio inherits only the existing standard-input stream,
-    // with no FileIO constructor and no ownership of the host descriptor.
+    // without constructing FileIO or taking ownership of the host descriptor.
     #[cfg(all(not(feature = "host_env"), feature = "stdio", not(native_host_io)))]
     #[pyclass(no_attr, name = "_SandboxStdinRaw", base = _RawIOBase)]
     #[derive(Debug, Default)]
@@ -1000,25 +1027,32 @@ mod _io {
     #[repr(transparent)]
     struct _BufferedIOBase(_IOBase);
 
-    #[pyclass(flags(BASETYPE, HAS_WEAKREF))]
+    #[pyclass(flags(BASETYPE, HAS_WEAKREF, HEAPTYPE))]
     impl _BufferedIOBase {
         #[pymethod]
-        fn read(zelf: PyObjectRef, _size: IgnoredSize, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "read")
+        fn read(
+            _zelf: PyObjectRef,
+            _size: UnpackKeywords<IgnoredSize>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "read")
         }
 
         #[pymethod]
-        fn read1(zelf: PyObjectRef, _size: IgnoredSize, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "read1")
+        fn read1(
+            _zelf: PyObjectRef,
+            _size: UnpackKeywords<IgnoredSize>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "read1")
         }
 
         fn _readinto(
             zelf: &PyObject,
-            buf_obj: &PyObject,
+            b: ArgMemoryBuffer,
             method: &str,
             vm: &VirtualMachine,
         ) -> PyResult<usize> {
-            let b = ArgMemoryBuffer::try_from_borrowed_object(vm, buf_obj)?;
             let requested = b.len();
             let data = read_result_as_bytes(vm.call_method(zelf, method, (requested,))?, vm)?;
             let data = data.as_bytes();
@@ -1034,29 +1068,33 @@ mod _io {
         #[pymethod]
         fn readinto(
             zelf: PyObjectRef,
-            buffer: PyObjectRef,
+            buffer: ArgMemoryBuffer,
             vm: &VirtualMachine,
         ) -> PyResult<usize> {
-            Self::_readinto(&zelf, &buffer, "read", vm)
+            Self::_readinto(&zelf, buffer, "read", vm)
         }
 
         #[pymethod]
         fn readinto1(
             zelf: PyObjectRef,
-            buffer: PyObjectRef,
+            buffer: ArgMemoryBuffer,
             vm: &VirtualMachine,
         ) -> PyResult<usize> {
-            Self::_readinto(&zelf, &buffer, "read1", vm)
+            Self::_readinto(&zelf, buffer, "read1", vm)
         }
 
         #[pymethod]
-        fn write(zelf: PyObjectRef, _b: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "write")
+        fn write(
+            _zelf: PyObjectRef,
+            _b: UnpackKeywords<PyObjectRef>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "write")
         }
 
         #[pymethod]
-        fn detach(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "detach")
+        fn detach(_zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            _unsupported(vm, "detach")
         }
     }
 
@@ -1067,31 +1105,47 @@ mod _io {
     #[repr(transparent)]
     struct _TextIOBase(_IOBase);
 
-    #[pyclass(flags(BASETYPE, HAS_WEAKREF))]
+    #[pyclass(flags(BASETYPE, HAS_WEAKREF, HEAPTYPE))]
     impl _TextIOBase {
         #[pymethod]
-        fn read(zelf: PyObjectRef, _size: IgnoredSize, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "read")
+        fn read(
+            _zelf: PyObjectRef,
+            _size: UnpackKeywords<IgnoredSize>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "read")
         }
 
         #[pymethod]
-        fn write(zelf: PyObjectRef, _s: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "write")
+        fn write(
+            _zelf: PyObjectRef,
+            _s: UnpackKeywords<ArgNulFreeStr>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "write")
         }
 
         #[pymethod]
-        fn truncate(zelf: PyObjectRef, _pos: IgnoredPos, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "truncate")
+        fn truncate(
+            _zelf: PyObjectRef,
+            _pos: UnpackKeywords<IgnoredPos>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "truncate")
         }
 
         #[pymethod]
-        fn readline(zelf: PyObjectRef, _size: IgnoredSize, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "readline")
+        fn readline(
+            _zelf: PyObjectRef,
+            _size: UnpackKeywords<IgnoredSize>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
+            _unsupported(vm, "readline")
         }
 
         #[pymethod]
-        fn detach(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            _unsupported(vm, &zelf, "detach")
+        fn detach(_zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            _unsupported(vm, "detach")
         }
 
         #[pygetset]
@@ -1144,6 +1198,25 @@ mod _io {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BufferedState {
+        Uninitialized,
+        Ready,
+        Detached,
+    }
+
+    impl BufferedState {
+        fn check_ready(self, vm: &VirtualMachine) -> PyResult<()> {
+            match self {
+                Self::Ready => Ok(()),
+                Self::Uninitialized => {
+                    Err(vm.new_value_error("I/O operation on uninitialized object"))
+                }
+                Self::Detached => Err(vm.new_value_error("raw stream has been detached")),
+            }
+        }
+    }
+
     type RawCell = crate::object::PyAtomicRef<Option<PyObject>>;
 
     enum RawWrite {
@@ -1183,6 +1256,7 @@ mod _io {
     #[derive(Debug, Default)]
     struct BufferedData {
         flags: BufferedFlags,
+        init_epoch: u64,
         abs_pos: Offset,
         buffer: Vec<u8>,
         pos: Offset,
@@ -1369,6 +1443,12 @@ mod _io {
         }
 
         fn cache_raw_position(&mut self, raw: &PyObject, vm: &VirtualMachine) -> PyResult<Offset> {
+            let offset = Self::raw_position(raw, vm)?;
+            self.abs_pos = offset;
+            Ok(offset)
+        }
+
+        fn raw_position(raw: &PyObject, vm: &VirtualMachine) -> PyResult<Offset> {
             let ret = vm.call_method(raw, "tell", ())?;
             let offset = get_offset(&ret, vm)?;
             if offset < 0 {
@@ -1376,7 +1456,6 @@ mod _io {
                     vm.new_os_error(format!("Raw stream returned invalid position {offset}"))
                 );
             }
-            self.abs_pos = offset;
             Ok(offset)
         }
 
@@ -1761,15 +1840,45 @@ mod _io {
                 self.flush_rewind(raw, vm)?;
             }
 
-            let readall = vm
-                .get_str_method(self.raw_owned(raw, vm)?, "readall")
-                .transpose()?;
+            self.reset_read();
+
+            // _bufferedreader_read_all uses PyObject_GetOptionalAttr, not
+            // special-method lookup: honor instance attributes and __getattribute__.
+            let readall = vm.get_attribute_opt(&*self.raw_owned(raw, vm)?, "readall")?;
             if let Some(readall) = readall {
-                let res = readall.call((), vm)?;
-                let res = <Option<PyBytesRef>>::try_from_object(vm, res)?;
+                let result = readall.call((), vm);
+                // CPython releases the bound callable before checking its result.
+                drop(readall);
+                let res = result?;
+                let res = if vm.is_none(&res) {
+                    None
+                } else {
+                    Some(
+                        res.downcast::<PyBytes>()
+                            .map_err(|_| vm.new_type_error("readall() should return bytes"))?,
+                    )
+                };
                 let ret = if let Some(mut data) = data {
                     if let Some(bytes) = res {
-                        data.extend_from_slice(bytes.as_bytes());
+                        // PyBytes_Concat obtains a simple buffer even from a
+                        // bytes subclass. Exact bytes need no Python callback.
+                        if bytes.class().is(vm.ctx.types.bytes_type) {
+                            data.try_reserve_exact(bytes.as_bytes().len())
+                                .map_err(|_| vm.no_memory_error())?;
+                            data.extend_from_slice(bytes.as_bytes());
+                        } else {
+                            let buf = ArgBytesLike::try_from_borrowed_object(vm, bytes.as_object())
+                                .map_err(|_| {
+                                    vm.new_type_error(format!(
+                                        "can't concat {} to bytes",
+                                        bytes.class().slot_name()
+                                    ))
+                                })?;
+                            let buf = buf.borrow_buf();
+                            data.try_reserve_exact(buf.len())
+                                .map_err(|_| vm.no_memory_error())?;
+                            data.extend_from_slice(&buf);
+                        }
                     }
                     Some(PyBytes::from(data).into_ref(&vm.ctx))
                 } else {
@@ -1778,39 +1887,44 @@ mod _io {
                 return Ok(ret);
             }
 
-            let mut chunks = Vec::new();
-
-            let mut read_size = 0;
+            // CPython retains each chunk until PyBytes_Join, which may call
+            // a bytes subclass's buffer protocol and return a single exact
+            // bytes object unchanged.
+            let mut chunks: Vec<PyObjectRef> = Vec::new();
+            if let Some(data) = data {
+                chunks.try_reserve(1).map_err(|_| vm.no_memory_error())?;
+                chunks.push(vm.ctx.new_bytes(data).into());
+            }
             loop {
-                // Loop with EINTR handling (PEP 475)
-                let read_data = loop {
-                    let res = vm.call_method(self.check_init(raw, vm)?, "read", ());
-                    match trap_eintr(res, vm)? {
-                        Some(val) => break val,
-                        None => continue,
-                    }
+                // Unlike raw readinto(), the read-all fallback calls the
+                // Python read() method directly and propagates its exceptions.
+                let read_data = vm.call_method(self.check_init(raw, vm)?, "read", ())?;
+                let read_data = if vm.is_none(&read_data) {
+                    None
+                } else {
+                    Some(read_result_as_bytes(read_data, vm)?)
                 };
-                let read_data = <Option<PyBytesRef>>::try_from_object(vm, read_data)?;
 
                 match read_data {
                     Some(b) if !b.as_bytes().is_empty() => {
                         let l = b.as_bytes().len();
-                        read_size += l;
                         if self.abs_pos != -1 {
                             self.abs_pos += l as Offset;
                         }
-                        chunks.push(b);
+                        chunks.try_reserve(1).map_err(|_| vm.no_memory_error())?;
+                        chunks.push(b.into());
                     }
                     read_data => {
-                        let ret = if data.is_none() && read_size == 0 {
+                        let ret = if chunks.is_empty() {
                             read_data
                         } else {
-                            let mut data = data.unwrap_or_default();
-                            data.reserve(read_size);
-                            for bytes in &chunks {
-                                data.extend_from_slice(bytes.as_bytes())
-                            }
-                            Some(PyBytes::from(data).into_ref(&vm.ctx))
+                            let items = BytesJoin::new(vm.ctx.new_tuple(chunks).into(), vm)?;
+                            let joined = if let Some(only) = items.single_bytes(vm) {
+                                only
+                            } else {
+                                vm.ctx.new_bytes(items.join(0, || (&[][..]).into(), vm)?)
+                            };
+                            Some(joined)
                         };
                         break Ok(ret);
                     }
@@ -1971,31 +2085,14 @@ mod _io {
 
     pub(super) fn repr_file_obj_name(
         obj: &PyObject,
+        name: &PyObject,
+        type_name: &str,
         vm: &VirtualMachine,
-    ) -> PyResult<Option<PyStrRef>> {
-        let name = match obj.get_attr("name", vm) {
-            Ok(name) => Some(name),
-            Err(e)
-                if e.fast_isinstance(vm.ctx.exceptions.attribute_error)
-                    || e.fast_isinstance(vm.ctx.exceptions.value_error) =>
-            {
-                None
-            }
-            Err(e) => return Err(e),
+    ) -> PyResult<PyStrRef> {
+        let Some(_guard) = ReprGuard::enter(vm, obj) else {
+            return Err(vm.new_runtime_error(format!("reentrant call inside {type_name}.__repr__")));
         };
-        match name {
-            Some(name) => {
-                if let Some(_guard) = ReprGuard::enter(vm, obj) {
-                    name.repr(vm).map(Some)
-                } else {
-                    Err(vm.new_runtime_error(format!(
-                        "reentrant call inside {}.__repr__",
-                        obj.class().slot_name()
-                    )))
-                }
-            }
-            None => Ok(None),
-        }
+        name.repr(vm)
     }
 
     #[cfg(feature = "threading")]
@@ -2068,10 +2165,20 @@ mod _io {
 
         fn data(&self) -> &PyThreadMutex<BufferedData>;
         fn raw_cell(&self) -> &RawCell;
+        fn init_state(&self) -> &AtomicCell<BufferedState>;
         fn buffer_released(&self) -> &AtomicBool;
         fn finalizing(&self) -> &AtomicBool;
 
         fn lock(&self, vm: &VirtualMachine) -> PyResult<PyThreadMutexGuard<'_, BufferedData>> {
+            let data = self.lock_unchecked(vm)?;
+            self.init_state().load().check_ready(vm)?;
+            Ok(data)
+        }
+
+        fn lock_unchecked(
+            &self,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyThreadMutexGuard<'_, BufferedData>> {
             #[cfg(feature = "threading")]
             if vm.state.finalizing.load(Ordering::Acquire) {
                 return shutdown_io_lock(
@@ -2097,45 +2204,85 @@ mod _io {
             BufferSize { buffer_size }: BufferSize,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            let mut data = self.lock(vm)?;
-            self.raw_cell().store(None);
-            data.flags.remove(BufferedFlags::DETACHED);
+            // CHECK_INITIALIZED is independent of the raw member: failed
+            // capability checks retain the old raw stream, and failures after
+            // publishing the new one retain that new stream.
+            {
+                let mut data = self.lock_unchecked(vm)?;
+                self.init_state().store(BufferedState::Uninitialized);
+                data.init_epoch = data.init_epoch.wrapping_add(1);
+                data.flags.remove(BufferedFlags::DETACHED);
+            }
 
+            // Capability checks can call back into the object or even
+            // initialize it recursively. Do not hold the data lock across them.
             if Self::SEEKABLE {
                 check_stream_capability(&raw, "seekable", vm)?;
             }
             if Self::READABLE {
-                data.flags.insert(BufferedFlags::READABLE);
                 check_stream_capability(&raw, "readable", vm)?;
             }
             if Self::WRITABLE {
-                data.flags.insert(BufferedFlags::WRITABLE);
                 check_stream_capability(&raw, "writable", vm)?;
             }
 
-            if buffer_size <= 0 {
-                return Err(vm.new_value_error("buffer size must be strictly positive"));
-            }
-            let buffer_size = buffer_size as usize;
+            let (previous, state, epoch) = {
+                let mut data = self.lock_unchecked(vm)?;
+                let state = self.init_state().swap(BufferedState::Uninitialized);
+                data.flags.remove(BufferedFlags::DETACHED);
+                data.init_epoch = data.init_epoch.wrapping_add(1);
+                (self.raw_cell().store(Some(raw)), state, data.init_epoch)
+            };
+            // Release the previous raw stream outside the data lock.
+            drop(previous);
 
-            data.buffer = vm.new_zeroed_bytes(buffer_size)?;
-            self.buffer_released().store(false, Ordering::Release);
-
-            // CPython's _buffered_init seeds the absolute position if the
-            // raw stream can tell, without making that a condition of init.
-            let _ = data.cache_raw_position(&raw, vm);
-
-            if Self::READABLE {
+            let raw = {
+                let mut data = self.lock_unchecked(vm)?;
+                // Releasing the previous owner can run Python. A more recent
+                // initialization must not have its state replaced here.
+                if data.init_epoch != epoch {
+                    return self.init_state().load().check_ready(vm);
+                }
+                let current_state = self.init_state().swap(BufferedState::Uninitialized);
+                if buffer_size <= 0 {
+                    return Err(vm.new_value_error("buffer size must be strictly positive"));
+                }
+                data.buffer = vm.new_zeroed_bytes(buffer_size as usize)?;
+                self.buffer_released().store(false, Ordering::Release);
+                data.flags.set(BufferedFlags::READABLE, Self::READABLE);
+                data.flags.set(BufferedFlags::WRITABLE, Self::WRITABLE);
                 data.reset_read();
-            }
-            if Self::WRITABLE {
                 data.reset_write();
-            }
-            if Self::SEEKABLE {
                 data.pos = 0;
-            }
+                // A nested initialization may have completed in a capability
+                // callback. Its ready state remains visible to tell().
+                if state == BufferedState::Ready || current_state == BufferedState::Ready {
+                    self.init_state().store(BufferedState::Ready);
+                }
+                data.raw_owned(self.raw_cell(), vm)?
+            };
 
-            self.raw_cell().store(Some(raw));
+            // _buffered_init probes tell() after publishing raw, still before
+            // the first successful initialization becomes ready.
+            let position = BufferedData::raw_position(&raw, vm);
+
+            let mut data = self.lock_unchecked(vm)?;
+            // tell() may have initialized this stream again, on this or
+            // another thread. Do not commit a stale position or mark a newer
+            // failed initialization as ready.
+            if data.init_epoch != epoch {
+                return self.init_state().load().check_ready(vm);
+            }
+            if let Ok(position) = position {
+                data.abs_pos = position;
+            }
+            data.reset_read();
+            data.reset_write();
+            data.pos = 0;
+            // A tell callback can have reinitialized or detached the stream.
+            // Never publish a ready buffer without a raw owner.
+            data.check_init(self.raw_cell(), vm)?;
+            self.init_state().store(BufferedState::Ready);
 
             Ok(())
         }
@@ -2187,7 +2334,11 @@ mod _io {
         }
 
         #[pymethod]
-        fn truncate(zelf: PyRef<Self>, pos: ObjPos, vm: &VirtualMachine) -> PyResult {
+        fn truncate(
+            zelf: PyRef<Self>,
+            UnpackKeywords(pos): UnpackKeywords<ObjPos>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             let pos = pos.pos.unwrap_or_else(|| vm.ctx.none());
             // Like seek, check closed before locking: raw.closed may query
             // this buffer while it is preparing the operation.
@@ -2220,6 +2371,8 @@ mod _io {
             vm.call_method(zelf.as_object(), "flush", ())?;
             let mut data = zelf.lock(vm)?;
             data.flags.insert(BufferedFlags::DETACHED);
+            data.init_epoch = data.init_epoch.wrapping_add(1);
+            zelf.init_state().store(BufferedState::Detached);
             zelf.raw_cell()
                 .store(None)
                 .ok_or_else(|| vm.new_value_error("raw stream has been detached"))
@@ -2235,7 +2388,9 @@ mod _io {
         /// while readinto holds that lock. RawCell supplies an owned reference
         /// without borrowing the mutable BufferedData used by the active read.
         fn get_raw_unlocked(&self, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+            self.init_state().load().check_ready(vm)?;
             if let Some(raw) = self.raw_cell().load_owned() {
+                self.init_state().load().check_ready(vm)?;
                 return Ok(raw);
             }
             // Keep the distinct detached/uninitialized diagnostics. Retry the
@@ -2288,6 +2443,7 @@ mod _io {
             #[cfg(not(feature = "threading"))]
             let finalizing = false;
             if !finalizing && let Ok(data) = self.data().try_lock() {
+                self.init_state().load().check_ready(vm)?;
                 let raw = data.check_init(self.raw_cell(), vm)?;
                 if invalid_size {
                     return Err(invalid_size_error());
@@ -2361,14 +2517,20 @@ mod _io {
 
         #[pyslot]
         fn slot_repr(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyRef<PyStr>> {
-            let name_repr = repr_file_obj_name(zelf, vm)?;
-            let cls = zelf.class();
-            let slot_name = cls.slot_name();
-            let repr = if let Some(name_repr) = name_repr {
-                format!("<{slot_name} name={name_repr}>")
-            } else {
-                format!("<{slot_name}>")
+            let name = match vm.get_attribute_opt(zelf, "name") {
+                Ok(name) => name,
+                // CPython ignores ValueError from a detached raw stream.
+                Err(err) if err.fast_isinstance(vm.ctx.exceptions.value_error) => None,
+                Err(err) => return Err(err),
             };
+            let slot_name = zelf.class().slot_name().to_owned();
+            let mut repr = Wtf8Buf::from(format!("<{slot_name}"));
+            if let Some(name) = name {
+                let name_repr = repr_file_obj_name(zelf, &name, &slot_name, vm)?;
+                repr.push_wtf8(" name=".as_ref());
+                repr.push_wtf8(name_repr.as_wtf8());
+            }
+            repr.push_wtf8(">".as_ref());
             Ok(vm.ctx.new_str(repr))
         }
 
@@ -2383,18 +2545,6 @@ mod _io {
             data.reset_write();
             data.pos = 0;
             self.buffer_released().store(true, Ordering::Release);
-        }
-
-        fn close_strict(&self, vm: &VirtualMachine) -> PyResult {
-            let mut data = self.lock(vm)?;
-            let raw = data.check_init(self.raw_cell(), vm)?;
-            if data.buffer.is_empty() || file_closed(raw, vm)? {
-                return Ok(vm.ctx.none());
-            }
-            let flush_res = data.flush(self.raw_cell(), vm);
-            let close_res = vm.call_method(raw, "close", ());
-            self.release_buffer(&mut data);
-            exception_chain(flush_res, close_res)
         }
 
         #[pymethod]
@@ -2441,17 +2591,6 @@ mod _io {
         #[pymethod]
         fn __getstate__(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error(format!("cannot pickle '{}' instances", zelf.class().name())))
-        }
-
-        #[pymethod]
-        fn __reduce_ex__(zelf: PyObjectRef, protocol: usize, vm: &VirtualMachine) -> PyResult {
-            if zelf.class().is(Self::static_type()) {
-                return Err(
-                    vm.new_type_error(format!("cannot pickle '{}' object", zelf.class().name()))
-                );
-            }
-            let _ = protocol;
-            reduce_ex_for_subclass(&zelf, vm)
         }
 
         #[pymethod]
@@ -2597,12 +2736,9 @@ mod _io {
         }
 
         // Check initialization without keeping the buffer locked across an
-        // overridden readline() call. The raw pointer is never dereferenced.
+        // overridden readline() call.
         let reader = buffered.reader();
-        let raw = reader.raw_cell();
-        if raw.load_ptr().is_null() {
-            reader.lock(vm)?.check_init(raw, vm)?;
-        }
+        reader.init_state().load().check_ready(vm)?;
         let line = vm.call_method(zelf, "readline", ())?;
         let bytes = line.downcast::<PyBytes>().map_err(|object| {
             let class = object.class();
@@ -2632,13 +2768,34 @@ mod _io {
         }
     }
 
+    // buffered_traverse / buffered_clear: each buffered stream owns exactly
+    // one raw reference. The byte buffer and cursor state contain no objects.
+    macro_rules! buffered_traverse {
+        ($($ty:ty),+ $(,)?) => {$(
+            // SAFETY: Visit only this payload's owned raw reference. The
+            // collector handles the instance dictionary and type separately.
+            unsafe impl Traverse for $ty {
+                fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+                    self.raw.traverse(tracer);
+                }
+
+                fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+                    out.extend(self.raw.store(None));
+                }
+            }
+        )+};
+    }
+
+    buffered_traverse!(BufferedReader, BufferedWriter, BufferedRandom);
+
     #[pyattr]
-    #[pyclass(name = "BufferedReader", base = _BufferedIOBase)]
+    #[pyclass(name = "BufferedReader", base = _BufferedIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct BufferedReader {
         _base: _BufferedIOBase,
         #[pymember]
         raw: RawCell,
+        init_state: AtomicCell<BufferedState>,
         data: PyThreadMutex<BufferedData>,
         buffer_released: AtomicBool,
         finalizing: AtomicBool,
@@ -2649,6 +2806,7 @@ mod _io {
             Self {
                 _base: _BufferedIOBase::default(),
                 raw: RawCell::new_empty(),
+                init_state: AtomicCell::new(BufferedState::Uninitialized),
                 data: PyThreadMutex::default(),
                 buffer_released: AtomicBool::new(false),
                 finalizing: AtomicBool::new(false),
@@ -2670,6 +2828,10 @@ mod _io {
             &self.raw
         }
 
+        fn init_state(&self) -> &AtomicCell<BufferedState> {
+            &self.init_state
+        }
+
         fn buffer_released(&self) -> &AtomicBool {
             &self.buffer_released
         }
@@ -2688,10 +2850,25 @@ mod _io {
     }
 
     #[pyclass(
-        with(Constructor, BufferedMixin, BufferedReadable, Destructor),
-        flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
+        with(BufferedMixin, BufferedReadable),
+        flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE)
     )]
     impl BufferedReader {
+        #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(buf) = zelf.downcast_ref::<Self>() {
+                buf.finalizing.store(true, Ordering::Relaxed);
+            }
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            Self::default().into_ref_with_type(vm, cls).map(Into::into)
+        }
+
         #[pyslot]
         fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
             buffered_iternext::<Self>(zelf, vm)
@@ -2713,23 +2890,6 @@ mod _io {
             )
         }
     }
-
-    impl Destructor for BufferedReader {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            if let Some(buf) = zelf.downcast_ref::<Self>() {
-                buf.finalizing.store(true, Ordering::Relaxed);
-            }
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
-        }
-    }
-
-    impl DefaultConstructor for BufferedReader {}
 
     #[pyclass]
     trait BufferedWritable: PyPayload {
@@ -2765,12 +2925,13 @@ mod _io {
     }
 
     #[pyattr]
-    #[pyclass(name = "BufferedWriter", base = _BufferedIOBase)]
+    #[pyclass(name = "BufferedWriter", base = _BufferedIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct BufferedWriter {
         _base: _BufferedIOBase,
         #[pymember]
         raw: RawCell,
+        init_state: AtomicCell<BufferedState>,
         data: PyThreadMutex<BufferedData>,
         buffer_released: AtomicBool,
         finalizing: AtomicBool,
@@ -2781,6 +2942,7 @@ mod _io {
             Self {
                 _base: _BufferedIOBase::default(),
                 raw: RawCell::new_empty(),
+                init_state: AtomicCell::new(BufferedState::Uninitialized),
                 data: PyThreadMutex::default(),
                 buffer_released: AtomicBool::new(false),
                 finalizing: AtomicBool::new(false),
@@ -2802,6 +2964,10 @@ mod _io {
             &self.raw
         }
 
+        fn init_state(&self) -> &AtomicCell<BufferedState> {
+            &self.init_state
+        }
+
         fn buffer_released(&self) -> &AtomicBool {
             &self.buffer_released
         }
@@ -2820,10 +2986,25 @@ mod _io {
     }
 
     #[pyclass(
-        with(Constructor, BufferedMixin, BufferedWritable, Destructor),
-        flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
+        with(BufferedMixin, BufferedWritable),
+        flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE)
     )]
     impl BufferedWriter {
+        #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(buf) = zelf.downcast_ref::<Self>() {
+                buf.finalizing.store(true, Ordering::Relaxed);
+            }
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            Self::default().into_ref_with_type(vm, cls).map(Into::into)
+        }
+
         #[pymethod]
         fn __init__(zelf: &Py<Self>, args: BufferedInitArgs, vm: &VirtualMachine) -> PyResult<()> {
             zelf.init(
@@ -2836,30 +3017,14 @@ mod _io {
         }
     }
 
-    impl Destructor for BufferedWriter {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            if let Some(buf) = zelf.downcast_ref::<Self>() {
-                buf.finalizing.store(true, Ordering::Relaxed);
-            }
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
-        }
-    }
-
-    impl DefaultConstructor for BufferedWriter {}
-
     #[pyattr]
-    #[pyclass(name = "BufferedRandom", base = _BufferedIOBase)]
+    #[pyclass(name = "BufferedRandom", base = _BufferedIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct BufferedRandom {
         _base: _BufferedIOBase,
         #[pymember]
         raw: RawCell,
+        init_state: AtomicCell<BufferedState>,
         data: PyThreadMutex<BufferedData>,
         buffer_released: AtomicBool,
         finalizing: AtomicBool,
@@ -2870,6 +3035,7 @@ mod _io {
             Self {
                 _base: _BufferedIOBase::default(),
                 raw: RawCell::new_empty(),
+                init_state: AtomicCell::new(BufferedState::Uninitialized),
                 data: PyThreadMutex::default(),
                 buffer_released: AtomicBool::new(false),
                 finalizing: AtomicBool::new(false),
@@ -2890,6 +3056,10 @@ mod _io {
 
         fn raw_cell(&self) -> &RawCell {
             &self.raw
+        }
+
+        fn init_state(&self) -> &AtomicCell<BufferedState> {
+            &self.init_state
         }
 
         fn buffer_released(&self) -> &AtomicBool {
@@ -2918,16 +3088,25 @@ mod _io {
     }
 
     #[pyclass(
-        with(
-            Constructor,
-            BufferedMixin,
-            BufferedReadable,
-            BufferedWritable,
-            Destructor
-        ),
-        flags(BASETYPE, HAS_DICT, HAS_WEAKREF)
+        with(BufferedMixin, BufferedReadable, BufferedWritable),
+        flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE)
     )]
     impl BufferedRandom {
+        #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(buf) = zelf.downcast_ref::<Self>() {
+                buf.finalizing.store(true, Ordering::Relaxed);
+            }
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            Self::default().into_ref_with_type(vm, cls).map(Into::into)
+        }
+
         #[pyslot]
         fn slot_iternext(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
             buffered_iternext::<Self>(zelf, vm)
@@ -2950,23 +3129,6 @@ mod _io {
         }
     }
 
-    impl Destructor for BufferedRandom {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            if let Some(buf) = zelf.downcast_ref::<Self>() {
-                buf.finalizing.store(true, Ordering::Relaxed);
-            }
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
-        }
-    }
-
-    impl DefaultConstructor for BufferedRandom {}
-
     // BufferedRWPair exposes positional METH_VARARGS forwarders. The child
     // must be held before binding arguments: conversions can reinitialize
     // the pair via __index__ or __buffer__.
@@ -2986,15 +3148,47 @@ mod _io {
         fn bind(self, method: &'static str, vm: &VirtualMachine) -> PyResult<T> {
             self.0.bind_for(vm, method)
         }
+
+        // These forwarders call an inner METH_O method in CPython. The
+        // initialized child must be retained before checking its arguments.
+        fn bind_one(
+            self,
+            child: &PyObject,
+            method: &'static str,
+            vm: &VirtualMachine,
+        ) -> PyResult<T> {
+            let nargs = self.0.args.len();
+            if let Some(expected) = PyMethodFlags::O.fixed_arity_mismatch(nargs) {
+                return Err(vm.new_type_error(format!(
+                    "{}.{method}() takes {expected} ({nargs} given)",
+                    child.class().name()
+                )));
+            }
+            self.bind(method, vm)
+        }
     }
 
     #[pyattr]
-    #[pyclass(name = "BufferedRWPair", base = _BufferedIOBase)]
+    #[pyclass(name = "BufferedRWPair", base = _BufferedIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct BufferedRWPair {
         _base: _BufferedIOBase,
         read: PyAtomicRef<Option<BufferedReader>>,
         write: PyAtomicRef<Option<BufferedWriter>>,
+    }
+
+    // SAFETY: The pair owns a separate reference to each buffered child.
+    // Their own traversal accounts for the raw streams.
+    unsafe impl Traverse for BufferedRWPair {
+        fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+            self.read.traverse(tracer);
+            self.write.traverse(tracer);
+        }
+
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            out.extend(self.read.store(None).map(PyRef::into_object));
+            out.extend(self.write.store(None).map(PyRef::into_object));
+        }
     }
 
     impl Default for BufferedRWPair {
@@ -3021,10 +3215,22 @@ mod _io {
         }
     }
 
-    impl DefaultConstructor for BufferedRWPair {}
-
-    #[pyclass(with(Constructor, Destructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
+    #[pyclass(flags(BASETYPE, HAS_DICT, HAS_WEAKREF, HEAPTYPE))]
     impl Py<BufferedRWPair> {
+        #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            BufferedRWPair::default()
+                .into_ref_with_type(vm, cls)
+                .map(Into::into)
+        }
+
         #[pymethod(drop_kwargs_when_new_overridden)]
         fn __init__(
             &self,
@@ -3090,7 +3296,11 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
             let reader = self.reader(vm)?;
-            BufferedReadable::readinto(&*reader, buffer.bind("readinto", vm)?, vm)
+            BufferedReadable::readinto(
+                &*reader,
+                buffer.bind_one(reader.as_object(), "readinto", vm)?,
+                vm,
+            )
         }
 
         #[pymethod]
@@ -3100,7 +3310,11 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
             let reader = self.reader(vm)?;
-            BufferedReadable::readinto1(&*reader, buffer.bind("readinto1", vm)?, vm)
+            BufferedReadable::readinto1(
+                &*reader,
+                buffer.bind_one(reader.as_object(), "readinto1", vm)?,
+                vm,
+            )
         }
 
         #[pymethod]
@@ -3110,7 +3324,11 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<usize> {
             let writer = self.writer(vm)?;
-            BufferedWritable::write(&*writer, buffer.bind("write", vm)?, vm)
+            BufferedWritable::write(
+                &*writer,
+                buffer.bind_one(writer.as_object(), "write", vm)?,
+                vm,
+            )
         }
 
         #[pymethod]
@@ -3152,22 +3370,12 @@ mod _io {
         fn close(&self, vm: &VirtualMachine) -> PyResult {
             let write_res = self
                 .writer(vm)
-                .and_then(|writer| writer.close_strict(vm))
+                .and_then(|writer| vm.call_method(writer.as_object(), "close", ()))
                 .map(drop);
-            let read_res = self.reader(vm).and_then(|reader| reader.close_strict(vm));
+            let read_res = self
+                .reader(vm)
+                .and_then(|reader| vm.call_method(reader.as_object(), "close", ()));
             exception_chain(write_res, read_res)
-        }
-    }
-
-    impl Destructor for BufferedRWPair {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
         }
     }
 
@@ -3295,22 +3503,6 @@ mod _io {
         }
     }
 
-    fn reduce_ex_for_subclass(zelf: &PyObject, vm: &VirtualMachine) -> PyResult {
-        let cls = zelf.class();
-        let new = vm
-            .get_attribute_opt(cls.as_object(), "__new__")?
-            .ok_or_else(|| vm.new_attribute_error("type has no attribute '__new__'"))?;
-        let args = vm.ctx.new_tuple(vec![cls.to_owned().into()]);
-        let state = if let Some(getstate) = vm.get_attribute_opt(zelf, "__getstate__")? {
-            getstate.call((), vm)?
-        } else if let Ok(dict) = zelf.get_attr("__dict__", vm) {
-            dict
-        } else {
-            vm.ctx.none()
-        };
-        Ok(vm.ctx.new_tuple(vec![new, args.into(), state]).into())
-    }
-
     /// A length of or index into a UTF-8 string, measured in both chars and bytes
     #[derive(Debug, Default, Copy, Clone)]
     struct Utf8size {
@@ -3370,25 +3562,193 @@ mod _io {
         }
     }
 
-    // TODO: implement legit fast-paths for other encodings
-    type EncodeFunc = fn(PyStrRef, &Py<PyUtf8Str>, &VirtualMachine) -> PyResult<PendingWrite>;
-    fn textio_encode_utf8(
-        text: PyStrRef,
-        errors: &Py<PyUtf8Str>,
-        vm: &VirtualMachine,
-    ) -> PyResult<PendingWrite> {
+    mod text_encoders {
+        use super::{PendingWrite, Py, PyResult, PyStr, PyUtf8Str, VirtualMachine};
         use crate::codecs::{ErrorsHandler, PyEncodeContext};
-        use crate::common::encodings::utf8;
+        use crate::common::encodings::{ascii, latin_1, utf8, utf16, utf32};
 
-        let context = PyEncodeContext::new(utf8::ENCODING_NAME, &text, vm);
-        let errors = ErrorsHandler::new(Some(errors), vm);
-        let bytes = utf8::encode(context, &errors)?;
-        Ok(PendingWrite::Bytes(vm.ctx.new_bytes(bytes)))
+        type EncodeFn = fn(&EncodeInput<'_>) -> PyResult<Vec<u8>>;
+
+        #[derive(Debug)]
+        pub(super) struct NativeTextEncoder {
+            encode: EncodeFn,
+            pub(super) ascii_compatible: bool,
+            accepts_all_scalars: bool,
+        }
+
+        struct EncodeInput<'a> {
+            text: &'a Py<PyStr>,
+            errors: ErrorsHandler<'a>,
+            start_of_stream: bool,
+            vm: &'a VirtualMachine,
+        }
+
+        impl EncodeInput<'_> {
+            fn context(&self, name: &'static str) -> PyEncodeContext<'_> {
+                PyEncodeContext::new(name, self.text, self.vm)
+            }
+        }
+
+        impl NativeTextEncoder {
+            const fn new(
+                encode: EncodeFn,
+                ascii_compatible: bool,
+                accepts_all_scalars: bool,
+            ) -> Self {
+                Self {
+                    encode,
+                    ascii_compatible,
+                    accepts_all_scalars,
+                }
+            }
+
+            pub(super) fn from_name(name: &str) -> Option<&'static Self> {
+                // Like CPython's encodefuncs, use the codec's canonical name.
+                const ENCODERS: [(&str, NativeTextEncoder); 9] = [
+                    ("ascii", NativeTextEncoder::new(ascii_encode, true, false)),
+                    (
+                        "iso8859-1",
+                        NativeTextEncoder::new(latin1_encode, true, false),
+                    ),
+                    ("utf-8", NativeTextEncoder::new(utf8_encode, true, true)),
+                    (
+                        "utf-16-be",
+                        NativeTextEncoder::new(utf16be_encode, false, true),
+                    ),
+                    (
+                        "utf-16-le",
+                        NativeTextEncoder::new(utf16le_encode, false, true),
+                    ),
+                    ("utf-16", NativeTextEncoder::new(utf16_encode, false, true)),
+                    (
+                        "utf-32-be",
+                        NativeTextEncoder::new(utf32be_encode, false, true),
+                    ),
+                    (
+                        "utf-32-le",
+                        NativeTextEncoder::new(utf32le_encode, false, true),
+                    ),
+                    ("utf-32", NativeTextEncoder::new(utf32_encode, false, true)),
+                ];
+                ENCODERS
+                    .iter()
+                    .find_map(|(encoding, entry)| (*encoding == name).then_some(entry))
+            }
+
+            // Valid inputs cannot invoke a registered Python error handler.
+            pub(super) fn can_encode_without_callback(&self, text: &Py<PyStr>) -> bool {
+                text.kind().is_ascii() || (self.accepts_all_scalars && text.is_utf8())
+            }
+
+            pub(super) fn encode(
+                &self,
+                text: &Py<PyStr>,
+                errors: &Py<PyUtf8Str>,
+                start_of_stream: bool,
+                vm: &VirtualMachine,
+            ) -> PyResult<PendingWrite> {
+                // CPython passes the error name to native encoders as a C string.
+                let prefix = errors
+                    .as_str()
+                    .split_once('\0')
+                    .map(|(name, _)| vm.ctx.new_utf8_str(name));
+                let bytes = (self.encode)(&EncodeInput {
+                    text,
+                    errors: ErrorsHandler::new(Some(prefix.as_deref().unwrap_or(errors)), vm),
+                    start_of_stream,
+                    vm,
+                })?;
+                Ok(PendingWrite::Bytes(vm.ctx.new_bytes(bytes)))
+            }
+        }
+
+        fn ascii_encode(input: &EncodeInput<'_>) -> PyResult<Vec<u8>> {
+            ascii::encode(input.context(ascii::ENCODING_NAME), &input.errors)
+        }
+
+        fn latin1_encode(input: &EncodeInput<'_>) -> PyResult<Vec<u8>> {
+            latin_1::encode(input.context(latin_1::ENCODING_NAME), &input.errors)
+        }
+
+        fn utf8_encode(input: &EncodeInput<'_>) -> PyResult<Vec<u8>> {
+            utf8::encode(input.context(utf8::ENCODING_NAME), &input.errors)
+        }
+
+        fn utf16be_encode(input: &EncodeInput<'_>) -> PyResult<Vec<u8>> {
+            utf16::encode(
+                input.context(utf16::ENCODING_NAME_BE),
+                &input.errors,
+                utf16::ByteOrder::Big,
+                false,
+            )
+        }
+
+        fn utf16le_encode(input: &EncodeInput<'_>) -> PyResult<Vec<u8>> {
+            utf16::encode(
+                input.context(utf16::ENCODING_NAME_LE),
+                &input.errors,
+                utf16::ByteOrder::Little,
+                false,
+            )
+        }
+
+        fn utf16_encode(input: &EncodeInput<'_>) -> PyResult<Vec<u8>> {
+            if input.start_of_stream {
+                utf16::encode(
+                    input.context(utf16::ENCODING_NAME),
+                    &input.errors,
+                    utf16::ByteOrder::Native,
+                    true,
+                )
+            } else if cfg!(target_endian = "little") {
+                utf16le_encode(input)
+            } else {
+                utf16be_encode(input)
+            }
+        }
+
+        fn utf32be_encode(input: &EncodeInput<'_>) -> PyResult<Vec<u8>> {
+            utf32::encode(
+                input.context(utf32::ENCODING_NAME_BE),
+                &input.errors,
+                utf32::ByteOrder::Big,
+                false,
+            )
+        }
+
+        fn utf32le_encode(input: &EncodeInput<'_>) -> PyResult<Vec<u8>> {
+            utf32::encode(
+                input.context(utf32::ENCODING_NAME_LE),
+                &input.errors,
+                utf32::ByteOrder::Little,
+                false,
+            )
+        }
+
+        fn utf32_encode(input: &EncodeInput<'_>) -> PyResult<Vec<u8>> {
+            if input.start_of_stream {
+                utf32::encode(
+                    input.context(utf32::ENCODING_NAME),
+                    &input.errors,
+                    utf32::ByteOrder::Native,
+                    true,
+                )
+            } else if cfg!(target_endian = "little") {
+                utf32le_encode(input)
+            } else {
+                utf32be_encode(input)
+            }
+        }
     }
+
+    use text_encoders::NativeTextEncoder;
+
+    type TextEncoder = (PyObjectRef, Option<&'static NativeTextEncoder>);
 
     #[derive(Debug)]
     struct TextIOData {
-        encoder: Option<(PyObjectRef, Option<EncodeFunc>)>,
+        encoder: Option<TextEncoder>,
+        encoding_start_of_stream: bool,
         decoder: Option<PyObjectRef>,
         errors: PyUtf8StrRef,
         newline: Newlines,
@@ -3450,6 +3810,25 @@ mod _io {
             }
         }
 
+        fn trace_entries(&self, tracer: &mut TraverseFn<'_>) {
+            for write in self.entries() {
+                match write {
+                    PendingWrite::Utf8(s) => s.traverse(tracer),
+                    PendingWrite::Bytes(b) => b.traverse(tracer),
+                }
+            }
+        }
+
+        fn into_gc_objects(self, out: &mut Vec<PyObjectRef>) {
+            match self.data {
+                PendingWritesData::None => {}
+                PendingWritesData::One(write) => out.push(write.into_object()),
+                PendingWritesData::Many(writes) => {
+                    out.extend(writes.into_iter().map(PendingWrite::into_object));
+                }
+            }
+        }
+
         fn push(&mut self, write: PendingWrite) {
             self.num_bytes += write.as_bytes().len();
             self.data = match core::mem::take(&mut self.data) {
@@ -3463,16 +3842,18 @@ mod _io {
         }
         fn into_bytes(self, vm: &VirtualMachine) -> PyBytesRef {
             let Self { num_bytes, data } = self;
-            if let PendingWritesData::One(PendingWrite::Bytes(b)) = data {
-                return b;
-            }
-            let writes_iter = match data {
-                PendingWritesData::None => itertools::Either::Left(vec![].into_iter()),
-                PendingWritesData::One(write) => itertools::Either::Right(core::iter::once(write)),
-                PendingWritesData::Many(writes) => itertools::Either::Left(writes.into_iter()),
+            let buf = match data {
+                PendingWritesData::None => Vec::new(),
+                PendingWritesData::One(PendingWrite::Bytes(b)) => return b,
+                PendingWritesData::One(write) => write.as_bytes().to_vec(),
+                PendingWritesData::Many(writes) => {
+                    let mut buf = Vec::with_capacity(num_bytes);
+                    for chunk in writes {
+                        buf.extend_from_slice(chunk.as_bytes());
+                    }
+                    buf
+                }
             };
-            let mut buf = Vec::with_capacity(num_bytes);
-            writes_iter.for_each(|chunk| buf.extend_from_slice(chunk.as_bytes()));
             PyBytes::from(buf).into_ref(&vm.ctx)
         }
     }
@@ -3563,6 +3944,51 @@ mod _io {
         }
     }
 
+    // Only Ready publishes a buffer into the lock-free RawCell.  During
+    // construction the same references are owned by Partial instead, so
+    // buffer inquiries can observe them without enabling normal I/O.
+    #[derive(Debug)]
+    enum TextIOState {
+        Partial {
+            buffer: Option<PyObjectRef>,
+            data: TextIOData,
+        },
+        // Initialization has cleared the old Python references, but the
+        // chunk size and newly queued output still exist independently.
+        Cleared {
+            pending: PendingWrites,
+            chunk_size: usize,
+        },
+        Ready(TextIOData),
+    }
+
+    impl Default for TextIOState {
+        fn default() -> Self {
+            Self::Cleared {
+                pending: PendingWrites::default(),
+                chunk_size: 0,
+            }
+        }
+    }
+
+    impl TextIOState {
+        fn data(&self) -> Option<&TextIOData> {
+            match self {
+                Self::Partial { data, .. } => Some(data),
+                Self::Cleared { .. } => None,
+                Self::Ready(data) => Some(data),
+            }
+        }
+
+        fn data_mut(&mut self) -> Option<&mut TextIOData> {
+            match self {
+                Self::Partial { data, .. } => Some(data),
+                Self::Cleared { .. } => None,
+                Self::Ready(data) => Some(data),
+            }
+        }
+    }
+
     #[pyattr]
     #[pyclass(name = "TextIOWrapper", base = _TextIOBase, traverse = "manual")]
     #[derive(Debug)]
@@ -3575,7 +4001,7 @@ mod _io {
         line_buffering: AtomicBool,
         #[pymember]
         write_through: AtomicBool,
-        data: PyThreadMutex<Option<TextIOData>>,
+        data: PyThreadMutex<TextIOState>,
         #[pymember(writable)]
         _finalizing: AtomicBool,
     }
@@ -3586,42 +4012,48 @@ mod _io {
         fn traverse(&self, tracer: &mut TraverseFn<'_>) {
             self.buffer.traverse(tracer);
             self.encoding.traverse(tracer);
-            if let Ok(data) = self.data.try_lock()
-                && let Some(data) = &*data
-            {
-                if let Some((encoder, _)) = &data.encoder {
-                    encoder.traverse(tracer);
+            if let Ok(state) = self.data.try_lock() {
+                if let TextIOState::Partial { buffer, .. } = &*state {
+                    buffer.traverse(tracer);
                 }
-                data.decoder.traverse(tracer);
-                data.errors.traverse(tracer);
-                data.decoded_chars.traverse(tracer);
-                if let Some((flags, input)) = &data.snapshot {
-                    flags.traverse(tracer);
-                    input.traverse(tracer);
+                if let TextIOState::Cleared { pending, .. } = &*state {
+                    pending.trace_entries(tracer);
                 }
-                for write in data.pending.entries() {
-                    match write {
-                        PendingWrite::Utf8(s) => s.traverse(tracer),
-                        PendingWrite::Bytes(b) => b.traverse(tracer),
+                if let Some(data) = state.data() {
+                    if let Some((encoder, _)) = &data.encoder {
+                        encoder.traverse(tracer);
                     }
+                    data.decoder.traverse(tracer);
+                    data.errors.traverse(tracer);
+                    data.decoded_chars.traverse(tracer);
+                    if let Some((flags, input)) = &data.snapshot {
+                        flags.traverse(tracer);
+                        input.traverse(tracer);
+                    }
+                    data.pending.trace_entries(tracer);
                 }
             }
         }
 
         fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
             out.extend(self.buffer.store(None));
+            let data = match core::mem::take(&mut self.data).into_inner() {
+                TextIOState::Partial { buffer, data } => {
+                    out.extend(buffer);
+                    Some(data)
+                }
+                TextIOState::Cleared { pending, .. } => {
+                    pending.into_gc_objects(out);
+                    None
+                }
+                TextIOState::Ready(data) => Some(data),
+            };
             out.extend(self.encoding.store(None));
-            if let Some(data) = core::mem::take(&mut self.data).into_inner() {
+            if let Some(data) = data {
                 out.extend(data.encoder.map(|(encoder, _)| encoder));
                 out.extend(data.decoder);
                 out.extend(data.decoded_chars.map(PyRef::into_object));
-                match data.pending.data {
-                    PendingWritesData::None => {}
-                    PendingWritesData::One(write) => out.push(write.into_object()),
-                    PendingWritesData::Many(writes) => {
-                        out.extend(writes.into_iter().map(PendingWrite::into_object));
-                    }
-                }
+                data.pending.into_gc_objects(out);
                 if let Some((flags, input)) = data.snapshot {
                     out.push(flags);
                     out.push(input.into_object());
@@ -3645,8 +4077,6 @@ mod _io {
         }
     }
 
-    impl DefaultConstructor for TextIOWrapper {}
-
     #[derive(FromArgs)]
     struct TextIOWrapperInitArgs {
         #[pyarg(any)]
@@ -3662,8 +4092,13 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             // Clinic argument binding, including both truth conversions, has
-            // completed before invalidating and releasing the previous state.
-            zelf.clear_for_init(vm)?;
+            // completed. Mark the receiver uninitialized before validation,
+            // but retain the previous fields until validation is successful.
+            zelf.begin_init(vm)?;
+
+            if args.encoding.is_none() && vm.state.config.settings.warn_default_encoding {
+                warn_missing_encoding(1, vm)?;
+            }
 
             let errors = match args.errors {
                 Some(errors) => {
@@ -3691,75 +4126,142 @@ mod _io {
                 Some(newline) => Newlines::from_utf8(newline.as_str(), vm)?,
                 None => Newlines::default(),
             };
+            zelf.clear_for_init(vm)?;
             let encoding =
                 Self::resolve_encoding(args.encoding.map(ArgNulFreeStr::into_utf8_ref), vm)?;
+            zelf.encoding.store(Some(encoding.clone().into()));
+            let codec = match Self::lookup_text_codec(encoding.as_str(), vm) {
+                Ok(codec) => codec,
+                Err(err) => {
+                    zelf.encoding.store(None);
+                    return Err(err);
+                }
+            };
 
-            // Finish codec lookup and construction before probing the
-            // buffer's remaining capabilities, as CPython does.
-            let (encoder, decoder) =
-                Self::find_coder(&buffer, encoding.as_str(), &errors, newline, vm)?;
-            let seekable = vm.call_method(&buffer, "seekable", ())?.try_to_bool(vm)?;
-            let has_read1 = vm.get_attribute_opt(&buffer, "read1")?.is_some();
-            if seekable && let Some((encoder, None)) = &encoder {
-                Self::adjust_encoder_state_for_bom(encoder, &buffer, vm)?;
-            }
-
-            zelf.encoding.store(Some(encoding.into()));
             zelf.line_buffering
                 .store(args.line_buffering.into_bool(), Ordering::Relaxed);
             zelf.write_through
                 .store(args.write_through.into_bool(), Ordering::Relaxed);
-
             let new_data = TextIOData {
-                encoder,
-                decoder,
-                errors,
+                encoder: None,
+                encoding_start_of_stream: false,
+                decoder: None,
+                errors: errors.clone(),
                 newline,
                 chunk_size: 8192,
-                seekable,
-                has_read1,
-
+                seekable: false,
+                has_read1: false,
                 pending: PendingWrites::default(),
-                telling: seekable,
+                telling: false,
                 snapshot: None,
                 decoded_chars: None,
                 decoded_chars_used: Utf8size::default(),
                 b2cratio: 0.0,
             };
-            let previous_data;
-            let _ = {
-                let mut data = zelf.lock_opt(vm)?;
-                previous_data = data.replace(new_data);
-                // Publish the buffer last: an owned non-null buffer is the
-                // fast-path witness that initialization finished. A slow-path
-                // reader waits for this guard and rechecks the buffer.
-                zelf.buffer.store(Some(buffer))
+            let previous = {
+                let mut state = zelf.lock_opt(vm)?;
+                let previous = core::mem::replace(
+                    &mut *state,
+                    TextIOState::Partial {
+                        buffer: Some(buffer.clone()),
+                        data: new_data,
+                    },
+                );
+                let old_buffer = zelf.buffer.store(None);
+                (previous, old_buffer)
             };
-            if let Some(data) = previous_data {
-                data.clear();
+            drop(previous);
+            zelf.set_coders(&codec, &errors, vm)?;
+            drop(codec);
+            // CPython probes the original argument for seekable/read1, but
+            // the codec and BOM callbacks use the current receiver buffer.
+            let seekable = vm.call_method(&buffer, "seekable", ())?.try_to_bool(vm)?;
+            {
+                let mut data = zelf.lock_data(vm)?;
+                data.seekable = seekable;
+                data.telling = seekable;
             }
-
-            Ok(())
+            let has_read1 = vm.get_attribute_opt(&buffer, "read1")?.is_some();
+            {
+                let mut data = zelf.lock_data(vm)?;
+                data.has_read1 = has_read1;
+                data.encoding_start_of_stream = false;
+            }
+            zelf.fix_encoder_state(vm)?;
+            zelf.finish_init(vm)
         }
     }
 
     impl TextIOWrapper {
-        fn clear_for_init(&self, vm: &VirtualMachine) -> PyResult<()> {
-            let previous_data;
-            let _ = {
-                let mut data = self.lock_opt(vm)?;
-                previous_data = data.take();
-                // Invalidate both under the same guard. Returned references
-                // are released outside it, with the buffer released first.
-                self.buffer.store(None)
-            };
-            self.encoding.store(None);
-            self.line_buffering.store(false, Ordering::Relaxed);
-            self.write_through.store(false, Ordering::Relaxed);
-            if let Some(data) = previous_data {
-                data.clear();
+        fn begin_init(&self, vm: &VirtualMachine) -> PyResult<()> {
+            let mut state = self.lock_opt(vm)?;
+            if matches!(&*state, TextIOState::Ready(_))
+                && let TextIOState::Ready(data) = core::mem::take(&mut *state)
+            {
+                *state = TextIOState::Partial {
+                    buffer: self.buffer.store(None),
+                    data,
+                };
             }
             Ok(())
+        }
+
+        fn clear_for_init(&self, vm: &VirtualMachine) -> PyResult<()> {
+            let (buffer, data, pending) = {
+                let mut state = self.lock_opt(vm)?;
+                let chunk_size = match &*state {
+                    TextIOState::Cleared { chunk_size, .. } => *chunk_size,
+                    _ => state.data().map_or(0, |data| data.chunk_size),
+                };
+                match core::mem::replace(
+                    &mut *state,
+                    TextIOState::Cleared {
+                        pending: PendingWrites::default(),
+                        chunk_size,
+                    },
+                ) {
+                    TextIOState::Partial { buffer, data } => (buffer, Some(data), None),
+                    TextIOState::Cleared { pending, .. } => (None, None, Some(pending)),
+                    TextIOState::Ready(data) => (self.buffer.store(None), Some(data), None),
+                }
+            };
+            drop(buffer);
+            self.encoding.store(None);
+            if let Some(data) = data {
+                data.clear();
+            }
+            drop(pending);
+            Ok(())
+        }
+
+        fn finish_init(&self, vm: &VirtualMachine) -> PyResult<()> {
+            let mut state = self.lock_opt(vm)?;
+            if matches!(&*state, TextIOState::Partial { .. })
+                && let TextIOState::Partial { buffer, data } = core::mem::take(&mut *state)
+            {
+                *state = TextIOState::Ready(data);
+                // The buffer is published last, under the same data guard.
+                self.buffer.store(buffer);
+            } else if matches!(&*state, TextIOState::Cleared { .. }) {
+                return Err(vm.new_value_error("I/O operation on uninitialized object"));
+            }
+            Ok(())
+        }
+
+        fn buffer_access_safe(&self, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+            if let Some(buffer) = self.buffer.load_owned() {
+                return Ok(buffer);
+            }
+            let state = self.lock_opt(vm)?;
+            match &*state {
+                TextIOState::Partial { buffer, .. } => buffer
+                    .clone()
+                    .ok_or_else(|| vm.new_value_error("I/O operation on uninitialized object")),
+                TextIOState::Cleared { .. } => {
+                    Err(vm.new_value_error("I/O operation on uninitialized object"))
+                }
+                TextIOState::Ready(_) => text_buffer(&self.buffer, vm),
+            }
         }
 
         fn initialized_buffer(&self, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
@@ -3772,10 +4274,7 @@ mod _io {
             text_buffer(&self.buffer, vm)
         }
 
-        fn lock_opt(
-            &self,
-            vm: &VirtualMachine,
-        ) -> PyResult<PyThreadMutexGuard<'_, Option<TextIOData>>> {
+        fn lock_opt(&self, vm: &VirtualMachine) -> PyResult<PyThreadMutexGuard<'_, TextIOState>> {
             #[cfg(feature = "threading")]
             if vm.state.finalizing.load(Ordering::Acquire) {
                 return shutdown_io_lock(&self.data, vm, "reentrant call inside textio", || {
@@ -3801,8 +4300,27 @@ mod _io {
 
         fn lock(&self, vm: &VirtualMachine) -> PyResult<PyMappedThreadMutexGuard<'_, TextIOData>> {
             let lock = self.lock_opt(vm)?;
-            PyThreadMutexGuard::try_map(lock, |x| x.as_mut())
-                .map_err(|_| vm.new_value_error("I/O operation on uninitialized object"))
+            PyThreadMutexGuard::try_map(lock, |state| match state {
+                TextIOState::Ready(data) => Some(data),
+                TextIOState::Partial { .. } | TextIOState::Cleared { .. } => None,
+            })
+            .map_err(|_| vm.new_value_error("I/O operation on uninitialized object"))
+        }
+
+        fn lock_existing_data(
+            &self,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<PyMappedThreadMutexGuard<'_, TextIOData>>> {
+            let lock = self.lock_opt(vm)?;
+            Ok(PyThreadMutexGuard::try_map(lock, TextIOState::data_mut).ok())
+        }
+
+        fn lock_data(
+            &self,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyMappedThreadMutexGuard<'_, TextIOData>> {
+            self.lock_existing_data(vm)?
+                .ok_or_else(|| vm.new_value_error("I/O operation on uninitialized object"))
         }
 
         fn lock_attached(
@@ -3819,12 +4337,15 @@ mod _io {
         // Python subclasses can finalize on their last reference. Return the
         // replaced value out of the guard's scope before releasing it, in the
         // same order as CPython's Py_XSETREF / Py_CLEAR operations.
+        // These are internal state updates for operations which already
+        // checked initialization: a callback may have left retained data
+        // in Partial by catching an early initialization failure.
         fn set_decoded_chars(&self, chars: Option<PyStrRef>, vm: &VirtualMachine) -> PyResult<()> {
             let _ = {
-                let mut data = self.lock(vm)?;
+                let mut data = self.lock_data(vm)?;
                 core::mem::replace(&mut data.decoded_chars, chars)
             };
-            self.lock(vm)?.decoded_chars_used = Utf8size::default();
+            self.lock_data(vm)?.decoded_chars_used = Utf8size::default();
             Ok(())
         }
 
@@ -3834,42 +4355,40 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<()> {
             let _ = {
-                let mut data = self.lock(vm)?;
+                let mut data = self.lock_data(vm)?;
                 core::mem::replace(&mut data.snapshot, snapshot)
             };
             Ok(())
         }
 
-        fn take_decoded_chars(
-            &self,
-            append: Option<PyStrRef>,
+        fn append_decoded_chars(
+            prefix: PyStrRef,
+            decoded: PyStrRef,
             vm: &VirtualMachine,
         ) -> PyResult<PyStrRef> {
-            let empty_str = || vm.ctx.empty_str.to_owned();
-            let (chars_pos, decoded_chars) = {
-                let mut data = self.lock(vm)?;
-                (
-                    core::mem::take(&mut data.decoded_chars_used).bytes,
-                    data.decoded_chars.take(),
-                )
-            };
-            let decoded_chars = match decoded_chars {
-                None => return Ok(append.unwrap_or_else(empty_str)),
-                Some(s) if s.is_empty() => return Ok(append.unwrap_or_else(empty_str)),
-                Some(s) => s,
-            };
-            let append_len = append.as_ref().map_or(0, |s| s.byte_len());
-            if append_len == 0 && chars_pos == 0 {
-                return Ok(decoded_chars);
+            // PyUnicode_AppendAndDel uses exact empty string shortcuts,
+            // not arbitrary empty str subclasses.
+            if prefix.is_empty() && prefix.class().is(vm.ctx.types.str_type) {
+                return Ok(decoded);
             }
-            // TODO: in-place editing of `str` when refcount == 1
-            let decoded_chars_unused = &decoded_chars.as_wtf8()[chars_pos..];
-            let mut s = Wtf8Buf::with_capacity(decoded_chars_unused.len() + append_len);
-            s.push_wtf8(decoded_chars_unused);
-            if let Some(append) = append {
-                s.push_wtf8(append.as_wtf8())
+            if decoded.is_empty() && decoded.class().is(vm.ctx.types.str_type) {
+                return Ok(prefix);
             }
-            Ok(PyStr::from(s).into_ref(&vm.ctx))
+            let len = prefix
+                .byte_len()
+                .checked_add(decoded.byte_len())
+                .ok_or_else(|| vm.new_overflow_error("strings are too large to concat"))?;
+            let mut joined = Wtf8Buf::new();
+            joined
+                .try_reserve_exact(len)
+                .map_err(|_| vm.no_memory_error())?;
+            joined.push_wtf8(prefix.as_wtf8());
+            joined.push_wtf8(decoded.as_wtf8());
+            // Release the inputs before processing the snapshot: either may
+            // be a str subclass carrying a finalizer.
+            drop(prefix);
+            drop(decoded);
+            Ok(vm.ctx.new_str(joined))
         }
 
         fn write_pending(&self, vm: &VirtualMachine) -> PyResult<()> {
@@ -3884,18 +4403,118 @@ mod _io {
         }
 
         fn write_pending_bytes(&self, pending: PendingWrites, vm: &VirtualMachine) -> PyResult<()> {
-            let bytes = pending.into_bytes(vm);
+            let bytes: PyObjectRef = pending.into_bytes(vm).into();
             // Retain only the in-flight bytes across retries: buffer.write()
             // can reenter the wrapper and queue separate pending writes.
             loop {
                 let result = {
-                    let buffer = text_buffer(&self.buffer, vm)?;
+                    let buffer = self.buffer_access_safe(vm)?;
                     vm.call_method(&buffer, "write", (bytes.clone(),))
                 };
                 if trap_eintr(result, vm)?.is_some() {
                     return Ok(());
                 }
             }
+        }
+
+        // A callback can catch an initialization failure after the old state
+        // has been cleared. CPython still returns the character count for a
+        // small buffered write, but an actual flush must report buffer errors.
+        #[cold]
+        fn finish_write_without_data(
+            &self,
+            chunk: Option<PendingWrite>,
+            flush: bool,
+            write_through: bool,
+            char_len: usize,
+            vm: &VirtualMachine,
+        ) -> PyResult<usize> {
+            let bytes_len = chunk.as_ref().map_or(0, |chunk| chunk.as_bytes().len());
+            let mut state = self.lock_opt(vm)?;
+            // If a write callback leaves a cleared wrapper, CPython retains
+            // newly queued bytes until another initialization or finalization.
+            // Consult the current state again after every lock-free flush.
+            fn pending_and_size(state: &mut TextIOState) -> (&mut PendingWrites, usize) {
+                match state {
+                    TextIOState::Cleared {
+                        pending,
+                        chunk_size,
+                    } => (pending, *chunk_size),
+                    TextIOState::Ready(data) | TextIOState::Partial { data, .. } => {
+                        (&mut data.pending, data.chunk_size)
+                    }
+                }
+            }
+            while {
+                let (pending, chunk_size) = pending_and_size(&mut state);
+                bytes_len >= chunk_size && pending.num_bytes > 0
+            } {
+                let pending = core::mem::take(pending_and_size(&mut state).0);
+                drop(state);
+                self.write_pending_bytes(pending, vm)?;
+                state = self.lock_opt(vm)?;
+            }
+            if bytes_len != 0 {
+                pending_and_size(&mut state).0.push(chunk.unwrap());
+            } else {
+                drop(state);
+                drop(chunk);
+                state = self.lock_opt(vm)?;
+            }
+            let (pending, chunk_size) = pending_and_size(&mut state);
+            let pending = if pending.num_bytes != 0
+                && (pending.num_bytes >= chunk_size || flush || write_through)
+            {
+                Some(core::mem::take(pending))
+            } else {
+                None
+            };
+            drop(state);
+            if let Some(pending) = pending {
+                self.write_pending_bytes(pending, vm)?;
+            }
+            if flush {
+                let buffer = self.buffer_access_safe(vm)?;
+                vm.call_method(&buffer, "flush", ())?;
+            }
+            if let Some(data) = self.lock_existing_data(vm)? {
+                self.reset_after_write(data, vm)?;
+            }
+            Ok(char_len)
+        }
+
+        #[inline(always)]
+        fn reset_after_write<'a>(
+            &'a self,
+            mut textio: PyMappedThreadMutexGuard<'a, TextIOData>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            // Only a seekable/telling read creates a snapshot. A write
+            // invalidates that logical position and, independently, resets
+            // the decoder even when no snapshot was present. Preserve the
+            // release order because decoded chars may have a finalizer.
+            if textio.snapshot.is_some() {
+                let chars = textio.decoded_chars.take();
+                drop(textio);
+                drop(chars);
+                let Some(mut data) = self.lock_existing_data(vm)? else {
+                    return Ok(());
+                };
+                data.decoded_chars_used = Utf8size::default();
+                let snapshot = data.snapshot.take();
+                drop(data);
+                drop(snapshot);
+                let Some(data) = self.lock_existing_data(vm)? else {
+                    return Ok(());
+                };
+                textio = data;
+            }
+            let decoder = textio.decoder.clone();
+            drop(textio);
+            if let Some(decoder) = decoder {
+                vm.call_method(&decoder, "reset", ())?;
+            }
+            Ok(())
         }
 
         fn read_chunk_retry(&self, size_hint: usize, vm: &VirtualMachine) -> PyResult<bool> {
@@ -3911,7 +4530,7 @@ mod _io {
         // Keep the callback's receiver alive, then update the current state.
         fn read_chunk(&self, size_hint: usize, vm: &VirtualMachine) -> PyResult<bool> {
             let (decoder, telling) = {
-                let data = self.lock(vm)?;
+                let data = self.lock_data(vm)?;
                 let decoder = data
                     .decoder
                     .clone()
@@ -3925,8 +4544,8 @@ mod _io {
             } else {
                 None
             };
-            let (method, chunk_size, buffer) = {
-                let data = self.lock(vm)?;
+            let (method, chunk_size) = {
+                let data = self.lock_data(vm)?;
                 let size_hint = if size_hint > 0 {
                     (data.b2cratio.max(1.0) * size_hint as f64) as usize
                 } else {
@@ -3935,9 +4554,9 @@ mod _io {
                 (
                     if data.has_read1 { "read1" } else { "read" },
                     core::cmp::max(data.chunk_size, size_hint),
-                    text_buffer(&self.buffer, vm)?,
                 )
             };
+            let buffer = self.buffer_access_safe(vm)?;
             let input_chunk = vm.call_method(&buffer, method, (chunk_size,))?;
             let buf = ArgBytesLike::try_from_borrowed_object(vm, &input_chunk).map_err(|_| {
                 vm.new_type_error(format!(
@@ -3946,18 +4565,23 @@ mod _io {
                     input_chunk.class().name()
                 ))
             })?;
-            let nbytes = buf.borrow_buf().len();
+            let nbytes = buf.len();
             let decoder = self
-                .lock(vm)?
+                .lock_data(vm)?
                 .decoder
                 .clone()
                 .ok_or_else(|| new_unsupported_operation("not readable", vm))?;
-            let decoded = vm.call_method(&decoder, "decode", (input_chunk, nbytes == 0))?;
-            let decoded = check_decoded(decoded, vm)?;
+            let decoded = vm
+                .call_method(&decoder, "decode", (input_chunk.clone(), nbytes == 0))
+                .and_then(|decoded| check_decoded(decoded, vm));
+            // textiowrapper_read_chunk releases the decode export before
+            // replacing decoded_chars and acquiring the snapshot's input.
+            drop(buf);
+            let decoded = decoded?;
             let char_len = decoded.char_len();
             self.set_decoded_chars(Some(decoded), vm)?;
             let telling = {
-                let mut data = self.lock(vm)?;
+                let mut data = self.lock_data(vm)?;
                 data.b2cratio = if char_len > 0 {
                     nbytes as f64 / char_len as f64
                 } else {
@@ -3966,12 +4590,33 @@ mod _io {
                 data.telling
             };
             if telling && let Some((dec_buffer, dec_flags)) = dec_state {
-                let mut next_input = dec_buffer.as_bytes().to_vec();
-                next_input.extend_from_slice(&buf.borrow_buf());
-                self.set_snapshot(
-                    Some((dec_flags, PyBytes::from(next_input).into_ref(&vm.ctx))),
-                    vm,
-                )?;
+                // PyBytes_Concat uses exact empty operand shortcuts. For
+                // normal reads the decoder buffer is empty and the raw input
+                // is exact bytes; retain it instead of copying the chunk.
+                let next_input = match input_chunk.downcast_ref::<PyBytes>() {
+                    Some(input)
+                        if input.class().is(vm.ctx.types.bytes_type)
+                            && dec_buffer.as_bytes().is_empty() =>
+                    {
+                        input.to_owned()
+                    }
+                    Some(input)
+                        if input.class().is(vm.ctx.types.bytes_type)
+                            && input.as_bytes().is_empty()
+                            && dec_buffer.class().is(vm.ctx.types.bytes_type) =>
+                    {
+                        dec_buffer
+                    }
+                    _ => {
+                        let bytes = crate::bytes_inner::concat_buffers(
+                            dec_buffer.as_object(),
+                            &input_chunk,
+                            vm,
+                        )?;
+                        vm.ctx.new_bytes(bytes)
+                    }
+                };
+                self.set_snapshot(Some((dec_flags, next_input)), vm)?;
             }
             Ok(nbytes == 0 && char_len == 0)
         }
@@ -3996,41 +4641,23 @@ mod _io {
             encoding: Option<PyUtf8StrRef>,
             vm: &VirtualMachine,
         ) -> PyResult<PyUtf8StrRef> {
-            // Note: Do not issue EncodingWarning here. The warning should only
-            // be issued by io.text_encoding(), the public API. This function
-            // is used internally (e.g., for stdin/stdout/stderr initialization)
-            // where no warning should be emitted.
+            // Callers decide whether to warn; stdio initialization does not.
+            // CPython obtains the locale encoding in native code, without
+            // importing or calling the mutable Python locale module.
+            let locale_encoding = || {
+                #[cfg(all(feature = "host_env", any(unix, windows, target_os = "wasi")))]
+                let name = rustpython_host_env::locale::encoding_name();
+                #[cfg(not(all(feature = "host_env", any(unix, windows, target_os = "wasi"))))]
+                let name = "utf-8";
+                vm.ctx.new_utf8_str(name)
+            };
             let encoding = match encoding {
                 None if vm.state.config.settings.utf8_mode > 0 => {
                     identifier_utf8!(vm, utf_8).to_owned()
                 }
-                Some(enc) if enc.as_str() == "locale" => match vm.import("locale", 0) {
-                    Ok(locale) => locale
-                        .get_attr("getencoding", vm)?
-                        .call((), vm)?
-                        .try_into_value(vm)?,
-                    Err(err)
-                        if err.fast_isinstance(vm.ctx.exceptions.import_error)
-                            || err.fast_isinstance(vm.ctx.exceptions.module_not_found_error) =>
-                    {
-                        identifier_utf8!(vm, utf_8).to_owned()
-                    }
-                    Err(err) => return Err(err),
-                },
+                Some(enc) if enc.as_str() == "locale" => locale_encoding(),
                 Some(enc) => enc,
-                _ => match vm.import("locale", 0) {
-                    Ok(locale) => locale
-                        .get_attr("getencoding", vm)?
-                        .call((), vm)?
-                        .try_into_value(vm)?,
-                    Err(err)
-                        if err.fast_isinstance(vm.ctx.exceptions.import_error)
-                            || err.fast_isinstance(vm.ctx.exceptions.module_not_found_error) =>
-                    {
-                        identifier_utf8!(vm, utf_8).to_owned()
-                    }
-                    Err(err) => return Err(err),
-                },
+                None => locale_encoding(),
             };
             if encoding.as_pystr().contains_nuls() {
                 cold_path();
@@ -4039,84 +4666,143 @@ mod _io {
             Ok(encoding)
         }
 
-        /// Keep an encoder that is not at the start of the stream from writing
-        /// a BOM. Every encoder is told, whatever its encoding is spelled,
-        /// except the native UTF-8 one, which has no state.
-        fn adjust_encoder_state_for_bom(
-            encoder: &PyObject,
-            buffer: &PyObject,
-            vm: &VirtualMachine,
-        ) -> PyResult<()> {
-            let pos = vm.call_method(buffer, "tell", ())?;
-            if vm.bool_eq(&pos, vm.ctx.new_int(0).as_ref())? {
-                return Ok(());
-            }
-            if let Err(err) = vm.call_method(encoder, "setstate", (0,))
-                && !err.fast_isinstance(vm.ctx.exceptions.attribute_error)
-            {
-                return Err(err);
-            }
-            Ok(())
-        }
-
-        #[expect(clippy::type_complexity, reason = "ignore warning for now")]
-        fn find_coder(
-            buffer: &PyObject,
-            encoding: &str,
-            errors: &Py<PyUtf8Str>,
-            newline: Newlines,
-            vm: &VirtualMachine,
-        ) -> PyResult<(
-            Option<(PyObjectRef, Option<EncodeFunc>)>,
-            Option<PyObjectRef>,
-        )> {
+        fn lookup_text_codec(encoding: &str, vm: &VirtualMachine) -> PyResult<PyCodec> {
             let codec = vm.state.codec_registry.lookup(encoding, vm)?;
             if !codec.is_text_codec(vm)? {
                 return Err(vm.new_lookup_error(format!(
                     "'{encoding}' is not a text encoding; use codecs.open() to handle arbitrary codecs"
                 )));
             }
+            Ok(codec)
+        }
+
+        fn wrap_newline_decoder(
+            decoder: PyObjectRef,
+            newline: Newlines,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyObjectRef> {
+            if let Newlines::Universal | Newlines::Passthrough = newline {
+                let args = IncrementalNewlineDecoderArgs {
+                    decoder,
+                    translate: if matches!(newline, Newlines::Universal) {
+                        ArgIntoBool::TRUE
+                    } else {
+                        ArgIntoBool::FALSE
+                    },
+                    errors: OptionalArg::Missing,
+                };
+                let decoder = IncrementalNewlineDecoder::default().into_ref(&vm.ctx);
+                Py::<IncrementalNewlineDecoder>::__init__(&decoder, args, vm)?;
+                Ok(decoder.into())
+            } else {
+                Ok(decoder)
+            }
+        }
+
+        fn codec_encode_func(
+            codec: &PyCodec,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<&'static NativeTextEncoder>> {
+            let encoding_name = vm.get_attribute_opt(codec.as_tuple().as_object(), "name")?;
+            Ok(encoding_name.and_then(|name| {
+                let name = name.downcast_ref::<PyStr>()?;
+                NativeTextEncoder::from_name(name.to_str()?)
+            }))
+        }
+
+        fn reconfigure_coders(
+            &self,
+            encoding: &str,
+            errors: &Py<PyUtf8Str>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            let codec = Self::lookup_text_codec(encoding, vm)?;
+            self.set_coders(&codec, errors, vm)
+        }
+
+        // Both construction and reconfiguration publish each codec before
+        // further callbacks, just like _textiowrapper_set_{decoder,encoder}.
+        fn set_coders(
+            &self,
+            codec: &PyCodec,
+            errors: &Py<PyUtf8Str>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
             let errors = errors.to_owned().into_wtf8();
-
-            // CPython builds the decoder first: both capability checks and
-            // codec factories can call Python code.
-            let decoder = if vm.call_method(buffer, "readable", ())?.try_to_bool(vm)? {
+            // Codec lookup and every callback may detach or replace the
+            // buffer. Own only the receiver of the current call.
+            let readable = self.call_buffer_noargs("readable", vm)?.try_to_bool(vm)?;
+            if readable {
+                let _ = {
+                    let mut data = self.lock_data(vm)?;
+                    data.decoder.take()
+                };
                 let decoder = codec.get_incremental_decoder(Some(errors.clone()), vm)?;
-                if let Newlines::Universal | Newlines::Passthrough = newline {
-                    let args = IncrementalNewlineDecoderArgs {
-                        decoder,
-                        translate: if matches!(newline, Newlines::Universal) {
-                            ArgIntoBool::TRUE
-                        } else {
-                            ArgIntoBool::FALSE
-                        },
-                        errors: None,
-                    };
-                    let decoder = IncrementalNewlineDecoder::default().into_ref(&vm.ctx);
-                    Py::<IncrementalNewlineDecoder>::__init__(&decoder, args, vm)?;
-                    Some(decoder.into())
-                } else {
-                    Some(decoder)
-                }
-            } else {
-                None
-            };
+                let (previous, newline) = {
+                    let mut data = self.lock_data(vm)?;
+                    (data.decoder.replace(decoder.clone()), data.newline)
+                };
+                drop(previous);
+                let decoder = Self::wrap_newline_decoder(decoder, newline, vm)?;
+                let _ = {
+                    let mut data = self.lock_data(vm)?;
+                    data.decoder.replace(decoder)
+                };
+            }
 
-            let encoder = if vm.call_method(buffer, "writable", ())?.try_to_bool(vm)? {
-                let incremental_encoder = codec.get_incremental_encoder(Some(errors), vm)?;
-                let encoding_name = vm.get_attribute_opt(codec.as_tuple().as_object(), "name")?;
-                let encode_func = encoding_name.and_then(|name| {
-                    let name = name.downcast_ref::<PyStr>()?;
-                    match name.to_str()? {
-                        "utf-8" => Some(textio_encode_utf8 as EncodeFunc),
-                        _ => None,
-                    }
-                });
-                Some((incremental_encoder, encode_func))
-            } else {
-                None
+            let writable = self.call_buffer_noargs("writable", vm)?.try_to_bool(vm)?;
+            if writable {
+                let _ = {
+                    let mut data = self.lock_data(vm)?;
+                    data.encoder.take()
+                };
+                let encoder = codec.get_incremental_encoder(Some(errors), vm)?;
+                let _ = {
+                    let mut data = self.lock_data(vm)?;
+                    data.encoder.replace((encoder, None))
+                };
+                let encode_func = Self::codec_encode_func(codec, vm)?;
+                if let Some((_, func)) = self.lock_data(vm)?.encoder.as_mut() {
+                    *func = encode_func;
+                }
+            }
+            Ok(())
+        }
+
+        fn call_buffer_noargs(&self, method: &str, vm: &VirtualMachine) -> PyResult {
+            let buffer = self.buffer_access_safe(vm)?;
+            vm.call_method(&buffer, method, ())
+        }
+
+        fn fix_encoder_state(&self, vm: &VirtualMachine) -> PyResult<()> {
+            {
+                let mut data = self.lock_data(vm)?;
+                if !data.seekable || data.encoder.is_none() {
+                    return Ok(());
+                }
+                // CPython sets the flag before tell(); a failing tell leaves
+                // the new encoder at the start of the stream.
+                data.encoding_start_of_stream = true;
+            }
+            let at_start = {
+                let pos = self.call_buffer_noargs("tell", vm)?;
+                vm.bool_eq(&pos, vm.ctx.new_int(0).as_ref())?
             };
-            Ok((encoder, decoder))
+            if at_start {
+                return Ok(());
+            }
+            // tell() and the comparison can call Python. Use the current
+            // encoder, not a reference captured before these callbacks.
+            let encoder = {
+                let mut data = self.lock_data(vm)?;
+                data.encoding_start_of_stream = false;
+                data.encoder
+                    .as_ref()
+                    .map(|(encoder, _)| encoder.clone())
+                    .ok_or_else(|| new_unsupported_operation("not writable", vm))?
+            };
+            vm.call_method(&encoder, "setstate", (0,))?;
+            Ok(())
         }
     }
 
@@ -4137,11 +4823,25 @@ mod _io {
         })
     }
 
-    #[pyclass(
-        with(Constructor, Destructor, Iterable, IterNext),
-        flags(BASETYPE, HAS_WEAKREF)
-    )]
+    #[pyclass(with(Iterable, IterNext), flags(BASETYPE, HAS_WEAKREF, HEAPTYPE))]
     impl Py<TextIOWrapper> {
+        #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(wrapper) = zelf.downcast_ref::<TextIOWrapper>() {
+                wrapper._finalizing.store(true, Ordering::Relaxed);
+            }
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            TextIOWrapper::default()
+                .into_ref_with_type(vm, cls)
+                .map(Into::into)
+        }
+
         #[pymethod]
         fn __init__(zelf: &Self, args: TextIOWrapperInitArgs, vm: &VirtualMachine) -> PyResult<()> {
             TextIOWrapper::init(zelf, args, vm)
@@ -4207,13 +4907,16 @@ mod _io {
                 .unwrap_or_else(|| self.write_through.load(Ordering::Relaxed));
 
             vm.call_method(self.as_object(), "flush", ())?;
-            self.lock(vm)?.b2cratio = 0.0;
+            {
+                let mut data = self.lock_data(vm)?;
+                data.b2cratio = 0.0;
+                if let Some(newline) = newline {
+                    data.newline = newline;
+                }
+            }
 
             if change_codec {
-                let (current_errors, current_newline) = {
-                    let data = self.lock(vm)?;
-                    (data.errors.clone(), data.newline)
-                };
+                let current_errors = self.lock_data(vm)?.errors.clone();
                 // CPython validates Unicode types before checking the read buffer, but
                 // does not convert either name to UTF-8 until after flushing.
                 let encoding: Option<PyUtf8StrRef> = args
@@ -4239,8 +4942,6 @@ mod _io {
                         current_errors
                     }
                 });
-                let newline = newline.unwrap_or(current_newline);
-                let buffer = text_buffer(&self.buffer, vm)?;
                 // CPython retains the full Python strings for the public
                 // properties, but passes their UTF-8 C strings to codecs.
                 // The codec, not reconfigure(), resolves the error handler.
@@ -4252,35 +4953,19 @@ mod _io {
                     .as_str()
                     .split_once('\0')
                     .map(|(name, _)| vm.ctx.new_utf8_str(name));
-                let (encoder, decoder) = TextIOWrapper::find_coder(
-                    &buffer,
+                self.reconfigure_coders(
                     encoding_name,
                     codec_errors.as_deref().unwrap_or(&errors),
-                    newline,
                     vm,
                 )?;
                 self.encoding.store(Some(encoding.clone().into()));
                 let _ = {
-                    let mut data = self.lock(vm)?;
+                    let mut data = self.lock_data(vm)?;
                     core::mem::replace(&mut data.errors, errors)
-                };
-                self.lock(vm)?.newline = newline;
-                let _ = {
-                    let mut data = self.lock(vm)?;
-                    core::mem::replace(&mut data.encoder, encoder)
-                };
-                let _ = {
-                    let mut data = self.lock(vm)?;
-                    core::mem::replace(&mut data.decoder, decoder)
                 };
                 self.set_decoded_chars(None, vm)?;
                 self.set_snapshot(None, vm)?;
-                let encoder = self.lock(vm)?.encoder.clone();
-                if let Some((encoder, None)) = encoder
-                    && vm.call_method(&buffer, "seekable", ())?.try_to_bool(vm)?
-                {
-                    TextIOWrapper::adjust_encoder_state_for_bom(&encoder, &buffer, vm)?;
-                }
+                self.fix_encoder_state(vm)?;
             }
 
             self.line_buffering.store(line_buffering, Ordering::Relaxed);
@@ -4291,40 +4976,41 @@ mod _io {
         #[pymethod]
         fn detach(zelf: PyRef<TextIOWrapper>, vm: &VirtualMachine) -> PyResult {
             vm.call_method(zelf.as_object(), "flush", ())?;
-            let _data = zelf.lock(vm)?;
-            let buffer = text_buffer(&zelf.buffer, vm)?;
-            zelf.buffer.store(None);
-            Ok(buffer)
+            // Transfer the current buffer, including one retained after a
+            // failed initialization during the flush. Do not publish Partial.
+            let mut state = zelf.lock_opt(vm)?;
+            match &mut *state {
+                TextIOState::Ready(_) => zelf
+                    .buffer
+                    .store(None)
+                    .ok_or_else(|| vm.new_value_error("underlying buffer has been detached")),
+                TextIOState::Partial { buffer, .. } => buffer
+                    .take()
+                    .ok_or_else(|| vm.new_value_error("I/O operation on uninitialized object")),
+                TextIOState::Cleared { .. } => {
+                    Err(vm.new_value_error("I/O operation on uninitialized object"))
+                }
+            }
         }
 
         #[pymethod]
         fn seekable(&self, vm: &VirtualMachine) -> PyResult {
-            let textio = self.lock(vm)?;
-            let buffer = text_buffer(&self.buffer, vm)?;
-            drop(textio);
-            vm.call_method(&buffer, "seekable", ())
+            self.call_buffer_noargs("seekable", vm)
         }
 
         #[pymethod]
         fn readable(&self, vm: &VirtualMachine) -> PyResult {
-            let textio = self.lock(vm)?;
-            let buffer = text_buffer(&self.buffer, vm)?;
-            drop(textio);
-            vm.call_method(&buffer, "readable", ())
+            self.call_buffer_noargs("readable", vm)
         }
 
         #[pymethod]
         fn writable(&self, vm: &VirtualMachine) -> PyResult {
-            let textio = self.lock(vm)?;
-            let buffer = text_buffer(&self.buffer, vm)?;
-            drop(textio);
-            vm.call_method(&buffer, "writable", ())
+            self.call_buffer_noargs("writable", vm)
         }
 
         #[pygetset]
         fn buffer(&self, vm: &VirtualMachine) -> PyResult {
-            let _data = self.lock(vm)?;
-            text_buffer(&self.buffer, vm)
+            self.buffer_access_safe(vm)
         }
 
         #[pygetset]
@@ -4388,14 +5074,18 @@ mod _io {
             whence: SeekWhenceArg,
             vm: &VirtualMachine,
         ) -> PyResult {
-            let how = whence.whence;
+            let how = whence.whence.into_primitive();
 
             let reset_encoder = |encoder, start_of_stream| {
-                if start_of_stream {
+                let result = if start_of_stream {
                     vm.call_method(encoder, "reset", ())
                 } else {
                     vm.call_method(encoder, "setstate", (0,))
+                };
+                if let Ok(mut data) = zelf.lock_data(vm) {
+                    data.encoding_start_of_stream = start_of_stream;
                 }
+                result
             };
 
             zelf.check_attached_open(vm)?;
@@ -4427,16 +5117,25 @@ mod _io {
                         let decoder = {
                             zelf.set_decoded_chars(None, vm)?;
                             zelf.set_snapshot(None, vm)?;
-                            zelf.lock(vm)?.decoder.clone()
+                            zelf.lock_data(vm)?.decoder.clone()
                         };
                         if let Some(decoder) = decoder {
                             vm.call_method(&decoder, "reset", ())?;
                         }
-                        let buffer = text_buffer(&zelf.buffer, vm)?;
-                        let res = vm.call_method(&buffer, "seek", (0, 2))?;
-                        let encoder = zelf.lock(vm)?.encoder.clone();
-                        if let Some((encoder, _)) = encoder {
+                        let res = {
+                            let buffer = zelf.buffer_access_safe(vm)?;
+                            vm.call_method(&buffer, "seek", (0, 2))?
+                        };
+                        if zelf.lock_data(vm)?.encoder.is_some() {
                             let start_of_stream = vm.bool_eq(&res, vm.ctx.new_int(0).as_ref())?;
+                            // The comparison can replace the encoder. As in CPython,
+                            // resolve it after the comparison, not before it.
+                            let encoder = zelf
+                                .lock_data(vm)?
+                                .encoder
+                                .as_ref()
+                                .map(|(encoder, _)| encoder.clone())
+                                .ok_or_else(|| new_unsupported_operation("not writable", vm))?;
                             reset_encoder(&encoder, start_of_stream)?;
                         }
                         return Ok(res);
@@ -4468,19 +5167,23 @@ mod _io {
                 TextIOCookie::parse(value.as_bigint())
                     .ok_or_else(|| vm.new_overflow_error("int too big to convert"))?
             };
-            let buffer = text_buffer(&zelf.buffer, vm)?;
-            vm.call_method(&buffer, "seek", (cookie.start_pos,))?;
+            {
+                let buffer = zelf.buffer_access_safe(vm)?;
+                vm.call_method(&buffer, "seek", (cookie.start_pos,))?;
+            }
             let decoder = {
                 zelf.set_decoded_chars(None, vm)?;
                 zelf.set_snapshot(None, vm)?;
-                zelf.lock(vm)?.decoder.clone()
+                zelf.lock_data(vm)?.decoder.clone()
             };
             if let Some(decoder) = decoder {
                 cookie.set_decoder_state(&decoder, vm)?;
             }
             if cookie.chars_to_skip != 0 {
-                let buffer = text_buffer(&zelf.buffer, vm)?;
-                let input_chunk = vm.call_method(&buffer, "read", (cookie.bytes_to_feed,))?;
+                let input_chunk = {
+                    let buffer = zelf.buffer_access_safe(vm)?;
+                    vm.call_method(&buffer, "read", (cookie.bytes_to_feed,))?
+                };
                 let input_chunk: PyBytesRef = input_chunk.downcast().map_err(|obj| {
                     vm.new_type_error(format!(
                         "underlying read() should have returned a bytes object, not '{}'",
@@ -4492,7 +5195,7 @@ mod _io {
                         Some((cookie.dec_flags.to_pyobject(vm), input_chunk.clone())),
                         vm,
                     )?;
-                    zelf.lock(vm)?
+                    zelf.lock_data(vm)?
                         .decoder
                         .clone()
                         .ok_or_else(|| vm.new_value_error("invalid cookie"))?
@@ -4509,14 +5212,14 @@ mod _io {
                 if !pos_is_valid {
                     return Err(vm.new_os_error("can't restore logical file position"));
                 }
-                zelf.lock(vm)?.decoded_chars_used = num_to_skip;
+                zelf.lock_data(vm)?.decoded_chars_used = num_to_skip;
             } else {
                 zelf.set_snapshot(
                     Some((cookie.dec_flags.to_pyobject(vm), vm.ctx.new_bytes(vec![]))),
                     vm,
                 )?;
             }
-            let encoder = zelf.lock(vm)?.encoder.clone();
+            let encoder = zelf.lock_data(vm)?.encoder.clone();
             if let Some((encoder, _)) = encoder {
                 let start_of_stream = cookie.start_pos == 0 && cookie.dec_flags == 0;
                 reset_encoder(&encoder, start_of_stream)?;
@@ -4541,10 +5244,13 @@ mod _io {
             }
             zelf.write_pending(vm)?;
             vm.call_method(zelf.as_object(), "flush", ())?;
-            let buffer = text_buffer(&zelf.buffer, vm)?;
+            let buffer = zelf.buffer_access_safe(vm)?;
             let pos = vm.call_method(&buffer, "tell", ())?;
             let snapshot = {
-                let data = zelf.lock(vm)?;
+                let state = zelf.lock_opt(vm)?;
+                let Some(data) = state.data() else {
+                    return Ok(pos);
+                };
                 match (&data.decoder, &data.snapshot) {
                     (Some(_), Some(snapshot)) => pos
                         .class()
@@ -4559,7 +5265,10 @@ mod _io {
             let ((dec_flags, next_input), decoded_chars_used) = match snapshot {
                 Some(snapshot) => snapshot,
                 None => {
-                    let data = zelf.lock(vm)?;
+                    let state = zelf.lock_opt(vm)?;
+                    let Some(data) = state.data() else {
+                        return Ok(pos.to_pyobject(vm));
+                    };
                     match (&data.decoder, &data.snapshot) {
                         (Some(_), Some(snapshot)) => (snapshot.clone(), data.decoded_chars_used),
                         _ => return Ok(pos.to_pyobject(vm)),
@@ -4574,7 +5283,7 @@ mod _io {
             let decoded_chars_used = if flags_are_int {
                 decoded_chars_used
             } else {
-                zelf.lock(vm)?.decoded_chars_used
+                zelf.lock_data(vm)?.decoded_chars_used
             };
             let mut cookie = TextIOCookie {
                 start_pos: pos - next_input.as_bytes().len() as Offset,
@@ -4587,7 +5296,7 @@ mod _io {
             // A callback may replace the decoder. Like CPython, resolve the
             // current decoder for each call, owning only that call's receiver.
             let current_decoder = || {
-                zelf.lock(vm)?
+                zelf.lock_data(vm)?
                     .decoder
                     .clone()
                     .ok_or_else(|| new_unsupported_operation("not readable", vm))
@@ -4611,7 +5320,7 @@ mod _io {
             let replay = {
                 let next_input = next_input;
                 (|| -> PyResult<()> {
-                    let b2cratio = zelf.lock(vm)?.b2cratio;
+                    let b2cratio = zelf.lock_data(vm)?.b2cratio;
                     let mut num_to_skip = decoded_chars_used;
                     // The ratio can come from a longer chunk than the current input.
                     let mut skip_bytes = ((b2cratio * num_to_skip.chars as f64) as isize)
@@ -4698,11 +5407,7 @@ mod _io {
 
         #[pygetset]
         fn name(&self, vm: &VirtualMachine) -> PyResult {
-            let buffer = {
-                let _textio = self.lock(vm)?;
-                text_buffer(&self.buffer, vm)?
-            };
-            buffer.get_attr("name", vm)
+            self.buffer_access_safe(vm)?.get_attr("name", vm)
         }
 
         #[pygetset]
@@ -4712,11 +5417,7 @@ mod _io {
 
         #[pymethod]
         fn fileno(&self, vm: &VirtualMachine) -> PyResult {
-            let buffer = {
-                let _textio = self.lock(vm)?;
-                text_buffer(&self.buffer, vm)?
-            };
-            vm.call_method(&buffer, "fileno", ())
+            self.call_buffer_noargs("fileno", vm)
         }
 
         #[pymethod]
@@ -4730,44 +5431,40 @@ mod _io {
                 let pending = core::mem::take(&mut textio.pending);
                 drop(textio);
                 self.write_pending_bytes(pending, vm)?;
-                textio = self.lock(vm)?;
+                textio = self.lock_data(vm)?;
             }
 
             let s = if let Some(mut remaining) = size.to_usize() {
-                let mut chunks = Vec::new();
-                let mut chunks_bytes = 0;
-                loop {
-                    if let Some((s, char_len)) = textio.get_decoded_chars(remaining, vm) {
-                        chunks_bytes += s.byte_len();
-                        chunks.push(s);
-                        remaining = remaining.saturating_sub(char_len);
-                    }
-                    if remaining == 0 {
-                        break;
-                    }
-                    drop(textio);
-                    let eof = self.read_chunk_retry(remaining, vm)?;
-                    textio = self.lock(vm)?;
-                    if eof {
-                        break;
-                    }
-                }
-                // Joining can release the last reference to a str subclass.
+                let mut result = textio.get_decoded_chars(remaining, vm);
+                remaining -= result.char_len();
                 drop(textio);
-                if chunks.is_empty() {
-                    vm.ctx.empty_str.to_owned()
-                } else if chunks.len() == 1 {
-                    chunks.pop().unwrap()
-                } else {
-                    let mut ret = Wtf8Buf::with_capacity(chunks_bytes);
-                    for chunk in chunks {
-                        ret.push_wtf8(chunk.as_wtf8())
+                let mut chunks: Option<Vec<PyObjectRef>> = None;
+                while remaining > 0 {
+                    if self.read_chunk_retry(remaining, vm)? {
+                        break;
                     }
-                    PyStr::from(ret).into_ref(&vm.ctx)
+                    // CPython switches to Unicode_Join after a successful
+                    // chunk read, even if only one nonempty chunk is returned.
+                    let chunks = chunks.get_or_insert_with(Vec::new);
+                    if !result.is_empty() {
+                        chunks.try_reserve(1).map_err(|_| vm.no_memory_error())?;
+                        chunks.push(result.into_object());
+                    } else {
+                        drop(result);
+                    }
+                    result = self.lock_data(vm)?.get_decoded_chars(remaining, vm);
+                    remaining -= result.char_len();
+                }
+                if let Some(mut chunks) = chunks {
+                    chunks.try_reserve(1).map_err(|_| vm.no_memory_error())?;
+                    chunks.push(result.into_object());
+                    PyStr::join_items(vm.ctx.empty_str, &chunks, vm)?
+                } else {
+                    result
                 }
             } else {
                 drop(textio);
-                let buffer = text_buffer(&self.buffer, vm)?;
+                let buffer = self.buffer_access_safe(vm)?;
                 let bytes = vm.call_method(&buffer, "read", ())?;
                 if vm.is_none(&bytes) {
                     return Err(vm
@@ -4779,14 +5476,19 @@ mod _io {
                         .upcast());
                 }
                 let decoder = self
-                    .lock(vm)?
+                    .lock_data(vm)?
                     .decoder
                     .clone()
                     .ok_or_else(|| new_unsupported_operation("not readable", vm))?;
                 let decoded = vm.call_method(&decoder, "decode", (bytes, true))?;
                 let decoded = check_decoded(decoded, vm)?;
-                let ret = self.take_decoded_chars(Some(decoded), vm)?;
-                self.set_snapshot(None, vm)?;
+                let prefix = self.lock_data(vm)?.get_decoded_chars(usize::MAX, vm);
+                let ret = TextIOWrapper::append_decoded_chars(prefix, decoded, vm)?;
+                let has_snapshot = self.lock_data(vm)?.snapshot.is_some();
+                if has_snapshot {
+                    self.set_decoded_chars(None, vm)?;
+                    self.set_snapshot(None, vm)?;
+                }
                 ret
             };
             Ok(s)
@@ -4795,51 +5497,150 @@ mod _io {
         #[pymethod]
         fn write(&self, text: PyStrRef, vm: &VirtualMachine) -> PyResult<usize> {
             self.check_attached_open(vm)?;
+            // Keep the native encoder's argument alive until its bytes are
+            // queued and the stream lock has been released, including on error.
+            let native_input;
+            let _original_arg;
+            let mut release_replacement = false;
             let mut textio = self.lock(vm)?;
 
-            let (encoder, encode_func) = textio
-                .encoder
-                .as_ref()
-                .ok_or_else(|| new_unsupported_operation("not writable", vm))?;
-
+            if textio.encoder.is_none() {
+                return Err(new_unsupported_operation("not writable", vm));
+            }
             let char_len = text.char_len();
-
-            let data = text.as_wtf8();
-
             let replace_nl = match textio.newline {
-                Newlines::Lf => Some("\n"),
                 Newlines::Cr => Some("\r"),
                 Newlines::Crlf => Some("\r\n"),
                 Newlines::Universal if cfg!(windows) => Some("\r\n"),
                 _ => None,
             };
-            let line_buffering = self.line_buffering.load(Ordering::Relaxed);
-            let has_lf =
-                (replace_nl.is_some() || line_buffering) && data.contains_code_point('\n'.into());
-            let flush = line_buffering && (has_lf || data.contains_code_point('\r'.into()));
-            let chunk = if let Some(replace_nl) = replace_nl {
-                if has_lf {
-                    PyStr::from(data.replace("\n".as_ref(), replace_nl.as_ref())).into_ref(&vm.ctx)
+            let has_lf = (replace_nl.is_some() || self.line_buffering.load(Ordering::Relaxed))
+                && text.as_wtf8().contains_code_point('\n'.into());
+            let chunk = if let Some(replace_nl) = replace_nl.filter(|_| has_lf) {
+                if text.class().is(vm.ctx.types.str_type) {
+                    PyStr::from(text.as_wtf8().replace("\n".as_ref(), replace_nl.as_ref()))
+                        .into_ref(&vm.ctx)
                 } else {
-                    text
+                    // CPython invokes replace on a str subclass when newline
+                    // translation is required. Let it run without the state lock.
+                    drop(textio);
+                    let translated =
+                        vm.call_method(text.as_object(), "replace", ("\n", replace_nl))?;
+                    let translated = translated.downcast::<PyStr>().map_err(|obj| {
+                        vm.new_type_error(format!(
+                            "replace() should return a str object, not '{}'",
+                            obj.class().name()
+                        ))
+                    })?;
+                    // The call owns the original argument through write. A
+                    // distinct replacement belongs only to this encoding
+                    // operation, and may have a finalizer of its own.
+                    release_replacement =
+                        !translated.is(&text) && !translated.class().is(vm.ctx.types.str_type);
+                    textio = self.lock_data(vm)?;
+                    translated
                 }
             } else {
+                // Keep a subclass argument alive without changing the owner
+                // transferred to the common encoder path.
+                if !text.class().is(vm.ctx.types.str_type) {
+                    _original_arg = text.clone();
+                }
                 text
             };
+            let write_through = self.write_through.load(Ordering::Relaxed);
+            let flush = self.line_buffering.load(Ordering::Relaxed)
+                && (has_lf || chunk.as_wtf8().contains_code_point('\r'.into()));
+            let Some((encoder, encode_func)) = textio.encoder.as_ref() else {
+                // A translated str subclass may finalize when this call fails.
+                drop(textio);
+                return Err(new_unsupported_operation("not writable", vm));
+            };
             let chunk = if let Some(encode_func) = *encode_func {
-                // UTF-8 is ASCII-compatible, so short ASCII text can be retained
-                // directly. All other text uses the native codec with errors.
-                if chunk.kind().is_ascii() && chunk.char_len() <= textio.chunk_size {
+                // ASCII-compatible encodings can retain short ASCII text directly.
+                if encode_func.ascii_compatible
+                    && chunk.kind().is_ascii()
+                    && chunk.char_len() <= textio.chunk_size
+                {
+                    textio.encoding_start_of_stream = false;
                     PendingWrite::Utf8(chunk)
+                } else if encode_func.can_encode_without_callback(&chunk) {
+                    // Keep encoding and the BOM transition in the same critical
+                    // section as queuing, so concurrent valid writes cannot
+                    // observe the same initial encoder state.
+                    native_input = chunk;
+                    let encoded = encode_func.encode(
+                        &native_input,
+                        &textio.errors,
+                        textio.encoding_start_of_stream,
+                        vm,
+                    );
+                    textio.encoding_start_of_stream = false;
+                    if release_replacement {
+                        // CPython releases a distinct text temporary after
+                        // encoding, before queuing the encoded bytes.
+                        drop(textio);
+                        drop(native_input);
+                        let encoded = encoded?;
+                        let Some(data) = self.lock_existing_data(vm)? else {
+                            return self.finish_write_without_data(
+                                Some(encoded),
+                                flush,
+                                write_through,
+                                char_len,
+                                vm,
+                            );
+                        };
+                        textio = data;
+                        encoded
+                    } else {
+                        encoded?
+                    }
                 } else {
                     let encoded = {
                         let errors = textio.errors.clone();
-                        // Registered error handlers may reenter or reinitialize us.
+                        native_input = chunk;
+                        let start = textio.encoding_start_of_stream;
+                        // Registered error handlers and the saved error name's
+                        // finalizer may reenter or reinitialize the stream.
                         drop(textio);
-                        encode_func(chunk, &errors, vm)?
+                        encode_func.encode(&native_input, &errors, start, vm)
                     };
-                    textio = self.lock(vm)?;
-                    encoded
+                    let mut current = self.lock_existing_data(vm);
+                    // CPython consumes the native BOM state even when encode fails.
+                    if let Ok(Some(data)) = &mut current {
+                        data.encoding_start_of_stream = false;
+                    }
+                    if release_replacement {
+                        drop(current);
+                        drop(native_input);
+                        let encoded = encoded?;
+                        current = self.lock_existing_data(vm);
+                        let Some(data) = current? else {
+                            return self.finish_write_without_data(
+                                Some(encoded),
+                                flush,
+                                write_through,
+                                char_len,
+                                vm,
+                            );
+                        };
+                        textio = data;
+                        encoded
+                    } else {
+                        let encoded = encoded?;
+                        let Some(data) = current? else {
+                            return self.finish_write_without_data(
+                                Some(encoded),
+                                flush,
+                                write_through,
+                                char_len,
+                                vm,
+                            );
+                        };
+                        textio = data;
+                        encoded
+                    }
                 }
             } else {
                 let encoded = {
@@ -4861,42 +5662,81 @@ mod _io {
                             }
                         })?
                 };
-                textio = self.lock(vm)?;
+                let Some(data) = self.lock_existing_data(vm)? else {
+                    return self.finish_write_without_data(
+                        Some(encoded),
+                        flush,
+                        write_through,
+                        char_len,
+                        vm,
+                    );
+                };
+                textio = data;
                 encoded
             };
-            if textio.pending.num_bytes > 0
-                && textio.pending.num_bytes + chunk.as_bytes().len() > textio.chunk_size
-            {
-                let pending = core::mem::take(&mut textio.pending);
-                drop(textio);
-                self.write_pending_bytes(pending, vm)?;
-                textio = self.lock(vm)?;
-                if textio.pending.num_bytes > 0 {
+            let bytes_len = chunk.as_bytes().len();
+            // Flush existing data before a large individual write, not
+            // before two small chunks cross the threshold. As in CPython,
+            // callbacks can enqueue more data while flushing.
+            if bytes_len >= textio.chunk_size {
+                while textio.pending.num_bytes > 0 {
                     let pending = core::mem::take(&mut textio.pending);
                     drop(textio);
                     self.write_pending_bytes(pending, vm)?;
-                    textio = self.lock(vm)?;
+                    textio = self.lock_data(vm)?;
                 }
             }
-            textio.pending.push(chunk);
+            if bytes_len > 0 {
+                textio.pending.push(chunk);
+            } else {
+                // In particular, a zero-length encoded bytes subclass may
+                // carry a finalizer and must not be retained by pending data.
+                drop(textio);
+                drop(chunk);
+                // The encoded output's finalizer may have caught an init
+                // failure and cleared the data. No pending bytes or decoder
+                // remain in that case, but line buffering still flushes the
+                // underlying buffer (and reports its error when unavailable).
+                let Some(data) = self.lock_existing_data(vm)? else {
+                    return self.finish_write_without_data(
+                        None,
+                        flush,
+                        write_through,
+                        char_len,
+                        vm,
+                    );
+                };
+                textio = data;
+            }
             let pending = if textio.pending.num_bytes > 0
-                && (flush
-                    || self.write_through.load(Ordering::Relaxed)
-                    || textio.pending.num_bytes >= textio.chunk_size)
+                && (flush || write_through || textio.pending.num_bytes >= textio.chunk_size)
             {
                 Some(core::mem::take(&mut textio.pending))
             } else {
                 None
             };
-            drop(textio);
-            if let Some(pending) = pending {
-                self.write_pending_bytes(pending, vm)?;
-            }
-            if flush {
-                let buffer = text_buffer(&self.buffer, vm)?;
-                vm.call_method(&buffer, "flush", ())?;
+            // Avoid dropping and re-acquiring the state lock for a buffered
+            // write with no Python calls pending. A raw write or flush may
+            // re-enter the wrapper: reload its state after those callbacks.
+            if pending.is_some() || flush {
+                drop(textio);
+                if let Some(pending) = pending {
+                    self.write_pending_bytes(pending, vm)?;
+                }
+                if flush {
+                    let buffer = self.buffer_access_safe(vm)?;
+                    vm.call_method(&buffer, "flush", ())?;
+                }
+                // Like CPython, do not check initialization again after the
+                // bytes have been delivered. A callback can catch a failure
+                // during reinitialization, leaving retained data or none.
+                let Some(data) = self.lock_existing_data(vm)? else {
+                    return Ok(char_len);
+                };
+                textio = data;
             }
 
+            self.reset_after_write(textio, vm)?;
             Ok(char_len)
         }
 
@@ -4908,7 +5748,7 @@ mod _io {
                 data.telling = data.seekable;
             }
             self.write_pending(vm)?;
-            let buffer = text_buffer(&self.buffer, vm)?;
+            let buffer = self.buffer_access_safe(vm)?;
             vm.call_method(&buffer, "flush", ())
         }
 
@@ -4919,15 +5759,14 @@ mod _io {
                 text_buffer(&zelf.buffer, vm)?;
             }
             vm.call_method(zelf.as_object(), "flush", ())?;
-            let buffer = text_buffer(&zelf.buffer, vm)?;
+            let buffer = zelf.buffer_access_safe(vm)?;
             let pos = pos.pos.into_option().unwrap_or_else(|| vm.ctx.none());
             vm.call_method(&buffer, "truncate", (pos,))
         }
 
         #[pymethod]
         fn isatty(&self, vm: &VirtualMachine) -> PyResult {
-            let buffer = self.initialized_buffer(vm)?;
-            vm.call_method(&buffer, "isatty", ())
+            self.call_buffer_noargs("isatty", vm)
         }
 
         #[pymethod]
@@ -4939,7 +5778,7 @@ mod _io {
                 let pending = core::mem::take(&mut textio.pending);
                 drop(textio);
                 self.write_pending_bytes(pending, vm)?;
-                textio = self.lock(vm)?;
+                textio = self.lock_data(vm)?;
             }
 
             #[derive(Clone)]
@@ -5031,12 +5870,12 @@ mod _io {
                     }
                     drop(textio);
                     let eof = self.read_chunk_retry(0, vm)?;
-                    textio = self.lock(vm)?;
+                    textio = self.lock_data(vm)?;
                     if eof {
                         drop(textio);
                         self.set_decoded_chars(None, vm)?;
                         self.set_snapshot(None, vm)?;
-                        textio = self.lock(vm)?;
+                        textio = self.lock_data(vm)?;
                         start = Utf8size::default();
                         end_pos = Utf8size::default();
                         offset_to_buffer = Utf8size::default();
@@ -5055,7 +5894,7 @@ mod _io {
                         let decoded_chars = decoded_chars.clone();
                         drop(textio);
                         let line = remaining.join(decoded_chars, vm);
-                        textio = self.lock(vm)?;
+                        textio = self.lock_data(vm)?;
                         start = Utf8size::default();
                         line
                     }
@@ -5099,7 +5938,7 @@ mod _io {
                 // subclass must not be kept alive by a deferred slice.
                 drop(line);
                 self.set_decoded_chars(None, vm)?;
-                textio = self.lock(vm)?;
+                textio = self.lock_data(vm)?;
             };
 
             let cur_line = cur_line.map(|line| {
@@ -5138,22 +5977,31 @@ mod _io {
                 return Err(vm.new_value_error("underlying buffer has been detached"));
             };
             drop(_textio);
-            if file_closed(&buffer, vm)? {
+            let closed = file_closed(&buffer, vm)?;
+            drop(buffer);
+            if closed {
                 return Ok(vm.ctx.none());
             }
             // https://github.com/python/cpython/issues/142594
             // The file_closed() check above may have triggered a reentrant
             // call to detach() via a custom `closed` property.
             // If so, the buffer is now detached and we should return early.
-            if zelf.buffer.deref().is_none() {
+            let detached = {
+                let state = zelf.lock_opt(vm)?;
+                matches!(&*state, TextIOState::Ready(_)) && zelf.buffer.deref().is_none()
+            };
+            if detached {
                 return Ok(vm.ctx.none());
             }
             if zelf._finalizing.load(Ordering::Relaxed) {
                 // _dealloc_warn: delegate to buffer._dealloc_warn(source)
-                let _ = vm.call_method(&buffer, "_dealloc_warn", (zelf.as_object().to_owned(),));
+                let _ = zelf.buffer_access_safe(vm).and_then(|buffer| {
+                    vm.call_method(&buffer, "_dealloc_warn", (zelf.as_object().to_owned(),))
+                });
             }
             let flush_res = vm.call_method(zelf.as_object(), "flush", ()).map(drop);
-            let close_res = text_buffer(&zelf.buffer, vm)
+            let close_res = zelf
+                .buffer_access_safe(vm)
                 .and_then(|buffer| vm.call_method(&buffer, "close", ()));
             exception_chain(flush_res, close_res)
         }
@@ -5162,7 +6010,7 @@ mod _io {
         fn closed(&self, vm: &VirtualMachine) -> PyResult {
             let buffer = {
                 let data = self.lock_opt(vm)?;
-                if data.is_none() {
+                if !matches!(&*data, TextIOState::Ready(_)) {
                     // A partially initialized or cleared wrapper is closed.
                     return Ok(vm.ctx.new_bool(true).into());
                 }
@@ -5174,17 +6022,6 @@ mod _io {
         #[pymethod]
         fn __getstate__(zelf: PyObjectRef, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error(format!("cannot pickle '{}' instances", zelf.class().name())))
-        }
-
-        #[pymethod]
-        fn __reduce_ex__(zelf: PyObjectRef, protocol: usize, vm: &VirtualMachine) -> PyResult {
-            if zelf.class().is(TextIOWrapper::static_type()) {
-                return Err(
-                    vm.new_type_error(format!("cannot pickle '{}' object", zelf.class().name()))
-                );
-            }
-            let _ = protocol;
-            reduce_ex_for_subclass(&zelf, vm)
         }
     }
 
@@ -5244,52 +6081,24 @@ mod _io {
             // errors is the only Python reference left and drops on return.
         }
 
-        /// returns str, str.char_len() (it might not be cached in the str yet but we calculate it
-        /// anyway in this method)
-        fn get_decoded_chars(
-            &mut self,
-            n: usize,
-            vm: &VirtualMachine,
-        ) -> Option<(PyStrRef, usize)> {
-            if n == 0 {
-                return None;
-            }
-            let decoded_chars = self.decoded_chars.as_ref()?;
+        fn get_decoded_chars(&mut self, n: usize, vm: &VirtualMachine) -> PyStrRef {
+            let Some(decoded_chars) = self.decoded_chars.as_ref() else {
+                return vm.ctx.empty_str.to_owned();
+            };
             let avail = &decoded_chars.as_wtf8()[self.decoded_chars_used.bytes..];
-            if avail.is_empty() {
-                return None;
-            }
             let avail_chars = decoded_chars.char_len() - self.decoded_chars_used.chars;
-            let (chars, chars_used) = if n >= avail_chars {
-                if self.decoded_chars_used.bytes == 0 {
-                    (decoded_chars.clone(), avail_chars)
-                } else {
-                    (PyStr::from(avail).into_ref(&vm.ctx), avail_chars)
-                }
+            let n = n.min(avail_chars);
+            let chars = if self.decoded_chars_used.bytes == 0 && n == avail_chars {
+                decoded_chars.clone()
             } else {
-                let s = crate::common::str::get_codepoints(avail, 0..n);
-                (PyStr::from(s).into_ref(&vm.ctx), n)
+                vm.ctx
+                    .new_str(PyStr::from(crate::common::str::get_codepoints(avail, 0..n)))
             };
             self.decoded_chars_used += Utf8size {
                 bytes: chars.byte_len(),
-                chars: chars_used,
+                chars: n,
             };
-            Some((chars, chars_used))
-        }
-    }
-
-    impl Destructor for TextIOWrapper {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            if let Some(wrapper) = zelf.downcast_ref::<Self>() {
-                wrapper._finalizing.store(true, Ordering::Relaxed);
-            }
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
+            chars
         }
     }
 
@@ -5315,7 +6124,7 @@ mod _io {
                 let Some(data) = zelf.data.lock_wrapped(|do_lock| vm.allow_threads(do_lock)) else {
                     return Ok(vm.ctx.new_str(Wtf8Buf::from(format!("<{type_name}>"))));
                 };
-                if data.is_none() {
+                if !matches!(&*data, TextIOState::Ready(_)) {
                     return Err(vm.new_value_error("I/O operation on uninitialized object"));
                 }
             }
@@ -5383,7 +6192,7 @@ mod _io {
             if line.is_empty() {
                 // Restore telling on StopIteration
                 textio_ref.set_snapshot(None, vm)?;
-                let mut textio = textio_ref.lock(vm)?;
+                let mut textio = textio_ref.lock_data(vm)?;
                 textio.telling = textio.seekable;
                 Ok(PyIterReturn::StopIteration(None))
             } else {
@@ -5397,18 +6206,36 @@ mod _io {
     }
 
     #[pyattr]
-    #[pyclass(name)]
+    #[pyclass(name, traverse = "manual")]
     #[derive(Debug, PyPayload, Default)]
     struct IncrementalNewlineDecoder {
-        // TODO: Traverse
         data: PyThreadMutex<Option<IncrementalNewlineDecoderData>>,
+    }
+
+    // SAFETY: Both fields own Python references. The guard prevents mutation
+    // during traversal; clearing moves them to the GC's deferred release list.
+    unsafe impl Traverse for IncrementalNewlineDecoder {
+        fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+            if let Ok(data) = self.data.try_lock()
+                && let Some(data) = &*data
+            {
+                data.decoder.traverse(tracer);
+                data.errors.traverse(tracer);
+            }
+        }
+
+        fn clear(&mut self, out: &mut Vec<PyObjectRef>) {
+            if let Some(data) = core::mem::take(&mut self.data).into_inner() {
+                out.push(data.decoder);
+                out.push(data.errors);
+            }
+        }
     }
 
     #[derive(Debug)]
     struct IncrementalNewlineDecoderData {
         decoder: PyObjectRef,
-        // currently this is used for nothing
-        // errors: PyObjectRef,
+        errors: PyObjectRef,
         pendingcr: bool,
         translate: bool,
         seennl: SeenNewline,
@@ -5454,17 +6281,14 @@ mod _io {
         }
     }
 
-    impl DefaultConstructor for IncrementalNewlineDecoder {}
-
     #[derive(FromArgs)]
     struct IncrementalNewlineDecoderArgs {
         #[pyarg(any)]
         decoder: PyObjectRef,
         #[pyarg(any)]
         translate: ArgIntoBool,
-        // Accepted and ignored. strict is the reported default.
         #[pyarg(any, default, py_default = "'strict'")]
-        errors: Option<PyObjectRef>,
+        errors: OptionalArg<PyObjectRef>,
     }
 
     impl IncrementalNewlineDecoder {
@@ -5487,24 +6311,53 @@ mod _io {
         }
     }
 
-    #[pyclass(with(Constructor))]
+    #[pyclass(flags(BASETYPE, HEAPTYPE))]
     impl Py<IncrementalNewlineDecoder> {
+        #[pyslot]
+        fn slot_alloc(cls: PyTypeRef, _nitems: usize, vm: &VirtualMachine) -> PyResult {
+            IncrementalNewlineDecoder::default()
+                .into_ref_with_type(vm, cls)
+                .map(Into::into)
+        }
+
         #[pymethod]
         fn __init__(
             zelf: &Self,
             args: IncrementalNewlineDecoderArgs,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
-            let _ = args.errors;
-            let _ = {
+            let errors = args
+                .errors
+                .unwrap_or_else(|| identifier!(vm, strict).to_owned().into());
+            let translate = args.translate.into_bool();
+            // First initialization has no previous references to release.
+            // On reinitialization CPython replaces errors, then decoder, then
+            // resets newline state. Release each old object outside the guard
+            // so its finalizer can observe and reenter the same stages.
+            let old_errors = {
                 let mut data = zelf.lock_opt(vm)?;
-                data.replace(IncrementalNewlineDecoderData {
-                    decoder: args.decoder,
-                    translate: args.translate.into_bool(),
-                    pendingcr: false,
-                    seennl: SeenNewline::empty(),
-                })
+                let Some(data) = data.as_mut() else {
+                    *data = Some(IncrementalNewlineDecoderData {
+                        decoder: args.decoder,
+                        errors,
+                        translate,
+                        pendingcr: false,
+                        seennl: SeenNewline::empty(),
+                    });
+                    return Ok(());
+                };
+                core::mem::replace(&mut data.errors, errors)
             };
+            drop(old_errors);
+            let old_decoder = {
+                let mut data = zelf.lock(vm)?;
+                core::mem::replace(&mut data.decoder, args.decoder)
+            };
+            drop(old_decoder);
+            let mut data = zelf.lock(vm)?;
+            data.translate = translate;
+            data.seennl = SeenNewline::empty();
+            data.pendingcr = false;
             Ok(())
         }
 
@@ -5635,7 +6488,12 @@ mod _io {
             }
 
             if output.is_empty() {
-                return Some(vm.ctx.empty_str.to_owned());
+                // Return the decoded object unchanged unless CR handling
+                // actually replaced it (including an empty str subclass).
+                return match output {
+                    Cow::Borrowed(_) => None,
+                    Cow::Owned(_) => Some(vm.ctx.empty_str.to_owned()),
+                };
             }
 
             if (self.seennl == SeenNewline::LF || self.seennl.is_empty())
@@ -5682,7 +6540,7 @@ mod _io {
     }
 
     #[pyattr]
-    #[pyclass(name = "StringIO", base = _TextIOBase)]
+    #[pyclass(name = "StringIO", base = _TextIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct StringIO {
         _base: _TextIOBase,
@@ -5690,6 +6548,12 @@ mod _io {
         newline: AtomicCell<Newlines>,
         seennl: AtomicCell<SeenNewline>,
         state: AtomicCell<StringIOState>,
+    }
+
+    // SAFETY: The payload stores only native data. Tracking lets the GC
+    // traverse and clear the instance dictionary, which may contain cycles.
+    unsafe impl Traverse for StringIO {
+        fn traverse(&self, _tracer: &mut TraverseFn<'_>) {}
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -5756,10 +6620,12 @@ mod _io {
             self.position = position;
         }
 
-        fn read(&mut self, size: usize) -> Vec<u8> {
-            let data = self.bytes.read(Some(size)).unwrap_or_default();
-            self.position += StringIO::text(&data).code_points().count();
-            data
+        fn read(&mut self, size: usize) -> Result<Vec<u8>, TryReserveError> {
+            let data = self.bytes.read_slice(Some(size));
+            // Match the realized StringIO path: even a failed allocation
+            // has consumed the selected characters.
+            self.position += StringIO::text(data).code_points().count();
+            try_copy_memory_bytes(data)
         }
 
         fn write(&mut self, data: &Wtf8, count: usize, vm: &VirtualMachine) -> PyResult<()> {
@@ -5771,12 +6637,17 @@ mod _io {
                 .checked_add(count)
                 .filter(|&position| isize::try_from(position).is_ok())
                 .ok_or_else(|| vm.new_overflow_error("new position too large"))?;
+            // CPython's realized buffer has one code point per u32, plus
+            // space for line-ending detection and one extra allocation slot.
+            // Retain its logical overflow limit even though we store WTF-8.
+            let buffer_size_error = || vm.new_overflow_error("new buffer size too large");
+            if position > self.length && position > usize::MAX / size_of::<u32>() - 2 {
+                return Err(buffer_size_error());
+            }
+
             let byte_position = self.bytes.tell() as usize;
             let bytes = self.bytes.cursor.get_mut();
-            if byte_position > bytes.len() {
-                bytes.resize(byte_position, 0);
-            }
-            let tail = StringIO::text(&bytes[byte_position..]);
+            let tail = StringIO::text(bytes.get(byte_position..).unwrap_or_default());
             let replaced = if count >= self.length.saturating_sub(self.position) {
                 tail.len()
             } else if tail.as_bytes()[..count].is_ascii() {
@@ -5784,6 +6655,23 @@ mod _io {
             } else {
                 crate::common::str::codepoint_range_end(tail, count).unwrap()
             };
+            let required = bytes
+                .len()
+                .max(byte_position)
+                .checked_sub(replaced)
+                .and_then(|size| size.checked_add(data.len()))
+                .filter(|&size| isize::try_from(size).is_ok())
+                .ok_or_else(buffer_size_error)?;
+            // Reserve before changing the buffer so allocation failure does
+            // not pad the stream or partially overwrite its contents.
+            if required > bytes.len() {
+                bytes
+                    .try_reserve(required - bytes.len())
+                    .map_err(|_| vm.no_memory_error())?;
+            }
+            if byte_position > bytes.len() {
+                bytes.resize(byte_position, 0);
+            }
             bytes.splice(
                 byte_position..byte_position + replaced,
                 data.as_bytes().iter().copied(),
@@ -5926,15 +6814,48 @@ mod _io {
             }
         }
 
-        fn translate_newlines(data: &Wtf8, newline: Newlines) -> Wtf8Buf {
-            match newline {
-                Newlines::Universal => data
-                    .replace("\r\n".as_ref(), "\n".as_ref())
-                    .replace("\r".as_ref(), "\n".as_ref()),
-                Newlines::Cr => data.replace("\n".as_ref(), "\r".as_ref()),
-                Newlines::Crlf => data.replace("\n".as_ref(), "\r\n".as_ref()),
-                Newlines::Passthrough | Newlines::Lf => data.to_owned(),
+        // Like CPython's write_str, the unchanged input is borrowed. Only
+        // newline translation requires an additional string allocation.
+        fn translate_newlines<'a>(
+            data: &'a Wtf8,
+            newline: Newlines,
+            vm: &VirtualMachine,
+        ) -> PyResult<Cow<'a, Wtf8>> {
+            let (needle, replacement) = match newline {
+                Newlines::Universal => (b'\r', "\n"),
+                Newlines::Cr => (b'\n', "\r"),
+                Newlines::Crlf => (b'\n', "\r\n"),
+                Newlines::Passthrough | Newlines::Lf => return Ok(Cow::Borrowed(data)),
+            };
+            let bytes = data.as_bytes();
+            let mut matches = memchr::memchr_iter(needle, bytes);
+            let Some(first) = matches.next() else {
+                return Ok(Cow::Borrowed(data));
+            };
+            let capacity = if matches!(newline, Newlines::Crlf) {
+                bytes
+                    .len()
+                    .checked_add(memchr::memchr_iter(needle, &bytes[first..]).count())
+                    .ok_or_else(|| vm.new_overflow_error("new buffer size too large"))?
+            } else {
+                bytes.len()
+            };
+            let mut output = Wtf8Buf::new();
+            output
+                .try_reserve_exact(capacity)
+                .map_err(|_| vm.no_memory_error())?;
+            let mut start = 0;
+            for end in core::iter::once(first).chain(matches) {
+                // An ASCII newline cannot occur inside a WTF-8 code point.
+                output.push_wtf8(Self::text(&bytes[start..end]));
+                output.push_str(replacement);
+                start = end + 1;
+                if matches!(newline, Newlines::Universal) && bytes.get(start) == Some(&b'\n') {
+                    start += 1;
+                }
             }
+            output.push_wtf8(Self::text(&bytes[start..]));
+            Ok(Cow::Owned(output))
         }
 
         fn observe_newlines(&self, data: &Wtf8, newline: Newlines) {
@@ -6009,9 +6930,15 @@ mod _io {
                 OptionalArg::Present(StringIONewline(newline)) => newline,
             };
             let initial_value = StringIO::initial_text(initial_value.as_deref(), vm)?;
-            let raw_bytes = initial_value.map_or_else(Vec::new, |v| {
-                StringIO::translate_newlines(v.as_wtf8(), newline).into_bytes()
-            });
+            let raw_bytes = match initial_value {
+                None => Vec::new(),
+                Some(value) => match StringIO::translate_newlines(value.as_wtf8(), newline, vm)? {
+                    Cow::Borrowed(text) => {
+                        try_copy_memory_bytes(text.as_bytes()).map_err(|_| vm.no_memory_error())?
+                    }
+                    Cow::Owned(text) => text.into_bytes(),
+                },
+            };
             let mut buffer = zelf.buffer.write();
             *buffer = StringIOBuffer::new(raw_bytes);
             zelf.newline.store(newline);
@@ -6093,8 +7020,10 @@ mod _io {
                 return Ok(0);
             }
             let newline = self.newline.load();
-            let output = StringIO::translate_newlines(text.as_wtf8(), newline);
-            let count = if matches!(newline, Newlines::Universal | Newlines::Crlf) {
+            let output = StringIO::translate_newlines(text.as_wtf8(), newline, vm)?;
+            let count = if matches!(output, Cow::Owned(_))
+                && matches!(newline, Newlines::Universal | Newlines::Crlf)
+            {
                 output.code_points().count()
             } else {
                 size
@@ -6107,7 +7036,11 @@ mod _io {
         // return the entire contents of the underlying
         #[pymethod]
         fn getvalue(&self, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
-            let bytes = self.buffer(vm)?.bytes.getvalue();
+            let bytes = self
+                .buffer(vm)?
+                .bytes
+                .getvalue()
+                .map_err(|_| vm.no_memory_error())?;
             Wtf8Buf::from_bytes(bytes).map_err(|_| vm.new_value_error("Error Retrieving Value"))
         }
 
@@ -6142,7 +7075,7 @@ mod _io {
         fn read(&self, size: OptionalSize, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
             let mut buffer = self.buffer(vm)?;
             let size = StringIO::read_size(&buffer.bytes, size.to_usize(), None);
-            let data = buffer.read(size);
+            let data = buffer.read(size).map_err(|_| vm.no_memory_error())?;
 
             let value = Wtf8Buf::from_bytes(data)
                 .map_err(|_| vm.new_value_error("Error Retrieving Value"))?;
@@ -6159,7 +7092,7 @@ mod _io {
             let mut buffer = self.buffer(vm)?;
             let size =
                 StringIO::read_size(&buffer.bytes, size.to_usize(), Some(self.newline.load()));
-            let input = buffer.read(size);
+            let input = buffer.read(size).map_err(|_| vm.no_memory_error())?;
             Wtf8Buf::from_bytes(input).map_err(|_| vm.new_value_error("Error Retrieving Value"))
         }
 
@@ -6189,8 +7122,9 @@ mod _io {
         #[pymethod]
         fn __getstate__(zelf: PyRef<StringIO>, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
             let buffer = zelf.buffer(vm)?;
-            let content = Wtf8Buf::from_bytes(buffer.bytes.getvalue())
-                .map_err(|_| vm.new_value_error("Error Retrieving Value"))?;
+            let content =
+                Wtf8Buf::from_bytes(buffer.bytes.getvalue().map_err(|_| vm.no_memory_error())?)
+                    .map_err(|_| vm.new_value_error("Error Retrieving Value"))?;
             let pos = buffer.position;
             let newline = zelf.newline.load();
             drop(buffer);
@@ -6284,16 +7218,17 @@ mod _io {
     #[derive(Debug)]
     enum BytesIOStorage {
         // Only exact bytes, so this leaf reference cannot own the stream or
-        // invoke user code when released.
-        Shared(PyBytesRef),
-        Owned { data: Vec<u8>, exact: bool },
+        // invoke user code when released. The logical length may be smaller
+        // than the retained allocation after truncate or repeated init.
+        Shared { bytes: PyBytesRef, len: usize },
+        Owned { data: Vec<u8>, allocated: usize },
     }
 
     impl Default for BytesIOStorage {
         fn default() -> Self {
             Self::Owned {
                 data: Vec::new(),
-                exact: false,
+                allocated: 0,
             }
         }
     }
@@ -6301,20 +7236,45 @@ mod _io {
     impl AsRef<[u8]> for BytesIOStorage {
         fn as_ref(&self) -> &[u8] {
             match self {
-                Self::Shared(data) => data.as_bytes(),
+                Self::Shared { bytes, len } => &bytes.as_bytes()[..*len],
                 Self::Owned { data, .. } => data,
             }
         }
     }
 
     impl BytesIOStorage {
+        fn from_bytes(bytes: PyBytesRef) -> Self {
+            let len = bytes.as_bytes().len();
+            Self::Shared { bytes, len }
+        }
+
+        // A reset changes the string size, not the underlying allocation.
         fn clear(&mut self) {
             match self {
-                Self::Shared(_) => *self = Self::default(),
-                Self::Owned { data, exact } => {
-                    data.clear();
-                    *exact = false;
-                }
+                Self::Shared { len, .. } => *len = 0,
+                Self::Owned { data, .. } => data.clear(),
+            }
+        }
+
+        fn allocated(&self) -> usize {
+            match self {
+                Self::Shared { bytes, .. } => bytes.as_bytes().len(),
+                Self::Owned { allocated, .. } => *allocated,
+            }
+        }
+
+        // Match bytesio.c resize_buffer_lock_held: distinguish the logical
+        // string size from the allocation (and from the allocator's capacity).
+        fn resized_allocation(allocated: usize, size: usize) -> usize {
+            if size < allocated / 2 {
+                size + 1
+            } else if size < allocated {
+                allocated
+            } else if size <= allocated.saturating_add(allocated / 8) {
+                size.saturating_add(size / 8)
+                    .saturating_add(if size < 9 { 3 } else { 6 })
+            } else {
+                size + 1
             }
         }
 
@@ -6327,44 +7287,98 @@ mod _io {
             Ok(owned)
         }
 
-        fn make_owned(&mut self, required: usize, vm: &VirtualMachine) -> PyResult<&mut Vec<u8>> {
-            if let Self::Shared(bytes) = self {
-                let data = bytes.as_bytes();
-                *self = Self::Owned {
-                    data: Self::copy_data(data, required.max(data.len()), vm)?,
-                    exact: required <= data.len(),
-                };
+        fn detach(&mut self, allocated: usize, vm: &VirtualMachine) -> PyResult<()> {
+            if matches!(self, Self::Shared { .. }) {
+                let data = Self::copy_data(self.as_ref(), allocated, vm)?;
+                *self = Self::Owned { data, allocated };
             }
-            let Self::Owned { data, exact } = self else {
+            Ok(())
+        }
+
+        // CPython detaches a shared buffer to the exact needed length when a
+        // write fits; only a write beyond the allocation uses growth policy.
+        fn prepare_write(&mut self, end: usize, vm: &VirtualMachine) -> PyResult<&mut Vec<u8>> {
+            if let Self::Shared { bytes, len } = self {
+                let old_alloc = bytes.as_bytes().len();
+                let allocated = if end > old_alloc {
+                    Self::resized_allocation(old_alloc, end)
+                } else {
+                    end.max(*len)
+                };
+                let data = Self::copy_data(&bytes.as_bytes()[..*len], allocated, vm)?;
+                *self = Self::Owned { data, allocated };
+            }
+            let Self::Owned { data, allocated } = self else {
                 unreachable!()
             };
-            if required > data.len() {
-                data.try_reserve(required - data.len())
+            if end > *allocated {
+                let new_alloc = Self::resized_allocation(*allocated, end);
+                // CPython's logical allocation controls sharing, but the
+                // Rust Vec is free to grow geometrically underneath it.
+                data.try_reserve(new_alloc - data.len())
                     .map_err(|_| vm.no_memory_error())?;
-                *exact = false;
+                *allocated = new_alloc;
             }
             Ok(data)
         }
 
-        fn snapshot(&mut self, exports: usize, vm: &VirtualMachine) -> PyResult<PyBytesRef> {
-            let data = self.as_ref();
-            if exports != 0 || data.len() <= 1 {
-                return Ok(vm.ctx.new_bytes(Self::copy_data(data, data.len(), vm)?));
+        fn truncate(&mut self, size: usize, vm: &VirtualMachine) -> PyResult<()> {
+            if size >= self.as_ref().len() {
+                return Ok(());
             }
+            let old_alloc = self.allocated();
+            let allocated = Self::resized_allocation(old_alloc, size);
             match self {
-                Self::Shared(bytes) => Ok(bytes.clone()),
-                Self::Owned { data, .. } => {
-                    let bytes = vm.ctx.new_bytes(core::mem::take(data));
-                    *self = Self::Shared(bytes.clone());
-                    Ok(bytes)
+                Self::Shared { len, .. } if allocated == old_alloc => {
+                    *len = size;
+                }
+                Self::Shared { .. } => {
+                    let data = Self::copy_data(&self.as_ref()[..size], allocated, vm)?;
+                    *self = Self::Owned { data, allocated };
+                }
+                Self::Owned {
+                    data,
+                    allocated: current,
+                } => {
+                    data.truncate(size);
+                    if allocated < *current {
+                        data.shrink_to(allocated);
+                    }
+                    *current = allocated;
                 }
             }
+            Ok(())
+        }
+
+        fn prepare_export(&mut self, vm: &VirtualMachine) -> PyResult<usize> {
+            let len = self.as_ref().len();
+            self.detach(len, vm)?;
+            Ok(len)
+        }
+
+        fn snapshot(&mut self, exports: usize, vm: &VirtualMachine) -> PyResult<PyBytesRef> {
+            let len = self.as_ref().len();
+            if exports != 0 || len <= 1 {
+                return Ok(vm.ctx.new_bytes(Self::copy_data(self.as_ref(), len, vm)?));
+            }
+            let bytes = match self {
+                Self::Shared { bytes, len } => {
+                    if *len == bytes.as_bytes().len() {
+                        return Ok(bytes.clone());
+                    }
+                    vm.ctx
+                        .new_bytes(Self::copy_data(&bytes.as_bytes()[..*len], *len, vm)?)
+                }
+                Self::Owned { data, .. } => vm.ctx.new_bytes(core::mem::take(data)),
+            };
+            *self = Self::from_bytes(bytes.clone());
+            Ok(bytes)
         }
 
         fn exported_bytes_mut(&mut self) -> &mut [u8] {
             match self {
                 Self::Owned { data, .. } => data,
-                Self::Shared(_) => unreachable!("exported BytesIO must own its storage"),
+                Self::Shared { .. } => unreachable!("exported BytesIO must own its storage"),
             }
         }
     }
@@ -6385,12 +7399,12 @@ mod _io {
             // A first writable export of shared bytes detaches into an
             // exact-length allocation. Once the last view is released,
             // a full read may publish that allocation again.
-            let data = match self.cursor.get_ref() {
-                BytesIOStorage::Shared(data) => data.as_bytes(),
-                BytesIOStorage::Owned { data, exact: true } => data,
-                _ => return Ok(None),
-            };
+            let storage = self.cursor.get_ref();
+            let data = storage.as_ref();
             let len = data.len();
+            if storage.allocated() != len {
+                return Ok(None);
+            }
             if len <= 1 || size.is_some_and(|size| size < len) {
                 return Ok(None);
             }
@@ -6404,13 +7418,25 @@ mod _io {
     }
 
     #[pyattr]
-    #[pyclass(name = "BytesIO", base = _BufferedIOBase)]
+    #[pyclass(name = "BytesIO", base = _BufferedIOBase, traverse = "manual")]
     #[derive(Debug)]
     struct BytesIO {
         _base: _BufferedIOBase,
         buffer: PyRwLock<BytesIOBuffer>,
         closed: AtomicCell<bool>,
         exports: AtomicCell<usize>,
+    }
+
+    // SAFETY: Shared storage owns exactly one reference to exact bytes.
+    // Use a nonblocking borrow during GC, as for other PyRwLock payloads.
+    unsafe impl Traverse for BytesIO {
+        fn traverse(&self, tracer: &mut TraverseFn<'_>) {
+            if let Some(buffer) = self.buffer.try_read_recursive()
+                && let BytesIOStorage::Shared { bytes, .. } = buffer.cursor.get_ref()
+            {
+                bytes.traverse(tracer);
+            }
+        }
     }
 
     impl Constructor for BytesIO {
@@ -6452,7 +7478,12 @@ mod _io {
         }
     }
 
-    #[pyclass(flags(BASETYPE, HAS_DICT, HAS_WEAKREF), with(PyRef, Constructor))]
+    impl SelfIter for BytesIO {}
+
+    #[pyclass(
+        flags(BASETYPE, HAS_DICT, HAS_WEAKREF),
+        with(PyRef, Constructor, Iterable)
+    )]
     impl Py<BytesIO> {
         #[pymethod]
         fn __init__(zelf: &Self, args: BytesIOArgs, vm: &VirtualMachine) -> PyResult<()> {
@@ -6466,9 +7497,7 @@ mod _io {
                     .as_ref()
                     .and_then(|obj| obj.downcast_ref_if_exact::<PyBytes>(vm))
                 {
-                    if !bytes.as_bytes().is_empty() {
-                        *storage = BytesIOStorage::Shared(bytes.to_owned());
-                    }
+                    *storage = BytesIOStorage::from_bytes(bytes.to_owned());
                     zelf.closed.store(false);
                     return Ok(());
                 }
@@ -6535,7 +7564,7 @@ mod _io {
                 .checked_add(b.len() as u64)
                 .filter(|&position| isize::try_from(position).is_ok())
                 .ok_or_else(|| vm.new_overflow_error("new buffer size too large"))?;
-            let data = buffer.cursor.get_mut().make_owned(end as usize, vm)?;
+            let data = buffer.cursor.get_mut().prepare_write(end as usize, vm)?;
             let mut writer = Cursor::new(data);
             writer.set_position(pos);
             b.with_ref(|bytes| writer.write_all(bytes))
@@ -6575,22 +7604,29 @@ mod _io {
             if let Some(shared) = buffer.consume_shared(size, false, self.exports.load(), vm)? {
                 return Ok(shared);
             }
-            Ok(vm.ctx.new_bytes(buffer.read(size).unwrap_or_default()))
+            Ok(vm
+                .ctx
+                .new_bytes(buffer.read(size).map_err(|_| vm.no_memory_error())?))
         }
 
         #[pymethod]
         fn readinto(zelf: &Self, buffer: ArgMemoryBuffer, vm: &VirtualMachine) -> PyResult<usize> {
-            // Reading locks this object, and a destination that views it locks
-            // it too, so such a destination is filled after the read is done.
+            // A writable export of this stream addresses its owned storage.
+            // Forwarding buffers preserve the backing object's byte range, so
+            // like CPython's memmove, copy within that storage under one lock.
             if buffer.source_object().is(zelf.as_object()) {
-                let mut data = vm.new_zeroed_bytes(buffer.len())?;
-                let ret = zelf
-                    .buffer(vm)?
-                    .cursor
-                    .read(&mut data)
-                    .map_err(|_| vm.new_value_error("Error readinto from Take"))?;
-                buffer.borrow_buf_mut()[..ret].copy_from_slice(&data[..ret]);
-                return Ok(ret);
+                let buffer: PyBuffer = buffer.into();
+                let destination = buffer.desc.contiguous_range();
+                let mut buf = zelf.buffer(vm)?;
+                let position = buf.cursor.position();
+                let start = usize::try_from(position).unwrap_or(usize::MAX);
+                let data = buf.cursor.get_mut().exported_bytes_mut();
+                let count = destination.len().min(data.len().saturating_sub(start));
+                if count != 0 {
+                    data.copy_within(start..start + count, destination.start);
+                    buf.cursor.set_position(position + count as u64);
+                }
+                return Ok(count);
             }
             let mut buf = zelf.buffer(vm)?;
             let ret = buf
@@ -6675,6 +7711,7 @@ mod _io {
                     break;
                 }
                 total += line.len();
+                lines.try_reserve(1).map_err(|_| vm.no_memory_error())?;
                 lines.push(vm.ctx.new_bytes(line).into());
                 if maxsize > 0 && total >= maxsize as usize {
                     break;
@@ -6696,19 +7733,7 @@ mod _io {
                 return Err(vm.new_value_error("I/O operation on closed file."));
             }
             let pos = pos.unwrap_or_else(|| buffer.tell() as usize);
-            let storage = buffer.cursor.get_mut();
-            if pos < storage.as_ref().len() {
-                match storage {
-                    BytesIOStorage::Shared(bytes) => {
-                        let data = BytesIOStorage::copy_data(&bytes.as_bytes()[..pos], pos, vm)?;
-                        *storage = BytesIOStorage::Owned { data, exact: false };
-                    }
-                    BytesIOStorage::Owned { data, exact } => {
-                        data.truncate(pos);
-                        *exact = false;
-                    }
-                }
-            }
+            buffer.cursor.get_mut().truncate(pos, vm)?;
             Ok(pos)
         }
 
@@ -6719,18 +7744,7 @@ mod _io {
 
         #[pymethod]
         fn close(&self, vm: &VirtualMachine) -> PyResult<()> {
-            if self.exports.load() > 0 {
-                return Err(
-                    vm.new_buffer_error("Existing exports of data: object cannot be closed")
-                );
-            }
-            let mut buffer = self.buffer.write();
-            if self.exports.load() > 0 {
-                drop(buffer);
-                return Err(
-                    vm.new_buffer_error("Existing exports of data: object cannot be closed")
-                );
-            }
+            let mut buffer = self.try_resizable(vm)?;
             self.closed.store(true);
             *buffer = BytesIOBuffer::new(Cursor::new(BytesIOStorage::default()));
             Ok(())
@@ -6770,7 +7784,11 @@ mod _io {
 
             // CPython resets the stream before writing the new buffer, even if
             // validating the content or position subsequently fails.
-            *zelf.try_resizable(vm)? = BytesIOBuffer::new(Cursor::new(BytesIOStorage::default()));
+            {
+                let mut buffer = zelf.try_resizable(vm)?;
+                buffer.cursor.set_position(0);
+                buffer.cursor.get_mut().clear();
+            }
             let content = ArgContiguousBytesLike::try_from_object(vm, state.as_slice()[0].clone())?;
             zelf.write(content, vm)?;
 
@@ -6807,31 +7825,57 @@ mod _io {
     #[pyclass]
     impl PyRef<BytesIO> {
         #[pymethod]
-        fn getbuffer(self, vm: &VirtualMachine) -> PyResult<PyMemoryView> {
-            let mut storage = self.buffer.write();
-            if self.closed.load() {
-                drop(storage);
-                return Err(vm.new_value_error("I/O operation on closed file."));
-            }
-            let len = storage.cursor.get_mut().make_owned(0, vm)?.len();
-            let buffer = PyBuffer::new(
-                self.clone().into(),
+        fn getbuffer(
+            self,
+            _args: UnpackKeywords<()>,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyMemoryView> {
+            // CPython exposes a distinct buffer exporter for each call.
+            let exporter = BytesIOExport { source: self }.into_ref(&vm.ctx);
+            let buffer = BytesIOExport::as_buffer(&exporter, vm)?;
+            PyMemoryView::from_buffer(buffer, vm)
+        }
+    }
+
+    #[pyattr]
+    #[pyclass(name = "_BytesIOBuffer", traverse)]
+    #[derive(Debug, PyPayload)]
+    struct BytesIOExport {
+        source: PyRef<BytesIO>,
+    }
+
+    #[pyclass(with(AsBuffer), flags(IMMUTABLETYPE, DISALLOW_INSTANTIATION))]
+    impl BytesIOExport {}
+
+    impl AsBuffer for BytesIOExport {
+        const RELEASE_BUFFER: bool = true;
+
+        // bytesiobuf_getbuffer: acquire a new export from the source each
+        // time, as the exporter itself may outlive earlier views.
+        fn as_buffer(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyBuffer> {
+            let mut storage = zelf.source.buffer(vm)?;
+            let len = storage.cursor.get_mut().prepare_export(vm)?;
+            Ok(PyBuffer::new(
+                zelf.to_owned().into(),
                 BufferDescriptor::simple(len, false),
                 &BYTES_IO_BUFFER_METHODS,
-            );
-            drop(storage);
-            let view = PyMemoryView::from_buffer(buffer, vm)?;
-            Ok(view)
+            ))
         }
+    }
+
+    // Resolve the storage owner without another export or Python callback.
+    pub(crate) fn bytesio_buffer_owner(obj: &PyObject) -> Option<&PyObject> {
+        obj.downcast_ref::<BytesIOExport>()
+            .map(|exporter| exporter.source.as_object())
     }
 
     static BYTES_IO_BUFFER_METHODS: BufferMethods = BufferMethods {
         obj_bytes: |buffer| {
-            let zelf = buffer.obj_as::<BytesIO>();
+            let zelf = &buffer.obj_as::<BytesIOExport>().source;
             PyRwLockReadGuard::map(zelf.buffer.read(), |x| x.cursor.get_ref().as_ref()).into()
         },
         obj_bytes_mut: |buffer| {
-            let zelf = buffer.obj_as::<BytesIO>();
+            let zelf = &buffer.obj_as::<BytesIOExport>().source;
             PyRwLockWriteGuard::map(zelf.buffer.write(), |x| {
                 x.cursor.get_mut().exported_bytes_mut()
             })
@@ -6839,11 +7883,11 @@ mod _io {
         },
 
         release: |buffer| {
-            buffer.obj_as::<BytesIO>().exports.fetch_sub(1);
+            buffer.obj_as::<BytesIOExport>().source.exports.fetch_sub(1);
         },
 
         retain: |buffer| {
-            buffer.obj_as::<BytesIO>().exports.fetch_add(1);
+            buffer.obj_as::<BytesIOExport>().source.exports.fetch_add(1);
         },
     };
 
@@ -6874,7 +7918,7 @@ mod _io {
 
     #[derive(Debug)]
     struct Mode {
-        file: FileMode,
+        file: Option<FileMode>,
         encode: EncodeMode,
         plus: bool,
     }
@@ -6883,39 +7927,50 @@ mod _io {
         type Err = ParseModeError;
 
         fn from_str(s: &str) -> Result<Self, Self::Err> {
-            let mut file = None;
-            let mut encode = None;
+            let mut creating = false;
+            let mut reading = false;
+            let mut writing = false;
+            let mut appending = false;
             let mut plus = false;
-            macro_rules! set_mode {
-                ($var:ident, $mode:path, $err:ident) => {{
-                    match $var {
-                        Some($mode) => return Err(ParseModeError::InvalidMode),
-                        Some(_) => return Err(ParseModeError::$err),
-                        None => $var = Some($mode),
-                    }
-                }};
-            }
+            let mut text = false;
+            let mut binary = false;
 
-            for ch in s.chars() {
-                match ch {
-                    '+' => {
-                        if plus {
-                            return Err(ParseModeError::InvalidMode);
-                        }
-                        plus = true
-                    }
-                    't' => set_mode!(encode, EncodeMode::Text, MultipleEncode),
-                    'b' => set_mode!(encode, EncodeMode::Bytes, MultipleEncode),
-                    'r' => set_mode!(file, FileMode::Read, MultipleFile),
-                    'a' => set_mode!(file, FileMode::Append, MultipleFile),
-                    'w' => set_mode!(file, FileMode::Write, MultipleFile),
-                    'x' => set_mode!(file, FileMode::Exclusive, MultipleFile),
+            // _io_open_impl first scans the complete mode for unknown or
+            // duplicate characters, then validates combinations.
+            for ch in s.bytes() {
+                let flag = match ch {
+                    b'x' => &mut creating,
+                    b'r' => &mut reading,
+                    b'w' => &mut writing,
+                    b'a' => &mut appending,
+                    b'+' => &mut plus,
+                    b't' => &mut text,
+                    b'b' => &mut binary,
                     _ => return Err(ParseModeError::InvalidMode),
+                };
+                if core::mem::replace(flag, true) {
+                    return Err(ParseModeError::InvalidMode);
                 }
             }
 
-            let file = file.ok_or(ParseModeError::NoFile)?;
-            let encode = encode.unwrap_or(EncodeMode::Text);
+            if text && binary {
+                return Err(ParseModeError::MultipleEncode);
+            }
+            let file = match (creating, reading, writing, appending) {
+                (true, false, false, false) => Some(FileMode::Exclusive),
+                (false, true, false, false) => Some(FileMode::Read),
+                (false, false, true, false) => Some(FileMode::Write),
+                (false, false, false, true) => Some(FileMode::Append),
+                // The raw FileIO constructor rejects a missing access mode,
+                // after open() has checked binary arguments and warnings.
+                (false, false, false, false) => None,
+                _ => return Err(ParseModeError::MultipleFile),
+            };
+            let encode = if binary {
+                EncodeMode::Bytes
+            } else {
+                EncodeMode::Text
+            };
 
             Ok(Self { file, encode, plus })
         }
@@ -6924,14 +7979,16 @@ mod _io {
     impl Mode {
         const fn rawmode(&self) -> &'static str {
             match (&self.file, self.plus) {
-                (FileMode::Read, true) => "r+",
-                (FileMode::Read, false) => "r",
-                (FileMode::Write, true) => "w+",
-                (FileMode::Write, false) => "w",
-                (FileMode::Exclusive, true) => "x+",
-                (FileMode::Exclusive, false) => "x",
-                (FileMode::Append, true) => "a+",
-                (FileMode::Append, false) => "a",
+                (Some(FileMode::Read), true) => "r+",
+                (Some(FileMode::Read), false) => "r",
+                (Some(FileMode::Write), true) => "w+",
+                (Some(FileMode::Write), false) => "w",
+                (Some(FileMode::Exclusive), true) => "x+",
+                (Some(FileMode::Exclusive), false) => "x",
+                (Some(FileMode::Append), true) => "a+",
+                (Some(FileMode::Append), false) => "a",
+                (None, true) => "+",
+                (None, false) => "",
             }
         }
     }
@@ -6940,7 +7997,6 @@ mod _io {
         InvalidMode,
         MultipleFile,
         MultipleEncode,
-        NoFile,
     }
 
     impl ParseModeError {
@@ -6951,10 +8007,6 @@ mod _io {
                     "must have exactly one of create/read/write/append mode".to_owned()
                 }
                 Self::MultipleEncode => "can't have text and binary mode at once".to_owned(),
-                Self::NoFile => {
-                    "Must have exactly one of create/read/write/append mode and at most one plus"
-                        .to_owned()
-                }
             }
         }
     }
@@ -6999,13 +8051,15 @@ mod _io {
     #[derive(FromArgs)]
     struct OpenCodeArgs {
         #[pyarg(any)]
-        path: PyObjectRef,
+        path: PyStrRef,
     }
 
     #[pyfunction]
     fn open_code(args: OpenCodeArgs, vm: &VirtualMachine) -> PyResult {
-        // TODO: lifecycle hooks or something?
-        io_open(args.path, Some("rb"), OpenArgs::default(), vm)
+        // PyFile_OpenCodeObject delegates to _io.open in the absence of a hook.
+        crate::import::import_module(vm, vm.ctx.intern_str("_io"))?
+            .get_attr("open", vm)?
+            .call((args.path, vm.ctx.new_str("rb")), vm)
     }
 
     #[derive(FromArgs)]
@@ -7043,7 +8097,7 @@ mod _io {
     ///
     /// Must only be called from the single-threaded child process immediately
     /// after `fork()`, before any other thread is created.
-    #[cfg(all(unix, feature = "threading", feature = "host_env"))]
+    #[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
     pub(crate) unsafe fn reinit_std_streams_after_fork(vm: &VirtualMachine) {
         for name in ["stdin", "stdout", "stderr"] {
             let Ok(stream) = vm.sys_module.get_attr(name, vm) else {
@@ -7053,19 +8107,24 @@ mod _io {
         }
     }
 
-    #[cfg(all(unix, feature = "threading", feature = "host_env"))]
+    #[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
     fn reinit_io_locks(obj: &PyObject) {
         use crate::common::lock::reinit_thread_mutex_after_fork;
 
         if let Some(tio) = obj.downcast_ref::<TextIOWrapper>() {
             unsafe { reinit_thread_mutex_after_fork(&tio.data) };
-            if let Some(guard) = tio.data.lock()
-                && let Some(ref data) = *guard
-            {
-                if let Some(ref decoder) = data.decoder {
+            if let Some(state) = tio.data.lock() {
+                if let Some(data) = state.data()
+                    && let Some(decoder) = &data.decoder
+                {
                     reinit_io_locks(decoder);
                 }
-                if let Some(buffer) = tio.buffer.load_owned() {
+                let buffer = match &*state {
+                    TextIOState::Partial { buffer, .. } => buffer.clone(),
+                    TextIOState::Cleared { .. } => None,
+                    TextIOState::Ready(_) => tio.buffer.load_owned(),
+                };
+                if let Some(buffer) = buffer {
                     reinit_io_locks(&buffer);
                 }
             }
@@ -7166,10 +8225,16 @@ mod _io {
             _ => None,
         }
         .ok_or_else(|| {
-            new_unsupported_operation(
-                "Couldn't get FileIO, io.open likely isn't supported on your platform",
-                vm,
-            )
+            if mode.file.is_none() {
+                vm.new_value_error(
+                    "Must have exactly one of create/read/write/append mode and at most one plus",
+                )
+            } else {
+                new_unsupported_operation(
+                    "Couldn't get FileIO, io.open likely isn't supported on your platform",
+                    vm,
+                )
+            }
         })?;
         let raw = PyType::call(
             file_io_class,
@@ -7213,10 +8278,14 @@ mod _io {
 
         let cls = if mode.plus {
             BufferedRandom::static_type()
-        } else if let FileMode::Read = mode.file {
-            BufferedReader::static_type()
         } else {
-            BufferedWriter::static_type()
+            match mode.file {
+                Some(FileMode::Read) => BufferedReader::static_type(),
+                Some(_) => BufferedWriter::static_type(),
+                None => {
+                    return Err(vm.new_value_error(format!("unknown mode: '{mode_string}'")));
+                }
+            }
         };
         let buffered = PyType::call(cls, (raw, buffering).into_args(vm), vm)?;
 
@@ -7289,6 +8358,15 @@ mod _io {
         TextIOWrapper::resolve_encoding(None, vm)
     }
 
+    fn warn_missing_encoding(stacklevel: usize, vm: &VirtualMachine) -> PyResult<()> {
+        crate::stdlib::_warnings::warn(
+            vm.ctx.exceptions.encoding_warning,
+            "'encoding' argument not specified".to_owned(),
+            stacklevel,
+            vm,
+        )
+    }
+
     #[pyfunction]
     fn text_encoding(
         encoding: PyObjectRef,
@@ -7313,12 +8391,7 @@ mod _io {
                     }
                 }
                 let stacklevel = usize::try_from(stacklevel).unwrap_or(0);
-                crate::stdlib::_warnings::warn(
-                    vm.ctx.exceptions.encoding_warning,
-                    "'encoding' argument not specified".to_owned(),
-                    stacklevel,
-                    vm,
-                )?;
+                warn_missing_encoding(stacklevel, vm)?;
             }
             return Ok(vm.ctx.new_str(encoding));
         }
@@ -7328,6 +8401,31 @@ mod _io {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn memory_text_translation_borrows_unchanged_text() {
+            crate::Interpreter::without_stdlib(Default::default()).enter(|vm| {
+                let source = Wtf8Buf::from_bytes(b"a\xed\xa0\x80\r\n\xc3\xa9\rb\n".to_vec()).unwrap();
+                for (newline, expected) in [
+                    (Newlines::Universal, &b"a\xed\xa0\x80\n\xc3\xa9\nb\n"[..]),
+                    (Newlines::Cr, &b"a\xed\xa0\x80\r\r\xc3\xa9\rb\r"[..]),
+                    (Newlines::Crlf, &b"a\xed\xa0\x80\r\r\n\xc3\xa9\rb\r\n"[..]),
+                ] {
+                    let result = StringIO::translate_newlines(&source, newline, vm).unwrap();
+                    assert!(matches!(result, Cow::Owned(_)));
+                    assert_eq!(result.as_bytes(), expected);
+                }
+                for newline in [Newlines::Passthrough, Newlines::Lf] {
+                    let result = StringIO::translate_newlines(&source, newline, vm).unwrap();
+                    assert!(matches!(result, Cow::Borrowed(text) if core::ptr::eq(text, source.as_slice())));
+                }
+                let source = Wtf8::new("é🙂");
+                for newline in [Newlines::Universal, Newlines::Cr, Newlines::Crlf] {
+                    let result = StringIO::translate_newlines(source, newline, vm).unwrap();
+                    assert!(matches!(result, Cow::Borrowed(text) if core::ptr::eq(text, source)));
+                }
+            });
+        }
 
         #[test]
         fn closed_memory_streams_release_storage() {
@@ -7345,7 +8443,7 @@ mod _io {
 
                 let storage = BytesIOStorage::Owned {
                     data: vec![0; 1024],
-                    exact: false,
+                    allocated: 1024,
                 };
                 let bytes = BytesIO {
                     _base: Default::default(),
@@ -7371,6 +8469,10 @@ mod _io {
             };
 
             assert_eq!(buffered.read(bytes).unwrap(), data);
+            assert_eq!(buffered.tell(), 4);
+            buffered.seek(SeekFrom::Start(u64::MAX)).unwrap();
+            assert!(buffered.read(None).unwrap().is_empty());
+            assert_eq!(buffered.tell(), u64::MAX);
         }
 
         #[test]
@@ -7392,20 +8494,16 @@ mod _io {
                 cursor: Cursor::new(data.clone()),
             };
 
-            assert_eq!(buffered.getvalue(), data);
+            assert_eq!(buffered.getvalue().unwrap(), data);
         }
     }
 
-    #[cfg_attr(
-        not(feature = "host_io"),
-        expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")
-    )]
     pub(crate) fn module_exec(vm: &VirtualMachine, module: &Py<PyModule>) -> PyResult<()> {
         // Call auto-generated initialization first
         __module_exec(vm, module);
 
-        // Initialize FileIO types (requires host_io for descriptor access)
-        #[cfg(feature = "host_io")]
+        // The FileIO type is part of the io API even when the embedding
+        // configuration denies host descriptor access.
         super::fileio::module_exec(vm, module)?;
 
         // Initialize WindowsConsoleIO type (Windows only)
@@ -7420,35 +8518,41 @@ mod _io {
         Ok(())
     }
 }
-#[cfg(all(feature = "host_io", not(native_host_io)))]
+#[cfg(not(native_host_io))]
 mod fileio_host {
     pub(super) use rustpython_host_env::crt_fd::ftruncate as truncate;
     pub(super) use rustpython_host_env::io::{
-        FileMode, inspect_file_target, is_interrupted_error, is_seekable, is_would_block_error,
-        parse_fileio_mode, read_once, reads_without_waiting, seek, seek_to_end,
-        should_forget_fd_after_inspect_error, tell, write_once,
+        FileMode, is_interrupted_error, is_seekable, is_would_block_error, read_once,
+        reads_without_waiting, seek, tell, write_once,
+    };
+    #[cfg(feature = "host_io")]
+    pub(super) use rustpython_host_env::io::{
+        inspect_file_target, parse_fileio_mode, seek_to_end, should_forget_fd_after_inspect_error,
     };
 }
 
-// FileIO requires host descriptor access, not the full Python OS module.
-#[cfg(feature = "host_io")]
+// FileIO construction requires host descriptor access, not the full Python
+// OS module. Its type and closed-object behavior do not require that capability.
 #[pymodule]
 mod fileio {
     use super::{_io::*, Offset, iobase_finalize};
     #[cfg(not(native_host_io))]
     use crate::host_env::crt_fd;
-    use crate::host_env::{
-        errno::errors::{EBADF, EINTR, EISDIR},
-        os::ErrorExt,
-    };
+    #[cfg(feature = "host_io")]
+    use crate::host_env::errno::errors::{EBADF, EINTR, EISDIR, ESPIPE};
+    use crate::host_env::os::ErrorExt;
     use crate::{
-        AsObject, Py, PyObject, PyObjectRef, PyPayload, PyResult, TryFromObject, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyUtf8Str, PyUtf8StrRef},
+        AsObject, Py, PyObject, PyObjectRef, PyResult, VirtualMachine,
+        common::wtf8::Wtf8Buf,
         convert::{IntoPyException, ToPyException},
-        exceptions::ToOSErrorBuilder,
-        function::{ArgBytesLike, ArgIntoBool, ArgMemoryBuffer},
-        ospath::OsPath,
-        types::{Constructor, DefaultConstructor, Destructor},
+        function::{
+            ArgBytesLike, ArgIntoBool, ArgMemoryBuffer, ArgNulFreeStr, OptionalArg, UnpackKeywords,
+        },
+        types::{Constructor, DefaultConstructor},
+    };
+    #[cfg(feature = "host_io")]
+    use crate::{
+        TryFromObject, builtins::PyBaseExceptionRef, exceptions::ToOSErrorBuilder, ospath::OsPath,
     };
 
     #[cfg(not(native_host_io))]
@@ -7466,6 +8570,33 @@ mod fileio {
     #[cfg(not(native_host_io))]
     type BorrowedFileHandle<'a> = crt_fd::Borrowed<'a>;
 
+    // CPython checks once that the platform honors the atomic open flag,
+    // but always checks descriptors returned by a custom opener.
+    #[cfg(all(
+        feature = "host_io",
+        not(native_host_io),
+        any(unix, target_os = "wasi")
+    ))]
+    fn ensure_open_noninheritable(fd: i32, custom_opener: bool) -> std::io::Result<()> {
+        use rustpython_host_env::fcntl::{get_inheritable_raw, set_inheritable_raw};
+
+        static OPEN_CLOEXEC_WORKS: AtomicCell<Option<bool>> = AtomicCell::new(None);
+        if !custom_opener {
+            let works = match OPEN_CLOEXEC_WORKS.load() {
+                Some(works) => works,
+                None => {
+                    let works = !get_inheritable_raw(fd)?;
+                    OPEN_CLOEXEC_WORKS.store(Some(works));
+                    works
+                }
+            };
+            if works {
+                return Ok(());
+            }
+        }
+        set_inheritable_raw(fd, false)
+    }
+
     #[pyattr]
     #[pyclass(module = "_io", name, base = _RawIOBase)]
     #[derive(Debug)]
@@ -7480,6 +8611,7 @@ mod fileio {
         mode: AtomicCell<host_io::FileMode>,
         seekable: AtomicCell<Option<bool>>,
         blksize: AtomicCell<i64>,
+        size_at_open: AtomicCell<usize>,
         known_non_character_device_at_open: AtomicBool,
         #[pymember(name = "_finalizing", writable)]
         finalizing: AtomicBool,
@@ -7490,8 +8622,8 @@ mod fileio {
         #[pyarg(any)]
         file: PyObjectRef,
         // The input default is r; the mode property normalizes it to rb.
-        #[pyarg(any, default, py_default = "'r'")]
-        mode: Option<PyUtf8StrRef>,
+        #[pyarg(any, optional, py_default = "'r'")]
+        mode: OptionalArg<ArgNulFreeStr>,
         #[pyarg(any, default = ArgIntoBool::TRUE)]
         closefd: ArgIntoBool,
         #[pyarg(any, optional)]
@@ -7511,6 +8643,7 @@ mod fileio {
                 mode: AtomicCell::new(host_io::FileMode::empty()),
                 seekable: AtomicCell::new(None),
                 blksize: AtomicCell::new(super::DEFAULT_BUFFER_SIZE as _),
+                size_at_open: AtomicCell::new(0),
                 known_non_character_device_at_open: AtomicBool::new(false),
                 finalizing: AtomicBool::new(false),
             }
@@ -7521,29 +8654,43 @@ mod fileio {
 
     impl FileIO {
         #[inline]
-        fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<String> {
-            let type_name = zelf.class().slot_name();
-            let fd = zelf.fd.load();
-            if fd < 0 {
-                return Ok(format!("<{type_name} [closed]>"));
+        fn repr_str(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
+            // CPython uses %.100s for the native type name, without splitting
+            // a UTF-8 character. Own it before the attribute or repr callback.
+            let type_name = {
+                let name = zelf.class().slot_name();
+                name[..name.floor_char_boundary(name.len().min(100))].to_owned()
+            };
+            if zelf.fd.load() < 0 {
+                return Ok(Wtf8Buf::from(format!("<{type_name} [closed]>")));
             }
-            let name_repr = repr_file_obj_name(zelf.as_object(), vm)?;
+            let name = vm.get_attribute_opt(zelf.as_object(), "name")?;
             let mode = zelf.mode();
             let closefd = if zelf.closefd_value() {
                 "True"
             } else {
                 "False"
             };
-            let repr = if let Some(name_repr) = name_repr {
-                format!("<{type_name} name={name_repr} mode='{mode}' closefd={closefd}>")
+            let mut repr = Wtf8Buf::from(format!("<{type_name}"));
+            if let Some(name) = name {
+                let name_repr = repr_file_obj_name(zelf.as_object(), &name, &type_name, vm)?;
+                repr.push_wtf8(" name=".as_ref());
+                repr.push_wtf8(name_repr.as_wtf8());
             } else {
-                format!("<{type_name} fd={fd} mode='{mode}' closefd={closefd}>")
-            };
+                let fd = zelf.fd.load();
+                repr.push_wtf8(format!(" fd={fd}").as_str().as_ref());
+            }
+            repr.push_wtf8(
+                format!(" mode='{mode}' closefd={closefd}>")
+                    .as_str()
+                    .as_ref(),
+            );
             Ok(repr)
         }
     }
 
     impl FileIO {
+        #[cfg(feature = "host_io")]
         fn cleanup_init_error(
             &self,
             error: PyBaseExceptionRef,
@@ -7561,6 +8708,7 @@ mod fileio {
             } else {
                 // Forget a descriptor supplied by the caller without closing it.
                 self.forget_fd();
+                self.clear_stat_at_open();
             }
             error
         }
@@ -7581,17 +8729,29 @@ mod fileio {
             #[cfg(not(native_host_io))]
             self.fd.store(-1);
         }
+        fn clear_stat_at_open(&self) {
+            self.blksize.store(super::DEFAULT_BUFFER_SIZE as _);
+            self.size_at_open.store(0);
+            self.known_non_character_device_at_open
+                .store(false, Ordering::Relaxed);
+        }
+
         #[cfg(native_host_io)]
         fn internal_close(&self) -> std::io::Result<()> {
-            self.fd.close()
+            let result = self.fd.close();
+            self.clear_stat_at_open();
+            result
         }
         #[cfg(not(native_host_io))]
         fn internal_close(&self) -> std::io::Result<()> {
             let fd = self.fd.swap(-1);
-            if fd >= 0 {
-                rustpython_host_env::io::close_owned_fd(unsafe { crt_fd::Owned::from_raw(fd) })?;
-            }
-            Ok(())
+            let result = if fd >= 0 {
+                rustpython_host_env::io::close_owned_fd(unsafe { crt_fd::Owned::from_raw(fd) })
+            } else {
+                Ok(())
+            };
+            self.clear_stat_at_open();
+            result
         }
 
         fn fileno(&self, vm: &VirtualMachine) -> PyResult<i32> {
@@ -7646,10 +8806,44 @@ mod fileio {
         }
     }
 
-    #[pyclass(with(Constructor, Destructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
+    #[pyclass(with(Constructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
     impl Py<FileIO> {
         #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(fileio) = zelf.downcast_ref::<FileIO>() {
+                fileio.finalizing.store(true, Ordering::Relaxed);
+            }
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
+        #[pymethod]
         fn __init__(zelf: &Self, args: FileIOArgs, vm: &VirtualMachine) -> PyResult<()> {
+            #[cfg(feature = "host_io")]
+            {
+                Self::init_host(zelf, args, vm)
+            }
+            #[cfg(not(feature = "host_io"))]
+            {
+                // The API type is available without host descriptor access.
+                // Do not compile the host constructor into this configuration.
+                debug_assert!(zelf.closed());
+                let FileIOArgs {
+                    file: _file,
+                    mode: _mode,
+                    closefd: _closefd,
+                    opener: _opener,
+                } = args;
+                Err(new_unsupported_operation(
+                    "FileIO requires host descriptor access",
+                    vm,
+                ))
+            }
+        }
+
+        #[cfg(feature = "host_io")]
+        fn init_host(zelf: &Self, args: FileIOArgs, vm: &VirtualMachine) -> PyResult<()> {
             // Reinitialization detaches the old descriptor before validation or audit.
             #[cfg(native_host_io)]
             zelf.internal_close().map_err(|e| e.to_pyexception(vm))?;
@@ -7660,9 +8854,8 @@ mod fileio {
             } else {
                 zelf.forget_fd();
             }
-            zelf.known_non_character_device_at_open
-                .store(false, Ordering::Relaxed);
-            // TODO: let atomic_flag_works
+            #[cfg(all(not(native_host_io), any(unix, target_os = "wasi")))]
+            let custom_opener = args.opener.is_some();
             #[cfg(native_host_io)]
             let owner = vm.state.host_io.clone();
             let name = args.file;
@@ -7674,10 +8867,15 @@ mod fileio {
                 None
             };
 
-            let mode_obj = args
-                .mode
-                .unwrap_or_else(|| PyUtf8Str::from("r").into_ref(&vm.ctx));
-            let mode_str = mode_obj.as_str();
+            // CPython retains the old stat until a new stat has been obtained
+            // or initialization reaches its error exit. Path-conversion
+            // failures above return before that exit.
+            let stat_on_error = scopeguard::guard((), |()| zelf.clear_stat_at_open());
+
+            let mode_str = match &args.mode {
+                OptionalArg::Present(mode) => mode.as_str(),
+                OptionalArg::Missing => "r",
+            };
             let parsed = host_io::parse_fileio_mode(mode_str, zelf.mode.load())
                 .map_err(|e| vm.new_value_error(e.error_msg(mode_str)))?;
             let mode = parsed.mode;
@@ -7748,6 +8946,16 @@ mod fileio {
             zelf.fd
                 .bind(owner, fd, args.closefd.into_bool())
                 .map_err(|e| e.to_pyexception(vm))?;
+            #[cfg(all(not(native_host_io), any(unix, target_os = "wasi")))]
+            if fd_is_own && let Err(err) = ensure_open_noninheritable(fd, custom_opener) {
+                // A custom opener may return an already closed descriptor.
+                // Do not construct an owning or borrowed Rust fd from it.
+                if err.posix_errno() == EBADF {
+                    zelf.forget_fd();
+                    return Err(err.to_pyexception(vm));
+                }
+                return Err(zelf.cleanup_init_error(err.to_pyexception(vm), fd_is_own, vm));
+            }
             let fd = match zelf.get_fd(vm) {
                 Ok(fd) => fd,
                 Err(error) => {
@@ -7755,7 +8963,6 @@ mod fileio {
                     return Err(error);
                 }
             };
-            // TODO: _Py_set_inheritable
 
             #[cfg(native_host_io)]
             let fd = &fd;
@@ -7765,6 +8972,7 @@ mod fileio {
                         .store(info.known_non_character_device, Ordering::Relaxed);
                     zelf.blksize
                         .store(info.blksize.unwrap_or(super::DEFAULT_BUFFER_SIZE as _));
+                    zelf.size_at_open.store(info.size);
                 }
                 Err(err) => {
                     if host_io::should_forget_fd_after_inspect_error(&err, fd_is_own) {
@@ -7792,14 +9000,24 @@ mod fileio {
             // Keep it alive through descriptor cleanup, as the Clinic args do.
             if let Err(name_error) = zelf.as_object().set_attr("name", name.clone(), vm) {
                 let error = zelf.cleanup_init_error(name_error, fd_is_own, vm);
+                scopeguard::ScopeGuard::into_inner(stat_on_error);
                 drop(name);
                 return Err(error);
             }
 
             if mode.is_superset(&host_io::FileMode::APPENDING) {
-                let _ = host_io::seek_to_end(fd);
+                // CPython's portable_lseek establishes seekability during append
+                // initialization and suppresses only the non-seekable pipe error.
+                let result = host_io::seek_to_end(fd);
+                let _ = zelf.seekable.compare_exchange(None, Some(result.is_ok()));
+                if let Err(err) = result
+                    && err.posix_errno() != ESPIPE
+                {
+                    return Err(zelf.cleanup_init_error(err.to_pyexception(vm), fd_is_own, vm));
+                }
             }
 
+            scopeguard::ScopeGuard::into_inner(stat_on_error);
             Ok(())
         }
 
@@ -7856,6 +9074,37 @@ mod fileio {
             self.mode.load().raw_mode()
         }
 
+        /// CPython's FileIO.readall starts with the size sampled at open,
+        /// plus one byte to detect EOF without another allocation. For large
+        /// files, account for reads or seeks since the descriptor was opened.
+        fn readall_initial_size(
+            &self,
+            handle: BorrowedFileHandle<'_>,
+            vm: &VirtualMachine,
+        ) -> usize {
+            const LARGE_BUFFER_CUTOFF_SIZE: usize = 65_536;
+            const SMALLCHUNK: usize = 8192;
+            let read_max = if cfg!(any(windows, target_vendor = "apple")) {
+                i32::MAX as usize
+            } else {
+                isize::MAX as usize
+            };
+            let end = self.size_at_open.load();
+            if end == 0 || end >= read_max {
+                return SMALLCHUNK;
+            }
+            let size = end + 1;
+            if size > LARGE_BUFFER_CUTOFF_SIZE
+                && let Ok(pos) = vm.allow_threads(|| host_io::tell(handle))
+                && let Ok(pos) = usize::try_from(pos)
+                && pos <= end
+                && end - pos < read_max - 1
+            {
+                return end - pos + 1;
+            }
+            size
+        }
+
         fn read_impl(
             &self,
             read_byte: Option<usize>,
@@ -7886,7 +9135,7 @@ mod fileio {
                 bytes.shrink_to_fit();
                 bytes
             } else {
-                let mut bytes = Vec::new();
+                let mut bytes = vm.new_zeroed_bytes(self.readall_initial_size(handle, vm))?;
                 let mut used = 0;
                 // Read one syscall at a time so EINTR reaches the Python
                 // signal handler instead of being retried inside read_to_end.
@@ -7922,21 +9171,25 @@ mod fileio {
         #[pymethod]
         fn read(
             zelf: &Self,
-            read_byte: OptionalSize,
+            UnpackKeywords(read_byte): UnpackKeywords<OptionalSize>,
             vm: &VirtualMachine,
         ) -> PyResult<Option<Vec<u8>>> {
             zelf.read_impl(read_byte.to_usize(), vm)
         }
 
         #[pymethod]
-        fn readall(zelf: &Self, vm: &VirtualMachine) -> PyResult<Option<Vec<u8>>> {
+        fn readall(
+            zelf: &Self,
+            _args: UnpackKeywords<()>,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<Vec<u8>>> {
             zelf.read_impl(None, vm)
         }
 
         #[pymethod]
         fn readinto(
             zelf: &Self,
-            buffer: ArgMemoryBuffer,
+            UnpackKeywords(buffer): UnpackKeywords<ArgMemoryBuffer>,
             vm: &VirtualMachine,
         ) -> PyResult<Option<usize>> {
             let handle = zelf.get_fd(vm)?;
@@ -7969,7 +9222,11 @@ mod fileio {
         }
 
         #[pymethod]
-        fn write(zelf: &Self, b: ArgBytesLike, vm: &VirtualMachine) -> PyResult<Option<usize>> {
+        fn write(
+            zelf: &Self,
+            UnpackKeywords(b): UnpackKeywords<ArgBytesLike>,
+            vm: &VirtualMachine,
+        ) -> PyResult<Option<usize>> {
             let handle = zelf.get_fd(vm)?;
             zelf.check_mode(host_io::FileMode::WRITABLE, vm)?;
             #[cfg(native_host_io)]
@@ -8002,7 +9259,7 @@ mod fileio {
         }
 
         #[pymethod]
-        fn close(zelf: &Self, vm: &VirtualMachine) -> PyResult<()> {
+        fn close(zelf: &Self, _args: UnpackKeywords<()>, vm: &VirtualMachine) -> PyResult<()> {
             let res = iobase_close(zelf.as_object(), vm);
             #[cfg(not(native_host_io))]
             if !zelf.closefd_value() {
@@ -8080,7 +9337,11 @@ mod fileio {
         }
 
         #[pymethod]
-        fn truncate(&self, len: ObjLen, vm: &VirtualMachine) -> PyResult {
+        fn truncate(
+            &self,
+            UnpackKeywords(len): UnpackKeywords<ObjLen>,
+            vm: &VirtualMachine,
+        ) -> PyResult {
             let fd = self.get_fd(vm)?;
             #[cfg(native_host_io)]
             let fd = &fd;
@@ -8108,6 +9369,8 @@ mod fileio {
                 }
             };
             host_io::truncate(fd, offset).map_err(|e| e.into_pyexception(vm))?;
+            // The stat taken at open no longer describes this file.
+            self.clear_stat_at_open();
             Ok(result)
         }
 
@@ -8168,21 +9431,6 @@ mod fileio {
             }
         }
     }
-
-    impl Destructor for FileIO {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            if let Some(fileio) = zelf.downcast_ref::<Self>() {
-                fileio.finalizing.store(true, Ordering::Relaxed);
-            }
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
-        }
-    }
 }
 
 // WindowsConsoleIO requires host environment and Windows
@@ -8192,12 +9440,13 @@ mod winconsoleio {
     use super::{_io::*, iobase_finalize};
     use crate::{
         AsObject, Py, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyUtf8StrRef},
+        builtins::PyBaseExceptionRef,
         common::{lock::PyMutex, wtf8::Wtf8Buf},
         convert::{IntoPyException, ToPyException},
-        exceptions::nul_char_error,
-        function::{ArgBytesLike, ArgMemoryBuffer, FsPath, OptionalArg},
-        types::{Constructor, DefaultConstructor, Destructor},
+        function::{
+            ArgBytesLike, ArgMemoryBuffer, ArgNulFreeStr, FsPath, OptionalArg, UnpackKeywords,
+        },
+        types::{Constructor, DefaultConstructor},
     };
     use crossbeam_utils::atomic::AtomicCell;
     use rustpython_host_env::io as host_io;
@@ -8290,7 +9539,7 @@ mod winconsoleio {
         #[pyarg(any)]
         file: PyObjectRef,
         #[pyarg(any, optional, py_default = "'r'")]
-        mode: OptionalArg<Option<PyUtf8StrRef>>,
+        mode: OptionalArg<ArgNulFreeStr>,
         #[pyarg(any, default = true)]
         closefd: bool,
         #[allow(dead_code)]
@@ -8380,22 +9629,24 @@ mod winconsoleio {
         }
     }
 
-    #[pyclass(with(Constructor, Destructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
+    #[pyclass(with(Constructor), flags(BASETYPE, HAS_DICT, HAS_WEAKREF))]
     impl Py<WindowsConsoleIO> {
+        #[pymethod]
+        #[expect(clippy::unnecessary_wraps, reason = "Needs to comply with a signature")]
+        fn __del__(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
+            if let Some(cio) = zelf.downcast_ref::<WindowsConsoleIO>() {
+                cio.finalizing.store(true);
+            }
+            iobase_finalize(zelf, vm);
+            Ok(())
+        }
+
         #[pymethod]
         fn __init__(zelf: &Self, args: WindowsConsoleIOArgs, vm: &VirtualMachine) -> PyResult<()> {
             let mode_str = match &args.mode {
-                OptionalArg::Present(Some(mode)) => mode.as_str(),
-                OptionalArg::Present(None) => {
-                    return Err(vm.new_type_error(
-                        "_WindowsConsoleIO() argument 'mode' must be str, not None",
-                    ));
-                }
+                OptionalArg::Present(mode) => mode.as_str(),
                 OptionalArg::Missing => "r",
             };
-            if mode_str.contains('\0') {
-                return Err(nul_char_error(vm));
-            }
 
             let nameobj = args.file;
 
@@ -8609,7 +9860,11 @@ mod winconsoleio {
         }
 
         #[pymethod]
-        fn readinto(&self, buffer: ArgMemoryBuffer, vm: &VirtualMachine) -> PyResult<usize> {
+        fn readinto(
+            &self,
+            UnpackKeywords(buffer): UnpackKeywords<ArgMemoryBuffer>,
+            vm: &VirtualMachine,
+        ) -> PyResult<usize> {
             let fd = self.get_fd(vm)?;
             if !self.readable.load() {
                 return Err(new_unsupported_operation(
@@ -8728,21 +9983,6 @@ mod winconsoleio {
         #[pymethod]
         fn __reduce__(_zelf: &Self, vm: &VirtualMachine) -> PyResult {
             Err(vm.new_type_error("cannot pickle '_WindowsConsoleIO' instances"))
-        }
-    }
-
-    impl Destructor for WindowsConsoleIO {
-        fn slot_del(zelf: &PyObject, vm: &VirtualMachine) -> PyResult<()> {
-            if let Some(cio) = zelf.downcast_ref::<Self>() {
-                cio.finalizing.store(true);
-            }
-            iobase_finalize(zelf, vm);
-            Ok(())
-        }
-
-        #[cold]
-        fn del(_zelf: &Py<Self>, _vm: &VirtualMachine) -> PyResult<()> {
-            unreachable!("slot_del is implemented")
         }
     }
 }
