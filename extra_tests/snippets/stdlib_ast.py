@@ -733,6 +733,182 @@ for source, offset in [
         raise AssertionError(source)
 
 
+# The type grammar's version checks occur when its rule completes, rather
+# than when the first token is seen. They cannot mask an earlier invalid
+# starred parameter annotation.
+for source, version, message, location in [
+    (
+        "def f(*args: *A and B): pass\ntype X = int",
+        (3, 11),
+        "invalid syntax",
+        (1, 17, 1, 20),
+    ),
+    (
+        "def f(*args: *A and B): pass\ndef g[T](): pass",
+        (3, 11),
+        "invalid syntax",
+        (1, 17, 1, 20),
+    ),
+    (
+        "type X = int\ndef f(*args: *A and B): pass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "type X = (\n int\n)\ndef f(*args: *A and B): pass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (3, 2, 3, 3),
+    ),
+    (
+        "type X = int; y=1\ndef f(*args: *A and B): pass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "def f[T](*args: *A[B] and C): pass",
+        (3, 11),
+        "Type parameter lists are only supported in Python 3.12 and greater",
+        (1, 8, 1, 9),
+    ),
+    (
+        "def f[T: A[B]](*args: *A and B): pass",
+        (3, 11),
+        "Type parameter lists are only supported in Python 3.12 and greater",
+        (1, 14, 1, 15),
+    ),
+    (
+        "def f[T=int](*args: *A and B): pass",
+        (3, 11),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (1, 12, 1, 13),
+    ),
+    (
+        "def f[T=int](*args: *A and B): pass",
+        (3, 12),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (1, 12, 1, 13),
+    ),
+    ("def f[T](*args: *A[B] and C): pass", (3, 12), "invalid syntax", (1, 23, 1, 26)),
+    (
+        "def f[T = int  # comment\n](): pass",
+        (3, 12),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (2, 1, 2, 2),
+    ),
+    (
+        "class C[T = int  # comment\n]: pass",
+        (3, 12),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (2, 1, 2, 2),
+    ),
+    (
+        "type X[T = int  # comment\n] = T",
+        (3, 12),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (2, 1, 2, 2),
+    ),
+    (
+        "def f[T=int # comment\n # another\n , U=str](): pass",
+        (3, 11),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (3, 2, 3, 3),
+    ),
+    (
+        "type X = int\ntype Y = str",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "type X[T=int] = int\ntype Y[U] = str",
+        (3, 11),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "type X[T=int] = int\ntype Y[U=str] = str",
+        (3, 12),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "type X = int\ntype Y = str\ndef f(*args: *A and B): pass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "type X = int\r\npass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "type X = int",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "type X[T]=int",
+        (3, 11),
+        "Type parameter lists are only supported in Python 3.12 and greater",
+        (1, 9, 1, 10),
+    ),
+    (
+        "type X = int   \npass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 16, 1, 17),
+    ),
+    (
+        "type X = int # foo\npass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 14, 1, 20),
+    ),
+    (
+        "type X = int  ; pass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 15, 1, 16),
+    ),
+    (
+        "type X = (\n  int\n)\npass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (3, 2, 3, 3),
+    ),
+    (
+        "type Æ = str\npass",
+        (3, 11),
+        "Type statement is only supported in Python 3.12 and greater",
+        (1, 13, 1, 14),
+    ),
+    (
+        "def f[T=int ](*args: *A and B): pass",
+        (3, 12),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (1, 13, 1, 14),
+    ),
+]:
+    try:
+        ast.parse(source, feature_version=version)
+    except SyntaxError as error:
+        assert error.msg == message, (source, error.msg)
+        assert (
+            error.lineno,
+            error.offset,
+            error.end_lineno,
+            error.end_offset,
+        ) == location, (source, error)
+    else:
+        raise AssertionError(source)
+
+
 def match_values(tree):
     value, mapping = tree.body[0].cases
     return value.pattern.value, mapping.pattern.keys[0]
