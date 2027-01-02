@@ -1225,6 +1225,11 @@ jobs:
         if: env.RUN_WASM_WASI == 'true'
         uses: wasmerio/setup-wasmer@24b15c95293d23f89c68bd40dac76338f773e924 # v3.1
 
+      # The installer can report success after a failed runtime download.
+      - name: Verify Wasmer installation
+        if: env.RUN_WASM_WASI == 'true'
+        run: wasmer --version
+
       - name: Install clang
         if: env.RUN_WASM_WASI == 'true'
         uses: ./.github/actions/install-linux-deps
