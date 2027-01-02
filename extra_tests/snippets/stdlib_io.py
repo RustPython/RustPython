@@ -6325,3 +6325,69 @@ def test_textio_translated_input_lifetime():
 
 
 test_textio_translated_input_lifetime()
+
+
+def test_textio_empty_write_finalizers():
+    events = []
+
+    def fail_reinit():
+        with assert_raises(LookupError):
+            stream.__init__(raw, encoding="not-a-real-codec")
+        events.append("caught")
+
+    class EmptyText(str):
+        def __del__(self):
+            fail_reinit()
+
+    for encoding in ("utf-8", "ascii", "cp1252"):
+        raw = BytesIO()
+        stream = TextIOWrapper(raw, encoding=encoding, newline="\n")
+        events.clear()
+        assert stream.write(EmptyText("")) == 0
+        assert events == ["caught"]
+
+    class EmptyBytes(bytes):
+        def __del__(self):
+            fail_reinit()
+
+    class Encoder(codecs.IncrementalEncoder):
+        def encode(self, text, final=False):
+            return EmptyBytes()
+
+    def search(name):
+        if name == "test_empty_write_finalizer":
+            return codecs.CodecInfo(
+                name=name,
+                encode=codecs.ascii_encode,
+                decode=codecs.ascii_decode,
+                incrementalencoder=Encoder,
+                incrementaldecoder=codecs.getincrementaldecoder("ascii"),
+            )
+
+    codecs.register(search)
+    try:
+        for line_buffering in (False, True):
+            for write_through in (False, True):
+                for text in ("x", "x\n"):
+                    raw = BytesIO()
+                    stream = TextIOWrapper(
+                        raw,
+                        encoding="test_empty_write_finalizer",
+                        newline="\n",
+                        line_buffering=line_buffering,
+                        write_through=write_through,
+                    )
+                    events.clear()
+                    # Line buffering still needs the underlying buffer, even
+                    # when the encoder output finalizer has cleared the state.
+                    if line_buffering and text.endswith("\n"):
+                        with assert_raises(ValueError):
+                            stream.write(text)
+                    else:
+                        assert stream.write(text) == len(text)
+                    assert events == ["caught"]
+    finally:
+        codecs.unregister(search)
+
+
+test_textio_empty_write_finalizers()

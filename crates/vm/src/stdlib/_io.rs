@@ -5360,6 +5360,7 @@ mod _io {
             // Keep the native encoder's argument alive until its bytes are
             // queued and the stream lock has been released, including on error.
             let native_input;
+            let _original_arg;
             let mut textio = self.lock(vm)?;
 
             if textio.encoder.is_none() {
@@ -5396,6 +5397,11 @@ mod _io {
                     translated
                 }
             } else {
+                // Keep a subclass argument alive without changing the owner
+                // transferred to the common encoder path.
+                if !text.class().is(vm.ctx.types.str_type) {
+                    _original_arg = text.clone();
+                }
                 text
             };
             let write_through = self.write_through.load(Ordering::Relaxed);
@@ -5488,7 +5494,18 @@ mod _io {
                 // carry a finalizer and must not be retained by pending data.
                 drop(textio);
                 drop(chunk);
-                textio = self.lock_data(vm)?;
+                // The encoded output's finalizer may have caught an init
+                // failure and cleared the data. No pending bytes or decoder
+                // remain in that case, but line buffering still flushes the
+                // underlying buffer (and reports its error when unavailable).
+                let Some(data) = self.lock_existing_data(vm)? else {
+                    if flush {
+                        let buffer = self.buffer_access_safe(vm)?;
+                        vm.call_method(&buffer, "flush", ())?;
+                    }
+                    return Ok(char_len);
+                };
+                textio = data;
             }
             let pending = if textio.pending.num_bytes > 0
                 && (flush || write_through || textio.pending.num_bytes >= textio.chunk_size)
