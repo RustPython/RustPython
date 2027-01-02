@@ -6327,13 +6327,8 @@ fn write_location_info_entry(
         return Ok(());
     }
 
-    // The linetable stores sign and magnitude in a u32 varint. Its
-    // signed range excludes i32::MIN as well as wider deltas.
-    let line_delta = loc
-        .line
-        .checked_sub(*prev_line)
-        .filter(|delta| *delta != i32::MIN)
-        .ok_or(InternalError::LocationDeltaOutOfRange)?;
+    // Readers accumulate deltas with the same wrapping arithmetic.
+    let line_delta = loc.line.wrapping_sub(*prev_line);
     let column = loc.col;
     let end_column = loc.end_col;
     if !debug_ranges
@@ -7249,25 +7244,17 @@ mod tests {
     use rustpython_compiler_core::bytecode::Arg;
 
     #[test]
-    fn location_encoder_rejects_unrepresentable_signed_deltas() {
+    fn location_encoder_wraps_signed_line_deltas() {
         for debug_ranges in [false, true] {
-            for (previous, next) in [(-i32::MAX, 2), (0, i32::MIN), (i32::MAX, -2)] {
-                let mut table = Vec::with_capacity(64);
-                let mut line = previous;
-                let location = LineTableLocation {
-                    line: next,
-                    end_line: next,
-                    col: 0,
-                    end_col: 0,
-                };
-                assert!(matches!(
-                    write_location_info_entry(&mut table, location, 1, &mut line, debug_ranges),
-                    Err(InternalError::LocationDeltaOutOfRange)
-                ));
-                assert!(table.is_empty());
-                assert_eq!(line, previous);
-            }
-            for (previous, next) in [(-i32::MAX, 0), (i32::MAX, 0)] {
+            for (previous, next) in [
+                (-i32::MAX, 0),
+                (i32::MAX, 0),
+                (-i32::MAX, 2),
+                (i32::MIN, 2),
+                (i32::MAX, -2),
+                (5, -i32::MAX),
+                (-i32::MAX, i32::MAX),
+            ] {
                 let mut table = Vec::with_capacity(64);
                 let mut line = previous;
                 let location = LineTableLocation {
@@ -7279,7 +7266,10 @@ mod tests {
                 write_location_info_entry(&mut table, location, 1, &mut line, debug_ranges)
                     .unwrap();
                 assert_eq!(line, next);
-                assert_eq!(table.len(), if debug_ranges { 10 } else { 7 });
+
+                let mut expected = Vec::new();
+                write_signed_varint(&mut expected, next.wrapping_sub(previous));
+                assert_eq!(table[1..=expected.len()], expected);
             }
         }
     }

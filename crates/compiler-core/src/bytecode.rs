@@ -601,7 +601,7 @@ pub struct UnverifiedCodeObject<C: Constant = ConstantData> {
     pub arg_count: u32,
     pub kwonlyarg_count: u32,
     pub source_path: C::Name,
-    /// Signed CPython co_firstlineno (synthetic AST locations may be zero or negative).
+    /// co_firstlineno (synthetic AST locations may be zero or negative).
     pub first_line_number: i32,
     pub max_stackdepth: u32,
     /// Name of the object that created this code object

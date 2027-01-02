@@ -733,14 +733,6 @@ fn compiler_name_index(cache: &mut IndexSet<String>, name: &str) -> CompileResul
 fn propagate_internal<T>(zelf: &Compiler<'_>, result: InternalResult<T>) -> CompileResult<T> {
     match result {
         Err(InternalError::AllocationFailed) => Err(memory_error()),
-        Err(InternalError::LocationDeltaOutOfRange) => Err(CodegenError {
-            error: CodegenErrorType::AstLocation(
-                rustpython_compiler_core::AstLocationError::CoordinateOverflow,
-            ),
-            location: None,
-            end_location: None,
-            source_path: zelf.source_file.name().to_owned(),
-        }),
         result => Ok(unwrap_internal(zelf, result)),
     }
 }
@@ -12082,7 +12074,7 @@ impl<'warnings> Compiler<'warnings> {
         Some(self.node_span(statement.value.as_ref()))
     }
 
-    /// CPython's scope first line is a signed AST coordinate, not a
+    /// The scope first line is a signed AST coordinate, not a
     /// one-indexed navigation offset into the input source file.
     fn get_source_line_number(&self) -> i32 {
         self.current_source_span.location.map_or_else(
@@ -16775,7 +16767,7 @@ def continues(xs):
     }
 
     #[test]
-    fn mixed_signed_scope_line_overflow_reports_ast_location_error() {
+    fn mixed_signed_scope_line_delta_wraps() {
         let source = "class C:\n    pass\n";
         let source_file = SourceFileBuilder::new("source_path", source).finish();
         let ast = ruff_python_parser::parse(source, ruff_python_parser::Mode::Module.into())
@@ -16804,7 +16796,7 @@ def continues(xs):
                 .unwrap();
             node.set(ast::NodeIndex::from(id));
         }
-        let error = compile_ast_with_syntax_warning_handler(
+        let code = compile_ast_with_syntax_warning_handler(
             AstInput {
                 ast,
                 source_file,
@@ -16814,13 +16806,11 @@ def continues(xs):
             CompileOpts::default(),
             None,
         )
-        .unwrap_err();
-        assert!(matches!(
-            error.error,
-            CodegenErrorType::AstLocation(
-                rustpython_compiler_core::AstLocationError::CoordinateOverflow
-            )
-        ));
+        .expect("line deltas wider than i32 should compile");
+        let class_code = find_code(&code, "C").expect("missing class code");
+        assert_eq!(class_code.first_line_number, -i32::MAX);
+        let last_line = class_code.locations.last().unwrap().0.line;
+        assert_eq!(last_line.get(), 2);
     }
 
     #[test]

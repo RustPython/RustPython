@@ -51,7 +51,6 @@ impl fmt::Display for CodegenError {
 #[non_exhaustive]
 pub enum InternalError {
     AllocationFailed,
-    LocationDeltaOutOfRange,
     StackUnderflow,
     InconsistentStackDepth,
     InvalidStackEffect,
@@ -64,7 +63,6 @@ impl Display for InternalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AllocationFailed => write!(f, "compiler allocation failed"),
-            Self::LocationDeltaOutOfRange => write!(f, "line table delta out of range"),
             Self::StackUnderflow => write!(f, "Invalid CFG, stack underflow"),
             Self::InconsistentStackDepth => write!(f, "Invalid CFG, inconsistent stackdepth"),
             Self::InvalidStackEffect => write!(f, "Invalid stack effect"),
