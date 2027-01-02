@@ -201,8 +201,34 @@ pub(crate) mod module {
         Err(vm.new_os_error(format!("{func} is not supported on this platform")))
     }
 
+    #[cfg(target_os = "wasi")]
+    fn conf_names(names: &[(&str, i32)], vm: &VirtualMachine) -> crate::builtins::PyDictRef {
+        let result = vm.ctx.new_dict();
+        for &(name, value) in names {
+            result
+                .set_item(name, vm.ctx.new_int(value).into(), vm)
+                .expect("dict set_item unexpectedly failed");
+        }
+        result
+    }
+
+    #[cfg(target_os = "wasi")]
+    #[pyattr]
+    fn sysconf_names(vm: &VirtualMachine) -> crate::builtins::PyDictRef {
+        conf_names(rustpython_host_env::posix::SYSCONF_NAMES, vm)
+    }
+
+    #[cfg(target_os = "wasi")]
+    #[pyattr]
+    fn pathconf_names(vm: &VirtualMachine) -> crate::builtins::PyDictRef {
+        conf_names(rustpython_host_env::posix::PATHCONF_NAMES, vm)
+    }
+
     pub(crate) fn support_funcs() -> Vec<SupportFunc> {
-        Vec::new()
+        vec![
+            #[cfg(target_os = "wasi")]
+            SupportFunc::new("pathconf", Some(true), None, None),
+        ]
     }
 
     pub(crate) fn module_exec(
