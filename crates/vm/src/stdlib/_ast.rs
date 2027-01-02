@@ -1552,9 +1552,14 @@ fn type_version_diagnostic(
             .rev()
             .find(|token| token.end() == action && token.kind() == TokenKind::Rsqb)?
     } else {
-        tokens
-            .iter()
-            .find(|token| token.start() >= action && token.kind() != TokenKind::NonLogicalNewline)?
+        tokens.iter().find(|token| {
+            token.start() >= action
+                && token.kind() != TokenKind::NonLogicalNewline
+                // Comments inside a type parameter list are not logical
+                // NEWLINE tokens. Keep alias trailing-comment diagnostics.
+                && !(kind == parser::UnsupportedSyntaxErrorKind::TypeParamDefault
+                    && token.kind() == TokenKind::Comment)
+        })?
     };
     let range = token.range();
     let source_code = source_file.to_source_code();

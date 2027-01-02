@@ -793,6 +793,30 @@ for source, version, message, location in [
     ),
     ("def f[T](*args: *A[B] and C): pass", (3, 12), "invalid syntax", (1, 23, 1, 26)),
     (
+        "def f[T = int  # comment\n](): pass",
+        (3, 12),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (2, 1, 2, 2),
+    ),
+    (
+        "class C[T = int  # comment\n]: pass",
+        (3, 12),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (2, 1, 2, 2),
+    ),
+    (
+        "type X[T = int  # comment\n] = T",
+        (3, 12),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (2, 1, 2, 2),
+    ),
+    (
+        "def f[T=int # comment\n # another\n , U=str](): pass",
+        (3, 11),
+        "Type parameter defaults are only supported in Python 3.13 and greater",
+        (3, 2, 3, 3),
+    ),
+    (
         "type X = int\ntype Y = str",
         (3, 11),
         "Type statement is only supported in Python 3.12 and greater",
