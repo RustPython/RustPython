@@ -1,6 +1,7 @@
 use alloc::borrow::Cow;
 use core::{
     fmt,
+    hash::{BuildHasher, Hash, Hasher},
     num::NonZeroU32,
     ops::{Deref, DerefMut, Index, IndexMut},
 };
@@ -59,9 +60,24 @@ fn is_within_opcode_range(opcode: AnyOpcode) -> bool {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+// Small code units avoid a hash table entirely. Larger units use the
+// CPython typed constant-key lookup without duplicating constant payloads.
+const CONSTANT_INDEX_THRESHOLD: usize = 32;
+// More than one unequal constant has this digest; verify equality by scanning.
+const CONSTANT_HASH_COLLISION: usize = usize::MAX;
+
+#[derive(Debug, Default)]
 pub struct ConstantPool {
     constants: Vec<ConstantData>,
+    index: Option<IndexMap<u64, usize>>,
+}
+
+impl Clone for ConstantPool {
+    fn clone(&self) -> Self {
+        // Code constants have identity-based keys. Cloning their payloads may
+        // change those identities, so rebuild the lazy index if needed.
+        Self::from_ordered(self.constants.clone())
+    }
 }
 
 impl ConstantPool {
@@ -183,17 +199,89 @@ impl ConstantPool {
         }
     }
 
-    fn canonicalize_constant_key_infallible(constant: ConstantData) -> ConstantData {
-        Self::canonicalize_constant_key(constant)
-            .expect("constant key canonicalization only fails on allocation error")
+    fn constant_key_hash(constant: &ConstantData, state: &impl BuildHasher) -> u64 {
+        let mut hash = state.build_hasher();
+        match constant {
+            ConstantData::Tuple { elements } => {
+                core::mem::discriminant(constant).hash(&mut hash);
+                elements.len().hash(&mut hash);
+                for element in elements {
+                    Self::constant_key_hash(element, state).hash(&mut hash);
+                }
+            }
+            ConstantData::Slice { elements } => {
+                core::mem::discriminant(constant).hash(&mut hash);
+                for element in elements {
+                    Self::constant_key_hash(element, state).hash(&mut hash);
+                }
+            }
+            ConstantData::Frozenset { elements } => {
+                // Typed frozenset equality ignores order and duplicates. Use
+                // an order-independent, idempotent digest and always verify
+                // the actual typed key on lookup, including collisions.
+                core::mem::discriminant(constant).hash(&mut hash);
+                let (mut min, mut max, mut any, mut all) = (u64::MAX, 0, 0, u64::MAX);
+                for element in elements {
+                    let key = Self::constant_key_hash(element, state);
+                    min = min.min(key);
+                    max = max.max(key);
+                    any |= key;
+                    all &= key;
+                }
+                (min, max, any, all).hash(&mut hash);
+            }
+            other => other.hash(&mut hash),
+        }
+        hash.finish()
+    }
+
+    // Building the index happens once per pool (or after compaction), not
+    // on the usual insertion into a small pool. Keep allocation and initial
+    // population out of the common insertion path.
+    #[cold]
+    fn build_index(&mut self) -> crate::InternalResult<()> {
+        debug_assert!(self.index.is_none());
+        debug_assert!(self.constants.len() >= CONSTANT_INDEX_THRESHOLD);
+        let mut index = IndexMap::default();
+        index
+            .try_reserve(self.constants.len())
+            .map_err(|_| InternalError::AllocationFailed)?;
+        for (idx, constant) in self.constants.iter().enumerate() {
+            if Self::constant_contains_nan(constant) {
+                continue;
+            }
+            let hash = Self::constant_key_hash(constant, index.hasher());
+            Self::record_index(&mut index, &self.constants, hash, idx);
+        }
+        self.index = Some(index);
+        Ok(())
+    }
+
+    fn record_index(
+        index: &mut IndexMap<u64, usize>,
+        constants: &[ConstantData],
+        hash: u64,
+        idx: usize,
+    ) {
+        if let Some(existing) = index.get_mut(&hash) {
+            if *existing != CONSTANT_HASH_COLLISION
+                && !Self::constant_key_eq(&constants[*existing], &constants[idx])
+            {
+                *existing = CONSTANT_HASH_COLLISION;
+            }
+        } else {
+            index.insert(hash, idx);
+        }
     }
 
     /// Index of an already-stored constant equal to `constant`, if any.
-    /// _PyCode_ConstantKey() keeps NaN-bearing constants distinct because
-    /// Python-level NaN keys do not compare equal.
-    fn find_existing(&self, constant: &ConstantData) -> Option<usize> {
-        if Self::constant_contains_nan(constant) {
-            return None;
+    /// A NaN-bearing key must remain distinct even when its bits are identical.
+    fn find_existing(&self, constant: &ConstantData, hash: Option<u64>) -> Option<usize> {
+        if let (Some(index), Some(hash)) = (&self.index, hash) {
+            let idx = *index.get(&hash)?;
+            if idx != CONSTANT_HASH_COLLISION {
+                return Self::constant_key_eq(&self.constants[idx], constant).then_some(idx);
+            }
         }
         self.constants
             .iter()
@@ -201,13 +289,8 @@ impl ConstantPool {
     }
 
     pub fn insert_full(&mut self, constant: ConstantData) -> (usize, bool) {
-        let constant = Self::canonicalize_constant_key_infallible(constant);
-        if let Some(idx) = self.find_existing(&constant) {
-            return (idx, false);
-        }
-        let idx = self.constants.len();
-        self.constants.push(constant);
-        (idx, true)
+        self.try_insert_full(constant)
+            .expect("constant pool insertion only fails on allocation error")
     }
 
     pub(crate) fn try_insert_full(
@@ -215,14 +298,36 @@ impl ConstantPool {
         constant: ConstantData,
     ) -> crate::InternalResult<(usize, bool)> {
         let constant = Self::canonicalize_constant_key(constant)?;
-        if let Some(idx) = self.find_existing(&constant) {
-            return Ok((idx, false));
+        if self.index.is_none() && self.constants.len() >= CONSTANT_INDEX_THRESHOLD {
+            self.build_index()?;
         }
+        let hash = if Self::constant_contains_nan(&constant) {
+            None
+        } else {
+            let hash = self
+                .index
+                .as_ref()
+                .map(|index| Self::constant_key_hash(&constant, index.hasher()));
+            if let Some(idx) = self.find_existing(&constant, hash) {
+                return Ok((idx, false));
+            }
+            hash
+        };
         self.constants
             .try_reserve(1)
             .map_err(|_| InternalError::AllocationFailed)?;
+        if let (Some(index), Some(hash)) = (&mut self.index, hash)
+            && !index.contains_key(&hash)
+        {
+            index
+                .try_reserve(1)
+                .map_err(|_| InternalError::AllocationFailed)?;
+        }
         let idx = self.constants.len();
         self.constants.push(constant);
+        if let (Some(index), Some(hash)) = (&mut self.index, hash) {
+            Self::record_index(index, &self.constants, hash, idx);
+        }
         Ok((idx, true))
     }
 
@@ -232,7 +337,10 @@ impl ConstantPool {
 
     #[must_use]
     pub fn from_ordered(constants: Vec<ConstantData>) -> Self {
-        Self { constants }
+        Self {
+            constants,
+            index: None,
+        }
     }
 
     #[must_use]
@@ -261,6 +369,7 @@ impl ConstantPool {
 
     pub fn clear(&mut self) {
         self.constants.clear();
+        self.index = None;
     }
 }
 
@@ -2840,6 +2949,8 @@ impl Blocks {
             return Ok(());
         }
 
+        // The vector's indices change during compaction.
+        consts.index = None;
         // Move all used consts to the beginning of the consts list.
         debug_assert!(n_used_consts < nconsts);
         for (i, item) in index_map.iter().enumerate().take(n_used_consts) {
@@ -7558,6 +7669,58 @@ mod tests {
     }
 
     #[test]
+    fn indexed_constant_pool_preserves_typed_keys_and_first_indices() {
+        let count = CONSTANT_INDEX_THRESHOLD as i32 + 8;
+        let mut pool = ConstantPool::from_ordered(
+            core::iter::once(int_const(7))
+                .chain((0..count).map(int_const))
+                .collect(),
+        );
+        assert!(pool.index.is_none());
+        assert_eq!(pool.insert_full(int_const(7)), (0, false));
+        assert!(pool.index.is_some());
+        for value in 0..count {
+            let expected = if value == 7 { 0 } else { value as usize + 1 };
+            assert_eq!(pool.insert_full(int_const(value)), (expected, false));
+        }
+
+        let nested = |elements| ConstantData::Tuple {
+            elements: vec![ConstantData::Frozenset { elements }],
+        };
+        let (frozen, inserted) = pool.insert_full(nested(vec![int_const(1), int_const(2)]));
+        assert!(inserted);
+        assert_eq!(
+            pool.insert_full(nested(vec![int_const(2), int_const(1), int_const(1)])),
+            (frozen, false)
+        );
+        let (negative, _) = pool.insert_full(ConstantData::Float { value: -0.0 });
+        let (positive, _) = pool.insert_full(ConstantData::Float { value: 0.0 });
+        assert_ne!(negative, positive);
+        assert_ne!(
+            pool.insert_full(nan_const()).0,
+            pool.insert_full(nan_const()).0
+        );
+
+        // An index built from an ordered pool must preserve the first key.
+        // A digest collision can never bypass typed key equality.
+        let key = int_const(7);
+        let index = pool.index.as_mut().unwrap();
+        let digest = ConstantPool::constant_key_hash(&key, index.hasher());
+        index.insert(digest, CONSTANT_HASH_COLLISION);
+        assert_eq!(pool.insert_full(key), (0, false));
+
+        let mut cloned = pool.clone();
+        assert!(cloned.index.is_none());
+        assert_eq!(
+            cloned.insert_full(nested(vec![int_const(2), int_const(1)])),
+            (frozen, false)
+        );
+        cloned.clear();
+        assert!(cloned.index.is_none());
+        assert_eq!(cloned.insert_full(int_const(7)), (0, true));
+    }
+
+    #[test]
     fn constant_pool_frozenset_key_preserves_nan_duplicates_like_cpython() {
         let mut pool = ConstantPool::default();
         let (idx, inserted) = pool.insert_full(ConstantData::Frozenset {
@@ -8116,15 +8279,17 @@ mod tests {
         let bytes = vec![b'x'; 256];
         let allocation = bytes.as_ptr();
         let retained = ConstantData::Bytes { value: bytes };
-        let mut consts = ConstantPool {
-            constants: vec![
-                ConstantData::None, // Preserve slot zero even without a load.
-                ConstantData::Ellipsis,
-                retained,
-                ConstantData::Boolean { value: true },
-                ConstantData::Integer { value: 1024.into() },
-            ],
-        };
+        let mut consts = ConstantPool::from_ordered(vec![
+            ConstantData::None, // Preserve slot zero even without a load.
+            ConstantData::Ellipsis,
+            retained,
+            ConstantData::Boolean { value: true },
+            ConstantData::Integer { value: 1024.into() },
+        ]);
+        for value in 0..=CONSTANT_INDEX_THRESHOLD as i32 {
+            consts.insert_full(int_const(value));
+        }
+        assert!(consts.index.is_some());
         let mut block = Block::default();
         for index in [4, 2, 4] {
             let mut load = test_instr(Opcode::LoadConst.into(), 1);
@@ -8149,6 +8314,8 @@ mod tests {
             .map(|instr| u32::from(instr.arg))
             .collect::<Vec<_>>();
         assert_eq!(indices, [2, 1, 2]);
+        assert!(consts.index.is_none());
+        assert_eq!(consts.insert_full(int_const(1024)), (2, false));
     }
 
     #[test]
