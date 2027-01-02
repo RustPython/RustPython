@@ -1,5 +1,5 @@
 // spell-checker: disable
-use super::{JitCompileError, JitSig, JitType};
+use super::{CallContext, JitCompileError, JitSig, JitType, JitValueParts, KnownObjects, ObjectId};
 use alloc::collections::BTreeSet;
 use cranelift::codegen::ir::{BlockArg, FuncRef};
 use cranelift::prelude::*;
@@ -18,56 +18,88 @@ enum CustomTrapCode {
 
 #[derive(Clone)]
 struct Local {
-    var: Variable,
+    vars: JitValueParts<Variable>,
     ty: JitType,
 }
 
+/// What the compiler knows about an entry of the Python stack.
 #[derive(Debug, Clone)]
 enum JitValue {
-    Int(Value),
-    Float(Value),
-    Bool(Value),
+    /// A Python value that the generated code holds in machine values: the parts
+    /// that `JitType::part_types` lists for its type. Created by `from_parts`.
+    ///
+    /// For a number, these are its content and its id. The content is taken out of
+    /// the object, so the code can calculate with it directly.
+    Lowered {
+        ty: JitType,
+        parts: JitValueParts<Value>,
+    },
+    // No generated code holds the following, only the compiler knows about them.
+    /// Python's `None`.
     None,
+    /// The empty entry that Python puts on the stack before the arguments of a call.
     Null,
+    /// A tuple that is only taken apart again. Its items can be `Lowered`.
     Tuple(Vec<Self>),
+    /// The function being compiled, for calling itself.
     FuncRef(FuncRef),
 }
 
 impl JitValue {
-    fn from_type_and_value(ty: JitType, val: Value) -> Self {
+    /// A value of type `ty` from the parts that `to_parts` returns.
+    ///
+    /// Used for values that come from elsewhere: locals, the parameters of blocks
+    /// and, through `take_from`, arguments and results of calls.
+    fn from_parts(ty: &JitType, parts: Option<JitValueParts<Value>>) -> Option<Self> {
+        debug_assert!(
+            parts.is_none_or(|parts| ty
+                .part_types()
+                .is_some_and(|types| types.object_id.is_some() == parts.object_id.is_some())),
+            "{parts:?} aren't the parts of a value of type {ty:?}"
+        );
         match ty {
-            JitType::Int => Self::Int(val),
-            JitType::Float => Self::Float(val),
-            JitType::Bool => Self::Bool(val),
-            JitType::None => unreachable!("None cannot be used as an argument type"),
+            JitType::None => Some(Self::None),
+            _ => parts.map(|parts| Self::Lowered {
+                ty: ty.clone(),
+                parts,
+            }),
         }
+    }
+
+    /// A value of type `ty` whose parts are the next ones in `values`.
+    ///
+    /// Used for the parameters of the function and the results of calls.
+    fn take_from(ty: &JitType, values: &mut impl Iterator<Item = Value>) -> Option<Self> {
+        let parts = ty.part_types().and_then(|types| types.take_from(values));
+        Self::from_parts(ty, parts)
     }
 
     fn to_jit_type(&self) -> Option<JitType> {
         match self {
-            Self::Int(_) => Some(JitType::Int),
-            Self::Float(_) => Some(JitType::Float),
-            Self::Bool(_) => Some(JitType::Bool),
+            Self::Lowered { ty, .. } => Some(ty.clone()),
             Self::None => Some(JitType::None),
             Self::Null | Self::Tuple(_) | Self::FuncRef(_) => None,
         }
     }
 
-    /// Returns a new `JitValue` of the same type as `self`, holding `value`.
-    fn new_of_same_type(&self, value: Value) -> Self {
-        match self {
-            Self::Int(_) => Self::Int(value),
-            Self::Float(_) => Self::Float(value),
-            Self::Bool(_) => Self::Bool(value),
-            _ => unreachable!("{self:?} has no runtime value"),
+    /// The parts to pass on for this value, of the types that
+    /// `JitType::part_types` returns. `None` if everything about it is known at
+    /// compile time.
+    ///
+    /// Used wherever a value leaves the current code: to store a local, jump to a
+    /// block, call a function or return.
+    fn to_parts(&self) -> Option<JitValueParts<Value>> {
+        match *self {
+            Self::Lowered { parts, .. } => Some(parts),
+            Self::None | Self::Null | Self::Tuple(_) | Self::FuncRef(_) => None,
         }
     }
 
-    fn into_value(self) -> Option<Value> {
-        match self {
-            Self::Int(val) | Self::Float(val) | Self::Bool(val) => Some(val),
-            Self::None | Self::Null | Self::Tuple(_) | Self::FuncRef(_) => None,
-        }
+    /// The type and the value without its id. `None` if there is no such value.
+    ///
+    /// Used by the operators and comparisons, which don't depend on the object.
+    fn to_type_and_value(&self) -> Option<(JitType, Value)> {
+        Some((self.to_jit_type()?, self.to_parts()?.value))
     }
 }
 
@@ -84,24 +116,34 @@ struct DDValue {
     lo: Value,
 }
 
-pub(crate) struct FunctionCompiler<'a, 'b> {
+pub(crate) struct FunctionCompiler<'a, 'b, C: bytecode::Constant> {
     builder: &'a mut FunctionBuilder<'b>,
+    known_objects: &'a KnownObjects<'a, C>,
+    /// Points at the `CallContext`, the function's last parameter.
+    context: Value,
     stack: Vec<JitValue>,
     variables: Box<[Option<Local>]>,
     labeled_blocks: HashMap<Label, LabeledBlock>,
     pub(crate) sig: JitSig,
 }
 
-impl<'a, 'b> FunctionCompiler<'a, 'b> {
+impl<'a, 'b, C: bytecode::Constant> FunctionCompiler<'a, 'b, C> {
     pub(crate) fn new(
         builder: &'a mut FunctionBuilder<'b>,
+        known_objects: &'a KnownObjects<'a, C>,
         num_variables: usize,
         arg_types: &[JitType],
         ret_type: Option<JitType>,
         entry_block: Block,
     ) -> Self {
+        let params = builder.func.dfg.block_params(entry_block).to_vec();
+        let (&context, params) = params
+            .split_last()
+            .expect("the last parameter is the call context");
         let mut compiler = Self {
             builder,
+            known_objects,
+            context,
             stack: Vec::new(),
             variables: vec![None; num_variables].into_boxed_slice(),
             labeled_blocks: HashMap::new(),
@@ -110,14 +152,11 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                 ret: ret_type,
             },
         };
-        let params = compiler.builder.func.dfg.block_params(entry_block).to_vec();
-        for (i, (ty, val)) in arg_types.iter().zip(params).enumerate() {
-            compiler
-                .store_variable(
-                    (i as u32).into(),
-                    JitValue::from_type_and_value(ty.clone(), val),
-                )
-                .unwrap();
+        let mut params = params.iter().copied();
+        for (i, ty) in arg_types.iter().enumerate() {
+            let val = JitValue::take_from(ty, &mut params)
+                .expect("the parameters match the argument types");
+            compiler.store_variable((i as u32).into(), val).unwrap();
         }
         compiler
     }
@@ -131,39 +170,172 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         #[expect(clippy::mut_mut, reason = "This seems like a false positive")]
         let builder = &mut self.builder;
         let ty = val.to_jit_type().ok_or(JitCompileError::NotSupported)?;
-        let cranelift_ty = ty.to_cranelift().ok_or(JitCompileError::NotSupported)?;
-        let local = self.variables[idx].get_or_insert_with(|| {
-            let var = builder.declare_var(cranelift_ty);
-            Local {
-                var,
-                ty: ty.clone(),
-            }
+        let types = ty.part_types().ok_or(JitCompileError::NotSupported)?;
+        let parts = val.to_parts().ok_or(JitCompileError::NotSupported)?;
+        let local = self.variables[idx].get_or_insert_with(|| Local {
+            vars: types.map(|ty| builder.declare_var(ty)),
+            ty: ty.clone(),
         });
         if ty != local.ty {
             Err(JitCompileError::NotSupported)
         } else {
-            self.builder.def_var(local.var, val.into_value().unwrap());
+            for (var, val) in local.vars.zip(parts) {
+                self.builder.def_var(var, val);
+            }
             Ok(())
         }
     }
 
+    /// The value of a local. Used by the instructions that load one.
+    fn load_variable(&mut self, idx: oparg::VarNum) -> Result<JitValue, JitCompileError> {
+        let local = self.variables[idx]
+            .as_ref()
+            .ok_or(JitCompileError::BadBytecode)?;
+        let parts = local.vars.map(|var| self.builder.use_var(var));
+        JitValue::from_parts(&local.ty, Some(parts)).ok_or(JitCompileError::BadBytecode)
+    }
+
+    /// A value that is known at compile time. `id` is the object it belongs to, or
+    /// `None` for types that need no id.
+    ///
+    /// Used for constants of the function, small ints, `True` and `False`.
+    fn known_value(
+        &mut self,
+        ty: JitType,
+        value: Value,
+        id: Option<ObjectId>,
+    ) -> Result<JitValue, JitCompileError> {
+        let object_id = id.map(|id| self.builder.ins().iconst(types::I64, id.0));
+        JitValue::from_parts(&ty, Some(JitValueParts { value, object_id }))
+            .ok_or(JitCompileError::NotSupported)
+    }
+
+    /// A small int that is known at compile time. There is only one object for it.
+    ///
+    /// Used by the instructions that load one without a constant of the function.
+    fn small_int(&mut self, value: i64) -> Result<JitValue, JitCompileError> {
+        let id = self
+            .known_objects
+            .small_int(value)
+            .ok_or(JitCompileError::NotSupported)?;
+        let val = self.builder.ins().iconst(types::I64, value);
+        self.known_value(JitType::Int, val, Some(id))
+    }
+
+    /// An id for a number that was just computed, and for which there is no
+    /// Python object yet. Takes the next one from the `CallContext`.
+    ///
+    /// Used by `new_value` and `new_int_id`.
+    fn new_id(&mut self) -> Value {
+        let flags = MemFlagsData::trusted();
+        let id = self
+            .builder
+            .ins()
+            .load(types::I64, flags, self.context, CallContext::NEXT_ID);
+        let next = self.builder.ins().iadd_imm_s(id, CallContext::ID_STEP);
+        self.builder
+            .ins()
+            .store(flags, next, self.context, CallContext::NEXT_ID);
+        id
+    }
+
+    /// A value that was just computed, with an id if its type needs one.
+    ///
+    /// Used for the results of all operators and comparisons.
+    fn new_value(&mut self, ty: JitType, value: Value) -> Result<JitValue, JitCompileError> {
+        let types = ty.part_types().ok_or(JitCompileError::NotSupported)?;
+        let object_id = types.object_id.map(|_| match ty {
+            JitType::Int => self.new_int_id(value),
+            _ => self.new_id(),
+        });
+        JitValue::from_parts(&ty, Some(JitValueParts { value, object_id }))
+            .ok_or(JitCompileError::NotSupported)
+    }
+
+    /// The id for an int that was just computed: a new one, or the one of the
+    /// existing object if it is a small int.
+    ///
+    /// Used by `new_value`. The int is only known when the code runs, so the code
+    /// looks up a small one in `KnownObjects::small_ints`.
+    fn new_int_id(&mut self, val: Value) -> Value {
+        let new_id = self.new_id();
+        let small_ints = self.known_objects.small_ints;
+        let index = self
+            .builder
+            .ins()
+            .iadd_imm_s(val, self.known_objects.min_small_int.wrapping_neg());
+        let is_small =
+            self.builder
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, index, small_ints.len() as i64);
+
+        let small_block = self.builder.create_block();
+        let done_block = self.builder.create_block();
+        let id = self.builder.append_block_param(done_block, types::I64);
+        self.builder
+            .ins()
+            .brif(is_small, small_block, &[], done_block, &[new_id.into()]);
+
+        self.builder.switch_to_block(small_block);
+        let ptr_ty = self.builder.func.dfg.value_type(self.context);
+        let table = self
+            .builder
+            .ins()
+            .iconst(ptr_ty, small_ints.as_ptr().addr() as i64);
+        let offset = self
+            .builder
+            .ins()
+            .imul_imm_s(index, core::mem::size_of::<ObjectId>() as i64);
+        let address = self.builder.ins().iadd(table, offset);
+        let small_id = self
+            .builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), address, 0);
+        self.builder.ins().jump(done_block, &[small_id.into()]);
+
+        self.builder.switch_to_block(done_block);
+        id
+    }
+
+    /// Python's `a is b`.
+    ///
+    /// Every `JitType` is exactly one Python type, so values of different types are
+    /// never the same object. A type for any object couldn't be handled like that.
+    ///
+    /// Used for `is` and `is not`.
+    fn compile_is(&mut self, a: JitValue, b: JitValue) -> Result<Value, JitCompileError> {
+        let (Some(a_type), Some(b_type)) = (a.to_jit_type(), b.to_jit_type()) else {
+            return Err(JitCompileError::NotSupported);
+        };
+        let same_type = a_type == b_type;
+        Ok(match (a.to_parts(), b.to_parts()) {
+            (Some(a), Some(b)) if same_type => {
+                self.builder
+                    .ins()
+                    .icmp(IntCC::Equal, a.identity(), b.identity())
+            }
+            // Different types, or None twice.
+            _ => self.builder.ins().iconst(types::I8, i64::from(same_type)),
+        })
+    }
+
     fn boolean_val(&mut self, val: JitValue) -> Result<Value, JitCompileError> {
-        match val {
-            JitValue::Float(val) => {
+        if matches!(val, JitValue::None) {
+            return Ok(self.builder.ins().iconst(types::I8, 0));
+        }
+        match val.to_type_and_value() {
+            Some((JitType::Float, val)) => {
                 let zero = self.builder.ins().f64const(0.0);
                 let val = self.builder.ins().fcmp(FloatCC::NotEqual, val, zero);
                 Ok(val)
             }
-            JitValue::Int(val) => {
+            Some((JitType::Int, val)) => {
                 let zero = self.builder.ins().iconst(types::I64, 0);
                 let val = self.builder.ins().icmp(IntCC::NotEqual, val, zero);
                 Ok(val)
             }
-            JitValue::Bool(val) => Ok(val),
-            JitValue::None => Ok(self.builder.ins().iconst(types::I8, 0)),
-            JitValue::Null | JitValue::Tuple(_) | JitValue::FuncRef(_) => {
-                Err(JitCompileError::NotSupported)
-            }
+            Some((JitType::Bool, val)) => Ok(val),
+            Some((JitType::None, _)) | None => Err(JitCompileError::NotSupported),
         }
     }
 
@@ -180,12 +352,14 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                 let block = self.builder.create_block();
                 let mut entry_stack = Vec::with_capacity(self.stack.len());
                 for val in &self.stack {
-                    let ty = val.to_jit_type().and_then(|ty| ty.to_cranelift());
-                    entry_stack.push(match (val, ty) {
+                    entry_stack.push(match (val, val.to_jit_type()) {
                         (JitValue::Tuple(_), _) => return Err(JitCompileError::NotSupported),
                         (_, Some(ty)) => {
-                            let param = self.builder.append_block_param(block, ty);
-                            val.new_of_same_type(param)
+                            let params = ty.part_types().map(|types| {
+                                types.map(|ty| self.builder.append_block_param(block, ty))
+                            });
+                            JitValue::from_parts(&ty, params)
+                                .ok_or(JitCompileError::NotSupported)?
                         }
                         // Known at compile time, there is nothing to pass.
                         (_, None) => val.clone(),
@@ -196,11 +370,10 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         };
 
         let same_types = self.stack.len() == labeled.entry_stack.len()
-            && self
-                .stack
-                .iter()
-                .zip(&labeled.entry_stack)
-                .all(|(a, b)| core::mem::discriminant(a) == core::mem::discriminant(b));
+            && self.stack.iter().zip(&labeled.entry_stack).all(|(a, b)| {
+                core::mem::discriminant(a) == core::mem::discriminant(b)
+                    && a.to_jit_type() == b.to_jit_type()
+            });
         if !same_types {
             return Err(JitCompileError::NotSupported);
         }
@@ -208,7 +381,9 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         let args = self
             .stack
             .iter()
-            .filter_map(|val| val.clone().into_value().map(BlockArg::from))
+            .filter_map(JitValue::to_parts)
+            .flatten()
+            .map(BlockArg::from)
             .collect();
         Ok((labeled.block, args))
     }
@@ -263,7 +438,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         Ok(target)
     }
 
-    pub(crate) fn compile<C: bytecode::Constant>(
+    pub(crate) fn compile(
         &mut self,
         func_ref: FuncRef,
         bytecode: &CodeObject<C>,
@@ -354,25 +529,24 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         Ok(())
     }
 
-    fn prepare_const<C: bytecode::Constant>(
-        &mut self,
-        constant: BorrowedConstant<'_, C>,
-    ) -> Result<JitValue, JitCompileError> {
-        let value = match constant {
+    fn prepare_const(&mut self, constant: &C) -> Result<JitValue, JitCompileError> {
+        let number_id =
+            || (self.known_objects.constant_id)(constant).ok_or(JitCompileError::NotSupported);
+        let value = match constant.borrow_constant() {
             BorrowedConstant::Integer { value } => {
                 let val = self.builder.ins().iconst(
                     types::I64,
                     value.to_i64().ok_or(JitCompileError::NotSupported)?,
                 );
-                JitValue::Int(val)
+                self.known_value(JitType::Int, val, Some(number_id()?))?
             }
             BorrowedConstant::Float { value } => {
                 let val = self.builder.ins().f64const(value);
-                JitValue::Float(val)
+                self.known_value(JitType::Float, val, Some(number_id()?))?
             }
             BorrowedConstant::Boolean { value } => {
                 let val = self.builder.ins().iconst(types::I8, value as i64);
-                JitValue::Bool(val)
+                self.known_value(JitType::Bool, val, None)?
             }
             BorrowedConstant::None => JitValue::None,
             _ => return Err(JitCompileError::NotSupported),
@@ -388,24 +562,17 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             }
         } else {
             self.sig.ret = Some(val_type.clone());
-            if let Some(val_type) = val_type.to_cranelift() {
-                self.builder
-                    .func
-                    .signature
-                    .returns
-                    .push(AbiParam::new(val_type));
-            }
+            let returns = &mut self.builder.func.signature.returns;
+            let types = val_type.part_types().into_iter().flatten();
+            returns.extend(types.map(AbiParam::new));
         }
 
-        if let Some(cr_val) = val.into_value() {
-            self.builder.ins().return_(&[cr_val]);
-        } else {
-            self.builder.ins().return_(&[]);
-        }
+        let values: Vec<_> = val.to_parts().into_iter().flatten().collect();
+        self.builder.ins().return_(&values);
         Ok(())
     }
 
-    pub(crate) fn add_instruction<C: bytecode::Constant>(
+    pub(crate) fn add_instruction(
         &mut self,
         func_ref: FuncRef,
         bytecode: &CodeObject<C>,
@@ -420,33 +587,33 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                 let b = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
                 let a = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
 
-                let a_type = a.to_jit_type();
-                let b_type = b.to_jit_type();
+                let (a_type, a) = a.to_type_and_value().ok_or(JitCompileError::NotSupported)?;
+                let (b_type, b) = b.to_type_and_value().ok_or(JitCompileError::NotSupported)?;
 
-                let val = match (op, a, b) {
+                let (ty, val) = match (op, &a_type, &b_type) {
                     (
                         BinaryOperator::Add | BinaryOperator::InplaceAdd,
-                        JitValue::Int(a),
-                        JitValue::Int(b),
+                        JitType::Int,
+                        JitType::Int,
                     ) => {
                         let (out, carry) = self.builder.ins().sadd_overflow(a, b);
                         self.builder.ins().trapnz(carry, TrapCode::INTEGER_OVERFLOW);
-                        JitValue::Int(out)
+                        (JitType::Int, out)
                     }
                     (
                         BinaryOperator::Subtract | BinaryOperator::InplaceSubtract,
-                        JitValue::Int(a),
-                        JitValue::Int(b),
-                    ) => JitValue::Int(self.compile_sub(a, b)),
+                        JitType::Int,
+                        JitType::Int,
+                    ) => (JitType::Int, self.compile_sub(a, b)),
                     (
                         BinaryOperator::FloorDivide | BinaryOperator::InplaceFloorDivide,
-                        JitValue::Int(a),
-                        JitValue::Int(b),
-                    ) => JitValue::Int(self.compile_floordiv(a, b)),
+                        JitType::Int,
+                        JitType::Int,
+                    ) => (JitType::Int, self.compile_floordiv(a, b)),
                     (
                         BinaryOperator::TrueDivide | BinaryOperator::InplaceTrueDivide,
-                        JitValue::Int(a),
-                        JitValue::Int(b),
+                        JitType::Int,
+                        JitType::Int,
                     ) => {
                         // Check if b == 0, If so trap with a division by zero error
                         self.builder
@@ -455,27 +622,27 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                         // Else convert to float and divide
                         let a_float = self.builder.ins().fcvt_from_sint(types::F64, a);
                         let b_float = self.builder.ins().fcvt_from_sint(types::F64, b);
-                        JitValue::Float(self.builder.ins().fdiv(a_float, b_float))
+                        (JitType::Float, self.builder.ins().fdiv(a_float, b_float))
                     }
                     (
                         BinaryOperator::Multiply | BinaryOperator::InplaceMultiply,
-                        JitValue::Int(a),
-                        JitValue::Int(b),
-                    ) => JitValue::Int(self.builder.ins().imul(a, b)),
+                        JitType::Int,
+                        JitType::Int,
+                    ) => (JitType::Int, self.builder.ins().imul(a, b)),
                     (
                         BinaryOperator::Remainder | BinaryOperator::InplaceRemainder,
-                        JitValue::Int(a),
-                        JitValue::Int(b),
-                    ) => JitValue::Int(self.compile_mod(a, b)),
+                        JitType::Int,
+                        JitType::Int,
+                    ) => (JitType::Int, self.compile_mod(a, b)),
                     (
                         BinaryOperator::Power | BinaryOperator::InplacePower,
-                        JitValue::Int(a),
-                        JitValue::Int(b),
-                    ) => JitValue::Int(self.compile_ipow(a, b)),
+                        JitType::Int,
+                        JitType::Int,
+                    ) => (JitType::Int, self.compile_ipow(a, b)),
                     (
                         BinaryOperator::Lshift | BinaryOperator::Rshift,
-                        JitValue::Int(a),
-                        JitValue::Int(b),
+                        JitType::Int,
+                        JitType::Int,
                     ) => {
                         // Shifts throw an exception if we have a negative shift count
                         // Remove all bits except the sign bit, and trap if its 1 (i.e. negative).
@@ -492,85 +659,89 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                             } else {
                                 self.builder.ins().sshr(a, b)
                             };
-                        JitValue::Int(out)
+                        (JitType::Int, out)
                     }
                     (
                         BinaryOperator::And | BinaryOperator::InplaceAnd,
-                        JitValue::Int(a),
-                        JitValue::Int(b),
-                    ) => JitValue::Int(self.builder.ins().band(a, b)),
+                        JitType::Int,
+                        JitType::Int,
+                    ) => (JitType::Int, self.builder.ins().band(a, b)),
                     (
                         BinaryOperator::Or | BinaryOperator::InplaceOr,
-                        JitValue::Int(a),
-                        JitValue::Int(b),
-                    ) => JitValue::Int(self.builder.ins().bor(a, b)),
+                        JitType::Int,
+                        JitType::Int,
+                    ) => (JitType::Int, self.builder.ins().bor(a, b)),
                     (
                         BinaryOperator::Xor | BinaryOperator::InplaceXor,
-                        JitValue::Int(a),
-                        JitValue::Int(b),
-                    ) => JitValue::Int(self.builder.ins().bxor(a, b)),
+                        JitType::Int,
+                        JitType::Int,
+                    ) => (JitType::Int, self.builder.ins().bxor(a, b)),
 
                     // Floats
                     (
                         BinaryOperator::Add | BinaryOperator::InplaceAdd,
-                        JitValue::Float(a),
-                        JitValue::Float(b),
-                    ) => JitValue::Float(self.builder.ins().fadd(a, b)),
+                        JitType::Float,
+                        JitType::Float,
+                    ) => (JitType::Float, self.builder.ins().fadd(a, b)),
                     (
                         BinaryOperator::Subtract | BinaryOperator::InplaceSubtract,
-                        JitValue::Float(a),
-                        JitValue::Float(b),
-                    ) => JitValue::Float(self.builder.ins().fsub(a, b)),
+                        JitType::Float,
+                        JitType::Float,
+                    ) => (JitType::Float, self.builder.ins().fsub(a, b)),
                     (
                         BinaryOperator::Multiply | BinaryOperator::InplaceMultiply,
-                        JitValue::Float(a),
-                        JitValue::Float(b),
-                    ) => JitValue::Float(self.builder.ins().fmul(a, b)),
+                        JitType::Float,
+                        JitType::Float,
+                    ) => (JitType::Float, self.builder.ins().fmul(a, b)),
                     (
                         BinaryOperator::TrueDivide | BinaryOperator::InplaceTrueDivide,
-                        JitValue::Float(a),
-                        JitValue::Float(b),
-                    ) => JitValue::Float(self.builder.ins().fdiv(a, b)),
+                        JitType::Float,
+                        JitType::Float,
+                    ) => (JitType::Float, self.builder.ins().fdiv(a, b)),
                     (
                         BinaryOperator::Power | BinaryOperator::InplacePower,
-                        JitValue::Float(a),
-                        JitValue::Float(b),
-                    ) => JitValue::Float(self.compile_fpow(a, b)),
+                        JitType::Float,
+                        JitType::Float,
+                    ) => (JitType::Float, self.compile_fpow(a, b)),
 
                     // Floats and Integers
-                    (_, JitValue::Int(a), JitValue::Float(b))
-                    | (_, JitValue::Float(a), JitValue::Int(b)) => {
-                        let operand_one = match a_type.unwrap() {
+                    (_, JitType::Int, JitType::Float) | (_, JitType::Float, JitType::Int) => {
+                        let operand_one = match a_type {
                             JitType::Int => self.builder.ins().fcvt_from_sint(types::F64, a),
                             _ => a,
                         };
 
-                        let operand_two = match b_type.unwrap() {
+                        let operand_two = match b_type {
                             JitType::Int => self.builder.ins().fcvt_from_sint(types::F64, b),
                             _ => b,
                         };
 
                         match op {
-                            BinaryOperator::Add | BinaryOperator::InplaceAdd => {
-                                JitValue::Float(self.builder.ins().fadd(operand_one, operand_two))
-                            }
-                            BinaryOperator::Subtract | BinaryOperator::InplaceSubtract => {
-                                JitValue::Float(self.builder.ins().fsub(operand_one, operand_two))
-                            }
-                            BinaryOperator::Multiply | BinaryOperator::InplaceMultiply => {
-                                JitValue::Float(self.builder.ins().fmul(operand_one, operand_two))
-                            }
-                            BinaryOperator::TrueDivide | BinaryOperator::InplaceTrueDivide => {
-                                JitValue::Float(self.builder.ins().fdiv(operand_one, operand_two))
-                            }
+                            BinaryOperator::Add | BinaryOperator::InplaceAdd => (
+                                JitType::Float,
+                                self.builder.ins().fadd(operand_one, operand_two),
+                            ),
+                            BinaryOperator::Subtract | BinaryOperator::InplaceSubtract => (
+                                JitType::Float,
+                                self.builder.ins().fsub(operand_one, operand_two),
+                            ),
+                            BinaryOperator::Multiply | BinaryOperator::InplaceMultiply => (
+                                JitType::Float,
+                                self.builder.ins().fmul(operand_one, operand_two),
+                            ),
+                            BinaryOperator::TrueDivide | BinaryOperator::InplaceTrueDivide => (
+                                JitType::Float,
+                                self.builder.ins().fdiv(operand_one, operand_two),
+                            ),
                             BinaryOperator::Power | BinaryOperator::InplacePower => {
-                                JitValue::Float(self.compile_fpow(operand_one, operand_two))
+                                (JitType::Float, self.compile_fpow(operand_one, operand_two))
                             }
                             _ => return Err(JitCompileError::NotSupported),
                         }
                     }
                     _ => return Err(JitCompileError::NotSupported),
                 };
+                let val = self.new_value(ty, val)?;
                 self.stack.push(val);
 
                 Ok(())
@@ -600,8 +771,9 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                     if arg.to_jit_type().as_ref() != Some(ty) {
                         return Err(JitCompileError::NotSupported);
                     }
-                    args.push(arg.into_value().ok_or(JitCompileError::NotSupported)?);
+                    args.extend(arg.to_parts().into_iter().flatten());
                 }
+                args.push(self.context);
 
                 // Pop self_or_null (should be Null for JIT-compiled recursive calls)
                 let self_or_null = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
@@ -617,16 +789,13 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                         // always an Int. A function whose return type is still
                         // unknown has no return slot in the signature it was
                         // declared with, and there is nothing to type the result as.
-                        let ret = match *self.builder.inst_results(call) {
-                            [] => None,
-                            [val] => Some(val),
-                            _ => return Err(JitCompileError::NotSupported),
-                        };
-                        let val = match (self.sig.ret.clone(), ret) {
-                            (Some(JitType::None), None) => JitValue::None,
-                            (Some(ty), Some(val)) => JitValue::from_type_and_value(ty, val),
-                            _ => return Err(JitCompileError::NotSupported),
-                        };
+                        let mut ret = self.builder.inst_results(call).iter().copied();
+                        let val = self
+                            .sig
+                            .ret
+                            .as_ref()
+                            .and_then(|ty| JitValue::take_from(ty, &mut ret))
+                            .ok_or(JitCompileError::NotSupported)?;
                         self.stack.push(val);
 
                         Ok(())
@@ -642,9 +811,11 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                 match func.get(arg) {
                     IntrinsicFunction1::UnaryPositive => {
                         match self.stack.pop().ok_or(JitCompileError::BadBytecode)? {
-                            JitValue::Int(val) => {
-                                // Nothing to do
-                                self.stack.push(JitValue::Int(val));
+                            val @ JitValue::Lowered {
+                                ty: JitType::Int, ..
+                            } => {
+                                // Nothing to do, the result is the same object.
+                                self.stack.push(val);
                                 Ok(())
                             }
                             _ => Err(JitCompileError::NotSupported),
@@ -659,20 +830,17 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                 let b = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
                 let a = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
 
-                let a_type: Option<JitType> = a.to_jit_type();
-                let b_type: Option<JitType> = b.to_jit_type();
+                let (a_type, a) = a.to_type_and_value().ok_or(JitCompileError::NotSupported)?;
+                let (b_type, b) = b.to_type_and_value().ok_or(JitCompileError::NotSupported)?;
 
-                match (a, b) {
-                    (
-                        JitValue::Int(a) | JitValue::Bool(a),
-                        JitValue::Int(b) | JitValue::Bool(b),
-                    ) => {
-                        let operand_one = match a_type.unwrap() {
+                match (&a_type, &b_type) {
+                    (JitType::Int | JitType::Bool, JitType::Int | JitType::Bool) => {
+                        let operand_one = match a_type {
                             JitType::Bool => self.builder.ins().uextend(types::I64, a),
                             _ => a,
                         };
 
-                        let operand_two = match b_type.unwrap() {
+                        let operand_two = match b_type {
                             JitType::Bool => self.builder.ins().uextend(types::I64, b),
                             _ => b,
                         };
@@ -687,10 +855,11 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                         };
 
                         let val = self.builder.ins().icmp(cond, operand_one, operand_two);
-                        self.stack.push(JitValue::Bool(val));
+                        let val = self.new_value(JitType::Bool, val)?;
+                        self.stack.push(val);
                         Ok(())
                     }
-                    (JitValue::Float(a), JitValue::Float(b)) => {
+                    (JitType::Float, JitType::Float) => {
                         let cond = match op {
                             ComparisonOperator::Equal => FloatCC::Equal,
                             ComparisonOperator::NotEqual => FloatCC::NotEqual,
@@ -701,7 +870,8 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                         };
 
                         let val = self.builder.ins().fcmp(cond, a, b);
-                        self.stack.push(JitValue::Bool(val));
+                        let val = self.new_value(JitType::Bool, val)?;
+                        self.stack.push(val);
                         Ok(())
                     }
                     _ => Err(JitCompileError::NotSupported),
@@ -712,6 +882,18 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             | Instruction::MakeCell { .. }
             | Instruction::CopyFreeVars { .. } => Ok(()),
 
+            Instruction::IsOp { invert } => {
+                let b = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
+                let a = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
+                let is = self.compile_is(a, b)?;
+                let val = match invert.get(arg) {
+                    oparg::Invert::No => is,
+                    oparg::Invert::Yes => self.builder.ins().bxor_imm_u(is, 1),
+                };
+                let val = self.new_value(JitType::Bool, val)?;
+                self.stack.push(val);
+                Ok(())
+            }
             Instruction::JumpBackward { .. }
             | Instruction::JumpBackwardNoInterrupt { .. }
             | Instruction::JumpForward { .. } => {
@@ -722,8 +904,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                 Ok(())
             }
             Instruction::LoadConst { consti } => {
-                let val =
-                    self.prepare_const(bytecode.constants[consti.get(arg)].borrow_constant())?;
+                let val = self.prepare_const(&bytecode.constants[consti.get(arg)])?;
                 self.stack.push(val);
                 Ok(())
             }
@@ -732,30 +913,23 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                     oparg::CommonConstant::None => JitValue::None,
                     oparg::CommonConstant::True | oparg::CommonConstant::False => {
                         let value = i64::from(idx.get(arg) == oparg::CommonConstant::True);
-                        JitValue::Bool(self.builder.ins().iconst(types::I8, value))
+                        let value = self.builder.ins().iconst(types::I8, value);
+                        self.known_value(JitType::Bool, value, None)?
                     }
-                    oparg::CommonConstant::MinusOne => {
-                        JitValue::Int(self.builder.ins().iconst(types::I64, -1))
-                    }
+                    oparg::CommonConstant::MinusOne => self.small_int(-1)?,
                     _ => return Err(JitCompileError::NotSupported),
                 };
                 self.stack.push(val);
                 Ok(())
             }
             Instruction::LoadSmallInt { i } => {
-                let small_int = i.get(arg) as i64;
-                let val = self.builder.ins().iconst(types::I64, small_int);
-                self.stack.push(JitValue::Int(val));
+                let val = self.small_int(i.get(arg) as i64)?;
+                self.stack.push(val);
                 Ok(())
             }
             Instruction::LoadFast { var_num } | Instruction::LoadFastBorrow { var_num } => {
-                let local = self.variables[var_num.get(arg)]
-                    .as_ref()
-                    .ok_or(JitCompileError::BadBytecode)?;
-                self.stack.push(JitValue::from_type_and_value(
-                    local.ty.clone(),
-                    self.builder.use_var(local.var),
-                ));
+                let val = self.load_variable(var_num.get(arg))?;
+                self.stack.push(val);
                 Ok(())
             }
             Instruction::LoadFastLoadFast { var_nums }
@@ -768,13 +942,8 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                     reason = "Seems like a false positive"
                 )]
                 for idx in [idx1, idx2] {
-                    let local = self.variables[idx]
-                        .as_ref()
-                        .ok_or(JitCompileError::BadBytecode)?;
-                    self.stack.push(JitValue::from_type_and_value(
-                        local.ty.clone(),
-                        self.builder.use_var(local.var),
-                    ));
+                    let val = self.load_variable(idx)?;
+                    self.stack.push(val);
                 }
                 Ok(())
             }
@@ -846,13 +1015,8 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
                 let (store_idx, load_idx) = oparg.indexes();
                 let val = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
                 self.store_variable(store_idx, val)?;
-                let local = self.variables[load_idx]
-                    .as_ref()
-                    .ok_or(JitCompileError::BadBytecode)?;
-                self.stack.push(JitValue::from_type_and_value(
-                    local.ty.clone(),
-                    self.builder.use_var(local.var),
-                ));
+                let val = self.load_variable(load_idx)?;
+                self.stack.push(val);
                 Ok(())
             }
             Instruction::StoreFastStoreFast { var_nums } => {
@@ -874,25 +1038,30 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             Instruction::ToBool => {
                 let a = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
                 let value = self.boolean_val(a)?;
-                self.stack.push(JitValue::Bool(value));
+                let value = self.new_value(JitType::Bool, value)?;
+                self.stack.push(value);
                 Ok(())
             }
             Instruction::UnaryNot => {
-                let boolean = match self.stack.pop().ok_or(JitCompileError::BadBytecode)? {
-                    JitValue::Bool(val) => val,
+                let val = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
+                let boolean = match val.to_type_and_value() {
+                    Some((JitType::Bool, val)) => val,
                     _ => return Err(JitCompileError::BadBytecode),
                 };
                 let not_boolean = self.builder.ins().bxor_imm_u(boolean, 1);
-                self.stack.push(JitValue::Bool(not_boolean));
+                let not_boolean = self.new_value(JitType::Bool, not_boolean)?;
+                self.stack.push(not_boolean);
                 Ok(())
             }
             Instruction::UnaryNegative => {
-                match self.stack.pop().ok_or(JitCompileError::BadBytecode)? {
-                    JitValue::Int(val) => {
+                let val = self.stack.pop().ok_or(JitCompileError::BadBytecode)?;
+                match val.to_type_and_value() {
+                    Some((JitType::Int, val)) => {
                         // Compile minus as 0 - val.
                         let zero = self.builder.ins().iconst(types::I64, 0);
                         let out = self.compile_sub(zero, val);
-                        self.stack.push(JitValue::Int(out));
+                        let out = self.new_value(JitType::Int, out)?;
+                        self.stack.push(out);
                         Ok(())
                     }
                     _ => Err(JitCompileError::NotSupported),

@@ -638,10 +638,11 @@ impl Py<PyFunction> {
     ) -> PyResult {
         #[cfg(feature = "jit")]
         if let Some(jitted_code) = self.jitted_code.lock().as_ref() {
-            use crate::convert::ToPyObject;
             match jit::get_jit_args(self, &func_args, jitted_code, vm) {
                 Ok(args) => {
-                    return Ok(args.invoke().to_pyobject(vm));
+                    // SAFETY: `func_args` is still borrowed here, and the lock on the
+                    // compiled code keeps the function's code from being replaced.
+                    return Ok(unsafe { args.invoke(vm) });
                 }
                 Err(err) => info!(
                     "jit: function `{}` is falling back to being interpreted because of the \
@@ -1389,8 +1390,7 @@ impl Py<PyFunction> {
         let arg_types = jit::get_jit_arg_types(&zelf, vm)?;
         let ret_type = jit::jit_ret_type(&zelf, vm)?;
         let code: &Py<PyCode> = &zelf.code;
-        let compiled = rustpython_jit::compile(&code.code, &arg_types, ret_type)
-            .map_err(|err| jit::new_jit_error(err.to_string(), vm))?;
+        let compiled = jit::compile(code, &arg_types, ret_type, vm)?;
         *jit_guard = Some(compiled);
         zelf.is_jitted.store(true, Relaxed);
         Ok(())

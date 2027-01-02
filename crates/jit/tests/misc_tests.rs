@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::common::small_ints;
     use rustpython_jit::{AbiValue, JitArgumentError, JitCompileError};
 
     #[test]
@@ -45,11 +46,14 @@ mod tests {
     "## };
 
         let mut args_builder = func.args_builder();
-        assert_eq!(args_builder.set(0, AbiValue::Int(1)), Ok(()));
+        assert_eq!(
+            args_builder.set(0, AbiValue::Int(1), small_ints()[0]),
+            Ok(())
+        );
         assert!(args_builder.is_set(0));
         assert!(!args_builder.is_set(1));
         assert_eq!(
-            args_builder.set(1, AbiValue::Int(1)),
+            args_builder.set(1, AbiValue::Int(1), small_ints()[1]),
             Err(JitArgumentError::ArgumentTypeMismatch)
         );
         assert!(args_builder.is_set(0));
@@ -57,14 +61,23 @@ mod tests {
         assert!(args_builder.into_args().is_none());
 
         let mut args_builder = func.args_builder();
-        assert_eq!(args_builder.set(0, AbiValue::Int(1)), Ok(()));
-        assert_eq!(args_builder.set(1, AbiValue::Float(1.0)), Ok(()));
+        assert_eq!(
+            args_builder.set(0, AbiValue::Int(1), small_ints()[0]),
+            Ok(())
+        );
+        assert_eq!(
+            args_builder.set(1, AbiValue::Float(1.0), small_ints()[1]),
+            Ok(())
+        );
         assert!(args_builder.is_set(0));
         assert!(args_builder.is_set(1));
 
         let args = args_builder.into_args();
         assert!(args.is_some());
-        assert_eq!(args.unwrap().invoke(), Some(AbiValue::Int(1)));
+        assert_eq!(
+            args.unwrap().invoke(),
+            Some((AbiValue::Int(1), Some(small_ints()[6])))
+        );
     }
 
     #[test]

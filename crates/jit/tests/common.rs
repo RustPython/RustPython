@@ -1,10 +1,22 @@
 use core::ops::ControlFlow;
+use core::ptr::NonNull;
 use rustpython_compiler_core::bytecode::{
     CodeObject, CommonConstant, ConstantData, Constants, Instruction, Names, OpArg, OpArgState,
 };
-use rustpython_jit::{CompiledCode, JitCompileError, JitType};
+use rustpython_jit::{CompiledCode, JitCompileError, JitType, KnownObjects, ObjectId};
 use rustpython_wtf8::{Wtf8, Wtf8Buf};
 use std::collections::HashMap;
+
+/// Ids for the ints from -5 to 256, as if each was an object. Used to compile the
+/// tests' functions, and by tests to check for a certain small int.
+pub(crate) fn small_ints() -> &'static [ObjectId] {
+    static OBJECTS: [u64; 262] = [0; 262];
+    static IDS: std::sync::OnceLock<Vec<ObjectId>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        let objects = OBJECTS.iter().map(NonNull::from);
+        objects.map(ObjectId::of_object).collect()
+    })
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Function {
@@ -42,7 +54,14 @@ impl Function {
             _ => None,
         };
 
-        rustpython_jit::compile(&self.code, &arg_types, ret_type)
+        let known_objects = KnownObjects {
+            constant_id: &|constant: &ConstantData| {
+                Some(ObjectId::of_object(NonNull::from(constant)))
+            },
+            small_ints: small_ints(),
+            min_small_int: -5,
+        };
+        rustpython_jit::compile(&self.code, &arg_types, ret_type, &known_objects)
     }
 }
 

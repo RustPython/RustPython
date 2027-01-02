@@ -1,14 +1,19 @@
 use crate::{
-    AsObject, Py, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
+    AsObject, Context, Py, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
     builtins::{
-        PyBaseExceptionRef, PyCode, PyDict, PyDictRef, PyFunction, PyStrInterned, bool_, float, int,
+        PyBaseExceptionRef, PyCode, PyDict, PyDictRef, PyFunction, PyStrInterned, bool_,
+        code::Literal, float, int,
     },
     bytecode::CodeFlags,
     convert::ToPyObject,
     function::FuncArgs,
 };
+use core::ptr::NonNull;
 use num_traits::ToPrimitive;
-use rustpython_jit::{AbiValue, Args, CompiledCode, JitArgumentError, JitType};
+use rustpython_common::static_cell;
+use rustpython_jit::{
+    AbiValue, Args, ArgsBuilder, CompiledCode, JitArgumentError, JitType, KnownObjects, ObjectId,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ArgsError {
@@ -42,6 +47,73 @@ impl ToPyObject for AbiValue {
 pub(super) fn new_jit_error(msg: String, vm: &VirtualMachine) -> PyBaseExceptionRef {
     let jit_error = vm.ctx.exceptions.jit_error.to_owned();
     vm.new_exception_msg(jit_error, msg.into())
+}
+
+/// Compiles `code` for arguments of the given types. Used by `__jit__`.
+///
+/// The compiled code refers to the constants of `code`, so it must not be used
+/// after `code` was freed.
+pub(super) fn compile(
+    code: &Py<PyCode>,
+    arg_types: &[JitType],
+    ret_type: Option<JitType>,
+    vm: &VirtualMachine,
+) -> PyResult<CompiledCode> {
+    static_cell! {
+        static SMALL_INTS: Vec<ObjectId>;
+    }
+    // The cached ints live as long as the context, which is never freed.
+    let small_ints = SMALL_INTS.get_or_init(|| {
+        Context::INT_CACHE_POOL_RANGE
+            .map(|i| object_id(Context::genesis().cached_int(i).as_object()))
+            .collect()
+    });
+    let known_objects = KnownObjects {
+        constant_id: &|constant: &Literal| {
+            let object = constant.as_object();
+            let cls = object.class();
+            let exact = cls.is(vm.ctx.types.int_type) || cls.is(vm.ctx.types.float_type);
+            exact.then(|| object_id(object))
+        },
+        small_ints,
+        min_small_int: i64::from(*Context::INT_CACHE_POOL_RANGE.start()),
+    };
+    rustpython_jit::compile(&code.code, arg_types, ret_type, &known_objects)
+        .map_err(|err| new_jit_error(err.to_string(), vm))
+}
+
+/// The id that compiled code has for `obj`. Used for arguments, constants and small
+/// ints.
+fn object_id(obj: &PyObject) -> ObjectId {
+    ObjectId::of_object(NonNull::from(obj))
+}
+
+/// The arguments for calling a jit function.
+pub(super) struct JitArgs<'a> {
+    args: Args<'a>,
+    /// The default values among them. Another thread can replace the function's
+    /// defaults during the call, but the result can be one of these objects.
+    _defaults: Vec<PyObjectRef>,
+}
+
+impl JitArgs<'_> {
+    /// Runs the compiled code and returns the object that is its result.
+    ///
+    /// # Safety
+    ///
+    /// The `FuncArgs` that these arguments were made from, and the code object that
+    /// was compiled, must still be alive.
+    pub(super) unsafe fn invoke(&self, vm: &VirtualMachine) -> PyObjectRef {
+        let Some((value, id)) = self.args.invoke() else {
+            return vm.ctx.none();
+        };
+        match id.and_then(ObjectId::object::<PyObject>) {
+            // SAFETY: compiled code only returns objects it knows: an argument, a
+            // constant or a small int. The caller and `_defaults` keep them alive.
+            Some(object) => unsafe { object.as_ref() }.to_owned(),
+            None => value.to_pyobject(vm),
+        }
+    }
 }
 
 fn get_jit_arg_type(dict: &Py<PyDict>, name: &str, vm: &VirtualMachine) -> PyResult<JitType> {
@@ -162,8 +234,14 @@ pub(crate) fn get_jit_args<'a>(
     func_args: &FuncArgs,
     jitted_code: &'a CompiledCode,
     vm: &VirtualMachine,
-) -> Result<Args<'a>, ArgsError> {
+) -> Result<JitArgs<'a>, ArgsError> {
     let mut jit_args = jitted_code.args_builder();
+    let mut used_defaults = Vec::new();
+    let set_arg = |jit_args: &mut ArgsBuilder<'_>, idx, obj: &PyObject| {
+        let value = get_jit_value(vm, obj)?;
+        jit_args.set(idx, value, object_id(obj))?;
+        Ok::<_, ArgsError>(())
+    };
 
     let code: &Py<PyCode> = &func.code;
     let arg_names = code.arg_names();
@@ -177,7 +255,7 @@ pub(crate) fn get_jit_args<'a>(
 
     // Add positional arguments
     for (i, args) in func_args.args.iter().enumerate() {
-        jit_args.set(i, get_jit_value(vm, args)?)?;
+        set_arg(&mut jit_args, i, args)?;
     }
 
     // Handle keyword arguments
@@ -191,13 +269,13 @@ pub(crate) fn get_jit_args<'a>(
             if jit_args.is_set(arg_idx) {
                 return Err(ArgsError::ArgPassedMultipleTimes);
             }
-            jit_args.set(arg_idx, get_jit_value(vm, value)?)?;
+            set_arg(&mut jit_args, arg_idx, value)?;
         } else if let Some(kwarg_idx) = arg_pos(arg_names.kwonlyargs, name) {
             let arg_idx = kwarg_idx + arg_count as usize;
             if jit_args.is_set(arg_idx) {
                 return Err(ArgsError::ArgPassedMultipleTimes);
             }
-            jit_args.set(arg_idx, get_jit_value(vm, value)?)?;
+            set_arg(&mut jit_args, arg_idx, value)?;
         } else {
             return Err(ArgsError::NotAKeywordArg);
         }
@@ -210,7 +288,8 @@ pub(crate) fn get_jit_args<'a>(
         for (i, default) in defaults.as_slice().iter().enumerate() {
             let arg_idx = i + arg_count as usize - defaults.as_slice().len();
             if !jit_args.is_set(arg_idx) {
-                jit_args.set(arg_idx, get_jit_value(vm, default)?)?;
+                set_arg(&mut jit_args, arg_idx, default)?;
+                used_defaults.push(default.clone());
             }
         }
     }
@@ -222,12 +301,16 @@ pub(crate) fn get_jit_args<'a>(
             if !jit_args.is_set(arg_idx) {
                 let default = kw_only_defaults
                     .get_item(&**name, vm)
-                    .map_err(|_| ArgsError::NotAllArgsPassed)
-                    .and_then(|obj| get_jit_value(vm, &obj))?;
-                jit_args.set(arg_idx, default)?;
+                    .map_err(|_| ArgsError::NotAllArgsPassed)?;
+                set_arg(&mut jit_args, arg_idx, &default)?;
+                used_defaults.push(default);
             }
         }
     }
 
-    jit_args.into_args().ok_or(ArgsError::NotAllArgsPassed)
+    let args = jit_args.into_args().ok_or(ArgsError::NotAllArgsPassed)?;
+    Ok(JitArgs {
+        args,
+        _defaults: used_defaults,
+    })
 }
