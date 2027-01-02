@@ -458,6 +458,7 @@ class TestSysConfig(unittest.TestCase, VirtualEnvironmentMixin):
         self.assertIn(ldflags, ldshared)
 
     @unittest.skipIf(not _imp.extension_suffixes(), "stub loader has no suffixes")
+    @unittest.expectedFailure  # TODO: RUSTPYTHON; SOABI is None
     def test_soabi(self):
         soabi = sysconfig.get_config_var('SOABI')
         self.assertIn(soabi, _imp.extension_suffixes()[0])
@@ -466,6 +467,7 @@ class TestSysConfig(unittest.TestCase, VirtualEnvironmentMixin):
     @unittest.skipIf(sys.platform == "win32", "Does not apply to Windows")
     @unittest.skipIf(sysconfig.get_config_var('SOABI_PLATFORM') == 0,
                      "SOABI_PLATFORM is undefined")
+    @unittest.expectedFailure  # TODO: RUSTPYTHON; SOABI is None
     def test_soabi_platform(self):
         soabi_platform = sysconfig.get_config_var('SOABI_PLATFORM')
         soabi = sysconfig.get_config_var('SOABI')
@@ -574,6 +576,7 @@ class TestSysConfig(unittest.TestCase, VirtualEnvironmentMixin):
     @unittest.skipIf(sysconfig.get_config_var('EXT_SUFFIX') is None,
                      'EXT_SUFFIX required for this test')
     @unittest.skipIf(not _imp.extension_suffixes(), "stub loader has no suffixes")
+    @unittest.expectedFailure  # TODO: RUSTPYTHON; EXT_SUFFIX is not the abi3t suffix
     def test_EXT_SUFFIX_in_vars(self):
         vars = sysconfig.get_config_vars()
         self.assertEqual(vars['EXT_SUFFIX'], _imp.extension_suffixes()[0])

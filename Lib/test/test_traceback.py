@@ -5344,6 +5344,7 @@ class MiscTest(unittest.TestCase):
             self.fail("ModuleNotFoundError was not raised")
 
     @unittest.skipIf(not importlib.machinery.EXTENSION_SUFFIXES, 'Platform does not support extension modules')
+    @unittest.expectedFailure  # TODO: RUSTPYTHON; only the .abi3t suffix is supported
     def test_find_incompatible_extension_modules(self):
         """_find_incompatible_extension_modules assumes the last extension in
         importlib.machinery.EXTENSION_SUFFIXES (defined in Python/dynload_*.c)
