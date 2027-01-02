@@ -336,9 +336,8 @@ pub(crate) fn end_finalize_request() {
 }
 
 #[cfg(test)]
+#[cfg(feature = "threading")]
 mod tests {
-    #![cfg(feature = "threading")]
-
     use super::*;
 
     #[test]
