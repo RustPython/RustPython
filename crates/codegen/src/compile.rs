@@ -2994,6 +2994,7 @@ impl<'warnings> Compiler<'warnings> {
             self.store_name(&"__conditional_annotations__".into())?;
         }
 
+        // Handle annotations based on future_annotations flag
         // PEP 563: Initialize __annotations__ dict
         if self.future_annotations && annotations_used {
             self.restore_source_span(module_start_loc);
