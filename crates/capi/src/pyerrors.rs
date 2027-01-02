@@ -4,7 +4,7 @@ use crate::{PyObject, pystate::with_vm};
 use core::convert::Infallible;
 use core::ffi::{VaList, c_char, c_int};
 use core::slice;
-use rustpython_vm::builtins::{PyBaseException, PyTraceback, PyTuple, PyType};
+use rustpython_vm::builtins::{PyBaseException, PyBaseExceptionRef, PyTraceback, PyTuple, PyType};
 use rustpython_vm::exceptions::ExceptionZoo;
 use rustpython_vm::{AsObject, PyResult};
 
@@ -119,7 +119,7 @@ pub unsafe extern "C" fn PyErr_SetRaisedException(exc: *mut PyObject) {
     with_vm(|vm| {
         let exception =
             unsafe { exc.assume_owned_or_opt() }.map(|exc| unsafe { exc.downcast_unchecked() });
-        vm.set_raised_exception(exception);
+        vm.set_raised_exception(exception.map(PyBaseExceptionRef::new));
     })
 }
 
@@ -299,7 +299,7 @@ pub unsafe extern "C" fn PyException_SetCause(exc: *mut PyObject, cause: *mut Py
         let exc = unsafe { exc.assume_borrowed_and_cast::<PyBaseException>(vm) }?;
         let cause =
             unsafe { cause.assume_owned_or_opt() }.map(|obj| unsafe { obj.downcast_unchecked() });
-        exc.set_cause(cause);
+        exc.set_cause(cause.map(PyBaseExceptionRef::new));
         Ok(())
     })
 }
@@ -310,7 +310,7 @@ pub unsafe extern "C" fn PyException_SetContext(exc: *mut PyObject, context: *mu
         let exc = unsafe { exc.assume_borrowed_and_cast::<PyBaseException>(vm) }?;
         let context =
             unsafe { context.assume_owned_or_opt() }.map(|obj| unsafe { obj.downcast_unchecked() });
-        exc.set_context(context);
+        exc.set_context(context.map(PyBaseExceptionRef::new));
         Ok(())
     })
 }
@@ -355,7 +355,7 @@ pub unsafe extern "C" fn PyUnicodeDecodeError_Create(
             end,
             vm.ctx.new_str(reason),
         );
-        Ok(exc)
+        Ok(exc.into_exact())
     })
 }
 

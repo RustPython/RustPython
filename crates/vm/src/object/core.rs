@@ -3297,21 +3297,34 @@ where
         }
     }
 
-    /// Converts `PyRef<T>` to `PyRef<U>` where U is a native ancestor of T.
+    /// Converts `PyRef<T>` to `PyRef<U>` where U is a native ancestor of T, or
+    /// to a [`PyBaseExceptionRef`](crate::builtins::PyBaseExceptionRef).
     ///
     /// See [`Py::upcast_ref`].
     #[inline]
     #[must_use]
-    pub fn upcast<U: PyPayload + PyClassDef>(self) -> PyRef<U>
+    pub fn upcast<R: FromSubclassRef<T>>(self) -> R
     where
         T: PyClassDef,
     {
+        R::from_subclass_ref(self)
+    }
+}
+
+/// An owner that can take a reference to a native subclass, for [`PyRef::upcast`].
+pub trait FromSubclassRef<T> {
+    fn from_subclass_ref(obj: PyRef<T>) -> Self;
+}
+
+impl<T: PyPayload + PyClassDef, U: PyPayload + PyClassDef> FromSubclassRef<T> for PyRef<U> {
+    #[inline]
+    fn from_subclass_ref(obj: PyRef<T>) -> Self {
         assert_native_ancestor::<T, U>();
         // The Python class or MRO may have changed since this typed reference
         // was constructed, but the native prefix has not.
-        let ptr = self.ptr.cast();
-        core::mem::forget(self);
-        PyRef {
+        let ptr = obj.ptr.cast();
+        core::mem::forget(obj);
+        Self {
             ptr,
             marker: PhantomData,
         }
@@ -3943,7 +3956,7 @@ mod tests {
             let base = error.upcast_ref::<PyException>();
             assert!(base.as_object().is(error.as_object()));
             assert!(base.to_base().get_arg(0).unwrap().is(&marker));
-            let base = error.clone().upcast::<PyException>();
+            let base = error.clone().upcast::<PyRef<PyException>>();
             assert!(base.as_object().is(error.as_object()));
             assert!(base.into_base().get_arg(0).unwrap().is(&marker));
 
@@ -3951,7 +3964,9 @@ mod tests {
             assert!(
                 catch_unwind(AssertUnwindSafe(|| error.upcast_ref::<PyUnicodeError>())).is_err()
             );
-            assert!(catch_unwind(AssertUnwindSafe(|| error.upcast::<PyUnicodeError>())).is_err());
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| error.upcast::<PyRef<PyUnicodeError>>())).is_err()
+            );
         });
     }
 

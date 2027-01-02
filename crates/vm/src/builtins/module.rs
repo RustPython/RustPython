@@ -1,4 +1,4 @@
-use super::{PyDict, PyDictRef, PyStr, PyStrRef, PyType, PyTypeRef, PyUtf8Str};
+use super::{PyBaseExceptionRef, PyDict, PyDictRef, PyStr, PyStrRef, PyType, PyTypeRef, PyUtf8Str};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     builtins::{PyStrInterned, pystr::AsPyStr},
@@ -223,9 +223,21 @@ impl Py<PyModule> {
         {
             return getattr.call((name.to_owned(),), vm);
         }
-        if suppress_cycle {
-            return Err(vm.new_attribute_error(format!("module has no attribute '{name}'")));
-        }
+        let (zelf, name) = (self.to_owned(), name.to_owned());
+        Err(PyBaseExceptionRef::lazy(
+            vm.ctx.exceptions.attribute_error,
+            move |vm| match zelf.new_missing_attribute_error(&name, vm) {
+                Ok(exc) | Err(exc) => exc.into_built(vm),
+            },
+        ))
+    }
+
+    /// The error for a missing attribute, or what working out its message raised.
+    fn new_missing_attribute_error(
+        &self,
+        name: &Py<PyStr>,
+        vm: &VirtualMachine,
+    ) -> PyResult<PyBaseExceptionRef> {
         let dict = self.dict();
 
         // Get the raw __name__ object (may be a str subclass)
@@ -236,7 +248,7 @@ impl Py<PyModule> {
 
         // If __name__ is not set or not a string, use a simpler error message
         let Some(mod_display) = mod_name.map(|s| s.as_str()) else {
-            return Err(vm.new_attribute_error(format!("module has no attribute '{name}'")));
+            return Ok(vm.new_attribute_error(format!("module has no attribute '{name}'")));
         };
 
         let spec = dict.inner_getitem_opt(vm.ctx.intern_str("__spec__"), vm)?;
@@ -260,7 +272,7 @@ impl Py<PyModule> {
 
         if is_possibly_shadowing_stdlib {
             let origin = origin.as_ref().unwrap();
-            Err(vm.new_attribute_error(format!(
+            Ok(vm.new_attribute_error(format!(
                 "module '{mod_display}' has no attribute '{name}' \
                  (consider renaming '{origin}' since it has the same \
                  name as the standard library module named '{mod_display}' \
@@ -271,19 +283,19 @@ impl Py<PyModule> {
             if is_initializing {
                 if is_possibly_shadowing {
                     let origin = origin.as_ref().unwrap();
-                    Err(vm.new_attribute_error(format!(
+                    Ok(vm.new_attribute_error(format!(
                         "module '{mod_display}' has no attribute '{name}' \
                          (consider renaming '{origin}' if it has the same name \
                          as a library you intended to import)"
                     )))
                 } else if let Some(ref origin) = origin {
-                    Err(vm.new_attribute_error(format!(
+                    Ok(vm.new_attribute_error(format!(
                         "partially initialized module '{mod_display}' from '{origin}' \
                          has no attribute '{name}' \
                          (most likely due to a circular import)"
                     )))
                 } else {
-                    Err(vm.new_attribute_error(format!(
+                    Ok(vm.new_attribute_error(format!(
                         "partially initialized module '{mod_display}' \
                          has no attribute '{name}' \
                          (most likely due to a circular import)"
@@ -293,12 +305,12 @@ impl Py<PyModule> {
                 // Check for uninitialized submodule
                 let submodule_initializing = is_uninitialized_submodule(spec.as_deref(), name, vm)?;
                 if submodule_initializing {
-                    Err(vm.new_attribute_error(format!(
+                    Ok(vm.new_attribute_error(format!(
                         "cannot access submodule '{name}' of module '{mod_display}' \
                          (most likely due to a circular import)"
                     )))
                 } else {
-                    Err(vm.new_attribute_error(format!(
+                    Ok(vm.new_attribute_error(format!(
                         "module '{mod_display}' has no attribute '{name}'"
                     )))
                 }

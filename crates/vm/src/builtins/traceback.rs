@@ -22,6 +22,10 @@ pub struct PyTraceback {
 pub(crate) type PyTracebackRef = PyRef<PyTraceback>;
 
 impl PyPayload for PyTraceback {
+    // The fields drop in the order that `clear` takes them out. Leave `clear` to
+    // the cycle collector, so that an ordinary drop needs no `Vec`.
+    const CLEAR_ON_DEALLOC: bool = false;
+
     #[inline]
     fn class(ctx: &Context) -> &'static Py<PyType> {
         ctx.types.traceback_type

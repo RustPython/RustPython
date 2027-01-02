@@ -289,7 +289,7 @@ pub(crate) mod _asyncio {
                     zelf.fut_log_tb.store(false, Ordering::Relaxed);
                     let fut_exception = zelf.fut_exception.read().clone();
                     if let Some(exc) = fut_exception {
-                        let exc: PyBaseExceptionRef = exc.downcast().unwrap();
+                        let exc = PyBaseExceptionRef::new(exc.downcast().unwrap());
                         // Restore the original traceback to prevent traceback accumulation
                         let fut_exception_tb = zelf.fut_exception_tb.read().clone();
                         if let Some(tb) = fut_exception_tb
@@ -380,7 +380,7 @@ pub(crate) mod _asyncio {
                 let msg = "StopIteration interacts badly with generators and cannot be raised into a Future";
                 let runtime_err = vm.new_runtime_error(msg.to_string());
                 // Set cause and context to the original StopIteration
-                let stop_iter: PyRef<PyBaseException> = exc.downcast().unwrap();
+                let stop_iter = PyBaseExceptionRef::new(exc.downcast().unwrap());
                 runtime_err.set_cause(Some(stop_iter.clone()));
                 runtime_err.set_context(Some(stop_iter));
                 runtime_err.into()
@@ -600,7 +600,7 @@ pub(crate) mod _asyncio {
             if let Some(exc) = self.fut_cancelled_exc.write().take()
                 && let Ok(exc) = exc.downcast::<PyBaseException>()
             {
-                return exc;
+                return PyBaseExceptionRef::new(exc);
             }
 
             let msg = self.fut_cancel_msg.read().clone();
@@ -1121,7 +1121,7 @@ pub(crate) mod _asyncio {
                     exc_type.call((val,), vm)?
                 };
                 match exc.downcast() {
-                    Ok(exc) => exc,
+                    Ok(exc) => PyBaseExceptionRef::new(exc),
                     Err(obj) => {
                         let exc_class_repr = exc_class.as_object().repr(vm)?;
                         vm.new_type_error(format!(
@@ -1140,7 +1140,7 @@ pub(crate) mod _asyncio {
                         vm.new_type_error("instance exception may not have a separate value")
                     );
                 }
-                exc_type.downcast().unwrap()
+                PyBaseExceptionRef::new(exc_type.downcast().unwrap())
             } else {
                 // exc_type is neither a class nor an exception instance
                 return Err(vm.new_type_error(format!(
@@ -1425,7 +1425,7 @@ pub(crate) mod _asyncio {
                     zelf.base.fut_log_tb.store(false, Ordering::Relaxed);
                     let fut_exception = zelf.base.fut_exception.read().clone();
                     if let Some(exc) = fut_exception {
-                        let exc: PyBaseExceptionRef = exc.downcast().unwrap();
+                        let exc = PyBaseExceptionRef::new(exc.downcast().unwrap());
                         // Restore the original traceback to prevent traceback accumulation
                         let fut_exception_tb = zelf.base.fut_exception_tb.read().clone();
                         if let Some(tb) = fut_exception_tb
@@ -1487,7 +1487,7 @@ pub(crate) mod _asyncio {
             if let Some(exc) = self.base.fut_cancelled_exc.write().take()
                 && let Ok(exc) = exc.downcast::<PyBaseException>()
             {
-                return exc;
+                return PyBaseExceptionRef::new(exc);
             }
 
             let msg = self.base.fut_cancel_msg.read().clone();

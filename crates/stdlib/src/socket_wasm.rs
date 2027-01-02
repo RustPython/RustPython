@@ -12,7 +12,7 @@ mod _socket {
     #[cfg(not(target_os = "wasi"))]
     use rustpython_vm::builtins::PyType;
     use rustpython_vm::{
-        Py, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
+        Py, PyObjectRef, PyPayload, PyResult, VirtualMachine,
         builtins::{PyTypeRef, PyUtf8StrRef},
         common::lock::PyMutex,
         function::{ArgBytesLike, ArgIntoFloat, OptionalArg},
@@ -38,10 +38,7 @@ mod _socket {
 
     static DEFAULT_TIMEOUT: AtomicU64 = AtomicU64::new(f64::to_bits(-1.0));
 
-    fn unsupported(
-        vm: &VirtualMachine,
-        op: &str,
-    ) -> PyRef<rustpython_vm::builtins::PyBaseException> {
+    fn unsupported(vm: &VirtualMachine, op: &str) -> rustpython_vm::builtins::PyBaseExceptionRef {
         vm.new_os_error(format!("{op} is not available"))
     }
 

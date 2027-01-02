@@ -2946,6 +2946,13 @@ pub(crate) fn datastack_iframe_total_bytes(nlocalsplus: usize, stacksize: usize)
         .expect("datastack iframe total size overflow")
 }
 
+/// The `IndexError` of a specialized subscript.
+#[cold]
+#[inline(never)]
+fn subscript_index_error(msg: &'static str, vm: &VirtualMachine) -> PyBaseExceptionRef {
+    vm.new_index_error(msg)
+}
+
 #[cold]
 fn contextualize_observer_error(
     exception: PyBaseExceptionRef,
@@ -2996,11 +3003,11 @@ pub(crate) fn trampoline_handle_exception(
             if mon_events & MonitoringEvent::Raise.mask() != 0 {
                 let exc_obj: PyObjectRef = exception.to_owned().into();
                 match monitoring::fire_raise(vm, exec.code, event_offset, &exc_obj) {
-                    Ok(()) => exception.to_owned(),
+                    Ok(()) => PyBaseExceptionRef::new(exception.to_owned()),
                     Err(monitor_exc) => monitor_exc,
                 }
             } else {
-                exception.to_owned()
+                PyBaseExceptionRef::new(exception.to_owned())
             }
         }
         // Like ordinary dispatch, unwind through the caller with the observer's
@@ -4024,10 +4031,10 @@ impl ExecutingFrame<'_> {
                 && let Some(exc_obj) = val
             {
                 if vm.is_none(&exc_obj) {
-                    vm.set_exception(None);
+                    vm.set_handled_exception(None);
                 } else {
                     let exc = exc_obj.downcast::<PyBaseException>().ok();
-                    vm.set_exception(exc);
+                    vm.set_handled_exception(exc);
                 }
             }
             cur_stack = stack_analysis::pop_value(cur_stack);
@@ -4065,9 +4072,250 @@ impl ExecutingFrame<'_> {
         Ok(())
     }
 
+    /// Inlined so that a level of Python recursion through native code does not
+    /// also pay for the native frame of this wrapper.
+    #[inline(always)]
     fn run(&mut self, vm: &VirtualMachine) -> PyResult<ExecutionResult> {
         self.run_until::<false>(vm)
             .map(|result| result.expect("ordinary execution cannot stop at a generator preamble"))
+    }
+
+    /// MATCH_CLASS. Out of line to keep the native frame of the dispatch loop small:
+    /// it is on the stack once for each level of Python recursion.
+    #[inline(never)]
+    fn match_class(&mut self, nargs_val: usize, vm: &VirtualMachine) -> FrameResult {
+        // STACK[-1] is a tuple of keyword attribute names, STACK[-2] is the class being matched against, and STACK[-3] is the match subject.
+        // nargs is the number of positional sub-patterns.
+        let kwd_attrs = self.pop_value();
+        let Some(kwd_attrs) = kwd_attrs.downcast_ref::<PyTuple>() else {
+            return Err(bad_operand("MATCH_CLASS expects a tuple of names", vm));
+        };
+        let cls = self.pop_value();
+        let subject = self.pop_value();
+
+        let Some(cls_type) = cls.downcast_ref::<PyType>() else {
+            return Err(vm.new_type_error("called match pattern must be a class"));
+        };
+        // Only the error paths need the class name; compute it lazily so a
+        // successful match does not take the name lock or allocate.
+        let type_name = || cls_type.name().to_string();
+
+        // Check if subject is an instance of cls
+        if subject.is_instance(cls.as_ref(), vm)? {
+            let mut extracted = vec![];
+            let seen_attrs = PySet::default().into_ref(&vm.ctx);
+
+            // Get __match_args__ for positional arguments if nargs > 0
+            if nargs_val > 0 {
+                // Get __match_args__ from the class
+                let match_args = vm.get_attribute_opt(&cls, identifier!(vm, __match_args__))?;
+
+                if let Some(match_args) = match_args {
+                    // Convert to tuple
+                    let match_args = match match_args.downcast_exact::<PyTuple>(vm) {
+                        Ok(tuple) => tuple,
+                        Err(match_args) => {
+                            // __match_args__ must be a tuple
+                            let type_name = type_name();
+                            let match_args_type_name = match_args.class().__name__(vm);
+                            return Err(vm.new_type_error(format!(
+                                "{type_name}.__match_args__ must be a tuple (got {match_args_type_name})"
+                            )));
+                        }
+                    };
+
+                    // Check if we have enough match args
+                    if match_args.as_slice().len() < nargs_val {
+                        let type_name = type_name();
+                        let plural = if match_args.as_slice().len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        };
+                        return Err(vm.new_type_error(format!(
+                            "{type_name}() accepts {} positional sub-pattern{} ({} given)",
+                            match_args.as_slice().len(),
+                            plural,
+                            nargs_val
+                        )));
+                    }
+
+                    // Extract positional attributes
+                    for i in 0..nargs_val {
+                        let attr_name = &match_args.as_slice()[i];
+                        let attr_name_str = match attr_name.downcast_ref::<PyStr>() {
+                            Some(s) => s,
+                            None => {
+                                let attr_type_name = attr_name.class().name();
+                                return Err(vm.new_type_error(format!(
+                                    "__match_args__ elements must be strings (got {attr_type_name})"
+                                )));
+                            }
+                        };
+                        if seen_attrs.contains(attr_name.as_object(), vm)? {
+                            let type_name = type_name();
+                            let attr_repr = attr_name.as_object().repr(vm)?;
+                            return Err(vm.new_type_error(format!(
+                                "{type_name}() got multiple sub-patterns for attribute {attr_repr}"
+                            )));
+                        }
+                        seen_attrs.add(attr_name.clone(), vm)?;
+                        match subject.get_attr(attr_name_str, vm) {
+                            Ok(value) => extracted.push(value),
+                            Err(e) if e.fast_isinstance(vm.ctx.exceptions.attribute_error) => {
+                                // Missing attribute → non-match
+                                self.push_value(vm.ctx.none());
+                                return Ok(None);
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                } else {
+                    // No __match_args__, check if this is a type with MATCH_SELF behavior
+                    // For built-in types like bool, int, str, list, tuple, dict, etc.
+                    // they match the subject itself as the single positional argument
+                    let is_match_self_type =
+                        cls_type.slots.flags.has_feature(PyTypeFlags::_MATCH_SELF);
+
+                    if is_match_self_type {
+                        if nargs_val == 1 {
+                            // Match the subject itself as the single positional argument
+                            extracted.push(subject.clone());
+                        } else if nargs_val > 1 {
+                            // Too many positional arguments for MATCH_SELF
+                            let type_name = type_name();
+                            return Err(vm.new_type_error(format!(
+                                "{type_name}() accepts 1 positional sub-pattern ({nargs_val} given)"
+                            )));
+                        }
+                    } else {
+                        // No __match_args__ and not a MATCH_SELF type
+                        if nargs_val > 0 {
+                            let type_name = type_name();
+                            return Err(vm.new_type_error(format!(
+                                "{type_name}() accepts 0 positional sub-patterns ({nargs_val} given)"
+                            )));
+                        }
+                    }
+                }
+            }
+
+            // Extract keyword attributes
+            for name in kwd_attrs {
+                let Some(name_str) = name.downcast_ref::<PyStr>() else {
+                    return Err(bad_operand("MATCH_CLASS expects a tuple of names", vm));
+                };
+                if seen_attrs.contains(name_str.as_object(), vm)? {
+                    let type_name = type_name();
+                    let attr_repr = name.as_object().repr(vm)?;
+                    return Err(vm.new_type_error(format!(
+                        "{type_name}() got multiple sub-patterns for attribute {attr_repr}"
+                    )));
+                }
+                seen_attrs.add(name.clone(), vm)?;
+                match subject.get_attr(name_str, vm) {
+                    Ok(value) => extracted.push(value),
+                    Err(e) if e.fast_isinstance(vm.ctx.exceptions.attribute_error) => {
+                        self.push_value(vm.ctx.none());
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            self.push_value(vm.ctx.new_tuple(extracted).into());
+        } else {
+            // Not an instance, push None
+            self.push_value(vm.ctx.none());
+        }
+        Ok(None)
+    }
+
+    /// MATCH_KEYS. Out of line like [`match_class`](Self::match_class).
+    #[inline(never)]
+    fn match_keys(&mut self, vm: &VirtualMachine) -> FrameResult {
+        // MATCH_KEYS doesn't pop subject and keys, only reads them
+        let keys_tuple = self.top_value(); // stack[-1]
+        let subject = self.nth_value(1); // stack[-2]
+
+        // Check if subject is a mapping and extract values for keys
+        if subject
+            .class()
+            .has_patma_collection_flag(PyTypeFlags::MAPPING)
+        {
+            let Some(keys) = keys_tuple.downcast_ref::<PyTuple>() else {
+                return Err(bad_operand("MATCH_KEYS expects a tuple of keys", vm));
+            };
+            let mut values = Vec::new();
+            let mut all_match = true;
+            let seen_keys = PySet::default().into_ref(&vm.ctx);
+
+            // We use the two argument form of map.get(key, default) for two reasons:
+            // - Atomically check for a key and get its value without error handling.
+            // - Don't cause key creation or resizing in dict subclasses like
+            //   collections.defaultdict that define __missing__ (or similar).
+            // See CPython's _PyEval_MatchKeys
+
+            if let Some(get_method) = vm
+                .get_method(subject.to_owned(), vm.ctx.intern_str("get"))
+                .transpose()?
+            {
+                let dummy = vm
+                    .ctx
+                    .new_base_object(vm.ctx.types.object_type.to_owned(), None);
+
+                for key in keys {
+                    if seen_keys.contains(key.as_object(), vm)? {
+                        return Err(vm.new_value_error(format!(
+                            "mapping pattern checks duplicate key ({})",
+                            key.as_object().repr(vm)?
+                        )));
+                    }
+                    seen_keys.add(key.as_object().to_owned(), vm)?;
+                    // value = map.get(key, dummy)
+                    {
+                        let value = get_method.call((key.as_object(), dummy.clone()), vm)?;
+                        // if value == dummy: key not in map!
+                        if value.is(&dummy) {
+                            all_match = false;
+                            break;
+                        }
+                        values.push(value);
+                    }
+                }
+            } else {
+                // Fallback if .get() method is not available (shouldn't happen for mappings)
+                for key in keys {
+                    if seen_keys.contains(key.as_object(), vm)? {
+                        return Err(vm.new_value_error(format!(
+                            "mapping pattern checks duplicate key ({})",
+                            key.as_object().repr(vm)?
+                        )));
+                    }
+                    seen_keys.add(key.as_object().to_owned(), vm)?;
+                    match subject.get_item(key.as_object(), vm) {
+                        Ok(value) => values.push(value),
+                        Err(e) if e.fast_isinstance(vm.ctx.exceptions.key_error) => {
+                            all_match = false;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+
+            if all_match {
+                // Push values tuple on successful match
+                self.push_value(vm.ctx.new_tuple(values).into());
+            } else {
+                // No match - push None
+                self.push_value(vm.ctx.none());
+            }
+        } else {
+            // Not a mapping - push None
+            self.push_value(vm.ctx.none());
+        }
+        Ok(None)
     }
 
     fn run_until<const PREPARE_GENERATOR: bool>(
@@ -4350,6 +4598,8 @@ impl ExecutingFrame<'_> {
                     if caches > 0 {
                         lasti_cell.store(lasti_before, Relaxed);
                     }
+                    // From here on Python can see it, so build it if nothing has yet.
+                    let exception = PyBaseExceptionRef::new(exception.into_built(vm));
                     #[cold]
                     fn prepare_exception(
                         frame: &ExecutingFrame<'_>,
@@ -5036,7 +5286,7 @@ impl ExecutingFrame<'_> {
                             exc.set_traceback(Some(tb.into_ref(&vm.ctx)));
                         }
                     }
-                    vm.set_exception(Some(exc.to_owned()));
+                    vm.set_handled_exception(Some(exc.to_owned()));
                 }
 
                 self.push_value(rest);
@@ -5269,11 +5519,11 @@ impl ExecutingFrame<'_> {
 
                 if exc.fast_isinstance(vm.ctx.exceptions.stop_async_iteration) {
                     // StopAsyncIteration - normal end of async for loop
-                    vm.set_exception(None);
+                    vm.set_handled_exception(None);
                     Ok(None)
                 } else {
                     // Other exception - re-raise
-                    Err(exc)
+                    Err(PyBaseExceptionRef::new(exc))
                 }
             }
             Instruction::ExtendedArg => {
@@ -5781,241 +6031,9 @@ impl ExecutingFrame<'_> {
                 Ok(None)
             }
             Instruction::MatchClass { count: nargs } => {
-                // STACK[-1] is a tuple of keyword attribute names, STACK[-2] is the class being matched against, and STACK[-3] is the match subject.
-                // nargs is the number of positional sub-patterns.
-                let kwd_attrs = self.pop_value();
-                let Some(kwd_attrs) = kwd_attrs.downcast_ref::<PyTuple>() else {
-                    return Err(bad_operand("MATCH_CLASS expects a tuple of names", vm));
-                };
-                let cls = self.pop_value();
-                let subject = self.pop_value();
-                let nargs_val = nargs.get(arg) as usize;
-
-                let Some(cls_type) = cls.downcast_ref::<PyType>() else {
-                    return Err(vm.new_type_error("called match pattern must be a class"));
-                };
-                // Only the error paths need the class name; compute it lazily so a
-                // successful match does not take the name lock or allocate.
-                let type_name = || cls_type.name().to_string();
-
-                // Check if subject is an instance of cls
-                if subject.is_instance(cls.as_ref(), vm)? {
-                    let mut extracted = vec![];
-                    let seen_attrs = PySet::default().into_ref(&vm.ctx);
-
-                    // Get __match_args__ for positional arguments if nargs > 0
-                    if nargs_val > 0 {
-                        // Get __match_args__ from the class
-                        let match_args =
-                            vm.get_attribute_opt(&cls, identifier!(vm, __match_args__))?;
-
-                        if let Some(match_args) = match_args {
-                            // Convert to tuple
-                            let match_args = match match_args.downcast_exact::<PyTuple>(vm) {
-                                Ok(tuple) => tuple,
-                                Err(match_args) => {
-                                    // __match_args__ must be a tuple
-                                    let type_name = type_name();
-                                    let match_args_type_name = match_args.class().__name__(vm);
-                                    return Err(vm.new_type_error(format!(
-                                        "{type_name}.__match_args__ must be a tuple (got {match_args_type_name})"
-                                    )));
-                                }
-                            };
-
-                            // Check if we have enough match args
-                            if match_args.as_slice().len() < nargs_val {
-                                let type_name = type_name();
-                                let plural = if match_args.as_slice().len() == 1 {
-                                    ""
-                                } else {
-                                    "s"
-                                };
-                                return Err(vm.new_type_error(format!(
-                                    "{type_name}() accepts {} positional sub-pattern{} ({} given)",
-                                    match_args.as_slice().len(),
-                                    plural,
-                                    nargs_val
-                                )));
-                            }
-
-                            // Extract positional attributes
-                            for i in 0..nargs_val {
-                                let attr_name = &match_args.as_slice()[i];
-                                let attr_name_str = match attr_name.downcast_ref::<PyStr>() {
-                                    Some(s) => s,
-                                    None => {
-                                        let attr_type_name = attr_name.class().name();
-                                        return Err(vm.new_type_error(format!(
-                                            "__match_args__ elements must be strings (got {attr_type_name})"
-                                        )));
-                                    }
-                                };
-                                if seen_attrs.contains(attr_name.as_object(), vm)? {
-                                    let type_name = type_name();
-                                    let attr_repr = attr_name.as_object().repr(vm)?;
-                                    return Err(vm.new_type_error(format!(
-                                        "{type_name}() got multiple sub-patterns for attribute {attr_repr}"
-                                    )));
-                                }
-                                seen_attrs.add(attr_name.clone(), vm)?;
-                                match subject.get_attr(attr_name_str, vm) {
-                                    Ok(value) => extracted.push(value),
-                                    Err(e)
-                                        if e.fast_isinstance(vm.ctx.exceptions.attribute_error) =>
-                                    {
-                                        // Missing attribute → non-match
-                                        self.push_value(vm.ctx.none());
-                                        return Ok(None);
-                                    }
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                        } else {
-                            // No __match_args__, check if this is a type with MATCH_SELF behavior
-                            // For built-in types like bool, int, str, list, tuple, dict, etc.
-                            // they match the subject itself as the single positional argument
-                            let is_match_self_type =
-                                cls_type.slots.flags.has_feature(PyTypeFlags::_MATCH_SELF);
-
-                            if is_match_self_type {
-                                if nargs_val == 1 {
-                                    // Match the subject itself as the single positional argument
-                                    extracted.push(subject.clone());
-                                } else if nargs_val > 1 {
-                                    // Too many positional arguments for MATCH_SELF
-                                    let type_name = type_name();
-                                    return Err(vm.new_type_error(format!(
-                                        "{type_name}() accepts 1 positional sub-pattern ({nargs_val} given)"
-                                    )));
-                                }
-                            } else {
-                                // No __match_args__ and not a MATCH_SELF type
-                                if nargs_val > 0 {
-                                    let type_name = type_name();
-                                    return Err(vm.new_type_error(format!(
-                                        "{type_name}() accepts 0 positional sub-patterns ({nargs_val} given)"
-                                    )));
-                                }
-                            }
-                        }
-                    }
-
-                    // Extract keyword attributes
-                    for name in kwd_attrs {
-                        let Some(name_str) = name.downcast_ref::<PyStr>() else {
-                            return Err(bad_operand("MATCH_CLASS expects a tuple of names", vm));
-                        };
-                        if seen_attrs.contains(name_str.as_object(), vm)? {
-                            let type_name = type_name();
-                            let attr_repr = name.as_object().repr(vm)?;
-                            return Err(vm.new_type_error(format!(
-                                "{type_name}() got multiple sub-patterns for attribute {attr_repr}"
-                            )));
-                        }
-                        seen_attrs.add(name.clone(), vm)?;
-                        match subject.get_attr(name_str, vm) {
-                            Ok(value) => extracted.push(value),
-                            Err(e) if e.fast_isinstance(vm.ctx.exceptions.attribute_error) => {
-                                self.push_value(vm.ctx.none());
-                                return Ok(None);
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-
-                    self.push_value(vm.ctx.new_tuple(extracted).into());
-                } else {
-                    // Not an instance, push None
-                    self.push_value(vm.ctx.none());
-                }
-                Ok(None)
+                self.match_class(nargs.get(arg) as usize, vm)
             }
-            Instruction::MatchKeys => {
-                // MATCH_KEYS doesn't pop subject and keys, only reads them
-                let keys_tuple = self.top_value(); // stack[-1]
-                let subject = self.nth_value(1); // stack[-2]
-
-                // Check if subject is a mapping and extract values for keys
-                if subject
-                    .class()
-                    .has_patma_collection_flag(PyTypeFlags::MAPPING)
-                {
-                    let Some(keys) = keys_tuple.downcast_ref::<PyTuple>() else {
-                        return Err(bad_operand("MATCH_KEYS expects a tuple of keys", vm));
-                    };
-                    let mut values = Vec::new();
-                    let mut all_match = true;
-                    let seen_keys = PySet::default().into_ref(&vm.ctx);
-
-                    // We use the two argument form of map.get(key, default) for two reasons:
-                    // - Atomically check for a key and get its value without error handling.
-                    // - Don't cause key creation or resizing in dict subclasses like
-                    //   collections.defaultdict that define __missing__ (or similar).
-                    // See CPython's _PyEval_MatchKeys
-
-                    if let Some(get_method) = vm
-                        .get_method(subject.to_owned(), vm.ctx.intern_str("get"))
-                        .transpose()?
-                    {
-                        let dummy = vm
-                            .ctx
-                            .new_base_object(vm.ctx.types.object_type.to_owned(), None);
-
-                        for key in keys {
-                            if seen_keys.contains(key.as_object(), vm)? {
-                                return Err(vm.new_value_error(format!(
-                                    "mapping pattern checks duplicate key ({})",
-                                    key.as_object().repr(vm)?
-                                )));
-                            }
-                            seen_keys.add(key.as_object().to_owned(), vm)?;
-                            // value = map.get(key, dummy)
-                            {
-                                let value =
-                                    get_method.call((key.as_object(), dummy.clone()), vm)?;
-                                // if value == dummy: key not in map!
-                                if value.is(&dummy) {
-                                    all_match = false;
-                                    break;
-                                }
-                                values.push(value);
-                            }
-                        }
-                    } else {
-                        // Fallback if .get() method is not available (shouldn't happen for mappings)
-                        for key in keys {
-                            if seen_keys.contains(key.as_object(), vm)? {
-                                return Err(vm.new_value_error(format!(
-                                    "mapping pattern checks duplicate key ({})",
-                                    key.as_object().repr(vm)?
-                                )));
-                            }
-                            seen_keys.add(key.as_object().to_owned(), vm)?;
-                            match subject.get_item(key.as_object(), vm) {
-                                Ok(value) => values.push(value),
-                                Err(e) if e.fast_isinstance(vm.ctx.exceptions.key_error) => {
-                                    all_match = false;
-                                    break;
-                                }
-                                Err(e) => return Err(e),
-                            }
-                        }
-                    }
-
-                    if all_match {
-                        // Push values tuple on successful match
-                        self.push_value(vm.ctx.new_tuple(values).into());
-                    } else {
-                        // No match - push None
-                        self.push_value(vm.ctx.none());
-                    }
-                } else {
-                    // Not a mapping - push None
-                    self.push_value(vm.ctx.none());
-                }
-                Ok(None)
-            }
+            Instruction::MatchKeys => self.match_keys(vm),
             Instruction::MatchMapping => {
                 // Pop and push back the subject to keep it on stack
                 let subject = self.pop_value();
@@ -6060,9 +6078,9 @@ impl ExecutingFrame<'_> {
                 // Pop prev_exc from value stack and restore it
                 let prev_exc = self.pop_value();
                 if vm.is_none(&prev_exc) {
-                    vm.set_exception(None);
+                    vm.set_handled_exception(None);
                 } else if let Ok(exc) = prev_exc.downcast::<PyBaseException>() {
-                    vm.set_exception(Some(exc));
+                    vm.set_handled_exception(Some(exc));
                 }
 
                 // NOTE: We do NOT clear the traceback of the exception that was just handled.
@@ -6182,12 +6200,12 @@ impl ExecutingFrame<'_> {
                 // Stack: [exc] -> [prev_exc, exc]
                 let exc = self.pop_value();
                 let prev_exc = vm
-                    .current_exception()
+                    .handled_exception()
                     .map_or_else(|| vm.ctx.none(), |e| e.into());
 
                 // Set exc as the current exception
                 if let Some(exc_ref) = exc.downcast_ref::<PyBaseException>() {
-                    vm.set_exception(Some(exc_ref.to_owned()));
+                    vm.set_handled_exception(Some(exc_ref.to_owned()));
                 }
 
                 self.push_value(prev_exc);
@@ -6238,11 +6256,12 @@ impl ExecutingFrame<'_> {
                 self.restore_reraise_lasti(oparg);
 
                 if let Some(exc_ref) = exc.downcast_ref::<PyBaseException>() {
-                    Err(exc_ref.to_owned())
+                    Err(PyBaseExceptionRef::new(exc_ref.to_owned()))
                 } else {
                     // Fallback: use current exception if TOS is not an exception
                     let exc = vm
                         .topmost_exception()
+                        .map(PyBaseExceptionRef::new)
                         .ok_or_else(|| vm.new_runtime_error("No active exception to re-raise"))?;
                     Err(exc)
                 }
@@ -6567,7 +6586,7 @@ impl ExecutingFrame<'_> {
                     .to_owned()
                     .downcast::<PyBaseException>()
                     .map_err(|_| vm.new_type_error("exception expected"))?;
-                Err(exc)
+                Err(PyBaseExceptionRef::new(exc))
             }
             Instruction::UnaryInvert => {
                 let a = self.pop_value();
@@ -7102,6 +7121,8 @@ impl ExecutingFrame<'_> {
                         self.push_value(value);
                         return Ok(None);
                     }
+                    drop(vec);
+                    return Err(subscript_index_error("list index out of range", vm));
                 }
                 self.execute_bin_op(vm, bytecode::BinaryOperator::Subscr)
             }
@@ -7121,6 +7142,7 @@ impl ExecutingFrame<'_> {
                         self.push_value(value);
                         return Ok(None);
                     }
+                    return Err(subscript_index_error("tuple index out of range", vm));
                 }
                 self.execute_bin_op(vm, bytecode::BinaryOperator::Subscr)
             }
@@ -8771,10 +8793,10 @@ impl ExecutingFrame<'_> {
                     .downcast::<PyBaseException>()
                     .map_err(|_| bad_operand("END_ASYNC_FOR expects an exception", vm))?;
                 if exc.fast_isinstance(vm.ctx.exceptions.stop_async_iteration) {
-                    vm.set_exception(None);
+                    vm.set_handled_exception(None);
                     Ok(None)
                 } else {
-                    Err(exc)
+                    Err(PyBaseExceptionRef::new(exc))
                 }
             }
             Instruction::InstrumentedLine | Instruction::InstrumentedInstruction => {
@@ -9648,18 +9670,21 @@ impl ExecutingFrame<'_> {
             bytecode::RaiseKind::BareRaise => {
                 // RAISE_VARARGS 0: bare `raise` gets exception from VM state
                 vm.topmost_exception()
+                    .map(PyBaseExceptionRef::new)
                     .ok_or_else(|| vm.new_runtime_error("No active exception to reraise"))?
             }
             bytecode::RaiseKind::ReraiseFromStack => {
                 // RERAISE: gets exception from stack top
                 // Used in cleanup blocks where exception is on stack after COPY 3
                 let exc = self.pop_value();
-                exc.downcast::<PyBaseException>().map_err(|obj| {
-                    vm.new_type_error(format!(
-                        "exceptions must derive from BaseException, not {}",
-                        obj.class().name()
-                    ))
-                })?
+                exc.downcast::<PyBaseException>()
+                    .map(PyBaseExceptionRef::new)
+                    .map_err(|obj| {
+                        vm.new_type_error(format!(
+                            "exceptions must derive from BaseException, not {}",
+                            obj.class().name()
+                        ))
+                    })?
             }
         };
         #[cfg(debug_assertions)]
@@ -12867,7 +12892,8 @@ impl ExecutingFrame<'_> {
                     // original StopIteration; the explicit cause is what users
                     // see in tracebacks (suppress_context becomes true), but
                     // assertions that inspect __context__ also expect it set.
-                    let cause: Option<PyBaseExceptionRef> = arg.downcast().ok();
+                    let cause: Option<PyBaseExceptionRef> =
+                        arg.downcast().ok().map(PyBaseExceptionRef::new);
                     err.set_context(cause.clone());
                     err.set_cause(cause);
                     Ok(err.into())

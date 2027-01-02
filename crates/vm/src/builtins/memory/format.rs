@@ -1,6 +1,6 @@
 use super::PyMemoryView;
 use crate::{
-    AsObject, PyObject, PyObjectRef, PyResult, VirtualMachine,
+    PyObject, PyObjectRef, PyResult, VirtualMachine,
     buffer::{Endianness, FormatSpec, FormatType, pack_float16, unpack_float32},
     builtins::{PyBaseExceptionRef, PyBytes, PyInt},
     common::rc::PyRc,
