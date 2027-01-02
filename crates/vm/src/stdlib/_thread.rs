@@ -1,6 +1,6 @@
 //! Implementation of the _thread module
 
-#[cfg(all(unix, feature = "threading", feature = "host_env"))]
+#[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
 pub(crate) use _thread::after_fork_child;
 
 pub use _thread::get_ident;
@@ -1611,7 +1611,7 @@ pub(crate) mod _thread {
     ///
     /// Precondition: `reinit_locks_after_fork()` has already been called, so all
     /// parking_lot-based locks in VmState are in unlocked state.
-    #[cfg(all(unix, feature = "threading", feature = "host_env"))]
+    #[cfg(all(unix, feature = "threading", feature = "host_env", feature = "fork"))]
     pub(crate) fn after_fork_child(vm: &VirtualMachine) {
         let current_ident = get_ident();
 
@@ -1688,7 +1688,7 @@ pub(crate) mod _thread {
     /// # Safety
     /// Only call in the single-threaded post-fork child, with no live guards or
     /// waiters on these locks.
-    #[cfg(all(unix, feature = "host_env"))]
+    #[cfg(all(unix, feature = "host_env", feature = "fork"))]
     unsafe fn reinit_handle_after_fork(
         inner: &parking_lot::Mutex<ThreadHandleInner>,
         done_event: &(parking_lot::Mutex<bool>, parking_lot::Condvar),
@@ -1728,7 +1728,7 @@ pub(crate) mod _thread {
     }
 
     /// Reset a parking_lot::Mutex to unlocked state after fork.
-    #[cfg(all(unix, feature = "host_env"))]
+    #[cfg(all(unix, feature = "host_env", feature = "fork"))]
     fn reinit_parking_lot_mutex<T: ?Sized>(mutex: &parking_lot::Mutex<T>) {
         unsafe { rustpython_common::lock::zero_reinit_after_fork(mutex.raw()) };
     }
@@ -1736,7 +1736,7 @@ pub(crate) mod _thread {
     /// Reset a parking_lot::Condvar after fork.
     ///
     /// `notify_all()` would unpark waiters that did not survive the fork.
-    #[cfg(all(unix, feature = "host_env"))]
+    #[cfg(all(unix, feature = "host_env", feature = "fork"))]
     fn reinit_parking_lot_condvar(cvar: &parking_lot::Condvar) {
         unsafe { rustpython_common::lock::zero_reinit_after_fork(cvar) };
     }
@@ -2615,7 +2615,7 @@ pub(crate) mod _thread {
         /// Exercise only the native completion-state invariant, without Python
         /// execution or actual fork in the multithreaded Rust test harness.
         #[test]
-        #[cfg(all(unix, feature = "host_env"))]
+        #[cfg(all(unix, feature = "host_env", feature = "fork"))]
         fn fork_reinitializes_surviving_handle_completion_lock() {
             for (ident, state, completed, expected_state, expected_completed) in [
                 (

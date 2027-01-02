@@ -1,12 +1,14 @@
 // spell-checker:disable
 
+#[cfg(feature = "fork")]
+use crate::vm::stdlib::posix::module::{
+    py_os_after_fork_child, py_os_after_fork_parent, py_os_before_fork,
+};
 use crate::vm::{
     AsObject, PyObject, PyObjectRef, PyResult, TryFromObject, VirtualMachine,
     builtins::{PyBytes, PyBytesRef, PyInt, PyList, PyTuple, PyTupleRef},
     function::{ArgIntoBool, FsPath},
-    stdlib::posix::module::{
-        RawGid, RawUid, py_os_after_fork_child, py_os_after_fork_parent, py_os_before_fork,
-    },
+    stdlib::posix::module::{RawGid, RawUid},
 };
 use rustpython_host_env::posix as host_posix;
 use std::io::prelude::*;
@@ -32,6 +34,11 @@ mod _posixsubprocess {
             restore_signals,
             call_setsid,
         };
+        #[cfg(not(feature = "fork"))]
+        if args.preexec_fn.is_some() {
+            return Err(vm.new_runtime_error("preexec_fn requires the RustPython fork feature"));
+        }
+        #[cfg(feature = "fork")]
         if args.preexec_fn.is_some() {
             if vm
                 .state
@@ -68,9 +75,11 @@ mod _posixsubprocess {
         })?;
         // preexec_fn runs Python in the child, which needs the same before and
         // after fork handling as os.fork(). Without it the child only execs.
+        #[cfg(feature = "fork")]
         let mut stopped = args.preexec_fn.is_some().then(|| py_os_before_fork(vm));
         match host_posix::fork() {
             Ok(0) => {
+                #[cfg(feature = "fork")]
                 if let Some(stopped) = &mut stopped {
                     // SAFETY: this is the child of the fork above.
                     unsafe { py_os_after_fork_child(vm, stopped) };
@@ -78,6 +87,7 @@ mod _posixsubprocess {
                 exec(&args, &prepared, controls, procargs, vm)
             }
             result => {
+                #[cfg(feature = "fork")]
                 if let Some(stopped) = &mut stopped {
                     py_os_after_fork_parent(vm, stopped);
                 }
@@ -406,14 +416,15 @@ fn exec(
         Ok(x) => match x {},
         Err(e) => {
             let mut pipe = Fd(args.errpipe_write);
+            #[cfg(feature = "fork")]
             if matches!(ctx, ExecErrorContext::PreExec) {
                 // For preexec_fn errors, use SubprocessError format (errno=0)
                 let _ = write!(pipe, "SubprocessError:0:{}", ctx.as_msg());
-            } else {
-                // errno is written in hex format
-                let errno = e.raw_os_error().unwrap_or(0);
-                let _ = write!(pipe, "OSError:{errno:x}:{}", ctx.as_msg());
+                rustpython_host_env::os::exit_immediately(255);
             }
+            // errno is written in hex format
+            let errno = e.raw_os_error().unwrap_or(0);
+            let _ = write!(pipe, "OSError:{errno:x}:{}", ctx.as_msg());
             rustpython_host_env::os::exit_immediately(255)
         }
     }
@@ -422,6 +433,7 @@ fn exec(
 enum ExecErrorContext {
     NoExec,
     ChDir,
+    #[cfg(feature = "fork")]
     PreExec,
     Exec,
 }
@@ -431,6 +443,7 @@ impl ExecErrorContext {
         match self {
             Self::NoExec => "noexec",
             Self::ChDir => "noexec:chdir",
+            #[cfg(feature = "fork")]
             Self::PreExec => "Exception occurred in preexec_fn.",
             Self::Exec => "",
         }
@@ -445,6 +458,8 @@ fn exec_inner(
     ctx: &mut ExecErrorContext,
     vm: &VirtualMachine,
 ) -> std::io::Result<Never> {
+    #[cfg(not(feature = "fork"))]
+    let _ = vm;
     host_posix::setup_child_fds_raw(
         prepared.pass_fds.as_slice(),
         args.errpipe_write,
@@ -474,6 +489,7 @@ fn exec_inner(
     host_posix::setreuid_if_needed(prepared.uid.map(|uid| uid.0))?;
 
     // Call preexec_fn after all process setup but before closing FDs
+    #[cfg(feature = "fork")]
     if let Some(ref preexec_fn) = args.preexec_fn {
         match preexec_fn.call((), vm) {
             Ok(_) => {}

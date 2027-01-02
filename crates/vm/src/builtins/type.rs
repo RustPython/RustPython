@@ -429,7 +429,7 @@ impl TypeCache {
     }
 
     /// A vanished fork writer may have left its sequence odd.
-    #[cfg(all(feature = "host_env", unix))]
+    #[cfg(all(feature = "host_env", unix, feature = "fork"))]
     pub(crate) unsafe fn after_fork(&self) {
         for entry in &self.entries {
             if (entry.sequence.load(Ordering::Relaxed) & 1) == 0 {

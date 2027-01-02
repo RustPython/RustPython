@@ -25,6 +25,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(unix, feature = "host_env"))]
+    fn fork_api_requires_the_fork_feature() {
+        Interpreter::without_stdlib(Default::default()).enter(|vm| {
+            let posix = vm.import("posix", 0).unwrap();
+            for name in ["fork", "register_at_fork"] {
+                assert_eq!(
+                    posix.get_attr(name, vm).is_ok(),
+                    cfg!(feature = "fork"),
+                    "{name}"
+                );
+            }
+            assert_eq!(
+                posix.get_attr("forkpty", vm).is_ok(),
+                cfg!(all(feature = "fork", not(target_os = "redox")))
+            );
+        });
+    }
+
+    #[test]
     #[cfg(unix)]
     fn fileio_available_without_other_host_modules() {
         let (reader, mut writer) = pipe();

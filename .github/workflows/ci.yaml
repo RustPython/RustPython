@@ -19,9 +19,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_ARGS: --no-default-features --features stdlib,importlib,stdio,encodings,sqlite,ssl-rustls-aws-lc,host_env,doc,ucd_3_2_0
-  CARGO_ARGS_NO_SSL: --no-default-features --features stdlib,importlib,stdio,encodings,sqlite,host_env,doc,ucd_3_2_0
-  CARGO_ARGS_MOST_FEATS: --features capi,encodings,jit,sqlite,threading
+  CARGO_ARGS: --no-default-features --features fork,stdlib,importlib,stdio,encodings,sqlite,ssl-rustls-aws-lc,host_env,doc,ucd_3_2_0
+  CARGO_ARGS_NO_SSL: --no-default-features --features fork,stdlib,importlib,stdio,encodings,sqlite,host_env,doc,ucd_3_2_0
+  CARGO_ARGS_MOST_FEATS: --features fork,capi,encodings,jit,sqlite,threading
   # Crates excluded from workspace builds:
   # - rustpython_wasm: requires wasm target
   # - rustpython-venvlauncher: Windows-only
@@ -387,6 +387,9 @@ jobs:
         run: |
           cargo build --target-dir target --manifest-path example_projects/barebone/Cargo.toml
           cargo build --target-dir target --manifest-path example_projects/frozen_stdlib/Cargo.toml
+          # The outer example's manifest intentionally has no parking_lot patch.
+          # Check a threaded host-enabled embedder without requesting fork.
+          cargo check --target-dir target --manifest-path example_projects/barebone/Cargo.toml --features rustpython-vm/threading,rustpython-vm/host_env,rustpython-vm/compiler
 
       - name: Run example projects
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
@@ -396,7 +399,32 @@ jobs:
 
       - name: Build rustpython for update_lib tests
         if: env.RUN_RUST_TESTS == 'true' && runner.os == 'Linux'
-        run: cargo build --locked
+        run: |
+          cargo build --locked
+          # Default build uses the embedder-compatible, no-fork API surface.
+          target/debug/rustpython -c 'import os; assert not hasattr(os, "fork"); assert not hasattr(os, "forkpty"); assert not hasattr(os, "register_at_fork")'
+          target/debug/rustpython -c 'import subprocess, sys; subprocess.run([sys.executable, "-c", "pass"], check=True)'
+          # A failed subprocess/worker cleanup must not consume the full CI timeout.
+          timeout --kill-after=5s 30s target/debug/rustpython extra_tests/snippets/stdlib_multiprocessing_fork_sharer.py
+          target/debug/rustpython - <<'PY'
+          import pty
+          import subprocess
+          import sys
+          from unittest.mock import patch
+          with patch.object(pty, "openpty", side_effect=AssertionError("allocated PTY without fork")):
+              try:
+                  pty.fork()
+              except AttributeError:
+                  pass
+              else:
+                  raise AssertionError("pty.fork must require fork support")
+          try:
+              subprocess.run([sys.executable, "-c", "pass"], preexec_fn=lambda: None)
+          except RuntimeError as exc:
+              assert "fork feature" in str(exc), exc
+          else:
+              raise AssertionError("preexec_fn must require fork support")
+          PY
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: env.RUN_RUST_TESTS != 'true' && env.RUN_UPDATE_LIB_TESTS == 'true' && runner.os == 'Linux'
