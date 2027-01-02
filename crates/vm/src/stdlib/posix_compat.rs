@@ -17,12 +17,13 @@ pub(crate) mod module {
         ospath::PathConverter,
         stdlib::os::{AccessPath, warn_if_bool_fd},
     };
-    use crate::{
-        Py, PyObjectRef, PyResult, VirtualMachine,
-        stdlib::os::{SupportFunc, SymlinkArgs},
-    };
+    use crate::{Py, PyObjectRef, PyResult, VirtualMachine, stdlib::os::SupportFunc};
     #[cfg(not(target_os = "wasi"))]
-    use crate::{builtins::PyStrRef, ospath::OsPath, stdlib::os::DirFd};
+    use crate::{
+        builtins::PyStrRef,
+        ospath::OsPath,
+        stdlib::os::{DirFd, SymlinkArgs},
+    };
 
     #[cfg(target_os = "wasi")]
     #[pyfunction]
@@ -191,6 +192,7 @@ pub(crate) mod module {
         fs::remove_file(&args.path).map_err(|err| err.into_pyexception(vm))
     }
 
+    #[cfg(not(target_os = "wasi"))]
     #[pyfunction]
     pub(super) fn symlink(_args: SymlinkArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
         os_unimpl("os.symlink", vm)

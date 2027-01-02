@@ -122,14 +122,14 @@ impl<const AVAILABLE: usize, KW: DirFdKeyword> FromArgs for DirFd<'_, AVAILABLE,
 
 #[derive(FromArgs)]
 pub(crate) struct SymlinkArgs<'fd> {
-    #[cfg_attr(not(any(unix, windows)), expect(unused))]
+    #[cfg_attr(not(any(unix, windows, target_os = "wasi")), expect(unused))]
     pub src: OsPath,
-    #[cfg_attr(not(any(unix, windows)), expect(unused))]
+    #[cfg_attr(not(any(unix, windows, target_os = "wasi")), expect(unused))]
     pub dst: OsPath,
     #[cfg_attr(not(windows), expect(unused))]
     #[pyarg(any, default = ArgIntoBool::FALSE)]
     pub target_is_directory: ArgIntoBool,
-    #[cfg_attr(not(unix), expect(unused))]
+    #[cfg_attr(not(any(unix, target_os = "wasi")), expect(unused))]
     #[pyarg(flatten)]
     pub dir_fd: DirFd<'fd, { _os::SYMLINK_DIR_FD as usize }>,
 }
@@ -280,6 +280,8 @@ pub(super) mod _os {
     pub(crate) const MKDIR_DIR_FD: bool = cfg!(any(unix, target_os = "wasi"));
     const STAT_DIR_FD: bool = cfg!(not(any(windows, target_os = "redox")));
     const UTIME_DIR_FD: bool = cfg!(not(any(windows, target_os = "redox")));
+    const READLINK_DIR_FD: bool =
+        cfg!(all(any(unix, target_os = "wasi"), not(target_os = "redox")));
     pub(crate) const SYMLINK_DIR_FD: bool = cfg!(not(windows));
     pub(crate) const UNLINK_DIR_FD: bool = cfg!(not(windows));
     const LINK_DIR_FD: bool = cfg!(any(unix, target_os = "wasi"));
@@ -794,10 +796,18 @@ pub(super) mod _os {
     }
 
     #[pyfunction]
-    fn readlink(args: PathDirFd<'_, 0>, vm: &VirtualMachine) -> PyResult {
+    fn readlink(
+        args: PathDirFd<'_, { READLINK_DIR_FD as usize }>,
+        vm: &VirtualMachine,
+    ) -> PyResult {
         let path = args.path;
         let mode = path.mode();
-        let [] = args.dir_fd.0;
+        #[cfg(all(any(unix, target_os = "wasi"), not(target_os = "redox")))]
+        if let Some(dir_fd) = args.dir_fd.get_opt() {
+            let target = host_posix::read_link_at(dir_fd, &path.path)
+                .map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))?;
+            return mode.process_path(super::bytes_as_os_str(target.as_bytes(), vm)?, vm);
+        }
         let path =
             fs::read_link(&path).map_err(|err| OSErrorBuilder::with_filename(&err, path, vm))?;
         mode.process_path(path, vm)
@@ -2726,7 +2736,7 @@ pub(super) mod _os {
             SupportFunc::new("mkdir", Some(false), Some(MKDIR_DIR_FD), Some(false)),
             // mkfifo Some Some None
             // mknod Some Some None
-            SupportFunc::new("readlink", Some(false), None, Some(false)),
+            SupportFunc::new("readlink", Some(false), Some(READLINK_DIR_FD), Some(false)),
             SupportFunc::new("remove", Some(false), Some(UNLINK_DIR_FD), Some(false)),
             SupportFunc::new("unlink", Some(false), Some(UNLINK_DIR_FD), Some(false)),
             SupportFunc::new("rename", Some(false), Some(RENAME_DIR_FD), Some(false)),

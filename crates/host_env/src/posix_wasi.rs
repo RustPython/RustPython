@@ -81,3 +81,7 @@ pub fn uname_info() -> io::Result<UnameInfo> {
         machine: decode(&info.machine)?,
     })
 }
+
+pub fn symlinkat(src: &CStr, dir_fd: std::os::fd::BorrowedFd<'_>, dst: &CStr) -> io::Result<()> {
+    rustix::fs::symlinkat(src, dir_fd, dst).map_err(Into::into)
+}

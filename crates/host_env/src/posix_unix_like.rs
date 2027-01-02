@@ -326,3 +326,11 @@ mod directory {
 }
 
 pub use directory::{FdDirStream, RawDirEntry};
+
+#[cfg(not(target_os = "redox"))]
+pub fn read_link_at(
+    dir_fd: crt_fd::Borrowed<'_>,
+    path: impl AsRef<Path>,
+) -> io::Result<alloc::ffi::CString> {
+    fs::readlinkat(dir_fd, path.as_ref(), Vec::new()).map_err(Into::into)
+}

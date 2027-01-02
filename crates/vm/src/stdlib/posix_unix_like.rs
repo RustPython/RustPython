@@ -15,7 +15,7 @@ pub(crate) mod _posix_unix_like {
         exceptions::OSErrorBuilder,
         function::{ArgCInt, ArgIntoBool},
         ospath::OsPath,
-        stdlib::os::{_os, DirFd},
+        stdlib::os::{_os, DirFd, SymlinkArgs},
     };
 
     #[pyfunction]
@@ -60,6 +60,18 @@ pub(crate) mod _posix_unix_like {
         }
 
         environ
+    }
+
+    #[pyfunction]
+    fn symlink(args: SymlinkArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
+        let src = args.src.clone().into_cstring(vm)?;
+        let dst = args.dst.clone().into_cstring(vm)?;
+        let src_obj = args.src.filename(vm)?;
+        let dst_obj = args.dst.filename(vm)?;
+        let audit_fd = args.dir_fd.get_opt().map_or(-1, |fd| fd.as_raw());
+        vm.audit("os.symlink", || (src_obj, dst_obj, audit_fd))?;
+        rustpython_host_env::posix::symlinkat(&src, args.dir_fd.get().into(), &dst)
+            .map_err(|err| OSErrorBuilder::with_filenames(&err, &args.src, &args.dst, vm))
     }
 
     #[derive(FromArgs)]

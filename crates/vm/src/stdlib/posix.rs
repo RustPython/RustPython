@@ -28,9 +28,7 @@ pub mod module {
         function::{ArgCInt, ArgIntoBool, ArgMapping, Either, OptionalArg},
         ospath::{OsPath, OsPathOrFd, PathConverter},
         stdlib::_io::Fildes,
-        stdlib::os::{
-            _os, AccessArgs, DirFd, SupportFunc, SymlinkArgs, fs_metadata, warn_if_bool_fd,
-        },
+        stdlib::os::{_os, AccessArgs, DirFd, SupportFunc, fs_metadata, warn_if_bool_fd},
     };
     #[cfg(any(
         target_os = "android",
@@ -454,28 +452,6 @@ pub mod module {
             args.effective_ids.into_bool(),
             args.follow_symlinks.into_bool(),
         ))
-    }
-
-    #[pyfunction]
-    pub(super) fn symlink(args: SymlinkArgs<'_>, vm: &VirtualMachine) -> PyResult<()> {
-        if args.src.path.len() >= libc::PATH_MAX as usize
-            || args.dst.path.len() >= libc::PATH_MAX as usize
-        {
-            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG).into_pyexception(vm));
-        }
-
-        let mut src_buf = [0u8; libc::PATH_MAX as usize];
-        src_buf[..args.src.path.len()].copy_from_slice(args.src.path.as_encoded_bytes());
-        let src = CStr::from_bytes_with_nul(&src_buf[..=args.src.path.len()])
-            .map_err(|err| err.into_pyexception(vm))?;
-
-        let mut dst_buf = [0u8; libc::PATH_MAX as usize];
-        dst_buf[..args.dst.path.len()].copy_from_slice(args.dst.path.as_encoded_bytes());
-        let dst = CStr::from_bytes_with_nul(&dst_buf[..=args.dst.path.len()])
-            .map_err(|err| err.into_pyexception(vm))?;
-
-        rustpython_host_env::posix::symlinkat(src, args.dir_fd.get().into(), dst)
-            .map_err(|err| err.into_pyexception(vm))
     }
 
     #[cfg(not(target_os = "redox"))]
