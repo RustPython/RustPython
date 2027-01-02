@@ -179,10 +179,10 @@ mod _io {
         convert::ToPyObject,
         exceptions::nul_char_error,
         function::{
-            ArgBytesLike, ArgCInt, ArgContiguousBytesLike, ArgIndex, ArgIntoBool, ArgIterable,
-            ArgMemoryBuffer, ArgNulFreeStr, ArgumentError, Either, FromArgs, FsPath, FuncArgs,
-            IntoFuncArgs, OptionalArg, OptionalOption, Param, PosArgs, PyMethodFlags,
-            PySetterValue, PySsize, UnpackKeywords,
+            ArgBytesLike, ArgCInt, ArgContiguousBytesLike, ArgIndex, ArgIntoBool, ArgMemoryBuffer,
+            ArgNulFreeStr, ArgumentError, Either, FromArgs, FsPath, FuncArgs, IntoFuncArgs,
+            OptionalArg, OptionalOption, Param, PosArgs, PyMethodFlags, PySetterValue, PySsize,
+            UnpackKeywords,
         },
         object::{Traverse, TraverseFn},
         protocol::{
@@ -710,6 +710,8 @@ mod _io {
                 if bytes.is_empty() {
                     break;
                 }
+                res.try_reserve(bytes.len())
+                    .map_err(|_| vm.no_memory_error())?;
                 res.extend_from_slice(bytes);
                 if bytes.ends_with(b"\n") {
                     break;
@@ -725,27 +727,40 @@ mod _io {
             vm: &VirtualMachine,
         ) -> PyResult<PyListRef> {
             let hint = hint.hint.unwrap_or(-1);
+            let lines = vm.ctx.new_list(Vec::new());
             if hint <= 0 {
                 // Like CPython, extend a list from the stream itself so
                 // that its length hint is consulted after obtaining the iterator.
-                let lines = vm.ctx.new_list(Vec::new());
                 lines.extend(instance, vm)?;
                 return Ok(lines);
             }
-            let hint = hint as usize;
-            let mut ret = Vec::new();
-            let it = ArgIterable::<PyObjectRef>::try_from_object(vm, instance)?;
-            let mut full_len = 0;
-            for line in it.iter(vm)? {
+            let mut remaining = hint as usize;
+            for line in instance.get_iter(vm)?.into_iter::<PyObjectRef>(vm) {
                 let line = line?;
-                let line_len = line.length(vm)?;
-                ret.push(line);
-                full_len += line_len;
-                if full_len > hint {
+                // Exact immutable line types need no Python length callback.
+                // Move their owned reference into the list without cloning it
+                // solely for the native length operation.
+                let native_len = if let Some(bytes) = line.downcast_ref_if_exact::<PyBytes>(vm) {
+                    Some(bytes.as_bytes().len())
+                } else {
+                    line.downcast_ref_if_exact::<PyStr>(vm)
+                        .map(|text| text.char_len())
+                };
+                let line_len = if let Some(len) = native_len {
+                    lines.append(line, vm)?;
+                    len
+                } else {
+                    // CPython appends before invoking an arbitrary __len__.
+                    // A Python callback must observe the real result list.
+                    lines.append(line.clone(), vm)?;
+                    line.length(vm)?
+                };
+                if line_len > remaining {
                     break;
                 }
+                remaining -= line_len;
             }
-            Ok(vm.ctx.new_list(ret))
+            Ok(lines)
         }
 
         #[pymethod]
